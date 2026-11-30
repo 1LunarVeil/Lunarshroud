@@ -261,6 +261,41 @@ def test_the_publish_job_recomputes_the_checksums_instead_of_trusting_them():
     )
 
 
+def test_release_workflow_builds_the_ui_before_running_pytest():
+    """发布流水线必须先构建前端，再跑后端测试（2026-11-30 v2.1.1 首发实测）。
+
+    三条文档响应测试要求 `ui/dist/index.html` 存在：
+    `test_missing_static_asset_returns_404_instead_of_index`、
+    `test_nul_in_ui_path_is_a_400_not_a_500`、`test_document_responses_are_not_framable`。
+    缺了它它们**主动失败**而不是跳过——这是对的，跳过等于让 CSP / X-Frame-Options
+    的覆盖凭空消失。
+
+    真实事故：v2.1.1 打 tag 时 `windows-portable` 的第 5 步就红了，正因为
+    `release.yml` 把 pytest 排在 UI 构建之前。`ci.yml` 里顺序一直是对的，
+    发布链路没同步——审计 M1 记录的就是这一类，而我上一轮曾据"构建步骤存在"
+    判定它已修：**存在不等于在前**。
+
+    这条门禁钉的是**相对顺序**，不是"有没有构建步骤"。顺序反了必红。
+    """
+    root = Path(__file__).resolve().parents[2]
+    text = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    ui_build_at = text.find("npm run build")
+    pytest_at = text.find("python -m pytest")
+    assert ui_build_at != -1, "release.yml 里没有前端构建步骤"
+    assert pytest_at != -1, "release.yml 里没有 pytest 步骤"
+    assert ui_build_at < pytest_at, (
+        "release.yml 把 pytest 排在了前端构建之前；三条文档响应测试会因为 "
+        "ui/dist/index.html 不存在而失败，而这条链路只在打 tag 时才跑"
+    )
+
+    # `npm ci` 也必须在前端构建之前，否则构建用的是残缺的 node_modules。
+    npm_ci_at = text.find("npm ci")
+    assert npm_ci_at != -1 and npm_ci_at < ui_build_at, (
+        "npm ci 必须在前端构建之前"
+    )
+
+
 def test_every_gh_command_in_the_publish_job_names_the_repository():
     """发布 job 里的每条 `gh ...` 都必须带 `-R`。
 

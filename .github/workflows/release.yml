@@ -36,15 +36,19 @@ jobs:
         # 公开仓库本身没有 github/，此时无事可比（脚本放行）；跳过而不是假绿。
         if: hashFiles('github/**') != ''
         run: python -X utf8 tools/check_release_mirror.py
-      - name: Install and test Python backend
-        # 哈希锁安装（审计 F21），见 ci.yml 同名步骤的说明。
-        run: |
-          python -m pip install --require-hashes -r backend/requirements-dev.lock
-          python -m pytest --cov=backend --cov-config=.coveragerc --cov-fail-under=75
-      - name: Lint backend and tools (ruff)
-        # 发布路径不能只跑 pytest：lint 与前端/Rust 门禁在 ci.yml 里有，但打 tag
-        # 时可能没有对应的 push CI。发布作业必须自己把同一套门禁再跑一遍。
-        run: python -m ruff check backend tools
+      # **UI 构建必须排在 pytest 之前**（2026-11-30，v2.1.1 首发实测）。
+      #
+      # 三条文档响应测试（`test_missing_static_asset_returns_404_instead_of_index`、
+      # `test_nul_in_ui_path_is_a_400_not_a_500`、`test_document_responses_are_not_framable`）
+      # 依赖 `ui/dist/index.html` 存在，缺了它们会**主动失败**而不是静默跳过——
+      # 这个设计是对的（跳过等于让 CSP / X-Frame-Options 的覆盖凭空消失）。
+      #
+      # 但本工作流此前把 pytest 放在前面、UI 构建放在后面，于是打 tag 首发时这三条
+      # 必红。`ci.yml` 里顺序是对的，发布链路没同步——正是审计 M1 记录的那一类
+      # "发布路径平时不跑，缺陷只在打 tag 时暴露"。我上一轮曾据"构建步骤存在"
+      # 判定 M1 已修，那是错的：存在不等于在 pytest 之前。
+      #
+      # 顺序：镜像门禁 → 前端安装/类型/单测/构建 → 后端 pytest。
       - uses: actions/setup-node@0a44ba7841725637a19e28fa30b79a866c81b0a6 # v4.0.4
         with:
           node-version: '22'
@@ -59,11 +63,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'TypeScript typecheck failed.' }
           npm test
           if ($LASTEXITCODE -ne 0) { throw 'UI unit tests failed.' }
-          # 构建产物就是 Tauri 要嵌进去的东西；缺了它 `cargo tauri build`
-          # 会产出一个没有界面的 exe，而 build.rs 的 release 检查会先拦下来。
+          # 构建产物同时是两件事的来源：Tauri 要嵌进去的东西，以及上面三条后端
+          # 文档响应测试的前置条件。
           npm run build
           if ($LASTEXITCODE -ne 0) { throw 'UI production build failed.' }
           if (-not (Test-Path dist/index.html)) { throw 'ui/dist/index.html is missing after build.' }
+      - name: Install and test Python backend
+        # 哈希锁安装（审计 F21），见 ci.yml 同名步骤的说明。
+        # **依赖 ui/dist/**：三条文档响应测试要求它存在（见上一步的说明）。
+        run: |
+          python -m pip install --require-hashes -r backend/requirements-dev.lock
+          python -m pytest --cov=backend --cov-config=.coveragerc --cov-fail-under=75
+      - name: Lint backend and tools (ruff)
+        # 发布路径不能只跑 pytest：lint 与前端/Rust 门禁在 ci.yml 里有，但打 tag
+        # 时可能没有对应的 push CI。发布作业必须自己把同一套门禁再跑一遍。
+        run: python -m ruff check backend tools
       - name: Build Python backend
         working-directory: backend
         run: python -m PyInstaller backend.spec --clean -y
