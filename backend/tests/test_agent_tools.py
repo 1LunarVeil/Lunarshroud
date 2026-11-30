@@ -309,6 +309,43 @@ def test_run_command_risk_classification():
     assert agent_commands.command_risk(["cmd.exe", "/c", "x"]) == "high"
 
 
+def test_an_8dot3_short_name_is_classified_as_the_program_it_names():
+    """The audit's 8.3 entry, **confirmed** on 2026-11-30.
+
+    `CMD~1.EXE` and `cmd.exe` are the same program, but risk classification compares
+    the *stem* against `HIGH_RISK_COMMANDS`. Measured before the fix:
+
+    - `command_risk(["CMD~1.EXE"])` → `normal`
+    - `command_risk(["cmd.exe"])`   → `high`
+
+    At the `delegate` level that is an unprompted shell: the approval card shows a
+    name that looks like a harmless build tool.
+
+    Why two mechanisms: `GetLongPathNameW` answers only for a path that exists, and a
+    bare `CMD~1.EXE` usually does not (this machine also has 8.3 generation disabled
+    volume-wide, so there is nothing to resolve). The classification therefore falls
+    back to matching the 8.3 **shape** (`<prefix>~<n>.<ext>`) against the high-risk
+    table — that is what makes a bare name classify correctly, which the API alone
+    cannot do.
+
+    The execution path already refuses a short name not on PATH (`resolve_program`),
+    so this is about the card the user reads, not about reaching the program.
+    """
+    assert agent_commands.command_risk(["CMD~1.EXE"]) == "high"
+    assert agent_commands.command_risk(["POWERS~1.EXE"]) == "high"
+    # An 8.3 name whose prefix matches nothing dangerous stays normal: the guard
+    # must not become "any tilde is suspicious". `NOTEPAD~1.EXE` is not in the table.
+    assert agent_commands.command_risk(["NOTEPAD~1.EXE"]) == "normal"
+
+    # The expansion itself is asserted, so a later change that only special-cases
+    # the two names above (rather than implementing the rule) fails here.
+    assert agent_commands.windows_long_name("CMD~1.EXE").lower() == "cmd.exe"
+    assert agent_commands.windows_long_name("POWERS~1.EXE").lower() == "powershell.exe"
+    # A long name is returned unchanged, and a non-short name is left alone.
+    assert agent_commands.windows_long_name("cmd.exe") == "cmd.exe"
+    assert agent_commands.windows_long_name("PROGRA~1").startswith("PROGRA")
+
+
 # ---------------------------------------------------------------------------
 # Preview: what the approval card shows
 # ---------------------------------------------------------------------------
@@ -408,6 +445,40 @@ def test_preview_escalates_the_risk_for_an_executable_target(project: Path):
     for name in ("notes.txt", "README.md", "data.json"):
         plan = agent_preview.describe("write_file", {"path": name, "content": "x"}, project)
         assert plan["risk"] == "write", f"{name} should stay write"
+
+
+def test_a_trailing_dot_does_not_hide_a_forbidden_image(project: Path):
+    """A trailing dot made the suffix check read a different name than Windows runs.
+
+    This is the audit's "待验证" entry, and it is **confirmed exploitable** on
+    Windows (measured 2026-11-30):
+
+    - `Path("probe.cmd.").suffix` is `""`, so the guard's `suffix in
+      FORBIDDEN_EXECUTABLE_SUFFIXES` test was false and the image was accepted;
+    - `subprocess.run(["<abs>/probe2.exe.", "/c", "echo …"])` **launched it**
+      (`returncode: 0`), i.e. Windows strips the trailing dot before resolving.
+
+    Observed before the fix: `_reject_forbidden_image(Path("probe.cmd."))` was accepted
+    ("bypass confirmed"), while `probe.cmd` was refused — the two spellings reached
+    different verdicts for the same file.
+
+    `agent_writes.windows_effective_name()` already encodes "what does this name
+    become", and `command_risk` already used it; sharing it is the fix.
+    """
+    from core import agent_commands
+
+    for name in ("probe.cmd.", "evil.bat.", "x.pif.", "y.scr.", "z.com."):
+        with pytest.raises(agent_commands.AgentToolError, match="refusing to run"):
+            agent_commands._reject_forbidden_image(project / name)
+
+    # And a harmless name still passes, so the guard did not become "refuse
+    # everything": a trailing-dot *document* is not an interpreter image.
+    agent_commands._reject_forbidden_image(project / "notes.txt.")
+
+    # The classification path must agree with the execution path: `target_risk`
+    # already normalizes, so a `.bat.` write is high risk even though `.bat.` is
+    # not a suffix Python recognizes.
+    assert agent_commands.command_risk(["cmd.exe."], None) == "high"
 
 
 # ---------------------------------------------------------------------------

@@ -704,4 +704,99 @@ def test_the_spawn_path_stays_shell_free_and_window_free():
     assert "shell=False" in source
     assert "CREATE_NO_WINDOW" in source
     assert "which_on_path" in source, "the spawn path must resolve argv[0] through which_on_path"
-    assert "sanitized_child_env" in source
+    # `minimal_child_env` (allow-list), not `sanitized_child_env` (LUNARSHROUD-only).
+    # Checked on the **call**, not the name: the module docstring explains at length
+    # why the old filter was wrong, and that prose must not fail this gate.
+    assert "minimal_child_env()" in source, (
+        "the MCP child is not built on the allow-list environment"
+    )
+    assert "= sanitized_child_env()" not in source, (
+        "the MCP child drifted back to the LUNARSHROUD-only filter, which hands every "
+        "other secret in the launcher's environment to a third-party server (audit M16)"
+    )
+
+
+def test_http_responses_are_bounded_while_streaming_not_after(monkeypatch):
+    """Audit follow-up: the size check ran **after** the whole body was buffered.
+
+    `len(response.content) > MAX_HTTP_BODY_BYTES` cannot protect memory: by the time
+    it runs, `httpx` has already read the body. A 500 MiB reply therefore cost 500 MiB
+    and *then* raised — a post-mortem, not a limit.
+
+    Two things are asserted:
+
+    1. A declared `Content-Length` over the budget is refused **before** any chunk is
+       consumed (`iter_bytes` is never entered).
+    2. A chunked body (no declared length) is stopped as soon as the running total
+       crosses the line, not after the stream ends.
+
+    The test drives `_post` with a stub transport so it exercises the real function
+    rather than a reimplementation of it.
+    """
+    import httpx as _httpx
+    from core import mcp_client as module
+
+    consumed: list[int] = []
+
+    def make_stream(body_chunks, declared: str | None):
+        class _Stream:
+            status_code = 200
+            headers = {"content-type": "application/json"}
+            request = _httpx.Request("POST", "http://127.0.0.1:1/mcp")
+
+            def __init__(self):
+                if declared is not None:
+                    self.headers["content-length"] = declared
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def iter_bytes(self):
+                for index, chunk in enumerate(body_chunks):
+                    consumed.append(index)
+                    yield chunk
+
+        return _Stream()
+
+    # 1. Declared oversize: refused without reading a byte.
+    consumed.clear()
+    stream = make_stream([b"x" * 1024], str(module.MAX_HTTP_BODY_BYTES + 1))
+
+    class _Client1:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, *a, **k):
+            return stream
+
+    monkeypatch.setattr(_httpx, "Client", _Client1)
+    with pytest.raises(module.McpError, match="oversized"):
+        module._post("http://127.0.0.1:1/mcp", {}, 5, "")
+    assert consumed == [], "the declared-oversize path read the body anyway"
+
+    # 2. Chunked oversize: stops mid-stream instead of buffering everything.
+    consumed.clear()
+    chunk_size = module.MAX_HTTP_BODY_BYTES // 4
+    many_chunks = [b"y" * chunk_size for _ in range(20)]  # 5x the budget
+    stream = make_stream(many_chunks, None)
+
+    class _Client2(_Client1):
+        def stream(self, *a, **k):
+            return stream
+
+    monkeypatch.setattr(_httpx, "Client", _Client2)
+    with pytest.raises(module.McpError, match="oversized"):
+        module._post("http://127.0.0.1:1/mcp", {}, 5, "")
+    assert len(consumed) <= 6, (
+        f"read {len(consumed)} chunks of {len(many_chunks)} before refusing; the budget "
+        "is being enforced after the body is buffered, not while streaming"
+    )

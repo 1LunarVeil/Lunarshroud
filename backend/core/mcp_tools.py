@@ -50,7 +50,10 @@ CACHE_TTL_SECONDS = 60.0
 #: MCP 工具的风险分级，永远 `high`（见模块 docstring 第 1 条）。
 MCP_TOOL_RISK = "high"
 
-_SLUG_OK_RE = re.compile(r"[^A-Za-z0-9_-]+")
+# Allowed slug characters. **Underscore is excluded on purpose**: `__` separates the
+# fields of a wire name (`mcp__<server>__<tool>`), so a server name containing it would
+# let the parser attribute the tool to a different server. See `_slugify`.
+_SLUG_OK_RE = re.compile(r"[^A-Za-z0-9-]+")
 _SLUG_DASHES_RE = re.compile(r"-{2,}")
 
 #: 全局（进程级）工具列表缓存：server id → (tools, monotonic 读取时间)。
@@ -68,7 +71,20 @@ def is_mcp_tool(name: Any) -> bool:
 
 
 def _slugify(text: Any) -> str:
-    """清洗成 ASCII slug。中文等非 ASCII 一律变 ``-``（docstring 第 2 条）。"""
+    """清洗成 ASCII slug。中文等非 ASCII 一律变 ``-``（docstring 第 2 条）。
+
+    **下划线也归一成 `-`**（审计待验证项，2026-11-30 实测确认）。
+
+    `__` 是 wire 名的字段分隔符：`mcp__<server>__<tool>`。旧正则把 `_` 留在
+    允许字符里，于是服务器名 `a__b` 的 slug 仍是 `a__b`，wire 名变成
+    `mcp__a__b__echo` —— 而 `server_id_for_wire` 用 `partition("__")` 解析，
+    得到服务器 `a`、工具 `b__echo`。实测确认：一台名字里带双下划线的服务器，
+    它的工具会被判给**另一台**叫 `a` 的服务器，聊天路径的绑定检查因此检查了
+    错误的对象。
+
+    slug 是**我们自己生成的标识符**，不是用户数据的表示，所以把 `_` 归一成 `-`
+    不损失可读性：用户看到的服务器/工具原始名称来自注册表，不是这里。
+    """
     cleaned = _SLUG_DASHES_RE.sub("-", _SLUG_OK_RE.sub("-", str(text or "").strip()))
     return cleaned.strip("-_")[:40]
 
@@ -235,18 +251,32 @@ def server_id_for_wire(wire_name: str) -> str | None:
     是否绑定在本次对话上。这个映射只需要服务器名（注册表就有），不需要工具
     列表（那要 spawn 进程）——所以与 ``_build_index`` 分开，避免门禁检查
     携带网络副作用。
+
+    **两台服务器 slug 相同时必须放弃，不能猜**（2026-11-30）。注册表不禁止
+    重名，而 slug 会把不同名字压到一起（`a b`、`a-b`、`a__b` 都是 `a-b`）。
+    旧实现返回**第一台**匹配的服务器，于是绑定检查可能检查了另一台：
+    "工具 X 是否绑定在本对话上"会对着错误的服务器回答"是"。
+
+    无法唯一确定时返回 `None`，调用方（执行端点）据此拒绝——这与 §2.33
+    "翻译不出来或多设备时必须 400 拒绝，不得猜"是同一条纪律。
     """
     name = str(wire_name or "")
     if not is_mcp_tool(name):
         return None
     rest = name[len(WIRE_PREFIX):]
-    server_slug, _, _tool_slug = rest.partition("__")
-    if not server_slug:
+    # `partition` takes the **first** `__`, which is right now that slugs cannot
+    # contain one: the server field is everything before the first separator.
+    server_slug, separator, _tool_slug = rest.partition("__")
+    if not server_slug or not separator:
         return None
-    for server in mcp_registry.list_servers():
-        if server.enabled and _server_slug(server) == server_slug:
-            return server.id
-    return None
+    matches = [
+        server.id
+        for server in mcp_registry.list_servers()
+        if server.enabled and _server_slug(server) == server_slug
+    ]
+    if len(matches) != 1:
+        return None
+    return matches[0]
 
 
 def auto_approve_blocked(wire_name: str) -> bool:

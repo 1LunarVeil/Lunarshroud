@@ -620,14 +620,24 @@ def _rpc_body(request_id: int, method: str, params: dict[str, Any]) -> dict[str,
 
 
 def _post(url: str, body: dict[str, Any], timeout: float, session_id: str) -> httpx.Response:
+    """POST one JSON-RPC request and return a **bounded** response.
+
+    The body is read with a hard byte budget enforced **while streaming** (audit
+    follow-up, 2026-11-30). The previous version checked
+    `len(response.content) > MAX_HTTP_BODY_BYTES` *after* `httpx` had already
+    buffered the whole body, so an endpoint answering with 500 MiB cost 500 MiB of
+    memory before the budget was consulted — a post-mortem, not a limit. `httpx.post`
+    always buffers, so this uses a client plus `stream()`.
+
+    A `Content-Length` that already exceeds the budget is refused before reading a
+    single chunk (the cheap path). A chunked response with no declared length is
+    stopped at the first chunk that crosses the line.
+    """
     headers = {"Accept": "application/json, text/event-stream"}
     if session_id:
         headers["Mcp-Session-Id"] = session_id
     try:
-        response = httpx.post(
-            url,
-            json=body,
-            headers=headers,
+        with httpx.Client(
             timeout=timeout,
             # Loopback RPC must not detour through a system proxy: dead
             # Clash/V2Ray leftovers would turn "server answered" into a 30 s
@@ -636,23 +646,41 @@ def _post(url: str, body: dict[str, Any], timeout: float, session_id: str) -> ht
             # A redirect would move the request to a host the loopback check
             # above never saw (AGENTS §2.48's redirect reasoning).
             follow_redirects=False,
-        )
+        ) as client:
+            with client.stream("POST", url, json=body, headers=headers) as response:
+                declared = response.headers.get("content-length") or ""
+                if declared.isdigit() and int(declared) > MAX_HTTP_BODY_BYTES:
+                    raise McpError(
+                        "the MCP endpoint returned an oversized response (budget: "
+                        + format(MAX_HTTP_BODY_BYTES, "d")
+                        + " bytes)"
+                    )
+                buffer = bytearray()
+                for chunk in response.iter_bytes():
+                    buffer.extend(chunk)
+                    if len(buffer) > MAX_HTTP_BODY_BYTES:
+                        raise McpError(
+                            "the MCP endpoint returned an oversized response (budget: "
+                            + format(MAX_HTTP_BODY_BYTES, "d")
+                            + " bytes)"
+                        )
+                if not 200 <= response.status_code < 300:
+                    raise McpError(
+                        "the MCP endpoint returned HTTP "
+                        + str(response.status_code)
+                        + ": "
+                        + bytes(buffer[:MAX_BODY_EXCERPT_CHARS]).decode(
+                            "utf-8", errors="replace"
+                        )
+                    )
+                return httpx.Response(
+                    status_code=response.status_code,
+                    headers=response.headers,
+                    content=bytes(buffer),
+                    request=response.request,
+                )
     except httpx.HTTPError as error:
         raise McpTransportError("the MCP endpoint could not be reached: " + str(error)) from error
-    if not 200 <= response.status_code < 300:
-        raise McpError(
-            "the MCP endpoint returned HTTP "
-            + str(response.status_code)
-            + ": "
-            + response.text[:MAX_BODY_EXCERPT_CHARS]
-        )
-    if len(response.content) > MAX_HTTP_BODY_BYTES:
-        raise McpError(
-            "the MCP endpoint returned an oversized response (budget: "
-            + format(MAX_HTTP_BODY_BYTES, "d")
-            + " bytes)"
-        )
-    return response
 
 
 def _parse_http_response(response: httpx.Response, request_id: int) -> dict[str, Any]:

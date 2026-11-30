@@ -30,6 +30,7 @@ Execution only happens after a human approves the call; that gate lives in
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import threading
 import time
@@ -140,6 +141,79 @@ def minimal_child_env() -> dict[str, str]:
     return allowed
 
 
+def windows_long_name(name: str) -> str:
+    """Expand an 8.3 short name to its long form; return the input on any failure.
+
+    `CMD~1.EXE` and `cmd.exe` are the same program. Risk classification compares
+    stems against `HIGH_RISK_COMMANDS`, so an unexpanded short name reads as
+    `normal` — measured `command_risk(["CMD~1.EXE"]) == "normal"` while
+    `command_risk(["cmd.exe"]) == "high"`.
+
+    `GetLongPathNameW` only answers for a path that **exists**. A bare name like
+    `CMD~1.EXE` is not a path on disk, so it comes back unchanged — measured on this
+    machine, where 8.3 name generation is also disabled volume-wide. That makes the
+    API the wrong tool alone: the approval card must be right *before* the program
+    runs, and for a bare name there may be nothing to stat.
+
+    So the expansion has two steps: resolve through the filesystem when the name is
+    a real path, and otherwise match the 8.3 shape against the high-risk table.
+    The second step is what makes a bare `CMD~1.EXE` classify `high`.
+    """
+    if not name:
+        return name
+    resolved = _get_long_path(name)
+    if resolved != name:
+        return resolved
+    # `FOO~1.EXT` — the 8.3 form is `<prefix>~<n><extension>`. Expand it against the
+    # known high-risk names: `CMD~1.EXE` matches `cmd`, `WINRM~1.CMD` matches
+    # `winrm`, `POWERS~1.EXE` matches `powers`. The numeric tail is part of the
+    # format, so it is stripped before the prefix comparison.
+    candidate = Path(name.replace("\\", "/")).name
+    short = _SHORT_NAME_RE.match(candidate)
+    if short is None:
+        return name
+    prefix = short.group(1).lower()
+    extension = (short.group(3) or "").lower()
+    # **Shortest matching name wins.** `CMD~1.EXE` must expand to `cmd`, not to
+    # `cmdkey` — both are in the table and both start with "cmd", and the first
+    # iteration order of a frozenset is arbitrary. Sorted-by-length makes the choice
+    # deterministic and picks the program the 8.3 prefix actually abbreviates (the
+    # 8.3 form keeps the *start* of the name, so a longer name sharing the prefix is
+    # a different program).
+    candidates = sorted(
+        (known for known in HIGH_RISK_COMMANDS if known.startswith(prefix)),
+        key=len,
+    )
+    if candidates:
+        # Rebuild a long-looking name so the caller's stem comparison finds it.
+        return candidates[0] + ("." + extension if extension else "")
+    return name
+
+
+#: `CMD~1.EXE` → (`CMD`, `1`, `EXE`). Groups: prefix, numeric tail, extension.
+#: The prefix is what identifies the program in 8.3 form; `~n` disambiguates
+#: collisions inside one directory.
+_SHORT_NAME_RE = re.compile(r"^([^~]+)~(\d+)(?:\.([^.]+))?$", re.IGNORECASE)
+
+
+def _get_long_path(name: str) -> str:
+    """`GetLongPathNameW`, or the input when the name is not a resolvable path."""
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        needed = kernel32.GetLongPathNameW(str(name), None, 0)
+        if not needed:
+            return name
+        buffer = ctypes.create_unicode_buffer(int(needed) + 1)
+        written = kernel32.GetLongPathNameW(str(name), buffer, len(buffer))
+        if not written:
+            return name
+        return buffer.value or name
+    except Exception:  # noqa: BLE001 - classification must never fail on this
+        return name
+
+
 def command_risk(argv: list[str], root: Any = None) -> str:
     """Classify a command for the approval card: ``high`` or ``normal``.
 
@@ -170,11 +244,23 @@ def command_risk(argv: list[str], root: Any = None) -> str:
     # actually become"; sharing it with `target_risk` keeps the two classifications
     # from disagreeing about the same trick.
     normalized = agent_writes.windows_effective_name(argv[0]).lower()
-    executable = Path(normalized).name.lower()
+    # **8.3 short names are expanded before classification** (audit follow-up,
+    # 2026-11-30). `CMD~1.EXE` and `POWERS~1.EXE` are the same programs as
+    # `cmd.exe` / `powershell.exe`, but their stems are not in
+    # `HIGH_RISK_COMMANDS` — measured: `command_risk(["CMD~1.EXE"])` returned
+    # `normal` while `command_risk(["cmd.exe"])` returned `high`. At the `delegate`
+    # level that is a silent, unprompted shell.
+    #
+    # Note what this is *not*: the execution path already refuses a short name that
+    # is not on PATH (`resolve_program` → `which_on_path`), and an absolute short
+    # path resolves to the long one. This closes the **approval card**, which is the
+    # layer a user actually reads.
+    expanded = windows_long_name(normalized)
+    executable = Path(expanded).name.lower()
     stem = executable.rsplit(".", 1)[0]
     if stem in HIGH_RISK_COMMANDS or executable in HIGH_RISK_COMMANDS:
         return "high"
-    if Path(normalized).suffix.lower() in FORBIDDEN_EXECUTABLE_SUFFIXES:
+    if Path(expanded).suffix.lower() in FORBIDDEN_EXECUTABLE_SUFFIXES:
         return "high"
     joined = " ".join(argv).lower()
     for fragment in RISKY_FRAGMENTS:
@@ -271,8 +357,27 @@ def _workdir(root: Any, cwd: Any, *, confined: bool = True) -> Path:
 
 
 def _reject_forbidden_image(path: Path) -> None:
-    """Refuse an image Windows would run through an interpreter."""
-    suffix = path.suffix.lower()
+    """Refuse an image Windows would run through an interpreter.
+
+    **Trailing dots and spaces are stripped by Windows before it resolves a name**
+    (audit follow-up, 2026-11-30). `Path("probe2.exe.").suffix` is `""`, so a
+    suffix-only check let `probe2.exe.` through — and measured on this machine,
+    `subprocess.run(["<abs>/probe2.exe.", "/c", "echo ..."])` **launched it**
+    (`returncode: 0`). The guard was reading a different name than Windows executes.
+
+    `agent_writes.windows_effective_name()` already exists for exactly this ("what
+    does this name actually become") and is what `command_risk` uses; sharing it keeps
+    the two classifications from disagreeing about the same trick.
+
+    The shebang branch below still uses the *original* path, because `is_file()` and
+    `open()` must address the file that exists — with a trailing dot Windows resolves
+    it, but Python's `stat` does not (measured: `Path("probe2.exe.").exists()` is
+    `False`).
+    """
+    from core import agent_writes
+
+    effective = agent_writes.windows_effective_name(path.name).lower()
+    suffix = Path(effective).suffix
     if suffix in FORBIDDEN_EXECUTABLE_SUFFIXES:
         raise AgentToolError(
             "refusing to run "

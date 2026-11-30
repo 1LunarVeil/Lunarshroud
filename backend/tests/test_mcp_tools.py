@@ -451,3 +451,38 @@ def test_execution_refuses_a_server_that_is_not_bound_to_this_run(data_dir):
     # `None` keeps the old meaning: "the caller enforced its own binding"
     # (the chat route checks the conversation's `enabled_mcp_servers` first).
     assert mcp_tools.execute_mcp_tool("mcp__unbound__echo", {"x": 1})["server"] == "unbound"
+
+
+def test_a_double_underscore_in_a_server_name_cannot_reassign_its_tools(data_dir):
+    """The audit's `server_id_for_wire` entry, **confirmed** on 2026-11-30.
+
+    `__` separates the fields of a wire name (`mcp__<server>__<tool>`), but the slug
+    regex used to keep `_` as an allowed character, so a server called `a__b` produced
+    the slug `a__b` and the wire name `mcp__a__b__echo`. `server_id_for_wire` parses
+    with `partition("__")`, which takes the **first** separator — so it read the
+    server as `a`.
+
+    Measured before the fix: `_slugify("a__b") == "a__b"`. The consequence is not
+    cosmetic — the binding gate would ask "is server `a` bound to this run?" and
+    answer for the wrong server.
+
+    Two things are asserted, because either alone is a partial fix: the slug cannot
+    contain `__`, **and** an ambiguous slug is refused rather than resolved to the
+    first match.
+    """
+    # 1. The slug itself must not be able to contain the separator.
+    assert "__" not in mcp_tools._slugify("a__b")
+    assert "__" not in mcp_tools._slugify("x_y__z")
+    assert mcp_tools._slugify("a__b") == "a-b"
+    # Underscores elsewhere normalize the same way; the server's *display* name is
+    # untouched, slugification only builds the wire identifier.
+    assert mcp_tools._slugify("my_server") == "my-server"
+
+    # 2. Even so, two different names can collapse to one slug (`a b` / `a-b` /
+    #    `a__b` all become `a-b`). An ambiguous slug must be refused, not guessed.
+    _register_server(data_dir, "a b", ["echo"])
+    _register_server(data_dir, "a-b", ["echo"])
+    assert mcp_tools.server_id_for_wire("mcp__a-b__echo") is None, (
+        "an ambiguous server slug was resolved to one of the two servers; the "
+        "binding gate would then check the wrong server"
+    )
