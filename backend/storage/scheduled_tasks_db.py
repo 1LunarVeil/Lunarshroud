@@ -306,14 +306,32 @@ _NO_ACTIVE_RUN = (
 
 
 def due_task_ids(moment: float) -> list[str]:
-    """Ids of enabled tasks that are due and not already running."""
+    """Ids of enabled tasks that are due and not already running.
+
+    ``moment`` is in **seconds** (what `time.time()` returns), but
+    ``next_run_at`` is stored in **milliseconds** — every writer
+    (`task_runner._first_run`, `schedule_rules.next_run_after`) produces a ms
+    epoch. Comparing the two directly made every scheduled task permanently "not
+    due": `1.79e9 <= 1.79e12` is never true, so the loop ran, found nothing and
+    slept forever.
+
+    The unit conversion lives here rather than at the call site because this is the
+    only function that reads the column. `tick(now=...)` stays in seconds, which is
+    what every caller and test passes.
+
+    This was invisible to the existing tests: they call
+    `due_task_ids(time.time())` — the same seconds value — so they agreed with the
+    bug. `test_a_task_scheduled_in_the_past_actually_fires` drives the real
+    create → tick → run sequence instead.
+    """
+    moment_ms = float(moment) * 1000.0
     init_db()
     with closing(_connect()) as conn:
         rows = conn.execute(
             "SELECT t.id AS id FROM scheduled_tasks t"
             " WHERE t.enabled = 1 AND t.next_run_at IS NOT NULL"
             " AND t.next_run_at <= ? AND " + _NO_ACTIVE_RUN,
-            (moment,),
+            (moment_ms,),
         ).fetchall()
     return [str(row["id"]) for row in rows]
 

@@ -2,17 +2,20 @@ import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useRef } from 'react';
-import { FolderOpen, RefreshCw, Search } from 'lucide-react';
+import { FolderOpen, Download, RefreshCw, Search } from 'lucide-react';
 import { useUiStore } from '@/lib/stores/ui';
 import { useHandoffStore } from '@/lib/stores/handoff';
-import { modelsApi, systemApi } from '@/lib/api';
+import { instancesApi, modelsApi, systemApi } from '@/lib/api';
 import type { ModelEntry } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
+import { toast } from 'sonner';
 import { cn, formatBytes } from '@/lib/utils';
 import { Badge, EmptyState, ErrorState, LoadingState, SectionHeader } from '@/components/ui/Feedback';
 import { ManifestEditor } from '@/features/models/ManifestEditor';
+import { DownloadDialog } from '@/features/models/DownloadDialog';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
+import { usePreflightGate } from '@/components/launch/PreflightGate';
 
 /**
  * Model library.
@@ -34,6 +37,68 @@ export function ModelsPage() {
 
   const [search, setSearch] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [downloadOpen, setDownloadOpen] = useState(false);
+  const [launchingPath, setLaunchingPath] = useState<string | null>(null);
+  const preflight = usePreflightGate({ onOpenGuide: () => navigate('help') });
+  /** Off by default in `DEFAULT_CONFIG`; the button only appears when it is on. */
+  const downloadEnabled = config.data?.model_download_enabled === true;
+
+  /**
+   * Launch a model straight from the library.
+   *
+   * The label has always said "Load now" while the handler only opened the
+   * parameter editor — a promise the button did not keep, and part of why a launch
+   * always left the user on a different screen than the conversation.
+   *
+   * Two paths, and the distinction matters:
+   *
+   * - **No stored settings for this model yet** → open the editor with the model
+   *   handed over. There is nothing to launch blind; the editor restores nothing
+   *   and the user picks context length and layers, which is exactly the first-run
+   *   decision.
+   * - **Stored settings exist** → run the same preflight the editor runs and POST
+   *   them, then land in chat. A blocked preflight opens the editor instead, so
+   *   the problem is visible and fixable rather than reported as a toast over a
+   *   screen with no controls.
+   */
+  const launchNow = async (model: ModelEntry) => {
+    setLaunchingPath(model.path);
+    try {
+      let stored: Awaited<ReturnType<typeof modelsApi.defaults>> | null = null;
+      try {
+        stored = await modelsApi.defaults(model.path);
+      } catch {
+        stored = null;
+      }
+      const hasStored = Boolean(
+        stored && Object.values(stored.sources ?? {}).includes('user'),
+      );
+      if (!hasStored) {
+        useHandoffStore.getState().requestModel(model.path);
+        navigate('params');
+        return;
+      }
+      const body = { ...(stored?.params ?? {}), model: model.path };
+      if (!(await preflight.check(body))) {
+        useHandoffStore.getState().requestModel(model.path);
+        navigate('params');
+        return;
+      }
+      const instance = await instancesApi.create({ params: body });
+      useHandoffStore.getState().requestChatInstance(instance.id);
+      navigate('chat');
+      toast.success(
+        translate('dash.launched', {
+          name: instance.name || model.filename,
+          port: String(instance.port ?? '—'),
+        }),
+      );
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setLaunchingPath(null);
+    }
+  };
 
   const scan = useQuery({
     queryKey: ['models', 'scan', directory],
@@ -91,10 +156,34 @@ export function ModelsPage() {
           title={translate('nav.models')}
           description={directory}
           action={
-            <Button variant="secondary" size="sm" onClick={() => void scan.refetch()} loading={scan.isFetching}>
-              <RefreshCw size={13} aria-hidden="true" />
-              {translate('models.rescan')}
-            </Button>
+            <div className="flex items-center gap-2">
+              {/*
+                The downloader is hidden unless the backend has it enabled. A button
+                that always fails with 403 because the setting is off is worse than
+                no button: the user reads it as "the app is broken" rather than "this
+                feature is opt-in". `docs/OFFLINE.md` requires the global switch.
+              */}
+              {downloadEnabled ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="models-download-open"
+                  onClick={() => setDownloadOpen(true)}
+                >
+                  <Download size={13} aria-hidden="true" />
+                  {translate('models.download')}
+                </Button>
+              ) : null}
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void scan.refetch()}
+                loading={scan.isFetching}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                {translate('models.rescan')}
+              </Button>
+            </div>
           }
         />
         <div className="mt-3 flex items-center gap-2">
@@ -169,12 +258,25 @@ export function ModelsPage() {
                 useHandoffStore.getState().requestModel(selected.path);
                 navigate('params');
               }}
+              /*
+                "Launch now" really launches when this model has remembered
+                settings, and opens the editor when it does not. The old version
+                *always* opened the editor despite the label — see `launchNow`.
+              */
+              onLaunch={() => void launchNow(selected)}
+              launching={launchingPath === selected.path}
             />
           ) : (
             <EmptyState compact title={translate('models.selectHint')} />
           )}
         </aside>
       </div>
+
+      <DownloadDialog
+        open={downloadOpen}
+        onClose={() => setDownloadOpen(false)}
+        onFinished={() => void scan.refetch()}
+      />
     </div>
   );
 }
@@ -211,9 +313,41 @@ function ModelRow({
   );
 }
 
-function ModelDetail({ model, onConfigure }: { model: ModelEntry; onConfigure: () => void }) {
+function ModelDetail({
+  model,
+  onConfigure,
+  onLaunch,
+  launching = false,
+}: {
+  model: ModelEntry;
+  onConfigure: () => void;
+  onLaunch: () => void;
+  /** A launch is in flight (preflight + POST) for this model. */
+  launching?: boolean;
+}) {
   const caps = model.capabilities ?? {};
-  const nativeContext = Number(caps.n_ctx_train ?? caps.context_length ?? 0);
+  /*
+    `context_length` is the field the route actually sends (`model_summary`).
+    `n_ctx_train` was listed first and has never been sent by anything, so it only
+    acted as a decoy: the expression worked because of the fallback, and the bad
+    name would have silently won the day one route started sending it.
+  */
+  const nativeContext = Number(caps.context_length ?? 0);
+  /*
+    A companion file is not a launchable model. 1.0 explained *why* instead of
+    offering a button that cannot work; the backend already classifies these.
+  */
+  const canLaunch = !caps.is_mmproj && !caps.is_draft;
+
+  const copyPath = async () => {
+    try {
+      await navigator.clipboard.writeText(model.path);
+      toast.success(translate('app.copied'));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    }
+  };
+
   return (
     <div className="flex flex-col gap-3">
       <div>
@@ -224,7 +358,13 @@ function ModelDetail({ model, onConfigure }: { model: ModelEntry; onConfigure: (
       </div>
 
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-[length:var(--text-2xs)]">
-        <dt className="text-[var(--text-tertiary)]">{translate('models.quant')}</dt>
+        {/*
+          Two different facts were both labelled "Quantization": the first row
+          renders `formatBytes(model.size_bytes)`, which is the file size. The
+          detail panel therefore showed the same label twice, with a byte count
+          under the first.
+        */}
+        <dt className="text-[var(--text-tertiary)]">{translate('models.fileSize')}</dt>
         <dd className="tnum text-[var(--text)]">{formatBytes(model.size_bytes)}</dd>
         <dt className="text-[var(--text-tertiary)]">{translate('models.quant')}</dt>
         <dd className="text-[var(--text)]">{model.quant ?? '—'}</dd>
@@ -247,9 +387,39 @@ function ModelDetail({ model, onConfigure }: { model: ModelEntry; onConfigure: (
         </p>
       ) : null}
 
-      <Button variant="primary" onClick={onConfigure}>
-        {translate('models.useInEditor')}
-      </Button>
+      {/*
+        1.0's two actions, restored: copy the absolute path, and launch this file
+        directly. Copying matters because the path is the one thing a user needs in
+        a terminal, and selecting text out of a truncated single line does not work.
+
+        `launch now` is hidden for companion files rather than disabled with a
+        tooltip: a mmproj or an assistant head genuinely cannot be started on its
+        own, and the explanation is more useful than a greyed-out button.
+      */}
+      <div className="flex flex-wrap gap-2">
+        <Button variant="primary" onClick={onConfigure}>
+          {translate('models.useInEditor')}
+        </Button>
+        <Button variant="secondary" data-testid="models-copy-path" onClick={() => void copyPath()}>
+          {translate('models.copyPath')}
+        </Button>
+        {canLaunch ? (
+          <Button
+            variant="secondary"
+            data-testid="models-launch-now"
+            loading={launching}
+            onClick={onLaunch}
+          >
+            {translate('models.launchNow')}
+          </Button>
+        ) : (
+          <p className="self-center text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+            {caps.is_mmproj
+              ? translate('models.mmprojNotLaunchable')
+              : translate('models.assistantNotLaunchable')}
+          </p>
+        )}
+      </div>
 
       {/*
         The manifest editor was the missing entrance: seven routes and a full test

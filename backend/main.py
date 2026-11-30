@@ -19,8 +19,8 @@ from api import agent as agent_api
 from api import api_server_admin as api_server_admin_api
 from api import backups as backups_api
 from api import chat as chat_api
-from api import chat_instances as chat_instances_api
 from api import chats as chats_api
+from api import computer_use as computer_use_api
 from api import engines as engines_api
 from api import history as history_api
 from api import instances as instances_api
@@ -30,15 +30,14 @@ from api import memory as memory_api
 from api import middleware as middleware_api
 from api import models as models_api
 from api import params as params_api
-from api import presets as presets_api
 from api import projects as projects_api
-from api import prompts as prompts_api
 from api import runtimes as runtimes_api
 from api import scheduled as scheduled_api
 from api import skills as skills_api
 from api import static_ui as static_ui_api
 from api import streams as streams_api
 from api import system as system_api
+from api import tools as tools_api
 from api import usage as usage_api
 from config import (
     DATA_DIR,  # noqa: F401 - api/lifecycle.py 经 main 读它
@@ -69,7 +68,6 @@ from core import (
 from core.diagnostics import diagnose_instance, preflight  # noqa: F401
 from core.gpu_monitor import get_monitor
 from core.param_builder import redact_argv  # noqa: F401
-from core.preset_store import get_preset
 from core.process_manager import InstanceStatus, get_process_manager
 from core.server_probe import (
     probe_server_cached,  # noqa: F401 - api/lifecycle.py 经 main 预热
@@ -84,9 +82,42 @@ from fastapi.responses import JSONResponse
 
 SESSION_ID = os.environ.get("LUNARSHROUD_SESSION_ID", "")
 SESSION_TOKEN = os.environ.get("LUNARSHROUD_SESSION_TOKEN", "")
-# 应用版本号。外壳在拉起后端时通过环境变量注入（单一来源是
-# src-tauri/tauri.conf.json）；源码运行通道没有这个变量，回落到开发标识。
-APP_VERSION = os.environ.get("LUNARSHROUD_APP_VERSION", "") or "0.0.0-dev"
+
+
+def _source_run_version() -> str:
+    """The version to report when the shell did not inject one.
+
+    The packaged path is authoritative: `lib.rs` passes
+    `env!("CARGO_PKG_VERSION")`, which Cargo derives from `src-tauri/Cargo.toml`.
+    The source-run channel has no shell, and this used to answer a literal
+    `0.0.0-dev` — which the About page rendered verbatim, so a source checkout
+    claimed a version that no manifest has ever declared and that no gate checks.
+
+    Reading `ui/package.json` here (rather than duplicating a constant) keeps the
+    number tied to a file the version gate already verifies. Failure to read it is
+    not fatal: an unknown version is reported as unknown, never as a plausible
+    but wrong number.
+
+    `_SOURCE_MANIFEST` is module-level so a test can point it at a missing file and
+    prove the failure path does not crash the import.
+    """
+    try:
+        import json
+
+        version = json.loads(_SOURCE_MANIFEST.read_text(encoding="utf-8")).get("version")
+        if isinstance(version, str) and version.strip():
+            return f"{version.strip()}-source"
+    except Exception:  # missing file, bad JSON, unreadable — all mean "unknown"
+        # `LOGGER` is created further down this module and this helper runs before
+        # it exists, so it must not reach for it: the logging call would raise
+        # NameError *inside* the except block and turn a missing version into an
+        # import-time crash.
+        pass
+    return "unknown-source"
+
+
+_SOURCE_MANIFEST = Path(__file__).resolve().parent.parent / "ui" / "package.json"
+APP_VERSION = os.environ.get("LUNARSHROUD_APP_VERSION", "") or _source_run_version()
 INSECURE_DEV_MODE = (
     not is_frozen()
     and not SESSION_TOKEN
@@ -235,7 +266,7 @@ def configure_file_logging(log_dir: Path) -> logging.Logger:
     聊天库损坏、备份失败、预设损坏这些真正要命的消息一条都看不到。
 
     挂到 `lunarshroud` 根上之后，`lunarshroud.*`（含 `core` 改名后的、
-    `presets`、`sqlite`）都会被收进来；同时把 uvicorn 的启动/异常日志也接上
+    `sqlite` 等）都会被收进来；同时把 uvicorn 的启动/异常日志也接上
     —— 否则"后端启动失败"时文件里连一行原因都没有。
     """
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -260,7 +291,7 @@ def configure_file_logging(log_dir: Path) -> logging.Logger:
     # 无用的 logger 链。派发由本 handler 完成。
     root.propagate = False
 
-    # `core.*` / `presets` / `sqlite` 这些名字仍在注册表里但**不是**
+    # `core.*` / `sqlite` 这些名字仍在注册表里但**不是**
     # `lunarshroud.*` 的后代，父 logger 收不到它们。把它们统一改挂到
     # lunarshroud 树下的同名子 logger —— 这样既保留原有 logger 名（grep 友好），
     # 又让所有 handler/级别配置生效。
@@ -279,7 +310,7 @@ def configure_file_logging(log_dir: Path) -> logging.Logger:
 
 
 def _adopt_legacy_logger_names(root: logging.Logger) -> None:
-    """让 `core.*` / `presets` / `sqlite` 这类 logger 的日志也能进文件。
+    """让 `core.*` / `sqlite` 这类 logger 的日志也能进文件。
 
     Python 的 logger 层级是**按名字前缀**的：`lunarshroud.chat_store` 是
     `lunarshroud` 的后代，但 `core.chat_store` 不是 —— 而 `core/*` 里
@@ -299,7 +330,7 @@ def _adopt_legacy_logger_names(root: logging.Logger) -> None:
         if handler not in python_root.handlers:
             python_root.addHandler(handler)
     # `lunarshroud.*` 本来就以 root 为祖先（propagate 默认 True），保持默认即可。
-    for name in ("lunarshroud", "core", "presets", "sqlite", "config"):
+    for name in ("lunarshroud", "core", "sqlite", "config"):
         logger = logging.getLogger(name)
         logger.setLevel(logging.NOTSET)
         logger.propagate = True
@@ -388,16 +419,15 @@ middleware_api.register_middleware(app)
 # 挂载点必须在所有 add_middleware 之后、路由声明之前：CORS 是最外层、
 # 认证覆盖全部 router（两者都是 app 级中间件，与 router 顺序无关，但把
 # 挂载集中在这里便于一眼看出"哪些域已经搬走"）。
-app.include_router(presets_api.router)
 app.include_router(models_api.router)
 app.include_router(history_api.router)
 app.include_router(system_api.router)
 app.include_router(params_api.router)
-app.include_router(prompts_api.router)
 app.include_router(knowledge_api.router)
 app.include_router(memory_api.router)
 app.include_router(projects_api.router)
 app.include_router(skills_api.router)
+app.include_router(tools_api.router)
 app.include_router(scheduled_api.router)
 app.include_router(chats_api.router)
 app.include_router(runtimes_api.router)
@@ -406,8 +436,8 @@ app.include_router(instances_api.router)
 app.include_router(chat_api.router)
 app.include_router(agent_api.router)
 app.include_router(engines_api.router)
+app.include_router(computer_use_api.router)
 app.include_router(usage_api.router)
-app.include_router(chat_instances_api.router)
 app.include_router(streams_api.router)
 # 本地 API 服务的**管理面**（状态/日志/接入片段）。数据面 /v1/* 在
 # api/gateway.py 的独立应用上，另一个端口、另一套鉴权（见那里的模块文档）。
@@ -570,23 +600,15 @@ def _runtime_for_launch(
 def _runtime_id_from_body(body: dict) -> str | None:
     """Resolve the runtime reference for a launch body.
 
-    Explicit ``runtime_id`` wins. When a preset is used and the request does not
-    name a runtime, the preset's pinned runtime applies — this is what makes a
-    preset portable across machines *and* reproducible on the machine that
-    created it. No preset/runtime means the default preference resolver runs.
+    Explicit ``runtime_id`` wins; otherwise the caller's preference resolver runs.
+    Presets used to pin a runtime here — that channel is gone (2026-11-29) and a
+    stored ``preset_id`` is now simply ignored, so an old client that still sends
+    one gets the documented behaviour (explicit id or the resolver) rather than a
+    404 for a feature the user cannot see.
     """
     selected = body.get("runtime_id")
     if isinstance(selected, str) and selected.strip():
         return selected
-    preset_id = body.get("preset_id")
-    if isinstance(preset_id, str) and preset_id.strip():
-        try:
-            preset = get_preset(preset_id)
-        except ValueError:
-            return None
-        runtime_id = preset.get("runtime_id") if isinstance(preset, dict) else None
-        if isinstance(runtime_id, str) and runtime_id.strip():
-            return runtime_id
     return None
 
 
@@ -624,15 +646,6 @@ def _collect_system_overview() -> dict:
 #
 # 4 条路由已搬进 ``api/params.py``（schema / defaults / recipes / build-command）。
 # 搬走的实现经 ``main`` 延迟读 ``_runtime_for_launch``，patch 面不变。
-
-
-# ========== 预设管理 ==========
-#
-# 9 条路由已搬进 ``api/presets.py``（拆分模板，约定见 ``api/__init__.py``）。
-# 路由在 app 装配处 include_router；认证由全局 session_auth_middleware 覆盖，
-# 无需逐个处理（test_auth_coverage.py 会穷举验证）。
-# 本文件顶部仍从 core.preset_store 导入这些函数：其它路由（如启动实例读预设）
-# 继续用它们，所以不需要在这里再导出一次。
 
 
 # ========== 模型扫描 ==========
@@ -681,11 +694,6 @@ async def _fit_chat_payload_to_context(inst: Any, payload: dict[str, Any]) -> in
 # 11 条会话 CRUD 路由已搬进 ``api/chats.py``。
 # Chat 的 SSE 代理（/api/chat/completions）与知识注入仍在本文件：那是请求
 # 转发路径，与这里的存储 CRUD 不是同一件事。
-
-
-# ========== 提示词库 ==========
-#
-# 4 条路由已搬进 ``api/prompts.py``（list / create / update / delete）。
 
 
 # ========== 本地知识库 / RAG ==========
@@ -760,26 +768,23 @@ def _launch_params_from_body(body: dict) -> tuple[str | None, str | None, dict]:
     """从启动请求体解析出 (preset_id, preset_name, params)。
 
     启动与"启动前检查"必须读**同一份**参数：如果诊断走另一套解析，用户看到的
-    检查结果就可能与实际命令行不一致（多一个覆盖、少一个预设值）。
+    检查结果就可能与实际命令行不一致。
+
+    预设已移除（2026-11-29）：参数只有一种来源 —— 请求体里的 ``params``。
+    ``preset_id`` / ``param_overrides`` 仍被接受但**不再参与**：老客户端发来的
+    ``preset_id`` 指向的文件可能早已不存在，把它变成 404 只会让一次正常的启动
+    请求莫名失败。返回值前两个字段恒为 ``None``，历史表里那一列因此永远是空。
     """
-    preset_id = body.get("preset_id")
-    if preset_id:
-        p = get_preset(preset_id)
-        if p is None:
-            raise HTTPException(404, f"preset not found: {preset_id}")
-        params = dict(p["params"])
-        preset_name = p["name"]
-    else:
-        params = body.get("params")
-        if not isinstance(params, dict) or not params:
-            raise HTTPException(400, "either preset_id or params is required")
-        preset_name = None
+    params = body.get("params")
+    if not isinstance(params, dict) or not params:
+        raise HTTPException(400, "params is required")
 
     overrides = body.get("param_overrides") or {}
     if not isinstance(overrides, dict):
         raise HTTPException(400, "param_overrides must be an object")
+    params = dict(params)
     params.update(overrides)
-    return preset_id, preset_name, params
+    return None, None, params
 
 
 # ========== 启动历史 ==========
@@ -791,7 +796,6 @@ def _launch_params_from_body(body: dict) -> tuple[str | None, str | None, dict]:
 api_relaunch_history = history_api.api_relaunch_history
 
 
-# /api/chat/instances 已搬进 ``api/chat_instances.py``。
 
 
 # ========== 前端静态文件 ==========

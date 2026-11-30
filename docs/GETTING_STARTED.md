@@ -4,8 +4,9 @@
 应用内也有一份同内容的「新手指南」页（侧边栏最后一项），其中带有会读取当前
 配置的动态检查清单。
 
-> LunarShroud 只是 llama.cpp 的桌面启动器。它**不打包、也不自动下载**
-> `llama-server.exe` 和模型文件；这两样需要你准备。
+> LunarShroud 是 **AI 全能工作台兼本地模型启动器**：本地 Chat、可批准的 Agent
+> 工具（内置 16 个 + MCP + 工具包）与知识库都在本机完成。它**不打包、也不自动
+> 下载** `llama-server.exe` 和模型文件；这两样需要你准备。
 
 ## 五步开始
 
@@ -126,7 +127,7 @@ NVIDIA 用户还需要 CUDA 运行库：安装 NVIDIA 官网的 CUDA Toolkit 运
 
 ### 备份与恢复用户数据
 
-`config.json`、`history.db`、`chats.db`（聊天、附件、提示词）和 `presets\`
+`config.json`、`history.db`、`chats.db`（聊天、附件、提示词）和 `model-defaults\`
 都在 `%APPDATA%\LunarShroud\`。可以在 **设置 → 数据备份** 创建、验证和恢复
 本机备份（恢复在下次启动应用）；也可以关闭启动器后复制整个目录，或使用随
 仓库提供的工具（需要 Windows PowerShell 5.1 或更新版本）：

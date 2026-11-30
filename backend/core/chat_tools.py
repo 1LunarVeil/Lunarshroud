@@ -50,8 +50,19 @@ MAX_LINE_CHARS = 2000
 MAX_RESULT_CHARS = 160_000
 # glob / grep 遍历的条目上限，防止在大目录上卡死。
 MAX_WALK_ENTRIES = 20_000
+# 单次列目录的条目上限。列目录是"看一眼"，不是"扫全盘"——遍历类工具
+# （glob/grep）已经有 MAX_WALK_ENTRIES 与字符预算，而 list_directory 的结果
+# 也要以 role="tool" 落库（MAX_CONTENT_CHARS = 200,000），100 条 × 名称/类型
+# 的 JSON 远在预算之内，超出部分显式标注 truncated。
+MAX_LIST_ENTRIES = 100
 
-READ_ONLY_TOOLS = frozenset({"read_file", "file_glob_search", "grep_search"})
+READ_ONLY_TOOLS = frozenset({
+    "read_file",
+    "file_glob_search",
+    "grep_search",
+    "list_directory",
+    "get_file_info",
+})
 
 
 class ToolError(Exception):
@@ -68,6 +79,30 @@ def _normalize_root(root: Any) -> Path:
     if not resolved.is_dir():
         raise ToolError("authorized root must be a directory")
     return resolved
+
+
+def is_unc_spelling(value: Any) -> bool:
+    """Whether Windows would resolve this spelling to a UNC (network share) path.
+
+    The canonical forms `\\\\server\\share` and `//server/share` are easy; the
+    **mixed** forms are the trap. Measured 2026-11-27: `ntpath`/`pathlib` normalize
+    `"/\\server\\share\\x"` and `"\\/server/share/x"` to `\\\\server\\share\\x`, so
+    a guard that only checks the two canonical prefixes let both through at the
+    `full` permission level.
+
+    Any leading run of two-or-more slashes (either kind) followed by a non-slash is
+    a share. A *single* leading separator (`\\foo`, `/foo`) is a rooted path on the
+    current drive, not a share, and must not be refused here.
+
+    This is the single definition; `agent_commands` imports it for `argv[0]` so the
+    two refusal paths cannot disagree about a spelling.
+    """
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return False
+    stripped = text.lstrip("\\/")
+    leading = text[: len(text) - len(stripped)]
+    return len(leading) >= 2 and bool(stripped)
 
 
 def resolve_inside(root: Path, candidate: Any) -> Path:
@@ -90,10 +125,35 @@ def resolve_inside(root: Path, candidate: Any) -> Path:
     raw = "" if candidate is None else str(candidate).strip()
     if not raw:
         raise ToolError("path must not be empty")
-    if raw.startswith(("\\\\", "//")):
+    # `is_unc_spelling` covers the **mixed** forms too (`/\server\share\x`).
+    # A canonical-prefix check alone let those reach `Path.resolve()`, which
+    # normalizes them to a real share — so the refusal happened *after* Windows had
+    # already been asked to interpret a network path (audit M7, 2026-11-29).
+    if raw.startswith(("\\\\", "//")) or is_unc_spelling(raw):
         raise ToolError("UNC paths are not allowed")
     if os.path.isabs(raw) or (len(raw) > 1 and raw[1] == ":"):
-        raise ToolError("absolute paths are not allowed; use a path inside the root")
+        # **An absolute path inside the root is legal** (2026-11-29).
+        #
+        # This used to refuse the *spelling* outright, which broke the read tools
+        # for the most natural input a model produces: a user pastes or names
+        # `D:\aimisi\src` in the prompt, the model calls `list_directory` with that
+        # exact string, and the answer was "absolute paths are not allowed" — about
+        # the very folder shown as authorized in the composer footer.
+        #
+        # `path_verdict` carries the same rule at its own entry point; the two must
+        # agree or a call would be previewed as fine and refused when run (the
+        # defect pattern §2.41/§2.54 describe). Keep the branches identical.
+        try:
+            absolute = Path(raw).resolve(strict=False)
+        except (OSError, RuntimeError) as error:
+            raise ToolError(f"could not resolve path: {error}") from error
+        if is_unc_spelling(str(absolute)):
+            raise ToolError("UNC paths are not allowed")
+        if absolute != root and root not in absolute.parents:
+            raise ToolError("path escapes the authorized root")
+        if absolute == root:
+            raise ToolError("path must name something inside the root, not the root itself")
+        return absolute
     try:
         target = (root / raw).resolve(strict=False)
     except (OSError, RuntimeError) as error:
@@ -363,6 +423,95 @@ def grep_search(root: Any, query: Any, subpath: Any = None, pattern: Any = None)
     return {"tool": "grep_search", "query": needle, "matches": hits, "truncated": False}
 
 
+def list_directory(root: Any, path: Any) -> dict[str, Any]:
+    """列出授权目录内一个子目录的直接子项（不递归）。
+
+    **空串 = 授权根目录本身**——这是声明显式写下的语义，与 resolve_inside 的
+    "拒绝根自身"不同：浏览目录从根开始是正常路径，所以这里走
+    ``search_root_verdict`` 的口径（空串合法），非空仍过 ``resolve_inside``。
+
+    不递归是有意的：一次 `os.walk` 就能把 glob/grep 的活干了，而且它们的预算
+    逻辑已经审过；列目录只回答"这一层有什么"。
+    """
+    base = _normalize_root(root)
+    raw = "" if path is None else str(path).strip()
+    if raw in ("", "."):
+        start = base
+    else:
+        start = resolve_inside(base, raw)
+    if not start.is_dir():
+        raise ToolError("not a directory")
+    try:
+        entries = sorted(start.iterdir(), key=lambda item: item.name.lower())
+    except OSError as error:
+        raise ToolError(f"could not list directory: {error}") from error
+    items: list[dict[str, Any]] = []
+    truncated = False
+    for entry in entries:
+        if len(items) >= MAX_LIST_ENTRIES:
+            truncated = True
+            break
+        is_link = _is_link_entry(entry)
+        try:
+            stat_result = entry.stat()
+        except OSError:
+            stat_result = None
+        if is_link:
+            kind = "link"
+        elif entry.is_dir():
+            kind = "directory"
+        else:
+            kind = "file"
+        item: dict[str, Any] = {
+            "name": entry.name,
+            "kind": kind,
+        }
+        # 链接的大小没有意义（可能是目标的大小，也可能读不到），目录不报大小。
+        if kind == "file" and stat_result is not None:
+            item["size"] = int(stat_result.st_size)
+        items.append(item)
+    relative = ""
+    if start != base:
+        relative = str(start.relative_to(base)).replace("\\", "/")
+    return {
+        "tool": "list_directory",
+        "path": relative,
+        "entries": items,
+        "truncated": truncated,
+    }
+
+
+def get_file_info(root: Any, path: Any) -> dict[str, Any]:
+    """查看授权目录内一个文件或目录的元信息。
+
+    **二进制文件不拒绝**——元信息只有大小/时间/类型，不读内容，所以没有
+    read_file 的二进制防线；它也因此不调 ``assert_single_link``：硬链接的
+    st_size/st_mtime 是**同一个 inode** 的属性，授权目录里那个名字报出来的
+    就是真实信息，不构成内容泄露（read_file 拒硬链接是因为要读内容）。
+    """
+    base = _normalize_root(root)
+    target = resolve_inside(base, path)
+    try:
+        stat_result = target.stat()
+    except OSError as error:
+        raise ToolError(f"could not stat path: {error}") from error
+    if _is_link_entry(target):
+        kind = "link"
+    elif stat_result.st_mode & _stat.S_IFDIR:
+        kind = "directory"
+    else:
+        kind = "file"
+    return {
+        "tool": "get_file_info",
+        "path": str(target.relative_to(base)).replace("\\", "/"),
+        "name": target.name,
+        "kind": kind,
+        "size": int(stat_result.st_size),
+        "modified_at": float(stat_result.st_mtime),
+        "created_at": float(getattr(stat_result, "st_ctime", stat_result.st_mtime)),
+    }
+
+
 def execute_tool(name: Any, arguments: dict[str, Any] | None, root: Any) -> dict[str, Any]:
     """执行一个只读工具。未知工具一律拒绝（不猜、不降级）。"""
     tool = str(name or "").strip()
@@ -373,6 +522,10 @@ def execute_tool(name: Any, arguments: dict[str, Any] | None, root: Any) -> dict
         return read_file(root, args.get("path"))
     if tool == "file_glob_search":
         return file_glob_search(root, args.get("pattern"), args.get("path"))
+    if tool == "list_directory":
+        return list_directory(root, args.get("path"))
+    if tool == "get_file_info":
+        return get_file_info(root, args.get("path"))
     return grep_search(root, args.get("query"), args.get("path"), args.get("pattern"))
 
 
@@ -386,23 +539,90 @@ def execute_tool(name: Any, arguments: dict[str, Any] | None, root: Any) -> dict
 # ---------------------------------------------------------------------------
 
 
-def path_verdict(root: Any, candidate: Any) -> dict[str, Any]:
+def path_verdict(root: Any, candidate: Any, *, confined: bool = True) -> dict[str, Any]:
     """Resolve a model-supplied path, returning a verdict instead of raising.
 
     ``{ok: True, path}`` or ``{ok: False, reason}``. `reason` is a short slug
     (`outside-root`, `unc-path`, …) so the UI can localize it.
+
+    ``confined=False`` is the `full` permission level: an absolute path is accepted
+    and the result need not sit under `root`. It still goes through
+    ``Path.resolve``, so the returned path is the **real** target of any
+    symlink/junction rather than the name the model typed — the approval card must
+    show where the bytes would actually land, not where they were called.
+
+    UNC is refused even when unconfined. A network share is not "somewhere on this
+    machine", and reaching one is an outbound connection that `docs/OFFLINE.md`
+    says this app does not make on the model's behalf. That is a separate question
+    from "may the model touch files outside the folder the user authorized".
+
+    **The mixed-separator forms are the trap.** Measured 2026-11-27: a prefix check
+    for `\\\\` and `//` alone let `"/\\server\\share\\x"` and `"\\/server/share/x"`
+    through at `confined=False`, and both normalize to a real UNC path. Only a
+    *resolved* UNC check catches every spelling, so the check runs on the resolved
+    path as well as the raw one.
     """
+    raw = "" if candidate is None else str(candidate).strip()
+    if not raw:
+        return {"ok": False, "reason": "empty-path"}
+    if raw.startswith(("\\\\", "//")) or is_unc_spelling(raw):
+        return {"ok": False, "reason": "unc-path"}
+
+    if not confined:
+        # A **relative** path still resolves against the authorized folder, even at
+        # `full`. `Path("note.txt").resolve()` would resolve against the *backend's*
+        # current directory — which in the packaged build is the user-writable
+        # install folder, the exact hijack surface AGENTS §2.1 exists to protect.
+        # Measured 2026-11-27: `write_file("note.txt")` at `full` created the file
+        # next to `backend.exe`, not in the authorized folder.
+        #
+        # Only an absolute path is taken as-is, because that is what the `full`
+        # level means: "the model may name anywhere".
+        is_absolute = Path(raw).is_absolute() or (len(raw) > 1 and raw[1] == ":")
+        try:
+            if is_absolute:
+                target = Path(raw).resolve(strict=False)
+            else:
+                target = (_normalize_root(root) / raw).resolve(strict=False)
+        except (OSError, RuntimeError) as error:
+            return {"ok": False, "reason": f"could not resolve path: {error}"}
+        except ToolError as error:
+            return {"ok": False, "reason": str(error)}
+        # Re-check after resolution: `resolve()` is what turns a mixed-separator
+        # spelling into `\\server\share`, and that is the value the OS would use.
+        if is_unc_spelling(str(target)):
+            return {"ok": False, "reason": "unc-path"}
+        return {"ok": True, "path": str(target)}
+
     try:
         base = _normalize_root(root)
     except ToolError as error:
         return {"ok": False, "reason": str(error)}
-    raw = "" if candidate is None else str(candidate).strip()
-    if not raw:
-        return {"ok": False, "reason": "empty-path"}
-    if raw.startswith(("\\\\", "//")):
-        return {"ok": False, "reason": "unc-path"}
     if Path(raw).is_absolute() or (len(raw) > 1 and raw[1] == ":"):
-        return {"ok": False, "reason": "absolute-path"}
+        # **An absolute path is legal when it lands inside the root** (2026-11-29).
+        #
+        # Refusing every absolute spelling was a product-level defect, not a
+        # hardening: a model asked to look at `D:\work\src` answers with exactly
+        # that string, and the tool refused it with "absolute paths are not
+        # allowed" while the folder was the one the user had authorized. The user's
+        # transcript showed `list_directory D:\aimisi\aimisi  error` and then the
+        # model apologising and asking them to move the files — while the folder in
+        # the composer footer was `D:\aimisi`.
+        #
+        # The boundary that matters is "inside the authorized folder or not", and
+        # the prefix comparison below already decides that on **resolved** paths.
+        # The refusal only has to survive for targets that actually escape.
+        try:
+            absolute = Path(raw).resolve(strict=False)
+        except (OSError, RuntimeError) as error:
+            return {"ok": False, "reason": f"could not resolve path: {error}"}
+        if is_unc_spelling(str(absolute)):
+            return {"ok": False, "reason": "unc-path"}
+        if absolute != base and base not in absolute.parents:
+            return {"ok": False, "reason": "outside-root"}
+        if absolute == base:
+            return {"ok": False, "reason": "is-root"}
+        return {"ok": True, "path": str(absolute)}
     try:
         target = resolve_inside(base, raw)
     except ToolError as error:

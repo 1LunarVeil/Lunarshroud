@@ -512,7 +512,31 @@ def _normalize(
         "head_count": pick("attention.head_count"),
         # KV cache 只与 **KV 头数** 和每头维度有关（GQA 下远小于 head_count），
         # 显存预估必须用这两个；拿不到时由调用方回退到 embedding_length/head_count。
+        #
+        # **This can be a list.** Several architectures store a per-layer array
+        # (BailingMoE / Ling 3.0 writes 24 entries). Returning the raw array made
+        # `estimate_vram` treat it as a truthy scalar and multiply by a list, so the
+        # KV term collapsed while the UI still printed a confident figure
+        # (measured 2026-11-29).
         "head_count_kv": pick("attention.head_count_kv"),
+        # MoE topology. Feeding these to the estimator is what makes the number
+        # meaningful for a 128-expert model: the file is 4.5 GiB, but a single
+        # forward reads only 8 of the 128 experts (measured on Ling-3.0-tiny,
+        # architecture `bailingmoe3`). Absent on dense models, where they stay None.
+        "expert_count": pick("expert_count"),
+        "expert_used_count": pick("expert_used_count"),
+        "expert_shared_count": pick("expert_shared_count"),
+        "expert_feed_forward_length": pick("expert_feed_forward_length"),
+        "leading_dense_block_count": pick("leading_dense_block_count"),
+        # Latent (MLA) attention: the KV cache is ONE compressed vector per token of
+        # width `kv_lora_rank` (+ the rope part), not `heads × head_dim`. Present on
+        # DeepSeek-style and BailingMoE models; None means ordinary per-head
+        # attention. Without these three keys the estimator multiplies heads by
+        # key_length and overstates the KV cache by an order of magnitude
+        # (measured: 35 GiB for a 4.5 GiB model at 131k context).
+        "kv_lora_rank": pick("attention.kv_lora_rank"),
+        "key_length_mla": pick("attention.key_length_mla"),
+        "value_length_mla": pick("attention.value_length_mla"),
         "key_length": pick("attention.key_length"),
         "value_length": pick("attention.value_length"),
         "rope_freq_base": pick("rope.freq_base"),
@@ -688,11 +712,6 @@ def read_vocab_prefix_cached(
             _VOCAB_CACHE.clear()
         _VOCAB_CACHE[key] = value
     return dict(value)
-
-
-def clear_vocab_cache() -> None:
-    with _VOCAB_LOCK:
-        _VOCAB_CACHE.clear()
 
 
 # ========== 缓存 ==========

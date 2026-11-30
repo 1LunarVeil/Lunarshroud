@@ -2,19 +2,24 @@
 
 [简体中文](README.md) | **English**
 
-LunarShroud is a **local AI chat application for Windows**: bring your own
-llama.cpp build and GGUF models. No account, no network access, all data stays
-on the machine. Built with Tauri, FastAPI and plain JavaScript. It ships
-parameter editing, presets, multi-instance management, live logs, resource
-monitoring, launch history, a native streaming Chat (with a llama-server WebUI
-fallback), a local knowledge base / RAG, local backup and a tray lifecycle.
+LunarShroud is an **all-in-one AI workbench and local model launcher for
+Windows** (AI 全能工作台兼本地模型启动器), with full agent and AI chatbot
+capabilities: bring your own llama.cpp build and GGUF models. No account, no
+network access, all data stays on the machine. Built with Tauri, FastAPI and
+React 19 + TypeScript. It ships a native streaming Chat, an agent workbench
+with per-call approval (16 built-in tools, MCP servers and local tool packs),
+a composer that doubles as the per-conversation capability control surface
+(tools / web search / knowledge base / Agent pills), parameter editing,
+presets, multi-instance management, live logs, resource monitoring, launch
+history, a local knowledge base / RAG, a local OpenAI-compatible API server,
+external engines (vLLM / SGLang), local backup and a tray lifecycle.
 
-> Current version: `2.1.0`. The **only release channel is the portable zip**
-> (`LunarShroud-2.1.0-portable-x64.zip`, unzip and run); no installer ships, and
+> Current version: `2.1.1`. The **only release channel is the portable zip**
+> (`LunarShroud-2.1.1-portable-x64.zip`, unzip and run); no installer ships, and
 > none is built. Artifacts are **not code-signed**; verify the SHA-256 from
 > the release page before running. See [docs/RELEASE.md](docs/RELEASE.md).
 >
-> Positioning: `2.1.0` means **feature-complete and usable daily**, not an
+> Positioning: `2.1.1` means **feature-complete and usable daily**, not an
 > unqualified "production-grade stable". The **8-hour soak and the
 > multi-hardware matrix are not done** (a 4-hour real-model soak passed), and
 > the unsigned package still triggers SmartScreen's unknown-publisher prompt.
@@ -43,25 +48,43 @@ fallback), a local knowledge base / RAG, local backup and a tray lifecycle.
 - **Presets:** import, export, clone, compare, and launch history.
 - **Native Chat:** local conversations (`chats.db`), SSE streaming,
   stop/regenerate, message editing and branching, context usage, local text
-  attachments, prompt library, conversation search, Markdown export; the WebUI
+  attachments, conversation search, Markdown export; the WebUI
   is available as a fallback.
 - **One-click stop** next to the model capsule in the title bar — no need to
   switch to the dashboard.
 - **Local API gateway:** an OpenAI-compatible server on its own port with an
   on/off switch, port and Bearer key, origin allow-listing, and live request
   logs you can export.
-- **Eleven settings sections:** General / Appearance / Chat / **System & engines**
-  (live CPU/memory/VRAM and data-directory size, llama-server runtime
-  registration and probing, external engine registry and probing) / Server &
-  ports / Local API server / Scheduled tasks / Usage / Data (relocate and back
-  up) / Developer / About.
+- **17 settings sections**, in four groups with a search box: **Personal**
+  (Profile / General / Appearance / Chat / Voice / Shortcuts), **Connections** (Local API
+  server / Server & ports / System & engines), **Capabilities** (Knowledge base /
+  Scheduled tasks / Usage), **Data & diagnostics** (Security / Data / Developer /
+  About). System & engines covers live CPU/memory/VRAM and data-directory size,
+  llama-server runtime registration and probing, and the external engine
+  registry.
 - **Chat inspector** on the right: instance, knowledge base, system prompt,
-  thinking mode, sampling, tool folder, plus per-conversation Agent mode and web
-  search toggles.
+  thinking mode, sampling, tool folder (also authorizable from the composer's tools
+  icon), plus per-conversation web search and memory toggles.
 - **Per-message statistics:** tokens · tok/s · elapsed under every reply.
-- **Optional web search**, off by default: needs the global switch, an endpoint
-  you supply, and a per-conversation tick — and every search is approved
-  individually.
+- **Web search, usable out of the box.** A built-in provider catalogue: Wikipedia
+  by default (no key, no endpoint — it searches on a fresh install), plus
+  DuckDuckGo, your own SearXNG, Tavily (API key) and any compatible JSON endpoint.
+  The in-app switch is yours; every call is approved individually and the card
+  shows the query. Remote providers honour the system proxy (a browser that works
+  means search works), while a user-supplied loopback endpoint bypasses it.
+  `web_fetch` reads one URL's text under the same gate and refuses link-local /
+  cloud-metadata addresses.
+- **Agent tools + MCP + tool packs.** 16 built-in tools (file read/write,
+  directory search, shell-free commands, persistent memory notes) all resolve
+  inside the authorized folder; MCP servers (stdio / SSE / streamableHttp) and
+  the local tool directory (`DATA_DIR/tools`) are off by default and configured
+  entirely by you; MCP calls always grade as highest-risk and ask every time.
+  See [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md).
+- **The composer is the control surface.** Four pills above the chat input
+  (tools / web search / knowledge base / Agent) manage what this conversation
+  may reach — the same conversation record the inspector writes. A live status
+  strip reports in-flight tool calls, and approval cards offer "always allow
+  this tool for this session" (static built-ins only).
 - **Local backup / restore** for config, presets, history and chats (including
   attachments and prompts): SHA-256 manifest, restore applied on next startup.
 - **Relocatable data directory:** a portable package keeps data beside the
@@ -168,12 +191,12 @@ need it.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest --cov=backend --cov-config=.coveragerc --cov-report=term-missing --cov-fail-under=75
-Push-Location frontend
-node --test tests\*.test.mjs
-Get-ChildItem js -File | Where-Object Extension -in '.js', '.mjs' | ForEach-Object { node --check $_.FullName }
-# Browser core paths, axe accessibility and first-paint budget (backend must be running)
+# Frontend (a React app under ui/ since 2.0; the 1.0 frontend/ tree was deleted in 2.0.0)
+Push-Location ui
 npm ci
-npm run test:browser
+npm test                      # vitest unit tests
+npm run build                 # typecheck + vite build
+npm run test:browser          # core paths, axe accessibility, first paint (backend must be running)
 Pop-Location
 cargo test --manifest-path src-tauri\Cargo.toml --locked
 ```
@@ -279,7 +302,7 @@ Documentation map: [docs/README.md](docs/README.md).
   sandboxed iframe (scripts, forms, same-origin); the sandbox has no download
   permission, so for v0.7.0's model-manager downloads use the toolbar's "open in
   browser".
-- Chats, messages per conversation and the prompt library **refuse new writes**
+- Chats and messages per conversation **refuse new writes**
   at their fixed cap (500) rather than deleting old content; export or delete
   manually. Launch history still keeps the most recent records per
   `history_max_records`.
@@ -293,7 +316,7 @@ Documentation map: [docs/README.md](docs/README.md).
   exceeding it trims the oldest diagnostic records without touching chats or
   presets.
 - A 4-hour real-model soak passed; the **8-hour soak and the multi-hardware
-  matrix are not done**, so `2.0.0` does not claim "production-grade stable".
+  matrix are not done**, so `2.1.1` does not claim "production-grade stable".
   Both are disclosed before release.
 
 ## Contributing and license
@@ -329,7 +352,7 @@ The design tokens, spacing scale, hierarchy and contrast rules follow the
 That plugin supplies **rules and method** (tokens first, contrast thresholds, a
 visual-hierarchy checklist), not a runtime dependency, and it is not part of the
 shipped artifacts. The concrete implementation is in `ui/src/styles/tokens.css`
-and [docs/DESIGN_1.0.md](docs/DESIGN_1.0.md).
+and [docs/DESIGN_2.0.md](docs/DESIGN_2.0.md).
 
 ### Open source
 

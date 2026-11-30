@@ -9,6 +9,8 @@ import {
   planReasoningUpdate,
   reasoningPanelOpen,
 } from '@/lib/ported/chatStream';
+import { decodeKnowledgeNotes, decodeSources } from '@/features/chat/streamHeaders';
+import { knowledgeRequestFields } from '@/features/chat/knowledgeSelection';
 
 /**
  * These cases are ported from the 1.0 `chat.test.mjs` suite, which was written
@@ -246,5 +248,132 @@ describe('planReasoningUpdate', () => {
 
   it('does nothing without text', () => {
     expect(planReasoningUpdate({ textLength: 0 })).toEqual({ action: 'none', open: false });
+  });
+});
+
+/**
+ * Multi-knowledge-base contract on the wire and in the header decoders.
+ *
+ * The request side is tested through `knowledgeRequestFields` — the same function
+ * `useChatStream` merges into the body — because the interesting property is
+ * **omission**, not emptiness: an empty binding must add no key at all (the
+ * `enabled_tools` discipline), or every non-knowledge conversation starts sending
+ * `knowledge_base_ids: []` and the diff between "untouched" and "cleared" is lost.
+ */
+describe('knowledge binding on the request', () => {
+  it('carries knowledge_base_ids when bases are bound, and never the legacy scalar', () => {
+    const fields = knowledgeRequestFields(['kb_a', 'kb_b'], 'contract term?', 'en-US');
+    expect(fields.knowledge_base_ids).toEqual(['kb_a', 'kb_b']);
+    expect(fields).not.toHaveProperty('knowledge_base_id');
+    expect(fields.knowledge_query).toBe('contract term?');
+    expect(fields.locale).toBe('en-US');
+  });
+
+  it('omits every knowledge key when the binding is empty', () => {
+    const fields = knowledgeRequestFields([], 'contract term?', 'en-US');
+    expect(Object.keys(fields)).toEqual([]);
+  });
+
+  it('normalises (dedupes, validates, caps) before sending', () => {
+    const fields = knowledgeRequestFields(
+      ['kb_b', 'kb_a', 'kb_b', 'not valid'],
+      'q',
+      'zh-CN',
+    );
+    expect(fields.knowledge_base_ids).toEqual(['kb_b', 'kb_a']);
+  });
+});
+
+/** base64url of a UTF-8 JSON payload, the way the backend encodes both headers. */
+function encodeHeader(payload: unknown): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+describe('decodeSources', () => {
+  it('keeps base attribution when the backend sent it', () => {
+    const header = encodeHeader([
+      {
+        index: 1,
+        title: '民法典.pdf',
+        snippet: '第五百条',
+        page: 12,
+        base_id: 'kb_law',
+        base_name: '法律法规',
+        ocr: false,
+      },
+      { index: 2, title: '合同模板.docx', snippet: '第一条', base_id: 'kb_tpl', base_name: '模板库' },
+    ]);
+    const citations = decodeSources(header);
+    expect(citations).toHaveLength(2);
+    expect(citations[0]).toMatchObject({
+      index: 1,
+      title: '民法典.pdf',
+      page: 12,
+      base_id: 'kb_law',
+      base_name: '法律法规',
+    });
+    expect(citations[1]?.base_name).toBe('模板库');
+  });
+
+  it('leaves a legacy entry without attribution byte-identical in shape', () => {
+    const header = encodeHeader([{ index: 1, title: 'old.pdf', snippet: 'text' }]);
+    const [citation] = decodeSources(header);
+    expect(citation).not.toHaveProperty('base_id');
+    expect(citation).not.toHaveProperty('base_name');
+    expect(citation).toMatchObject({ index: 1, title: 'old.pdf', page: null, heading: null });
+  });
+
+  it('ignores an empty-string attribution instead of emitting an empty badge', () => {
+    const header = encodeHeader([{ index: 1, title: 't', snippet: 's', base_id: '', base_name: '' }]);
+    const [citation] = decodeSources(header);
+    expect(citation).not.toHaveProperty('base_name');
+  });
+
+  it('returns [] for a malformed header rather than throwing', () => {
+    expect(decodeSources('!!!not-base64!!!')).toEqual([]);
+    expect(decodeSources(encodeHeader({ not: 'an array' }))).toEqual([]);
+  });
+});
+
+describe('decodeKnowledgeNotes', () => {
+  it('maps the header to the coerced warning list', () => {
+    const header = encodeHeader({
+      notes: [
+        'knowledge base has no indexed content: kb_empty',
+        'knowledge retrieval failed for kb_broken: connection refused',
+      ],
+    });
+    expect(decodeKnowledgeNotes(header)).toEqual([
+      'knowledge base has no indexed content: kb_empty',
+      'knowledge retrieval failed for kb_broken: connection refused',
+    ]);
+  });
+
+  it('an absent header means nothing to render', () => {
+    expect(decodeKnowledgeNotes(null)).toEqual([]);
+    expect(decodeKnowledgeNotes('')).toEqual([]);
+  });
+
+  it('drops non-strings, blanks and absurd counts instead of trusting the header', () => {
+    const header = encodeHeader({
+      notes: [42, { text: 'x' }, '   ', 'ok', ...Array.from({ length: 30 }, (_, i) => `n${i}`)],
+    });
+    const notes = decodeKnowledgeNotes(header);
+    expect(notes[0]).toBe('ok');
+    expect(notes).toHaveLength(16);
+    expect(notes.every((note) => typeof note === 'string')).toBe(true);
+  });
+
+  it('truncates a single oversized note to the backend budget', () => {
+    const header = encodeHeader({ notes: ['a'.repeat(900)] });
+    expect(decodeKnowledgeNotes(header)[0]).toHaveLength(300);
+  });
+
+  it('returns [] when the payload has no notes array', () => {
+    expect(decodeKnowledgeNotes(encodeHeader({ notes: 'one' }))).toEqual([]);
+    expect(decodeKnowledgeNotes('garbage')).toEqual([]);
   });
 });

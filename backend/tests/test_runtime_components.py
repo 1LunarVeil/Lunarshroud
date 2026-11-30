@@ -102,8 +102,11 @@ def test_process_manager_launch_log_subscribe_stop_and_remove(
     assert received[-1].line == "marker"
     manager.unsubscribe_logs(instance.id, received.append)
 
+    # The per-instance `subscribe_status` was removed (it had no production
+    # subscriber; /ws/instances uses the manager-level broadcast below). The
+    # assertion is kept, pointed at the channel that actually ships.
     statuses = []
-    assert manager.subscribe_status(instance.id, lambda item: statuses.append(item.status))
+    manager.subscribe_instance_changes(lambda: statuses.append(manager._instances[instance.id].status))
     monkeypatch.setattr(
         manager,
         "_terminate_process_tree",
@@ -218,7 +221,7 @@ def test_process_monitor_reaches_running_then_detects_exit(monkeypatch):
     manager = ProcessManager()
     manager._instances[instance.id] = instance
     states = []
-    instance._status_subscribers.append(lambda item: states.append(item.status))
+    manager.subscribe_instance_changes(lambda: states.append(manager._instances[instance.id].status))
     monkeypatch.setattr(
         process_manager,
         "get_config",

@@ -1,11 +1,11 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-Back up LunarShroud user data (config, history, chats, presets) with a hash manifest.
+Back up LunarShroud user data (config, history, chats, model-defaults) with a hash manifest.
 
 .DESCRIPTION
 Copies config.json, history.db, chats.db (and their WAL/SHM sidecars if
-present) and the presets directory into a timestamped folder, then writes
+present) and the per-model settings directory into a timestamped folder, then writes
 SHA256SUMS.txt.
 The launcher must be closed first; a running LunarShroud process is refused
 unless -Force is supplied.
@@ -112,10 +112,13 @@ foreach ($name in @(
         $copied.Add($name)
     }
 }
-$presets = Join-Path $data "presets"
-if (Test-Path -LiteralPath $presets -PathType Container) {
-    Copy-Item -LiteralPath $presets -Destination (Join-Path $dest "presets") -Recurse
-    $copied.Add("presets\")
+# Per-model launch settings ("Remember settings for <model>"). Presets used to
+# live here; that feature is gone and this directory is now the only persisted
+# per-model state, so it is the one that has to survive a backup.
+$modelDefaults = Join-Path $data "model-defaults"
+if (Test-Path -LiteralPath $modelDefaults -PathType Container) {
+    Copy-Item -LiteralPath $modelDefaults -Destination (Join-Path $dest "model-defaults") -Recurse
+    $copied.Add("model-defaults\")
 }
 if ($IncludeLogs) {
     $logs = Join-Path $data "logs"
@@ -137,7 +140,7 @@ foreach ($file in $files) {
 if ($lines.Count -eq 0) {
     throw "nothing to back up in $data"
 }
-# UTF-8 is the manifest contract: preset filenames are user-visible Chinese
+# UTF-8 is the manifest contract: model-default filenames are user-visible Chinese
 # names. ASCII silently rewrote a non-ASCII name as ??.json, so the post-copy
 # verification failed after the backup had already been written.
 $lines | Set-Content -LiteralPath $manifest -Encoding UTF8

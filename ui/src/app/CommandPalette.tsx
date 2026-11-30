@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import { useUiStore, type PageId } from '@/lib/stores/ui';
-import { ALL_NAV_ITEMS } from '@/app/navigation';
+import { useOrderedNavItems } from '@/app/useOrderedNav';
 import { translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
@@ -34,6 +34,9 @@ export function CommandPalette() {
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
   const setSidebarCollapsed = useUiStore((state) => state.setSidebarCollapsed);
   const sidebarCollapsed = useUiStore((state) => state.sidebarCollapsed);
+  // The same derivation the sidebar renders from. Reading a raw constant here would
+  // let Ctrl+K list a different order than the sidebar shows after a reorder.
+  const navItems = useOrderedNavItems();
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -49,7 +52,7 @@ export function CommandPalette() {
   }, []);
 
   const actions = useMemo<PaletteAction[]>(() => {
-    const nav = ALL_NAV_ITEMS.map((item) => ({
+    const nav = navItems.map((item) => ({
       id: `nav-${item.id}`,
       label: translate(item.labelKey),
       group: translate('command.navigate'),
@@ -70,7 +73,7 @@ export function CommandPalette() {
         run: () => setSidebarCollapsed(!sidebarCollapsed),
       },
     ];
-  }, [navigate, setSettingsOpen, setSidebarCollapsed, sidebarCollapsed]);
+  }, [navigate, navItems, setSettingsOpen, setSidebarCollapsed, sidebarCollapsed]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();

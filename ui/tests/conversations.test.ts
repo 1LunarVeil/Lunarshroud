@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildConversationExport,
+  buildConversationMarkdown,
   MAX_CHAT_TITLE_CHARS,
   normalizeChatTitle,
   parseConversationImport,
@@ -224,5 +225,127 @@ describe('buildConversationExport', () => {
       { role: 'user', content: 'q', attachments: [{ name: '', content: 'x' }, { name: 'a', content: '' }] },
     ]);
     expect(exported.conversation.messages[0]?.attachments).toEqual([]);
+  });
+});
+
+describe('buildConversationMarkdown', () => {
+  /*
+    Markdown is the *reading* export. It exists because 1.0 had it and 2.0 kept
+    only JSON — the two i18n keys survived the port while the function did not,
+    which is why the format had a label but no implementation.
+  */
+  const conversation = { title: 'Weekly report', model: 'MiMo-V2.6-Distill-Qwen-9B' };
+
+  it('renders the title, the roles and the body text', () => {
+    const md = buildConversationMarkdown(conversation, [
+      { role: 'user', content: 'Summarise the deck' },
+      { role: 'assistant', content: 'It is about Q4 results.' },
+    ]);
+    expect(md).toContain('# Weekly report');
+    expect(md).toContain('## User');
+    expect(md).toContain('Summarise the deck');
+    expect(md).toContain('## Assistant');
+    expect(md).toContain('It is about Q4 results.');
+  });
+
+  it('keeps the reasoning in a collapsed block instead of dropping it', () => {
+    const md = buildConversationMarkdown(conversation, [
+      { role: 'assistant', content: 'answer', reasoning: 'step one, step two' },
+    ]);
+    expect(md).toContain('<details><summary>Reasoning</summary>');
+    expect(md).toContain('step one, step two');
+  });
+
+  it('keeps citations as a numbered list', () => {
+    const md = buildConversationMarkdown(conversation, [
+      {
+        role: 'assistant',
+        content: 'cited answer',
+        stats: { sources: [{ title: '密码法', source: '密码法.pdf p3' }] },
+      },
+    ]);
+    expect(md).toContain('**Sources**');
+    expect(md).toContain('1. 密码法 — 密码法.pdf p3');
+  });
+
+  it('groups attributed citations under one heading per base', () => {
+    const md = buildConversationMarkdown(conversation, [
+      {
+        role: 'assistant',
+        content: 'multi-base answer',
+        stats: {
+          sources: [
+            { title: '民法典', base_id: 'kb_law', base_name: '法律法规' },
+            { title: '实施细则', base_id: 'kb_law', base_name: '法律法规' },
+            { title: '模板', base_id: 'kb_tpl', base_name: '模板库' },
+          ],
+        },
+      },
+    ]);
+    expect(md).toContain('**Sources**');
+    expect(md).toContain('### 法律法规');
+    expect(md).toContain('### 模板库');
+    // Each group restarts its numbering: a global counter would make the archive
+    // read as if the second base's first hit were citation 3.
+    expect(md).toContain('1. 民法典');
+    expect(md).toContain('2. 实施细则');
+    expect(md).toContain('1. 模板');
+  });
+
+  it('leaves a legacy citation list (no base_name) untouched', () => {
+    const md = buildConversationMarkdown(conversation, [
+      {
+        role: 'assistant',
+        content: 'legacy answer',
+        stats: {
+          sources: [
+            { title: '密码法', source: '密码法.pdf p3' },
+            { title: '条例', base_id: '', base_name: '' },
+          ],
+        },
+      },
+    ]);
+    expect(md).toContain('1. 密码法 — 密码法.pdf p3');
+    expect(md).not.toContain('###');
+  });
+
+  it('keeps the skipped-base notes in the archive', () => {
+    const md = buildConversationMarkdown(conversation, [
+      {
+        role: 'assistant',
+        content: 'partial answer',
+        stats: {
+          sources: [{ title: '民法典', base_id: 'kb_law', base_name: '法律法规' }],
+          knowledge_notes: ['knowledge base has no indexed content: kb_empty'],
+        },
+      },
+    ]);
+    expect(md).toContain('**Knowledge notes**');
+    expect(md).toContain('- knowledge base has no indexed content: kb_empty');
+  });
+
+  it('renders a tool result as a block quote, not as assistant prose', () => {
+    const md = buildConversationMarkdown(conversation, [
+      { role: 'tool', content: 'file contents here' },
+    ]);
+    expect(md).toContain('> **Tool result**');
+    expect(md).toContain('> file contents here');
+  });
+
+  it('names attachments rather than inlining megabytes of base64', () => {
+    const md = buildConversationMarkdown(conversation, [
+      {
+        role: 'user',
+        content: 'what is this',
+        attachments: [{ name: 'shot.png', content: 'data:image/png;base64,AAAA' }],
+      },
+    ]);
+    expect(md).toContain('_Attachments: shot.png_');
+    expect(md).not.toContain('base64');
+  });
+
+  it('survives an empty conversation instead of throwing', () => {
+    const md = buildConversationMarkdown(null, null);
+    expect(md).toContain('# Conversation');
   });
 });

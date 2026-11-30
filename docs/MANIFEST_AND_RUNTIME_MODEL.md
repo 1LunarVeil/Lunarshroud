@@ -2,7 +2,7 @@
 
 Status: **B1–B4 implemented**. Runtime profiles are selectable per launch;
 model-manifest defaults are resolved with source tags; `runtime_id` is carried
-into presets, instances and history; draft vocabulary and manifest minimum-build
+into launches, instances and history; draft vocabulary and manifest minimum-build
 checks run locally before launch; user model defaults can be saved/cleared;
 `customFields` defaults feed `chat_template_kwargs`; `launch_guardrail` policy
 and `model_key`/`variant_key` records are in place. Everything here is offline:
@@ -30,7 +30,7 @@ model.gguf + optional model.yaml / manifest.json
         -> Model Registry (identity, companions, declared defaults, warnings)
 
         -> Config Resolver (global defaults < manifest < user model defaults
-                            < preset < launch overrides)
+                            < launch overrides)
         -> param_builder -> argv -> llama-server.exe
 ```
 
@@ -41,13 +41,16 @@ spoken to.
 
 ## Runtime selection
 
-`runtime_id` may be supplied by the launch request, or pinned by a preset. The
-backend resolves it in this order:
+`runtime_id` may be supplied by the launch request. The backend resolves it in
+this order:
 
 1. explicit `runtime_id` in the request;
-2. `runtime_id` stored on the referenced preset;
-3. `runtime-preferences.json` default for GGUF;
-4. the `llama_server_path` in `config.json`.
+2. `runtime-preferences.json` default for GGUF;
+3. the `llama_server_path` in `config.json`.
+
+(Presets could pin a runtime until 2026-11-29; that layer is gone. A stored
+`preset_id` in an old request body is ignored rather than rejected, so a client
+that still sends one keeps working.)
 
 A profile with `status != "ok"` or a missing executable is rejected with 400
 rather than silently launching another build. Instances expose
@@ -192,9 +195,8 @@ directories such as `build\bin`, which otherwise look like `unknown`.
 |---|---|---|
 | 1 (lowest) | global `/api/params/defaults` | `param_schema.py` snapshot |
 | 2 | model manifest `config.operation/load` | `model.yaml` / `manifest.json` |
-| 3 | user model defaults | `DATA_DIR/model-defaults/md_<hash>.json` |
-| 4 | preset | `PRESETS_DIR/*.json` |
-| 5 (highest) | launch overrides | request body / `param_overrides` |
+| 3 | user model defaults ("remember settings for <model>") | `DATA_DIR/model-defaults/md_<hash>.json` |
+| 4 (highest) | launch overrides | request body / `param_overrides` |
 
 `core/config_resolver.py` applies only an explicit field map; unknown manifest
 fields are reported as `unknown_fields` and never become argv. Values from
@@ -304,10 +306,8 @@ are skipped, not fatal.
   preview for that build while preserving compatible values. The model-capability
   card shows the manifest/user defaults with per-key source labels and an
   explicit “Apply model defaults” button.
-- **Dashboard launch dialog**: optional runtime selector; empty means “preset
-  runtime, then default preference, then configured path”.
-- **Presets / history / instance cards**: presets can pin `runtime_id` (saved by
-  the parameter editor); history and instance cards show the runtime label.
+- **Launch request**: optional `runtime_id`; absent means "default preference,
+  then configured path". History and instance cards show the runtime label.
 
 ## Security boundaries
 

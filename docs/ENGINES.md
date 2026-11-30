@@ -34,19 +34,30 @@ can do honestly: **register, probe, route and display**. Installation is yours.
 | Register | Stores `{kind, label, base_url, model, api_key_env}` in `engines.json` under the data directory. |
 | Validate | Only `http`/`https` and **loopback** by default. A remote host is refused unless `LUNARSHROUD_ALLOW_REMOTE_ENGINES=1`. |
 | Probe | `GET /v1/models`. The result (reachable, model list, or an actionable error) is written back so a failed engine stays visibly failed. |
-| Chat | `POST /v1/chat/completions` with the engine's configured model name and an optional bearer token. |
+| Chat | `POST /api/engines/{id}/chat/completions` on the launcher, which relays to the engine's `POST /v1/chat/completions` as an SSE stream. The engine's configured `model` wins over anything in the request body, because the configured model is the one that was probed. |
+| Try it | Settings → System & engines → **Test a message** sends one short prompt through that same route. A successful probe only proves the address answers; this proves the engine will actually reply. |
 | Report capabilities | `llama_cpp` supports `chat, tokenize, health, props, embeddings, devices`; `openai_compat` supports `chat, models` only. |
 
 ### The capability difference matters
 
 An OpenAI-compatible server has **no `/tokenize` endpoint**. The launcher therefore
-cannot count tokens exactly for such an engine, and the UI labels every count as an
-estimate. That label is not modesty — a context meter driven by a character heuristic
-that presented itself as exact would make the trimming decision look authoritative while
-being a guess, and a user would lose the tail of a long conversation with no explanation.
+cannot count tokens exactly for such an engine, and anything on this path that reports a
+count must label it as an estimate. That label is not modesty — a context meter driven by
+a character heuristic that presented itself as exact would make the trimming decision
+look authoritative while being a guess, and a user would lose the tail of a long
+conversation with no explanation.
 
-The estimate splits by script (`1.6` characters per token for CJK, `4` for Latin) because
-a single ratio under-counts Chinese badly enough to break a budget.
+**Where this stands today: no engine surface reports a token count.** `chat_stream`
+relays the engine's own bytes, and its only caller is the Settings "try a message"
+probe, which shows the first text fragment and no numbers. The estimator written for
+this purpose (`estimate_tokens` in `backend/core/engine_client.py`), the conversation
+estimator beside it, and the collector that used them were all unreachable — the
+collector was a second copy of `chat_collect.collect_reply` — and were deleted on
+2026-11-27 rather than kept "for later".
+
+**If an engine chat path ever surfaces a count**, it must bring the estimator back
+*with its own test* and mark the number. Deleting dead code did not delete the rule; it
+moved it here, where anyone reading the engine contract will find it.
 
 ### Secrets
 

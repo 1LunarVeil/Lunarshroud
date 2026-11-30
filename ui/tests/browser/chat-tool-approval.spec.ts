@@ -80,7 +80,14 @@ test('chat shows an approval bar and does not run the tool on render', async ({ 
   await expect(page.locator('[data-testid="tool-result"]')).toHaveCount(0);
 
   // Both decisions are offered. Without them the bar was previously dead markup.
-  await expect(toolCalls.getByRole('button', { name: /允许执行|Allow/ })).toBeVisible();
+  /*
+    `exact: true` because the approval card now offers three decisions and
+    "本会话总是允许此工具" also contains the word "允许" — a substring match resolves
+    to two buttons (measured: Playwright strict-mode violation).
+  */
+  await expect(
+    toolCalls.getByRole('button', { name: /^(允许执行|Allow)$/ }),
+  ).toBeVisible();
   await expect(toolCalls.getByRole('button', { name: /拒绝|Deny/ })).toBeVisible();
 
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors)).toEqual([]);

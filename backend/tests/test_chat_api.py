@@ -59,17 +59,14 @@ class FakeClient:
 def chat_client(monkeypatch, tmp_path):
     import config
     import main
-    from core import chat_store, history_store, preset_store, process_manager
+    from core import chat_store, history_store, process_manager
 
     data_dir = tmp_path / "data"
-    preset_dir = data_dir / "presets"
     monkeypatch.setattr(config, "DATA_DIR", data_dir)
-    monkeypatch.setattr(config, "PRESETS_DIR", preset_dir)
     monkeypatch.setattr(config, "CONFIG_FILE", data_dir / "config.json")
     monkeypatch.setattr(config, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(config, "CHATS_DB", data_dir / "chats.db")
     monkeypatch.setattr(config, "_config", config.DEFAULT_CONFIG.copy())
-    monkeypatch.setattr(preset_store, "PRESETS_DIR", preset_dir)
     monkeypatch.setattr(history_store, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(chat_store, "CHATS_DB", data_dir / "chats.db")
     monkeypatch.setattr(chat_store, "_initialized_paths", set())
@@ -126,7 +123,7 @@ def test_chat_crud_round_trip(chat_client):
     assert client.get(f"/api/chats/{created['id']}").status_code == 404
 
 
-def test_chat_edit_branch_and_prompts(chat_client):
+def test_chat_edit_and_branch_and_the_prompt_routes_are_gone(chat_client):
     client, _ = chat_client
     created = client.post("/api/chats", json={"title": "Branchy"}).json()
     user = client.post(
@@ -160,19 +157,24 @@ def test_chat_edit_branch_and_prompts(chat_client):
         f"/api/chats/{created['id']}/branch", json={"message_id": 999999}
     ).status_code == 404
 
-    prompt = client.post(
-        "/api/prompts", json={"title": "Review", "content": "Review this code"}
-    )
-    assert prompt.status_code == 200
-    prompt_id = prompt.json()["id"]
-    assert client.get("/api/prompts").json()["prompts"][0]["id"] == prompt_id
-    assert client.patch(
-        f"/api/prompts/{prompt_id}", json={"title": "Code review"}
-    ).json()["title"] == "Code review"
-    assert client.post("/api/prompts", json={"content": " "}).status_code == 400
-    assert client.patch("/api/prompts/missing", json={"title": "x"}).status_code == 404
-    assert client.delete(f"/api/prompts/{prompt_id}").status_code == 200
-    assert client.delete(f"/api/prompts/{prompt_id}").status_code == 404
+    # The prompt-library half of this test is **gone** (2026-11-30): the feature was
+    # removed whole, so the `/api/prompts` routes must no longer answer.
+    #
+    # 404 *or* 405 is the correct assertion. A bare `GET /api/prompts` answers 404,
+    # while `POST /api/prompts` answers 405 because no router serves that path at
+    # all — demanding exactly 404 would pin a framework detail rather than the
+    # deletion.
+    for method, path in (
+        ("get", "/api/prompts"),
+        ("post", "/api/prompts"),
+    ):
+        response = getattr(client, method)(
+            path, **({"json": {"content": "x"}} if method == "post" else {})
+        )
+        assert response.status_code in (404, 405), (
+            f"{method.upper()} {path} answered {response.status_code}; the prompt "
+            "library was deleted and must not be reachable"
+        )
 
 
 def test_chat_pin_rename_purge_export_import_routes(chat_client):
@@ -588,14 +590,16 @@ def test_chat_proxy_injects_knowledge_and_returns_citations(chat_client, monkeyp
         [[1.0, 0.0]],
     )
     monkeypatch.setattr(
-        main.knowledge_retrieval, "retrieve_for_chat",
-        lambda base_id, query, locale="zh": knowledge_retrieval.RetrievalResult(
+        main.knowledge_retrieval, "search_many",
+        lambda base_ids, query, locale="zh": knowledge_retrieval.MultiRetrievalResult(
             context="KB CONTEXT",
             sources=[{"number": 1, "chunk_id": 1, "document_id": document["id"],
                       "title": "个人信息保护法.txt", "path": "D:/docs/a.txt",
                       "page": 3, "heading": None, "score": 0.9,
-                      "snippet": "第一条"}],
+                      "snippet": "第一条", "base_id": base["id"],
+                      "base_name": "laws"}],
             hit=True,
+            warnings=[], failures=[], used=[base["id"]],
         ),
     )
     captured = {}
@@ -668,6 +672,451 @@ def test_chat_proxy_refuses_an_empty_knowledge_base(chat_client, monkeypatch):
     )
     assert response.status_code == 409
     assert "no indexed content" in response.json()["detail"]
+
+
+def _decode_sources_header(response) -> list[dict]:
+    import json as _json
+    from base64 import urlsafe_b64decode
+
+    raw = response.headers["x-lunarshroud-sources"]
+    padded = raw + "=" * (-len(raw) % 4)
+    return _json.loads(urlsafe_b64decode(padded))
+
+
+def _decode_notes_header(response) -> list[str]:
+    import json as _json
+    from base64 import urlsafe_b64decode
+
+    raw = response.headers["x-lunarshroud-knowledge-notes"]
+    padded = raw + "=" * (-len(raw) % 4)
+    return _json.loads(urlsafe_b64decode(padded))["notes"]
+
+
+def _running_pm(monkeypatch, main):
+    from core.process_manager import InstanceStatus
+
+    class FakePM:
+        def list_instances(self):
+            return []
+
+        def get_instance(self, instance_id):
+            return FakeInstance(InstanceStatus.RUNNING)
+
+    monkeypatch.setattr(main, "get_process_manager", lambda: FakePM())
+
+
+def _capture_upstream(monkeypatch, main):
+    captured = {}
+    upstream = FakeUpstream(chunks=[b"data: [DONE]\n\n"])
+
+    async def fake_open(inst, payload):
+        captured["payload"] = payload
+        return FakeClient(), upstream
+
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+    return captured
+
+
+def test_chat_proxy_binds_many_bases_and_attributes_every_source(chat_client, monkeypatch):
+    """多库：一次请求跨两个库检索，引用带上 base_id / base_name。
+
+    合并策略由 `knowledge_retrieval.search_many` 负责（单测在
+    ``test_knowledge_retrieval.py``）；这里钉的是**接口契约**：列表形状进、
+    `hit` + `Sources` 头出、每个来源都能说出自己属于哪个库。旧 UI 读
+    `x-lunarshroud-sources` 的方式不变（头名不改，§2.31 的 CORS 清单也不改）。
+    """
+    client, main = chat_client
+    from core import knowledge_retrieval, knowledge_store
+
+    first = knowledge_store.create_base(name="法条", embedding_model="D:/embed.gguf")
+    second = knowledge_store.create_base(name="判例", embedding_model="D:/embed.gguf")
+    captured = _capture_upstream(monkeypatch, main)
+    _running_pm(monkeypatch, main)
+
+    seen: dict[str, object] = {}
+
+    def fake_search_many(base_ids, query, locale="zh"):
+        seen["bases"] = list(base_ids)
+        return knowledge_retrieval.MultiRetrievalResult(
+            context="MERGED CONTEXT",
+            sources=[
+                {"number": 1, "chunk_id": 11, "document_id": "doc-a",
+                 "title": "a.txt", "path": "D:/a.txt", "page": 1, "heading": None,
+                 "score": 0.9, "snippet": "甲", "ocr": False,
+                 "base_id": first["id"], "base_name": "法条"},
+                {"number": 2, "chunk_id": 12, "document_id": "doc-b",
+                 "title": "b.txt", "path": "D:/b.txt", "page": 2, "heading": None,
+                 "score": 0.8, "snippet": "乙", "ocr": False,
+                 "base_id": second["id"], "base_name": "判例"},
+            ],
+            hit=True,
+            warnings=[], failures=[],
+            used=[first["id"], second["id"]],
+        )
+
+    monkeypatch.setattr(main.knowledge_retrieval, "search_many", fake_search_many)
+
+    response = client.post(
+        "/api/instances/inst/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "两条库都查一下"}],
+            "knowledge_base_ids": [first["id"], second["id"]],
+        },
+    )
+
+    assert response.status_code == 200
+    assert seen["bases"] == [first["id"], second["id"]]
+    assert response.headers["x-lunarshroud-knowledge"] == "hit"
+    assert captured["payload"]["messages"][0] == {
+        "role": "system", "content": "MERGED CONTEXT",
+    }
+    assert "knowledge_base_ids" not in captured["payload"]
+    assert "knowledge_base_id" not in captured["payload"]
+    sources = _decode_sources_header(response)
+    assert [(item["base_id"], item["base_name"]) for item in sources] == [
+        (first["id"], "法条"),
+        (second["id"], "判例"),
+    ]
+
+
+def test_chat_proxy_accepts_the_legacy_single_id_body(chat_client, monkeypatch):
+    """1.0 时代的 `knowledge_base_id` 字符串仍然等价于单元素列表。
+
+    旧客户端（包括打包版旧前端）不会升级它的请求体；这里断了就是"换模型
+    发不出消息"那一类回归。红-绿：删掉 `_inject_knowledge_context` 里
+    `knowledge_base_id` 的回落分支，本测试必红。
+    """
+    client, main = chat_client
+    from core import knowledge_retrieval, knowledge_store
+
+    base = knowledge_store.create_base(name="legacy", embedding_model="D:/embed.gguf")
+    captured = _capture_upstream(monkeypatch, main)
+    _running_pm(monkeypatch, main)
+    seen: dict[str, object] = {}
+
+    def fake_search_many(base_ids, query, locale="zh"):
+        seen["bases"] = list(base_ids)
+        return knowledge_retrieval.MultiRetrievalResult(
+            context="LEGACY CONTEXT", sources=[], hit=True,
+            warnings=[], failures=[], used=[base["id"]],
+        )
+
+    monkeypatch.setattr(main.knowledge_retrieval, "search_many", fake_search_many)
+
+    response = client.post(
+        "/api/instances/inst/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "knowledge_base_id": base["id"],
+        },
+    )
+
+    assert response.status_code == 200
+    assert seen["bases"] == [base["id"]]
+    assert captured["payload"]["messages"][0]["content"] == "LEGACY CONTEXT"
+
+
+def test_chat_proxy_refuses_bad_binding_shapes_before_retrieval(chat_client, monkeypatch):
+    """畸形绑定 = 400，且**不发生任何检索工作**。
+
+    上限与格式校验必须先于嵌入调用：一次越界请求不该先付掉一个 embedding
+    往返再被拒。红-绿：把 `normalize_knowledge_base_ids` 从路由里换成
+    "先 search_many 再校验"，本测试因为 `called` 变真而红。
+    """
+    client, main = chat_client
+    called: list[object] = []
+
+    def fake_search_many(*args, **kwargs):  # pragma: no cover - must not run
+        called.append(args)
+        raise AssertionError("retrieval must not start for an invalid binding")
+
+    monkeypatch.setattr(main.knowledge_retrieval, "search_many", fake_search_many)
+    _running_pm(monkeypatch, main)
+    _capture_upstream(monkeypatch, main)
+
+    payload = {"messages": [{"role": "user", "content": "hi"}]}
+    for bad, match in (
+        ({"knowledge_base_ids": "kb_a"}, "list of strings"),
+        ({"knowledge_base_ids": [1]}, "only strings"),
+        ({"knowledge_base_ids": ["kb a"]}, "1-64 characters"),
+        ({"knowledge_base_ids": [f"kb_{i}" for i in range(9)]}, "at most 8"),
+        ({"knowledge_base_id": ["kb_a"]}, "must be a string"),
+    ):
+        response = client.post(
+            "/api/instances/inst/chat/completions", json={**payload, **bad}
+        )
+        assert response.status_code == 400, response.text
+        assert match in response.json()["detail"]
+    assert called == []
+
+
+def test_one_failing_base_continues_with_a_warning(chat_client, monkeypatch):
+    """一个库坏了不能杀掉整轮：剩下的库照常注入，坏库经 Notes 头说出来。
+
+    这是多库的失败策略：绑定是用户的显式动作，"少查了一个库"必须可见。
+    红-绿：把 `search_many` 里部分失败的分支改成 raise，本测试变红（500）。
+    """
+    import numpy as np
+
+    client, main = chat_client
+    from core import knowledge_retrieval, knowledge_store
+
+    good = knowledge_store.create_base(name="good", embedding_model="D:/embed.gguf")
+    missing = "kb_does_not_exist"
+    captured = _capture_upstream(monkeypatch, main)
+    _running_pm(monkeypatch, main)
+
+    # 走**真实**的 `search_many`（含缺失库分类），只把"嵌入 + 向量检索"换成
+    # 固定候选 —— 否则这条测试只是在验证自己伪造的 warnings 字段有被转发。
+    document = knowledge_store.upsert_document(
+        good["id"], path="D:/docs/g.txt", display_name="g.txt", kind="text",
+        size_bytes=1, mtime=1.0, sha256="g", status="indexing",
+    )
+    knowledge_store.replace_chunks(
+        good["id"], document["id"],
+        [{"text": "甲", "page": None, "heading": None, "char_start": 0,
+          "char_end": 1, "token_estimate": 1}],
+        [[1.0, 0.0]],
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval, "_rank_with_vector",
+        lambda base_id, base, text, vector, limit=None, rerank_url=None: [{
+            "chunk_id": 1, "document_id": document["id"], "text": "甲",
+            "page": None, "heading": None, "display_name": "g.txt",
+            "path": "D:/docs/g.txt", "ordinal": 0, "score": 0.5, "ocr": False,
+        }],
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval, "_validated_query_vector",
+        lambda base, matrix: [1.0, 0.0],
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval.knowledge_services, "lease",
+        lambda kind, model, mmproj="": _FakeLeaseForChat(),
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval.llama_services, "embed_texts",
+        lambda url, texts, **kwargs: np.asarray([[1.0, 0.0]], dtype=np.float32),
+    )
+
+    response = client.post(
+        "/api/instances/inst/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "knowledge_base_ids": [good["id"], missing],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-lunarshroud-knowledge"] == "hit"
+    notes = _decode_notes_header(response)
+    assert any(missing in note for note in notes), notes
+    assert "甲" in captured["payload"]["messages"][0]["content"]
+
+
+class _FakeLeaseForChat:
+    """Stand-in for `knowledge_services.lease` in the real-search_many test."""
+
+    base_url = "http://127.0.0.1:1"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+def test_one_missing_base_keeps_the_legacy_single_base_contract(chat_client, monkeypatch):
+    """单库请求：缺失库仍然 404（旧客户端看到的还是旧状态码）。
+
+    "今天的行为就是契约"：单库时代一个选错的库会让这一轮 404，而不是让模型
+    在没有资料的情况下自由发挥。旧前端只发一个 id，它的错误处理分支是按
+    404/409 写的；多库支持不能顺手把它改成 200+miss。
+    """
+    client, main = chat_client
+    _running_pm(monkeypatch, main)
+    _capture_upstream(monkeypatch, main)
+
+    # 不 patch search_many：走真实实现，缺失库就是缺失库。
+    response = client.post(
+        "/api/instances/inst/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "knowledge_base_ids": ["kb_missing_one"],
+        },
+    )
+    assert response.status_code == 404
+    assert "not found" in response.json()["detail"]
+
+    # 单库 + 空库 → 409（旧契约的另一半）。
+    from core import knowledge_store
+
+    empty = knowledge_store.create_base(name="empty single")
+    response = client.post(
+        "/api/instances/inst/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "knowledge_base_ids": [empty["id"]],
+        },
+    )
+    assert response.status_code == 409
+    assert "no indexed content" in response.json()["detail"]
+
+
+def test_many_unreadable_bases_degrade_to_a_stated_miss(chat_client, monkeypatch):
+    """多库请求全部读不了：与"无知识"同形（200 + miss），但 Notes 说明原因。
+
+    这是刻意的契约选择：多库是新增能力，它不该把旧前端从一个状态码换成另一个；
+    而没有片段可注入时，"像没有知识一样继续"正是今天的路径。区别只在于这一轮
+    **明示**了哪些库被跳过（Notes），不是静默降级。
+    """
+    client, main = chat_client
+    _running_pm(monkeypatch, main)
+    captured = _capture_upstream(monkeypatch, main)
+
+    response = client.post(
+        "/api/instances/inst/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "knowledge_base_ids": ["kb_missing_one", "kb_missing_two"],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-lunarshroud-knowledge"] == "miss"
+    notes = _decode_notes_header(response)
+    assert any("kb_missing_one" in note for note in notes), notes
+    assert any("kb_missing_two" in note for note in notes), notes
+    # 没有资料被注入：请求里只有用户那条消息。
+    assert [message["role"] for message in captured["payload"]["messages"]] == ["user"]
+
+
+def test_a_miss_is_still_a_stated_note_not_a_silent_answer(chat_client, monkeypatch):
+    """库可读但没命中：与单库时代一样是 `miss`，不是错误。"""
+    client, main = chat_client
+    from core import knowledge_retrieval, knowledge_store
+
+    base = knowledge_store.create_base(name="readable", embedding_model="D:/embed.gguf")
+    document = knowledge_store.upsert_document(
+        base["id"], path="D:/docs/a.txt", display_name="a.txt", kind="text",
+        size_bytes=1, mtime=1.0, sha256="h", status="indexing",
+    )
+    knowledge_store.replace_chunks(
+        base["id"], document["id"],
+        [{"text": "完全无关的内容", "page": None, "heading": None,
+          "char_start": 0, "char_end": 7, "token_estimate": 1}],
+        [[1.0, 0.0]],
+    )
+    _running_pm(monkeypatch, main)
+    captured = _capture_upstream(monkeypatch, main)
+    monkeypatch.setattr(
+        main.knowledge_retrieval, "search_many",
+        lambda base_ids, query, locale="zh": knowledge_retrieval.MultiRetrievalResult(
+            context="", sources=[], hit=False, warnings=[],
+            failures=[], used=[],
+        ),
+    )
+
+    response = client.post(
+        "/api/instances/inst/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "不相干的问题"}],
+            "knowledge_base_ids": [base["id"]],
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-lunarshroud-knowledge"] == "miss"
+    assert "x-lunarshroud-sources" not in response.headers
+    # 没有注入任何 system 消息（payload 只有用户那条）。
+    assert [message["role"] for message in captured["payload"]["messages"]] == ["user"]
+
+
+def test_chat_create_and_patch_round_trip_multiple_bases(chat_client):
+    """存储层契约：POST 与 PATCH 都接受 `knowledge_base_ids` 并回显。
+
+    前端要 adopt 的字段名就是这两个：请求 ``knowledge_base_ids: string[]``，
+    响应同时带 ``knowledge_base_ids``（始终是数组）与 ``knowledge_base_id``
+    （主绑定，旧客户端只读这个）。
+    """
+    client, _ = chat_client
+    created = client.post(
+        "/api/chats",
+        json={"title": "multi", "knowledge_base_ids": ["kb_a", "kb_b"]},
+    )
+    assert created.status_code == 200
+    body = created.json()
+    assert body["knowledge_base_ids"] == ["kb_a", "kb_b"]
+    assert body["knowledge_base_id"] == "kb_a"
+
+    listed = client.get("/api/chats").json()["conversations"]
+    assert listed[0]["knowledge_base_ids"] == ["kb_a", "kb_b"]
+
+    detail = client.get(f"/api/chats/{body['id']}").json()
+    assert detail["knowledge_base_ids"] == ["kb_a", "kb_b"]
+
+    patched = client.patch(
+        f"/api/chats/{body['id']}", json={"knowledge_base_ids": ["kb_c"]}
+    )
+    assert patched.status_code == 200
+    assert patched.json()["knowledge_base_ids"] == ["kb_c"]
+    assert patched.json()["knowledge_base_id"] == "kb_c"
+
+    # 上限是 400，来自校验而不是检索。
+    too_many = client.patch(
+        f"/api/chats/{body['id']}",
+        json={"knowledge_base_ids": [f"kb_{i}" for i in range(9)]},
+    )
+    assert too_many.status_code == 400
+    assert "at most 8" in too_many.json()["detail"]
+
+
+def test_a_binding_over_the_cap_is_refused_before_any_retrieval(chat_client, monkeypatch):
+    """9 个绑定 → 400，且**一次检索都没发生**（含嵌入调用）。
+
+    这条单独存在的理由：`search_many` 自己也会去重/裁剪，但"先付费再拒绝"
+    是真实成本 —— 一次 8+1 的越界请求会先起一个嵌入服务、跑完检索，然后才
+    因为上限被拒。校验必须在路由入口（`normalize_knowledge_base_ids`），
+    而不是在检索中间。
+    """
+    import numpy as np
+
+    client, main = chat_client
+    from core import knowledge_retrieval, knowledge_store
+
+    base = knowledge_store.create_base(name="cap", embedding_model="D:/embed.gguf")
+    document = knowledge_store.upsert_document(
+        base["id"], path="D:/docs/a.txt", display_name="a.txt", kind="text",
+        size_bytes=1, mtime=1.0, sha256="h", status="indexing",
+    )
+    knowledge_store.replace_chunks(
+        base["id"], document["id"],
+        [{"text": "甲", "page": None, "heading": None, "char_start": 0,
+          "char_end": 1, "token_estimate": 1}],
+        [[1.0, 0.0]],
+    )
+    embeddings: list[str] = []
+    monkeypatch.setattr(
+        knowledge_retrieval.llama_services, "embed_texts",
+        lambda url, texts, **kwargs: (
+            embeddings.append("called")
+            or np.asarray([[1.0, 0.0]], dtype=np.float32)
+        ),
+    )
+    _running_pm(monkeypatch, main)
+    _capture_upstream(monkeypatch, main)
+
+    response = client.post(
+        "/api/instances/inst/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "knowledge_base_ids": [base["id"]] + [f"kb_extra_{i}" for i in range(8)],
+        },
+    )
+
+    assert response.status_code == 400
+    assert "at most 8" in response.json()["detail"]
+    assert embeddings == [], "the cap must be enforced before any embedding work"
 
 
 def test_multimodal_content_blocks_survive_the_proxy_normalizer():

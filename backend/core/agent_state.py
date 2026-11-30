@@ -80,6 +80,21 @@ class RunState:
     error: str | None = None
     turns: int = 0
     tool_calls: int = 0
+    #: Consent level for tool calls; see `core/tool_permissions.py`.
+    #:
+    #: Stored on the run rather than read from config per call, so a run keeps the
+    #: level it was started with. Gating a call the agent already planned because
+    #: the user lowered the level mid-run would be surprising in the harmless
+    #: direction, but raising it mid-run and re-gating is only ever a request for
+    #: more consent — that is what this field makes possible.
+    permission_level: str = "request"
+    #: MCP servers bound to this run (registry ids), and whether tool-directory
+    #: packs are merged into the declaration table. Stored on the run for the same
+    #: reason `permission_level` is: a run keeps the tool set it started with, and
+    #: a settings change mid-run cannot inject a server the user never saw at
+    #: start. Absent/empty means exactly the pre-MCP behaviour (builtins only).
+    mcp_server_ids: list[str] = field(default_factory=list)
+    include_tool_packs: bool = False
     started_at: float = field(default_factory=time.time)
     cancel: CancelFlag = field(default_factory=CancelFlag)
     events: list[RunEvent] = field(default_factory=list)

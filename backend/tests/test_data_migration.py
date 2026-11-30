@@ -26,8 +26,8 @@ def _make_data_dir(root: Path) -> Path:
     data = root / "data"
     data.mkdir(parents=True, exist_ok=True)
     (data / "config.json").write_text('{"launcher_port": 17520}', encoding="utf-8")
-    (data / "presets").mkdir(exist_ok=True)
-    (data / "presets" / "p1.json").write_text('{"name": "one"}', encoding="utf-8")
+    (data / "model-defaults").mkdir(exist_ok=True)
+    (data / "model-defaults" / "p1.json").write_text('{"name": "one"}', encoding="utf-8")
     with sqlite3.connect(str(data / "chats.db")) as conn:
         conn.execute("CREATE TABLE conversations (id TEXT PRIMARY KEY)")
         conn.execute("INSERT INTO conversations (id) VALUES ('c1')")
@@ -176,7 +176,7 @@ def test_migration_copies_databases_config_and_presets(tmp_path):
     assert result["target"] == str(target.resolve())
     assert (target / "chats.db").is_file()
     assert (target / "config.json").is_file()
-    assert (target / "presets" / "p1.json").is_file()
+    assert (target / "model-defaults" / "p1.json").is_file()
     assert pointer.read_text(encoding="utf-8") == str(target.resolve())
     # The source is untouched: that is the rollback.
     assert (data / "chats.db").is_file()
@@ -276,3 +276,39 @@ def test_the_migration_route_refuses_while_an_instance_runs(monkeypatch):
     with pytest.raises(HTTPException) as caught:
         asyncio.run(system_api.api_migrate_data_dir({"target": "D:/somewhere"}))
     assert caught.value.status_code == 409
+
+
+def test_a_locked_database_is_reported_not_silently_truncated(monkeypatch, tmp_path):
+    """A locked source must not be "byte-copied without its WAL".
+
+    Audit M19 (2026-11-29): `sqlite3.OperationalError` ("database is locked") is a
+    `DatabaseError` subclass, so it fell into the "not a readable database" branch
+    and `shutil.copy2` copied the main file only. The most recent messages live in
+    `-wal`, so the migrated copy silently lost them, and the half-migrated target
+    then refused a retry because `chats.db` already existed.
+
+    The distinction that matters: **corruption** degrades to a byte copy (the
+    startup recovery quarantines it anyway); **locked / read-only** is recoverable
+    and must be reported so the user can close the other process.
+    """
+    from core import data_migration
+
+    data = tmp_path / "data"
+    data.mkdir()
+    source = data / "chats.db"
+    source.write_bytes(b"anything")
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(data_migration.sqlite3, "connect", locked)
+
+    target = tmp_path / "target"
+    target.mkdir()
+    with pytest.raises(data_migration.MigrationError, match="could not be read"):
+        data_migration._copy_sqlite(source, target / "chats.db")
+
+    # Nothing half-copied: a retry must not hit "already contains".
+    assert not (target / "chats.db").exists(), (
+        "a locked database produced a partial copy, so a retry would be refused"
+    )

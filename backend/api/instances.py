@@ -1,10 +1,9 @@
 """实例管理的路由（列表/诊断/创建/详情/命令/停止/重启/删除 + 日志 WS）。
 
-自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/presets.py`` 的模板。
+自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/history.py`` 的模板。
 
 本模块**刻意不自带任何依赖引用**，全部经 ``import main`` 延迟取得。原因很具体：
-``backend/tests`` 分别 patch 了 ``main.get_process_manager``、``main.get_preset``、
-``main.preflight``、``main._runtime_for_launch``，并**直接调用**搬走的
+``backend/tests`` 分别 patch 了 ``main.get_process_manager``、``main.preflight``、``main._runtime_for_launch``，并**直接调用**搬走的
 ``main.api_create_instance`` / ``api_stop_instance`` / ``api_restart_instance`` /
 ``api_diagnose``。任何一份"搬过来的副本"都会让这些 patch 落空——测试仍绿，
 但测的是真实进程管理器，而不是替身。
@@ -52,9 +51,9 @@ async def api_create_instance(body: dict):
     """启动新实例
 
     请求体：
-    - preset_id: 使用已有预设启动（优先）
-    - params: 直接传参数启动（与 preset_id 二选一）
+    - params: 启动参数（必填）
     - name: 实例名（可选）
+    - runtime_id: 运行时候选（可选；缺省走偏好解析）
     """
     import main
 
@@ -199,7 +198,14 @@ async def api_remove_instance(instance_id: str):
 
 @router.websocket("/ws/instances/{instance_id}/logs")
 async def ws_instance_logs(ws: WebSocket, instance_id: str):
-    """WebSocket 推送实例日志"""
+    """WebSocket 推送实例日志。
+
+    **每一帧都必须带 ``type``。** 日志帧曾经只有 ``{timestamp, source, line}``，
+    而前端按 ``payload.type === 'logs'`` 硬门过滤 —— 于是每一条真实日志都被丢弃，
+    Logs 面板永远是空的，HTTP 200、无报错、无 console 消息。三种帧现在同族：
+    ``logs`` / ``logs_dropped`` / ``ping``，任何一帧缺 ``type`` 都是契约破坏。
+    钉它的测试：``test_regressions.py::test_every_instance_log_frame_carries_its_type``。
+    """
     import main
 
     valid, offered_marker = main.websocket_session_is_valid(ws)
@@ -213,17 +219,22 @@ async def ws_instance_logs(ws: WebSocket, instance_id: str):
         await ws.close(code=1008, reason="instance not found")
         return
 
+    def log_frame(entry) -> dict:
+        """日志行的唯一帧形状。两条推送路径（历史回放与实时）共用，避免只改一处。"""
+        return {
+            "type": "logs",
+            "timestamp": entry.timestamp,
+            "source": entry.source,
+            "line": entry.line,
+        }
+
     # 先发送历史日志
     bridge = main.ThreadsafeLogBridge(maxsize=1000)
     bridge.bind(asyncio.get_running_loop())
 
     def on_log(entry):
         try:
-            bridge.publish({
-                "timestamp": entry.timestamp,
-                "source": entry.source,
-                "line": entry.line,
-            })
+            bridge.publish(log_frame(entry))
         except Exception:
             pass
 
@@ -231,11 +242,7 @@ async def ws_instance_logs(ws: WebSocket, instance_id: str):
     try:
         # 先推历史
         for entry in list(inst.logs)[-200:]:
-            await ws.send_json({
-                "timestamp": entry.timestamp,
-                "source": entry.source,
-                "line": entry.line,
-            })
+            await ws.send_json(log_frame(entry))
         # 持续推新日志。队列满时 ThreadsafeLogBridge 会丢行；必须把丢弃数量
         # 告诉客户端，否则日志页会把"少了关键死因"当成正常输出。
         delivered_dropped = 0

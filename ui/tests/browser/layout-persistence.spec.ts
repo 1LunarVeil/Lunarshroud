@@ -25,7 +25,14 @@ test('a configured sidebar width is used when this machine has no local value', 
       if (!separator) return 0;
       // The sidebar sits immediately before the handle; its width is the thing the
       // config value controls.
-      const sidebar = separator.previousElementSibling as HTMLElement | null;
+      /* The sidebar is the previous *sibling of kind*: the separator now wraps its
+         visible line in a span, and `previousElementSibling` on the separator would
+         still land on the nav — but anchoring on the nav's own role keeps this true
+         if more chrome is added. */
+      const sidebar =
+        (separator.previousElementSibling as HTMLElement | null)?.matches('nav') === true
+          ? (separator.previousElementSibling as HTMLElement)
+          : (document.querySelector('nav[aria-label]') as HTMLElement | null);
       return Math.round(sidebar?.getBoundingClientRect().width ?? 0);
     });
 
@@ -124,7 +131,8 @@ test('an appearance profile exports and re-imports through the settings sheet', 
 
   // The profile must carry appearance keys and nothing sensitive.
   expect(Object.keys(profile)).toContain('accent_preset');
-  expect(Object.keys(profile)).toContain('font_preset');
+  expect(Object.keys(profile)).toContain('font_ui');
+  expect(Object.keys(profile)).toContain('wallpaper_visibility');
   expect(profile).not.toHaveProperty('llama_server_path');
   expect(profile).not.toHaveProperty('api_server_key');
 
@@ -134,6 +142,17 @@ test('an appearance profile exports and re-imports through the settings sheet', 
   await expect(
     sheet.getByRole('button', { name: /保存|Save/ }),
   ).toBeEnabled({ timeout: 10_000 });
+});
+
+/*
+  This file flips GLOBAL config keys, and the dev backend is shared across specs.
+  Without restoring them, the next run's "before" sample already reads the
+  high-contrast ramp, the comparison sees no change, and the test fails while the
+  product is fine — measured 2026-11-28: a leftover `high_contrast: true` made this
+  very test red on the following run.
+*/
+test.afterEach(async ({ request }) => {
+  await request.put('/api/system/config', { data: { high_contrast: false } });
 });
 
 test('high contrast raises real text contrast rather than only the attribute', async ({
@@ -146,14 +165,29 @@ test('high contrast raises real text contrast rather than only the attribute', a
     invalid).
   */
   const evidence = collectEvidence(page);
+  // Start from the shipped default: an earlier run may have left the flag on, in
+  // which case `before` would already be the high-contrast ramp.
+  await page.request.put('/api/system/config', { data: { high_contrast: false } });
   await boot(page, evidence);
 
   const sample = () =>
     page.evaluate(() => {
-      // A tertiary-text element that exists on every page: the status-bar hint.
-      const node =
-        document.querySelector('[data-testid="status-hint"]') ??
-        document.querySelector('p');
+      /*
+        The status bar itself: it carries tertiary text on every page, and it has
+        a stable test id. The previous version looked for a `status-hint` element
+        that never existed and fell back to "the first <p> on the page" — which
+        made this assertion depend on whatever paragraph happened to render first
+        (measured: removing the sidebar's group headings changed which element was
+        sampled, and the colour comparison then read the same node twice).
+      */
+      /*
+        The status bar's own text node. `--text-tertiary` is declared on the footer,
+        so the footer's computed `color` is where a token override shows up; the
+        spans inherit it. Sampling a descendant would read the *inherited* value,
+        which is the same number before and after the override — that is why the
+        first version compared a node with itself.
+      */
+      const node = document.querySelector('[data-testid="status-bar"]');
       if (!node) return null;
       const style = getComputedStyle(node);
       return { color: style.color, background: getComputedStyle(document.body).backgroundColor };
@@ -171,6 +205,17 @@ test('high contrast raises real text contrast rather than only the attribute', a
   });
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-testid="nav-chat"]', { timeout: 20_000 });
+
+  /*
+    Wait for the **attribute**, not just the shell. The contrast tokens only apply
+    once the config query resolves and `App` sets `data-contrast`; sampling before
+    that reads the default ramp and the comparison silently fails with "the colour
+    did not change". This is the same class of mistake the test was written to
+    catch (state asserted from the wrong moment).
+  */
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.dataset.contrast ?? ''))
+    .toBe('high');
 
   const after = await sample();
   expect(after).not.toBeNull();

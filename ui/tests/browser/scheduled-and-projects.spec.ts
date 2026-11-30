@@ -107,31 +107,65 @@ test('choosing an accent preset repaints real elements, not just an attribute', 
   await expect.poll(accentColor, { timeout: 10_000 }).toBe(baseline);
 });
 
-test('the body font preset changes the computed font family', async ({ page }) => {
+test('the three font roles change the faces they actually render', async ({ page }) => {
   const evidence = collectEvidence(page);
   await boot(page, evidence);
   const sheet = await openSettings(page);
   await sheet.getByRole('button', { name: /外观|Appearance/ }).click();
 
-  // The computed `font-family` of <body> is what actually renders — asserting the
-  // `data-font` attribute would pass even if no CSS block matched (that is exactly
-  // how `--z-dropdown` shipped: attribute/class present, declaration invalid).
-  const bodyFont = () =>
-    page.evaluate(() => getComputedStyle(document.body).fontFamily.toLowerCase());
+  /*
+    **Computed families, not attributes.** `data-font-ui="mono"` with no matching CSS
+    rule renders in the old face while every attribute assertion stays green — that
+    is exactly how `--z-dropdown` shipped. Three roles also matter: the UI face and
+    the code face are separate settings now, so a change to one must not move the
+    other.
+  */
+  /*
+    Read the **resolved role tokens** on the root, not a `pre`/`code` element: the
+    chat page has no code block, so a `querySelector('pre, code') ?? body` fallback
+    measured the body face and reported "the code font did not change" no matter what
+    was selected. The token is what every code element inherits, so it is the honest
+    subject of this assertion.
+  */
+  const fonts = () =>
+    page.evaluate(() => {
+      const root = getComputedStyle(document.documentElement);
+      return {
+        ui: root.getPropertyValue('--font-ui').trim().toLowerCase(),
+        chat: root.getPropertyValue('--font-chat').trim().toLowerCase(),
+        code: root.getPropertyValue('--font-code').trim().toLowerCase(),
+        body: getComputedStyle(document.body).fontFamily.toLowerCase(),
+      };
+    });
 
-  // Reset to a known state first: the shared dev backend keeps config across runs.
-  await sheet.getByTestId('font-system').click();
+  // Known state first: the shared dev backend keeps config across runs.
+  await sheet.getByTestId('font-ui-family').selectOption('inter');
+  await sheet.getByTestId('font-code-family').selectOption('jetbrains');
   await sheet.getByRole('button', { name: /保存|Save/ }).click();
-  await expect.poll(bodyFont, { timeout: 10_000 }).toContain('inter');
-  const baseline = await bodyFont();
+  // The UI role resolves through `--font-sans` → Inter; the code role through
+  // `--font-mono` → JetBrains Mono. Assert the *rendered* body face for the UI role
+  // (that is what a user sees) and the token for the code role.
+  await expect
+    .poll(async () => (await fonts()).body, { timeout: 10_000 })
+    .toContain('inter');
+  const baseline = await fonts();
 
-  await sheet.getByTestId('font-mono').click();
+  // Switching the **code** role must move the code face only.
+  await sheet.getByTestId('font-code-family').selectOption('mono');
   await sheet.getByRole('button', { name: /保存|Save/ }).click();
-  await expect.poll(bodyFont, { timeout: 10_000 }).toContain('mono');
+  await expect
+    .poll(async () => (await fonts()).code, { timeout: 10_000 })
+    .toContain('mono');
+  const afterCode = await fonts();
+  expect(afterCode.ui, 'changing the code font moved the UI font').toBe(baseline.ui);
+  expect(afterCode.body, 'changing the code font moved the body face').toBe(baseline.body);
 
-  await sheet.getByTestId('font-system').click();
+  // Restore.
+  await sheet.getByTestId('font-code-family').selectOption('jetbrains');
   await sheet.getByRole('button', { name: /保存|Save/ }).click();
-  await expect.poll(bodyFont, { timeout: 10_000 }).toBe(baseline);
+  await expect.poll(async () => (await fonts()).code, { timeout: 10_000 }).toBe(
+    baseline.code,
+  );
 });
 
 test('the whole-window wallpaper paints a real layer behind the app', async ({ page }) => {
@@ -156,6 +190,13 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
     style.setProperty('--wallpaper-image', `url("${image}")`);
     style.setProperty('--wallpaper-opacity', '0.5');
     style.setProperty('--wallpaper-blur', '0px');
+    style.setProperty('--wallpaper-fit', 'cover');
+    style.setProperty('--wallpaper-position', 'center');
+    style.setProperty('--wallpaper-repeat', 'no-repeat');
+    style.setProperty(
+      '--wallpaper-mask',
+      'linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)',
+    );
     style.setProperty('--wallpaper-background', 'transparent');
   }, onePixel);
 
@@ -167,6 +208,8 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
       position: style.position,
       pointerEvents: style.pointerEvents,
       bodyBackground: getComputedStyle(document.body).backgroundColor,
+      size: style.backgroundSize,
+      mask: style.maskImage || style.webkitMaskImage || 'none',
     };
   });
 
@@ -179,6 +222,11 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
   // `--wallpaper-background: var(--canvas)`: the body stays opaque and the image is
   // completely hidden).
   expect(layer.bodyBackground).toBe('rgba(0, 0, 0, 0)');
+  expect(layer.size).toBe('cover');
+  // Fade is a **mask** now, not a second grey layer stacked over the picture. A
+  // regression back to `body::after { background: linear-gradient(...) }` would
+  // leave this `none` and reintroduce the washed-out look.
+  expect(layer.mask).toContain('linear-gradient');
 
   // The opacity transition is 180 ms; sample until it settles. Reading once measures
   // a mixed value (observed 0.131 for a target of 0.5) — the same mid-animation race
@@ -199,6 +247,10 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
       '--wallpaper-image',
       '--wallpaper-opacity',
       '--wallpaper-blur',
+      '--wallpaper-fit',
+      '--wallpaper-position',
+      '--wallpaper-repeat',
+      '--wallpaper-mask',
       '--wallpaper-background',
     ]) {
       style.removeProperty(name);
@@ -226,6 +278,13 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
 
 test('a project groups the conversations assigned to it', async ({ page }) => {
   const evidence = collectEvidence(page);
+  /*
+    Free the conversation slots this test needs. The dev backend is shared and the
+    store caps at 500; earlier runs had filled it, so creating the conversation this
+    test groups answered 400 and the failure looked like a UI problem.
+  */
+  const cleared = await page.request.post('/api/chats/clear');
+  expect(cleared.ok(), await cleared.text()).toBe(true);
   await boot(page, evidence);
 
   // Start from a conversation so there is something to group.
@@ -238,26 +297,59 @@ test('a project groups the conversations assigned to it', async ({ page }) => {
   const rows = () => page.locator('[data-testid^="conversation-chat_"]');
   const before = await rows().count();
 
-  await page.getByRole('button', { name: /新建会话|New chat/ }).first().click();
+  /*
+    The conversation list's own "+" is the reliable "create one now" control: the
+    sidebar's first row is the new-conversation *action* (`nav.newChat`) but it only
+    signals the chat page, which must already be mounted to consume it. Clicking the
+    list's plus calls `createConversation` directly.
+  */
+  await page.getByRole('button', { name: /新建对话|New chat/i }).last().click();
   await expect(rows()).toHaveCount(before + 1, { timeout: 10_000 });
 
   // The newest row is the one at the top of the list.
   const row = rows().first();
 
-  // Create a project through the list menu. The name goes into an inline field, not
-  // a `window.prompt` — WebView2 in a Tauri window does not implement prompt(), so
-  // the packaged app would have created nothing.
+  /*
+    **Create a project through the Projects section, and prove the conversation menu
+    no longer offers it.**
+
+    The previous version of this test clicked "新建项目" *inside the conversation `⋯`
+    menu* — and after that entry was removed the test still passed locally because it
+    had not been re-run. Two entry points for one action is exactly the "项目区没有
+    完全独立规划出" report: the Project section read as a display, while the real
+    control hid three levels down next to "purge older than 30 days".
+
+    So this asserts both directions: the menu must **not** offer it, and the section
+    header must.
+  */
   const projectName = `group-${Date.now()}`;
   await page.getByTestId('conversation-menu').click();
   await expect(page.getByRole('menu')).toBeVisible({ timeout: 5000 });
-  await page.getByRole('menuitem', { name: /新建项目|New project/ }).click();
-  const nameField = page.getByRole('textbox', { name: /项目名称|Project name/ });
-  await expect(nameField).toBeVisible({ timeout: 5000 });
-  await nameField.fill(projectName);
-  await nameField.press('Enter');
+  await expect(
+    page.getByRole('menuitem', { name: /新建项目|创建项目|New project|Create project/ }),
+  ).toHaveCount(0);
+  await page.keyboard.press('Escape');
 
-  // Assign the conversation to it: the row's project control opens a select, which
-  // only exists while that row is being edited.
+  await page.getByTestId('project-create-open').click();
+  const dialog = page.getByTestId('project-create-dialog');
+  await expect(dialog).toBeVisible({ timeout: 5000 });
+  await dialog.getByRole('textbox', { name: /项目名称|Project name/ }).fill(projectName);
+  /*
+    The working folder is **required** now: a project without one is a plain
+    grouping that grants nothing, and creating one by accident was the default.
+    Type a real absolute directory (the backend validates existence and type).
+  */
+  const folder = process.cwd();
+  await dialog.locator('#project-folder').fill(folder);
+  await page.getByTestId('project-create-submit').click();
+  await expect(dialog).toBeHidden({ timeout: 10_000 });
+
+  /*
+    Assign the conversation to it: the row's project control opens a select, which
+    only exists while that row is being edited. Assigning an *existing* conversation
+    stays in the conversation row on purpose — that is where the conversation is, and
+    the project itself is created, renamed and deleted in the Projects section.
+  */
   const rowItem = page.locator('li', { has: row }).first();
   await rowItem.getByRole('button', { name: /归属项目|Project/ }).click();
   const select = rowItem.getByRole('combobox');
@@ -270,4 +362,139 @@ test('a project groups the conversations assigned to it', async ({ page }) => {
   });
   await expect(group).toBeVisible({ timeout: 10_000 });
   await expect(group.locator('[data-testid^="conversation-chat_"]')).toHaveCount(1);
+});
+
+test('the conversation visibility is the picture alpha, not an opaque veil', async ({
+  page,
+}) => {
+  /*
+    The report this pins, verbatim: *"不透明浮层仍然存在，且无论是对话时还是启动前
+    都无法消除，仅有在参数选择的时候会漏出原貌"*.
+
+    Root cause: the transcript painted its **own** copy of the wallpaper plus a
+    `--canvas` scrim at `1 - wallpaper_conversation_visibility`. At the shipped
+    default (`0`) that scrim was fully opaque, so the picture was painted and then
+    covered — and the "参数选择" observation was simply the parameter dialog
+    unmounting the transcript.
+
+    The contract now: one picture (`body::before`), and in a conversation its alpha
+    equals `wallpaper_conversation_visibility` rather than being reduced by a second
+    layer. This test drives the **real** config endpoint so the actual effect runs,
+    and reads the computed style of the layer that paints.
+
+    Shared-state discipline (§6.9): the dev backend is one process for every spec, so
+    the wallpaper keys are restored afterwards even when an assertion throws.
+  */
+  const onePixel =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+  const original = await page.request.get('/api/system/config');
+  expect(original.ok(), await original.text()).toBe(true);
+  const saved = (await original.json()) as Record<string, unknown>;
+
+  const alpha = () =>
+    page.evaluate(() => {
+      const style = getComputedStyle(document.body, '::before');
+      return {
+        opacity: Number.parseFloat(style.opacity) || 0,
+        image: style.backgroundImage,
+      };
+    });
+
+  try {
+    const patched = await page.request.put('/api/system/config', {
+      data: {
+        chat_background_image: onePixel,
+        wallpaper_visibility: 80,
+        // The whole point: the conversation alpha is a *low* number while the
+        // home-screen alpha stays 80.
+        wallpaper_conversation_visibility: 25,
+        wallpaper_scope: 'all',
+        wallpaper_fade: false,
+        chat_background_blur: 0,
+      },
+    });
+    expect(patched.ok(), await patched.text()).toBe(true);
+
+    const evidence = collectEvidence(page);
+    await boot(page, evidence);
+    await page.getByTestId('nav-chat').click();
+
+    // --- New chat (no conversation open) --------------------------------
+    await expect.poll(() => alpha(), { timeout: 10_000 }).toMatchObject({
+      image: expect.stringContaining('data:image/png'),
+    });
+    await expect
+      .poll(async () => (await alpha()).opacity, { timeout: 5000 })
+      .toBeCloseTo(0.8, 2);
+
+    /*
+      **The home screen keeps the picture visible behind the transcript chrome.**
+      A veil inside the transcript would make the composite opaque even though the
+      layer's own opacity is right; measuring the stacked layers is what
+      distinguishes "same picture, lower alpha" from "picture covered by a film".
+    */
+    const veils = await page.evaluate(() => {
+      const out: Array<{ bg: string; opacity: number }> = [];
+      for (const node of Array.from(
+        document.querySelectorAll('[data-testid="chat-surface"], [data-testid="chat-thread"]'),
+      )) {
+        const style = getComputedStyle(node);
+        out.push({
+          bg: style.backgroundColor,
+          opacity: Number.parseFloat(style.opacity) || 1,
+        });
+      }
+      return out;
+    });
+    for (const node of veils) {
+      // `--chat-well` is transparent while a wallpaper is on; an opaque canvas here
+      // is the "对话框被糊了一层" defect at the page level.
+      expect(node.bg).not.toBe('rgb(0, 0, 0)');
+      expect(node.opacity).toBeCloseTo(1, 2);
+    }
+
+    // --- Inside a conversation ------------------------------------------
+    /*
+      Open a conversation **through the UI**, not with a query-string navigation and
+      not by POSTing behind the app's back.
+
+      - There is no `?chat=` router, so `page.goto('/?chat=…')` lands on the new-chat
+        home and the assertion below would read the home alpha (0.8) while claiming
+        to test the conversation (0.25).
+      - A raw `POST /api/chats` does not notify TanStack Query, so the row never
+        renders and the test times out looking for something the app was never told
+        about.
+    */
+    const rows = () => page.locator('[data-testid^="conversation-chat_"]');
+    const before = await rows().count();
+    await page.getByRole('button', { name: /新建对话|New chat/i }).last().click();
+    await expect(rows()).toHaveCount(before + 1, { timeout: 10_000 });
+    const row = rows().first();
+    await row.click();
+
+    /*
+      The transcript must not mount a second copy of the picture. `chat-background`
+      was that copy; its absence is asserted directly so a future "restore the layer"
+      change fails here rather than silently double-painting.
+    */
+    await expect(page.locator('[data-testid="chat-background"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="chat-background-scrim"]')).toHaveCount(0);
+
+    await expect
+      .poll(async () => (await alpha()).opacity, { timeout: 10_000 })
+      .toBeCloseTo(0.25, 2);
+  } finally {
+    const restored = await page.request.put('/api/system/config', {
+      data: {
+        chat_background_image: saved.chat_background_image ?? '',
+        wallpaper_visibility: saved.wallpaper_visibility ?? 70,
+        wallpaper_conversation_visibility: saved.wallpaper_conversation_visibility ?? 0,
+        wallpaper_scope: saved.wallpaper_scope ?? 'all',
+        wallpaper_fade: saved.wallpaper_fade ?? true,
+        chat_background_blur: saved.chat_background_blur ?? 0,
+      },
+    });
+    expect(restored.ok(), await restored.text()).toBe(true);
+  }
 });

@@ -18,7 +18,7 @@ import time
 import uuid
 from typing import Any
 
-from core import agent_approvals, agent_preview, agent_tools, chat_tools
+from core import agent_approvals, agent_preview, agent_tools, chat_tools, tool_permissions
 from core.agent_state import RunState
 from core.agent_transcript import tool_turn
 
@@ -76,10 +76,16 @@ def signature(tool: str, arguments: dict[str, Any]) -> CallSignature:
 
 
 def needs_approval(tool: str) -> bool:
-    """Reads run without a prompt; writes and commands always ask.
+    """Whether this tool is one the permission tiers can gate at all.
 
-    Reads still pass through `agent_preview` (so an escaping path is refused) and
-    are still emitted as events, so the transcript shows every file opened.
+    Reads never ask at any level: they cannot change anything, they still pass
+    through `agent_preview` (so an escaping path is refused) and they are still
+    emitted as events, so the transcript shows every file opened.
+
+    Whether a *write* actually prompts is decided per call by
+    `tool_permissions.requires_approval`, which also considers the configured level
+    and the call's risk. This function only answers the flat question "is this a
+    gated tool", which `state`-independent callers still need.
     """
     return tool in agent_tools.WRITE_TOOLS or tool in agent_tools.COMMAND_TOOLS
 
@@ -123,7 +129,11 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
         if seen[key] > MAX_IDENTICAL_CALLS:
             raise ToolRepetitionDetected
 
-        preview = agent_preview.describe(tool, arguments, state.root)
+        # The preview decides whether the path is legal, so it has to know the level:
+        # `full` is the one level at which an absolute path outside the authorized
+        # folder is accepted. Everything else the preview checks is level-invariant.
+        level = tool_permissions.normalize(state.permission_level)
+        preview = agent_preview.describe(tool, arguments, state.root, permission_level=level)
         state.emit("tool_call", call_id=call_id, tool=tool, arguments=arguments, preview=preview)
 
         if not preview.get("ok"):
@@ -134,7 +144,18 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
             state.emit("tool_result", call_id=call_id, tool=tool, ok=False, output=reason)
             continue
 
-        if needs_approval(tool) and not registry.session_allows(state.id, tool, preview):
+        # Whether this call stops for consent. Read per call, so changing the level
+        # takes effect on the next tool rather than the next run.
+        #
+        # `session_allows` still short-circuits: a call the user already approved for
+        # this run does not ask again even at `request` level.
+        gate = tool_permissions.requires_approval(
+            level,
+            tool=tool,
+            risk=str(preview.get("risk") or ""),
+            is_write=needs_approval(tool),
+        )
+        if gate and not registry.session_allows(state.id, tool, preview):
             request = registry.register(state.id, tool, arguments, preview)
             state.emit("approval_requested", **request.to_dict())
             decision = registry.wait(request.id)
@@ -154,7 +175,22 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
         state.emit("tool_started", call_id=call_id, tool=tool)
         started = time.time()
         try:
-            result = agent_tools.run(tool, arguments, state.root)
+            # `bound_mcp_server_ids` closes the gap found by the 2026-11-29 audit:
+            # the declaration list is advice to the model, not a capability grant.
+            # A run started with no MCP binding must not be able to execute
+            # `mcp__B__tool` just because the model said the name — and a run whose
+            # `mcp_enabled` was turned off must not execute at all. Both are
+            # re-checked per call here, because the registry is a hand-editable file
+            # and the settings can change between two tool calls.
+            result = agent_tools.run(
+                tool,
+                arguments,
+                state.root,
+                permission_level=level,
+                bound_mcp_server_ids=list(state.mcp_server_ids),
+                # Stop must kill a running command, not just stop waiting for it.
+                cancel=state.cancel,
+            )
             output = stringify(result)
             ok = True
         except Exception as error:  # noqa: BLE001 - reported, never swallowed

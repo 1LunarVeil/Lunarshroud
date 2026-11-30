@@ -198,6 +198,36 @@ describe('translation keys used by the source', () => {
     expect(missing, `keys rendered as raw text in the UI: ${missing.join(', ')}`).toEqual([]);
   });
 
+  it('every settings.* literal referenced by the source exists in the dictionary', () => {
+    /*
+      The plain `translate('…')` scan above cannot see a key that lives in a data
+      structure and is looked up later — which is how ten new chat-preference
+      labels nearly shipped as raw `settings.chatQueueMode` strings. The settings
+      sheet is built almost entirely that way: `TAB_GROUPS` entries carry
+      `labelKey`, and each segmented control is a `['value', 'settings.someKey']`
+      tuple.
+
+      This reads **any quoted string that starts with `settings.`**, not just the
+      ones inside a `translate()` call. A literal that is absent from the
+      dictionary is either a typo or a missing translation, and both render as the
+      key itself.
+    */
+    const literals = new Set<string>();
+    for (const file of collectSourceFiles(sourceRoot)) {
+      const text = readFileSync(file, 'utf-8');
+      for (const match of text.matchAll(/['"](settings\.[A-Za-z][\w.]*)['"]/g)) {
+        if (match[1]) literals.add(match[1]);
+      }
+    }
+    expect(literals.size).toBeGreaterThan(50);
+
+    const missing = [...literals].filter((key) => !Object.hasOwn(dictionary, key)).sort();
+    expect(
+      missing,
+      `settings.* keys referenced but not translated: ${missing.join(', ')}`,
+    ).toEqual([]);
+  });
+
   it('every route id has a nav.* translation', () => {
     // `Toolbar.tsx` builds the title as `translate('nav.' + route)`, so a route id
     // without a matching key shows the raw string in the window header.

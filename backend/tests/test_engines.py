@@ -18,6 +18,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -252,53 +253,21 @@ def test_the_api_key_is_read_from_the_environment_at_use_time(data_dir: Path, mo
 
 
 # ---------------------------------------------------------------------------
-# Token estimates: honest about being estimates
+# Token counts: the invariant outlives the code that implemented it
 # ---------------------------------------------------------------------------
-
-
-def test_the_estimate_scales_with_script():
-    """A single ratio under-counts Chinese badly enough to break a context budget."""
-    chinese = "本地大语言模型运行时的上下文预算必须准确估算" * 10
-    cjk_count = sum(1 for char in chinese if "一" <= char <= "鿿")
-    latin = "a" * cjk_count
-    latin_tokens = engine_client.estimate_tokens(latin)
-    chinese_tokens = engine_client.estimate_tokens(chinese)
-
-    # Same character count, very different token counts: CJK is denser per character
-    # because a character is at least one token, while four Latin letters fit in one.
-    assert len(latin) == len(chinese)
-    assert chinese_tokens >= latin_tokens * 2
-
-
-def test_the_estimate_is_never_zero_for_visible_text():
-    assert engine_client.estimate_tokens("x") >= 1
-    assert engine_client.estimate_tokens("") == 0
-
-
-def test_estimate_messages_counts_multimodal_text_parts():
-    total = engine_client.estimate_messages(
-        [
-            {"role": "user", "content": "hello " * 20},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "describe this " * 20},
-                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-                ],
-            },
-        ]
-    )
-    assert total > 20
-
-
-def test_collect_chat_flags_an_estimated_usage():
-    """`usage_estimated` is the field the UI keys its "approximate" label on."""
-    # A reply with no usage block (a generic server may omit it) must be marked.
-    import inspect
-
-    source = inspect.getsource(engine_client.collect_chat)
-    assert "usage_estimated" in source
-    assert '"usage_estimated": usage is None' in source
+#
+# `estimate_tokens` / `estimate_messages` / `collect_chat` were deleted on
+# 2026-11-27: all three were unreachable (`collect_chat` duplicated
+# `chat_collect.collect_reply`, and no caller estimated tokens). Their four tests
+# went with them, because a test whose subject does not exist is not a gate.
+#
+# The requirement they encoded is still real and is now pinned where it can fail:
+# `docs/ENGINES.md` states that any token count from an engine without
+# `/tokenize` must be labelled an estimate, and
+# `test_offline_contract.py::test_web_search_is_the_only_network_feature_and_it_is_off_by_default`
+# keeps the engine registry honest about what it does and does not do. If an engine
+# chat path starts reporting counts, it must bring its own test — this comment is
+# not a substitute, and is not pretending to be one.
 
 
 # ---------------------------------------------------------------------------
@@ -527,3 +496,259 @@ def test_probe_refuses_an_unreasonably_large_model_list(monkeypatch):
     result = asyncio.run(run())
     assert result["ok"] is False
     assert "large" in result["error"].lower()
+
+
+# ---------------------------------------------------------------------------
+# The chat route: `docs/ENGINES.md` claimed it existed with no route behind it.
+# ---------------------------------------------------------------------------
+
+
+def test_the_engine_chat_route_exists_and_streams():
+    """A registered engine must be reachable from the UI, not just probeable.
+
+    `ENGINES.md`'s table has always listed "Chat: POST /v1/chat/completions", and
+    `engine_client.chat_stream` was implemented and exercised by
+    `manual_engine_e2e.py` — but no route called it. A user could register an
+    engine, watch it probe successfully, and still have no way to send it a
+    message. That is document-versus-implementation drift, AGENTS §2.34's class.
+
+    This asserts the boundary rather than the transport. The SSE framing itself is
+    covered end to end by `manual_engine_e2e.py` against a real HTTP server, which
+    is the only place it can be verified honestly.
+    """
+    import inspect
+
+    from api import engines as engines_api
+
+    assert hasattr(engines_api, "api_engine_chat"), "the engine chat route is missing"
+    source = inspect.getsource(engines_api.api_engine_chat)
+    assert "engine_client.chat_stream" in source, (
+        "the route must delegate to engine_client.chat_stream rather than "
+        "re-implement the upstream request"
+    )
+    assert "StreamingResponse" in source, (
+        "the reply must stream; buffering would defeat a chat proxy"
+    )
+    assert 'media_type="text/event-stream"' in source
+    assert 'HTTPException(404, "engine not found")' in source
+    # An unreachable engine is the user's other process failing, not a launcher
+    # defect: 502 with the client's explanation, never a bare 500.
+    assert "EngineUnavailable" in source and "502" in source
+
+
+def test_the_engine_chat_route_is_mounted_under_the_engines_prefix():
+    """The route must sit on the router the app mounts, at the documented path."""
+    from api import engines as engines_api
+
+    paths = {getattr(route, "path", "") for route in engines_api.router.routes}
+    assert "/api/engines/{engine_id}/chat/completions" in paths, (
+        f"engine chat route not found among {sorted(paths)}"
+    )
+
+
+def test_the_chat_route_relays_a_real_sse_stream(data_dir: Path):
+    """The route must return the engine's bytes, not a buffered copy.
+
+    Asserting that the handler mentions `StreamingResponse` proves nothing about the
+    wiring, so this drives the real handler against a real HTTP server that emits
+    SSE. It is the only way to see that `chat_stream` is reached with the engine's
+    configured model, that the relay forwards the frames, and that the client and
+    response are closed afterwards.
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen: dict[str, Any] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        # HTTP/1.0 closes after each response, so the relay's `aiter_bytes()` sees
+        # EOF and the test does not wait for a keep-alive connection that never ends.
+        # With HTTP/1.1 and no `Content-Length`, the client blocks forever — that is
+        # a property of this stub, not of the route.
+        protocol_version = "HTTP/1.0"
+
+        def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            seen["model"] = body.get("model")
+            seen["stream"] = body.get("stream")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for fragment in ("hel", "lo"):
+                payload = {"choices": [{"delta": {"content": fragment}}]}
+                self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, *args):  # silence the test output
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        saved = engine_registry.upsert_engine(
+            {
+                "kind": "openai_compat",
+                "label": "probe",
+                "base_url": f"http://127.0.0.1:{port}",
+                "model": "configured-model",
+                "api_key_env": "",
+            }
+        )
+
+        from api import engines as engines_api
+
+        async def drain():
+            response = await engines_api.api_engine_chat(
+                saved.id, {"messages": [{"role": "user", "content": "hi"}]}
+            )
+            chunks = []
+            async for chunk in response.body_iterator:
+                chunks.append(chunk if isinstance(chunk, bytes) else str(chunk).encode())
+            return b"".join(chunks)
+
+        payload = asyncio.run(drain())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    text = payload.decode("utf-8", "replace")
+    assert "hel" in text and "lo" in text, f"the stream was not relayed: {text!r}"
+    assert "[DONE]" in text
+    # The engine's configured model wins over anything the caller sent.
+    assert seen["model"] == "configured-model"
+    assert seen["stream"] is True
+
+
+# ---------------------------------------------------------------------------
+# Speech to text, through an engine the user runs.
+# ---------------------------------------------------------------------------
+
+
+def _transcription_server(answer: dict, *, status: int = 200, content_type: str = "application/json"):
+    """A stand-in OpenAI transcription endpoint that records what it received."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen: dict[str, Any] = {}
+    body = json.dumps(answer).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            seen["path"] = self.path
+            seen["content_type"] = self.headers.get("Content-Type", "")
+            seen["bytes"] = raw
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            return
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, seen, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+def test_transcription_posts_multipart_and_returns_the_text():
+    """The call must be a real multipart upload to `/v1/audio/transcriptions`.
+
+    Whisper is not llama.cpp: it is a different binary with a different API, and the
+    launcher reaches it through the engine registry instead of bundling torch. That
+    only works if the request shape is right, which a unit test of the response
+    handler would not show.
+    """
+    httpd, seen, base = _transcription_server({"text": "你好，世界", "language": "zh"})
+    try:
+        engine = engine_registry.Engine(
+            id="eng_speech",
+            kind="openai_compat",
+            label="whisper",
+            base_url=base,
+            model="whisper-large-v3",
+        )
+        result = asyncio.run(
+            engine_client.transcribe(engine, b"RIFFxxxxWAVE", language="zh")
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert result["text"] == "你好，世界"
+    assert result["language"] == "zh"
+    assert seen["path"] == "/v1/audio/transcriptions"
+    assert "multipart/form-data" in seen["content_type"]
+    # The configured model travels, so the server can pick the right weights.
+    assert b"whisper-large-v3" in seen["bytes"]
+    assert b"RIFFxxxxWAVE" in seen["bytes"]
+
+
+def test_transcription_reports_a_missing_text_field():
+    """A 200 with no `text` is the engine's fault, not an empty transcription.
+
+    Returning "" here would put an empty prompt in the composer and the user would
+    think the microphone had failed to hear them.
+    """
+    httpd, _seen, base = _transcription_server({"result": "wrong shape"})
+    try:
+        engine = engine_registry.Engine(
+            id="eng_speech",
+            kind="openai_compat",
+            label="whisper",
+            base_url=base,
+            model="",
+        )
+        with pytest.raises(engine_client.EngineUnavailable) as caught:
+            asyncio.run(engine_client.transcribe(engine, b"audio"))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert "text" in str(caught.value)
+
+
+def test_transcription_refuses_an_empty_or_oversized_clip():
+    engine = engine_registry.Engine(
+        id="eng_speech",
+        kind="openai_compat",
+        label="whisper",
+        base_url="http://127.0.0.1:1",
+        model="",
+    )
+    with pytest.raises(engine_client.EngineUnavailable):
+        asyncio.run(engine_client.transcribe(engine, b""))
+    with pytest.raises(engine_client.EngineUnavailable) as caught:
+        asyncio.run(
+            engine_client.transcribe(
+                engine, b"x" * (engine_client.MAX_AUDIO_BYTES + 1)
+            )
+        )
+    assert "larger than" in str(caught.value)
+
+
+def test_the_transcribe_route_names_the_engine_it_needs():
+    """No selected engine must be a 400 that says what to do, not a silent no-op."""
+    import inspect
+
+    from api import engines as engines_api
+
+    source = inspect.getsource(engines_api.api_transcribe_audio)
+    assert "speech engine is selected" in source, (
+        "the route must refuse with an actionable message when no engine is chosen"
+    )
+    assert "base64.b64decode" in source, "the audio arrives as base64 JSON"
+    assert "validate=True" in source, (
+        "base64 must be decoded strictly: lenient decoding turns a truncated clip "
+        "into noise instead of an error"
+    )
+    assert "engine_client.transcribe" in source

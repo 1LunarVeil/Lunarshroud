@@ -48,6 +48,29 @@ For reproducible review, build from a clean checkout, retain the source commit/t
 
 For a local portable runtime, run `tools/Publish-PortableRuntime.ps1` after both builds. It copies the exact release launcher and its matching PyInstaller backend, verifies SHA-256 for both files, and rewrites the Desktop shortcut. Do not point a shortcut at an old standalone EXE.
 
+**If you built with `CARGO_TARGET_DIR` outside the repo — which this project requires — you must pass `-LauncherSource`.** The script's default points at `src-tauri/target/release/lunarshroud.exe`, and that path does not exist in that setup:
+
+```powershell
+$env:CARGO_TARGET_DIR = 'D:\ct2'
+cargo tauri build --no-bundle          # run from src-tauri/
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\Publish-PortableRuntime.ps1 `
+  -LauncherSource "D:\ct2\release\lunarshroud.exe" `
+  -Destination . -BackupDirectory "tmp\portable-backups"
+```
+
+Without `-LauncherSource` the deploy fails with
+`Launcher source does not exist: <repo>\src-tauri\target\release\lunarshroud.exe`
+even though the build succeeded. Measured 2026-11-26.
+
+**Run `PyInstaller` from inside `backend/`, not from the repository root.** The
+`Set-Location backend` above is load-bearing: without it PyInstaller writes to
+`<repo>/dist/backend/` and leaves the *previous* build sitting in
+`backend/dist/backend/`. The deployer then copies the stale one, and the only
+symptom is that a newly added backend module is missing from the shipped exe — which
+`tests/test_packaging_contracts.py` cannot see, because both directories look like a
+valid onedir runtime. Measured 2026-11-26: `backend.exe` in `backend/dist/` was nine
+minutes older than the source it was supposed to contain.
+
 ## Running the browser gate locally
 
 The gate is what CI runs; run it the same way or it will report failures that

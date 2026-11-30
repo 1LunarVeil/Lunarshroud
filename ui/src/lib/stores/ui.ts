@@ -19,14 +19,11 @@ export type ResolvedTheme = 'light' | 'dark';
 /** Pages that own a route. Modal surfaces (settings) are not routes. */
 export type PageId =
   | 'chat'
-  | 'compare'
-  | 'agent'
-  | 'dashboard'
   | 'models'
   | 'params'
-  | 'presets'
   | 'knowledge'
   | 'serving'
+  | 'tools'
   | 'observability'
   | 'settings'
   | 'help';
@@ -38,6 +35,7 @@ const STORAGE = {
   inspectorWidth: 'lunarshroud_inspector_width',
   inspectorOpen: 'lunarshroud_inspector_open',
   chatRightView: 'lunarshroud_chat_inspector_view',
+  navOrder: 'lunarshroud_nav_order',
 } as const;
 
 function readNumber(key: string, fallback: number): number {
@@ -76,6 +74,29 @@ function readBool(key: string, fallback: boolean): boolean {
     return raw === '1' || raw === 'true';
   } catch {
     return fallback;
+  }
+}
+
+/**
+ * Read a stored JSON array of strings, or `[]`.
+ *
+ * The nav order is the first list this store persists, so it needs a reader of its
+ * own (`readNumber` would coerce `["chat"]` to `NaN` and `readBool` to `false`).
+ * Anything that is not an array of strings degrades to "use the built-in order":
+ * a half-written value must not be able to reorder, hide or duplicate a
+ * destination. Elements that are not strings are dropped rather than rejecting the
+ * whole value, because a single bad entry is recoverable and the rest of the order
+ * is what the user asked for.
+ */
+function readJsonList(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string');
+  } catch {
+    return [];
   }
 }
 
@@ -119,8 +140,37 @@ interface UiState {
   settingsOpen: boolean;
   /** Which settings section to show when the sheet opens. */
   settingsTab: string;
+  /**
+   * The Ctrl+L model picker.
+   *
+   * In the store rather than local state in `AppShell` so the toolbar capsule can
+   * open the same dialog. 1.0 had two entry points (the shortcut and the capsule)
+   * and both are needed: the capsule is what a mouse user clicks, the shortcut is
+   * what a keyboard user presses.
+   */
+  modelPickerOpen: boolean;
   /** 'config' = how this conversation generates, 'integrations' = what the model can use. */
   chatRightView: 'config' | 'integrations';
+  /**
+   * Whether the chat page currently has a conversation open.
+   *
+   * `wallpaper_scope` needs it, and the scope is enforced in `App.tsx` (the layer
+   * that actually paints the picture). The state lives in the chat page, so it has
+   * to be published here rather than read from a route — "am I looking at a
+   * conversation" is not derivable from the route alone, since the new-chat home
+   * and a conversation are the same route.
+   */
+  chatInConversation: boolean;
+  setChatInConversation: (value: boolean) => void;
+  /**
+   * User-saved sidebar order, as ids. `[]` means "the built-in order".
+   *
+   * A flat list rather than a per-group map: the grouping is intent and must not
+   * become user data, so only *within-group* order is stored. `applyNavOrder` relies
+   * on that — a cross-group id in this list is simply not found in the group being
+   * ordered.
+   */
+  navOrder: string[];
 
   navigate: (page: PageId) => void;
   setThemePreference: (preference: ThemePreference) => void;
@@ -128,11 +178,15 @@ interface UiState {
   setLocale: (locale: Locale) => void;
   setSidebarWidth: (width: number) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
-  setInspectorWidth: (width: number) => void;
   setInspectorOpen: (open: boolean) => void;
-  hydrateLayoutFromConfig: (config: { sidebar?: number; panel?: number }) => void;
+  setNavOrder: (order: string[]) => void;
+  hydrateLayoutFromConfig: (config: {
+    sidebar?: number;
+    panel?: number;
+    navOrder?: string[];
+  }) => void;
   setSettingsOpen: (open: boolean) => void;
-  setSettingsTab: (tab: string) => void;
+  setModelPickerOpen: (open: boolean) => void;
   openSettings: (tab?: string) => void;
   setChatRightView: (view: 'config' | 'integrations') => void;
 }
@@ -150,6 +204,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   inspectorOpen: readBool(STORAGE.inspectorOpen, false),
   settingsOpen: false,
   settingsTab: 'general',
+  modelPickerOpen: false,
   chatRightView: (() => {
     try {
       return localStorage.getItem(STORAGE.chatRightView) === 'integrations' ? 'integrations' : 'config';
@@ -157,6 +212,8 @@ export const useUiStore = create<UiState>((set, get) => ({
       return 'config';
     }
   })(),
+  navOrder: readJsonList(STORAGE.navOrder),
+  chatInConversation: false,
 
   /**
    * Navigate to a page.
@@ -202,14 +259,9 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({ sidebarCollapsed: collapsed });
   },
 
-  setInspectorWidth: (width) => {
-    write(STORAGE.inspectorWidth, String(width));
-    set({ inspectorWidth: width });
-  },
-
   /**
-   * Seed layout widths from backend config, but only where this machine has no
-   * stored value.
+   * Seed layout (and nav order) from backend config, but only where this machine
+   * has no stored value.
    *
    * The config keys exist so a layout survives moving to another machine; before
    * this they were written by the settings sheet and never read, so the promise was
@@ -217,16 +269,51 @@ export const useUiStore = create<UiState>((set, get) => ({
    * overwriting it on every launch would make resizing appear not to stick.
    *
    * `0` is the config's "unset" sentinel (see `config.py`), not a width.
+   *
+   * `navOrder` follows the same rule for the same reason, with one difference:
+   * the backend's `[]` means "no saved order" and must not be seeded over a local
+   * `[]`, which would be a no-op anyway — the check is `length > 0` so the empty
+   * value never writes a key that would make `hasStored` true later.
    */
-  hydrateLayoutFromConfig: (config: { sidebar?: number; panel?: number }) => {
-    const patch: { sidebarWidth?: number; inspectorWidth?: number } = {};
+  hydrateLayoutFromConfig: (config: {
+    sidebar?: number;
+    panel?: number;
+    navOrder?: string[];
+  }) => {
+    const patch: {
+      sidebarWidth?: number;
+      inspectorWidth?: number;
+      navOrder?: string[];
+    } = {};
     if (!hasStored(STORAGE.sidebarWidth) && (config.sidebar ?? 0) > 0) {
       patch.sidebarWidth = config.sidebar;
     }
     if (!hasStored(STORAGE.inspectorWidth) && (config.panel ?? 0) > 0) {
       patch.inspectorWidth = config.panel;
     }
+    const configuredOrder = config.navOrder ?? [];
+    if (!hasStored(STORAGE.navOrder) && configuredOrder.length > 0) {
+      // Not mirrored into localStorage on purpose: widths are not either, and
+      // keeping the key absent leaves the backend authoritative until the user
+      // actually reorders on this machine (`setNavOrder` writes it). Writing here
+      // would freeze the first value ever seen and stop a later machine-to-machine
+      // sync from arriving.
+      patch.navOrder = [...configuredOrder];
+    }
     if (Object.keys(patch).length) set(patch);
+  },
+
+  /**
+   * Save a new sidebar order.
+   *
+   * `[]` is the reset value and is written as `'[]'`, not removed: the key has to
+   * stay present so hydration from the backend does not immediately re-apply an
+   * order the user just cleared (`hasStored` reads presence, not emptiness).
+   */
+  setNavOrder: (order) => {
+    const next = [...order];
+    write(STORAGE.navOrder, JSON.stringify(next));
+    set({ navOrder: next });
   },
 
   setInspectorOpen: (open) => {
@@ -235,8 +322,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   setSettingsOpen: (open) => set({ settingsOpen: open }),
-
-  setSettingsTab: (tab) => set({ settingsTab: tab, settingsOpen: true }),
+  setModelPickerOpen: (open) => set({ modelPickerOpen: open }),
 
   openSettings: (tab) => set(tab ? { settingsOpen: true, settingsTab: tab } : { settingsOpen: true }),
 
@@ -244,6 +330,11 @@ export const useUiStore = create<UiState>((set, get) => ({
     write(STORAGE.chatRightView, view);
     set({ chatRightView: view });
   },
-}));
 
-export { STORAGE as UI_STORAGE_KEYS };
+  setChatInConversation: (value) => {
+    // Transient by design: a reload starts on the new-chat home, and persisting a
+    // "you were in a conversation" flag would make the wallpaper scope disagree
+    // with what is on screen for one frame until the page restores its own state.
+    set({ chatInConversation: value });
+  },
+}));

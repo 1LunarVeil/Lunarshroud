@@ -117,6 +117,36 @@ class ParamGroup(str, Enum):
 
 # ========== 参数元数据定义 ==========
 
+#: 参数的作用域 —— **由 group 派生，不在每个参数上重复声明**。
+#:
+#: 启动编辑器只负责"把模型跑起来"，其余参数要么在使用过程中调节，要么属于别的
+#: 界面。把它们全铺进启动前的一列里，就是 92 项长表单的来源（用户原话："哪怕拼命
+#: 滑动鼠标，可能也得很长时间才能见底"）。
+#:
+#: - ``launch``      决定这次能否跑起来的参数（上下文、GPU 层数、KV 量化、
+#:                   推测解码、多模态、日志……）→ 启动编辑器显示。
+#: - ``runtime``     采样参数。对话检查器逐次请求调节，外部 API 客户端也可自带；
+#:                   进程级默认值只在服务被外部调用时才有意义 → 启动编辑器不显示。
+#: - ``service``     监听地址/端口/密钥。实例由启动器自己分配端口并注入密钥，
+#:                   这套参数属于 API 服务页 → 启动编辑器不显示。
+#: - ``conversation`` 工具/MCP 开关。属于会话与设置页 → 启动编辑器不显示。
+#:
+#: 新增一个 group 时必须在这里给出归属（`test_every_parameter_has_a_scope` 会红），
+#: 否则新参数会悄悄落进默认的 ``launch`` 并重新把编辑器撑长。
+PARAM_SCOPES: tuple[str, ...] = ("launch", "runtime", "service", "conversation")
+
+GROUP_SCOPE: dict[ParamGroup, str] = {
+    ParamGroup.MODEL_BASIC: "launch",
+    ParamGroup.PERFORMANCE: "launch",
+    ParamGroup.SPECULATIVE: "launch",
+    ParamGroup.MULTIMODAL: "launch",
+    ParamGroup.SAMPLING: "runtime",
+    ParamGroup.SERVER: "service",
+    ParamGroup.ADVANCED: "launch",
+    ParamGroup.AGENT: "conversation",
+}
+
+
 class ParamMeta(BaseModel):
     """单个参数的元数据，用于前端动态渲染"""
     key: str                              # 在 params 字典中的 key
@@ -1581,6 +1611,17 @@ GROUP_INFO: dict[ParamGroup, dict] = {
 }
 
 
+def param_scope(meta: ParamMeta) -> str:
+    """This parameter's scope (see ``GROUP_SCOPE``); unknown groups fold to ``launch``.
+
+    Folding rather than raising is deliberate: a brand-new group that forgot to
+    declare itself then *shows up* in the launch editor (visible, testable) instead
+    of vanishing from every screen, and `test_every_group_declares_a_scope` fails
+    before it ships.
+    """
+    return GROUP_SCOPE.get(meta.group, "launch")
+
+
 def param_is_supported(meta: ParamMeta, probe: ServerProbe | None) -> bool | None:
     """这个参数的 flag 在**当前指向的构建**里是否存在。
 
@@ -1672,6 +1713,12 @@ def get_schema_for_frontend(exe_path: str | None = None) -> dict:
             {
                 "key": p.key, "label": p.label, "cli": p.cli,
                 "group": p.group.value, "type": p.type,
+                # Where this parameter belongs. The launch editor renders only
+                # `launch`; sampling/service/conversation live on their own
+                # screens (see `GROUP_SCOPE`). Emitting it from the backend keeps
+                # the classification out of the component, where it would drift
+                # from the schema the moment a group is added.
+                "scope": param_scope(p),
                 "default": p.default, "min": p.min, "max": p.max, "step": p.step,
                 "options": p.options, "option_labels": p.option_labels,
                 "option_labels_en": OPTION_LABELS_EN.get(p.key),

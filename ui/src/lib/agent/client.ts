@@ -74,20 +74,37 @@ export interface StartRunInput {
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
   params?: Record<string, unknown>;
   systemPrompt?: string;
+  /**
+   * MCP servers bound to this run. **Omit** (not `[]`) to keep the request
+   * identical to the pre-MCP shape — the backend treats absent and `[]` the same,
+   * but "absent when unused" is the compatibility contract `runOptions.ts`
+   * encodes and its unit test asserts.
+   */
+  mcpServerIds?: string[];
+  /** Merge the enabled tool-directory packs into this run's declarations. */
+  includeToolPacks?: boolean;
 }
 
 export const agentApi = {
   tools: () => apiGet<{ tools: AgentToolInfo[] }>('/api/agent/tools'),
 
-  start: (input: StartRunInput) =>
-    apiPost<{ run_id: string; status: string }>('/api/agent/runs', {
+  start: (input: StartRunInput) => {
+    const body: Record<string, unknown> = {
       conversation_id: input.conversationId,
       instance_id: input.instanceId,
       root: input.root,
       messages: input.messages,
       params: input.params ?? {},
       system_prompt: input.systemPrompt ?? '',
-    }),
+    };
+    // Only a non-empty binding is sent; a stale `[]`/`false` would still be a
+    // different request than the one the form's "no options" state promises.
+    if (input.mcpServerIds && input.mcpServerIds.length > 0) {
+      body.mcp_server_ids = input.mcpServerIds;
+    }
+    if (input.includeToolPacks === true) body.include_tool_packs = true;
+    return apiPost<{ run_id: string; status: string }>('/api/agent/runs', body);
+  },
 
   snapshot: (runId: string) => apiGet<AgentRunSnapshot>(`/api/agent/runs/${encodeURIComponent(runId)}`),
 

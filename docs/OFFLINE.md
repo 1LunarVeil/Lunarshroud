@@ -8,13 +8,15 @@ goal. The automated guard is `backend/tests/test_offline_contract.py`.
 
 - Frontend assets: HTML, CSS, ES modules, icons and fonts are all shipped under
   `ui/` (built into `ui/dist`). There are no CDN scripts, remote fonts or remote `@import`s.
-- Backend startup, config, presets, history, model scanning, GGUF probing,
+- Backend startup, config, history, model scanning, GGUF probing,
   runtime registration and capability probing are pure local operations.
 - The UI talks to the backend over loopback (`127.0.0.1`); the backend talks to
   `llama-server` over loopback. The Tauri shell probes the backend readiness
   endpoint over loopback with redirects disabled and proxy environment ignored.
 - No update checker, telemetry uploader, model downloader, or remote catalog is
-  present. The launcher deliberately does not ship or fetch `llama-server`.
+  present **in the default build**. A downloader exists in scope as an **opt-in,
+  off-by-default** feature (see "The second opted-in exception" below) and never
+  runs unless the user turns it on and supplies a source.
 - Draft-model compatibility (B3) reads local GGUF metadata only: total
   vocabulary size plus the first 256 token strings, cached by path/mtime/size.
   A missing/unreadable signature is reported as `unknown`, never as a match.
@@ -68,24 +70,90 @@ It must be **opt-in, off by default, and never required for launch**. Any new
 remote asset or import should fail the offline contract test first; update the
 test and this document together only when the product decision is explicit.
 
-## The one opted-in exception: web search
+## The opted-in exceptions: web search and web fetch
 
-`web_search` is the single feature that reaches the network, and it is built to
-the policy above rather than around it:
+`web_search` 与 `web_fetch` 是仅有的两个联网工具，且**共用同一组开关**——
+fetch 不另设开关，因为"搜到的链接再多一次批准点击就能抓"意味着单独的 fetch
+开关控制不了真实边界。
 
-- **Off by default, twice.** The global setting (`web_search_enabled`) must be on
-  *and* an endpoint must be configured *and* the conversation must tick "allow web
-  search". Any one of the three missing means the tool is not declared at all.
-- **The endpoint is yours.** There is no built-in search provider in the code, so
-  "where do my queries go" always has a visible answer you typed. Non-loopback
-  endpoints are refused unless `LUNARSHROUD_ALLOW_REMOTE_ENGINES=1` is set.
+**联网不等于把数据交出去。** 产品承诺是"数据存在本地、不依赖云端"，不是"这台
+机器永远不接触网络"。搜索是用户显式启用、逐次批准的出站动作，默认开启且开箱
+可用——这两件事并不冲突，把搜索默认关死只是把一个能力做成摆设。
+
+- **One switch, owned by the user.** `web_search_enabled` ships **on**, and the
+  in-app toggle is how a user turns it off. There is no second "endpoint required"
+  gate for the built-in providers: `wikipedia` (the default) needs neither key nor
+  endpoint, so a fresh install can search immediately. A conversation may still tick
+  whether search participates, and a provider that *does* need a key (`tavily`) or an
+  endpoint (`searxng`, `custom`) reports a readable reason until it is configured.
+- **The provider is a visible choice.** The catalogue is built in
+  (`core/web_search_providers.py`), and the settings row names the service and states
+  where queries go. `custom` and `searxng` stay loopback-only unless
+  `LUNARSHROUD_ALLOW_REMOTE_ENGINES=1`; the three named public providers are, by
+  definition, remote.
 - **Every call is approved individually**, and the approval card shows the exact
-  query. A query is user text leaving the machine; it is not a background request.
-- **Bounded and direct.** Requests use `trust_env=False` (no inherited proxy) and
-  `follow_redirects=False` (a redirect to another host would silently change the
-  destination), with caps on response bytes and result count.
+  query (for `web_fetch`: the full URL). A query is user text leaving the machine;
+  it is not a background request.
+- **Bounded, and proxy-aware in the right direction.** `follow_redirects=False`
+  everywhere (a redirect to another host would silently change the destination), with
+  caps on response bytes and result count. Proxy use follows the traffic: a
+  user-supplied loopback endpoint sets `trust_env=False` (a dead Clash rule must not
+  swallow it), while a **public** provider honours the system proxy — forcing
+  `trust_env=False` there made every search time out on machines that can only reach
+  the internet through a proxy. `web_fetch` accepts only text-ish content types,
+  strips HTML down to readable text, and refuses link-local/cloud-metadata addresses
+  (`169.254.0.0/16`, `metadata.google.internal`) while still allowing loopback and
+  private-LAN URLs.
+- **MCP servers are a third, separately-gated surface.** An MCP server registered
+  in `mcp_servers.json` speaks HTTP only to an endpoint the user typed there
+  (loopback by default, same opt-in for remote), and the whole feature is off
+  until `mcp_enabled` is switched on in settings. Its URL literals are scanned by
+  the same offline-contract test that pins search and fetch.
+- **Tool packs are local by construction.** A pack is a fixed command from a
+  `tool.json` manifest the user wrote under the data directory's `tools/` folder —
+  there is no remote manifest, no registry to sync and no download path, so a pack
+  cannot introduce network egress at all. It is included here because it is one of
+  the channels a model call can reach, not because it can reach the network.
 - **Nothing else changed.** Startup, configuration, scanning, history, knowledge
   indexing against local models, and the whole UI still work with no network.
 
-`backend/tests/test_web_search.py` pins all of the above, including "a fresh
-install cannot reach the network".
+`backend/tests/test_offline_contract.py` 与 `backend/tests/test_web_search.py`
+pin all of the above. Note what the offline-contract test now asserts: that search
+**is** the only network feature and that it is reachable out of the box — the
+earlier version asserted "off by default", which locked a headline capability
+behind a self-hosted SearXNG and was reversed on 2026-11-30.
+
+## The second opted-in exception: a model downloader
+
+Product decision 2026-11-26: a model downloader is in scope as an **opt-in,
+off-by-default** feature. It is built (`backend/core/model_download.py`,
+`POST /api/models/download`), and it is unreachable unless the user opens it.
+
+The offline contract above still holds by default: with the feature off — the
+shipped state — there is no entry point in the UI and the backend answers 403. When
+it is on, all of the following are enforced in code, not just described here:
+
+- **User-supplied source.** No built-in mirror list and no bundled catalogue, for
+  the same reason web search has none: "where did these bytes come from" must have
+  an answer the user typed. The module contains no remote host literal, and
+  `test_the_model_downloader_is_closed_unless_the_user_opens_it` asserts that.
+- **Verify, then rename.** Bytes stream to `<dest>.part` while a SHA-256 is
+  computed; `os.replace` runs only after the digest and the declared length agree.
+  A truncated response, an LFS pointer and a captive-portal HTML page all fail
+  this, and unlike a size floor it also catches a corrupted body of exactly the
+  right length. The order is pinned by reading the source: the digest line must
+  precede the rename line.
+- **Declared size is recorded up front.** A resume that transfers nothing and a
+  completed download are otherwise indistinguishable — a measured failure mode.
+- **Cancellation is its own signal** (a marker file read fail-closed, cleared only
+  when the attempt ends), and cancelling is **not** a mirror failure.
+- **One attempt, no redirects, no proxy.** `follow_redirects=False` and
+  `trust_env=False`: a redirect or an inherited proxy is a different host than the
+  one the user typed.
+- **Bounded.** A 32 GiB ceiling checked against the declared length *and* against
+  the bytes actually read, plus a free-space check before the transfer starts.
+- **No silent installs.** A download never modifies `llama_server_path` and never
+  starts an instance; both stay separate, explicit actions.
+
+`test_offline_contract.py` and `test_model_download.py` pin all of the above;
+`AGENTS.md` §4 records the boundary.

@@ -231,7 +231,15 @@ def test_instance_payload_exposes_diagnosis_only_when_failed():
     assert "diagnosis" not in running.to_dict()
 
 
-def test_diagnose_endpoint_resolves_preset_overrides(monkeypatch, tmp_path):
+def test_diagnose_endpoint_applies_param_overrides(monkeypatch, tmp_path):
+    """Diagnose must read the same params the launch will run.
+
+    The `preset_id` half of this test is gone with the preset feature (2026-11-29);
+    `param_overrides` is now the only second source, and it is what the model
+    library's "launch now" uses to start from that model's remembered defaults
+    plus the picked path. If diagnose ignored it, the preflight would validate a
+    different configuration than the one about to start.
+    """
     import config as backend_config
     import main as backend_main
     from fastapi.testclient import TestClient
@@ -239,11 +247,6 @@ def test_diagnose_endpoint_resolves_preset_overrides(monkeypatch, tmp_path):
     model = _model(tmp_path)
     monkeypatch.setattr(backend_main, "SESSION_TOKEN", "diag-token")
     monkeypatch.setattr(backend_main, "INSECURE_DEV_MODE", False)
-    monkeypatch.setattr(backend_main, "get_preset", lambda preset_id: {
-        "id": preset_id,
-        "name": "p",
-        "params": {"model": "ignored.gguf", "ctx_size": 512},
-    })
     monkeypatch.setattr(backend_config, "_config", {
         **backend_config.DEFAULT_CONFIG,
         "llama_server_path": "",
@@ -251,7 +254,10 @@ def test_diagnose_endpoint_resolves_preset_overrides(monkeypatch, tmp_path):
     client = TestClient(backend_main.app, headers={"X-LunarShroud-Token": "diag-token"})
     response = client.post(
         "/api/diagnose",
-        json={"preset_id": "p", "param_overrides": {"model": str(model), "ctx_size": 4096}},
+        json={
+            "params": {"model": "D:/does-not-exist.gguf", "ctx_size": 512},
+            "param_overrides": {"model": str(model), "ctx_size": 4096},
+        },
     )
     assert response.status_code == 200
     payload = response.json()

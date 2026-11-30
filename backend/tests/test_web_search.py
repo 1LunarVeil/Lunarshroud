@@ -24,6 +24,65 @@ class _FakeResponse:
         return self._payload
 
 
+def test_the_configured_timeout_is_actually_used(monkeypatch):
+    """`web_search_timeout_seconds` must reach the HTTP client.
+
+    It was rendered in Settings, validated by the backend, saved to `config.json`
+    — and read by nothing. The route passed `limit` but not a timeout, so this
+    module always used its own 10-second constant: a user who set 3 seconds got 10
+    and had no way to tell. Found 2026-11-27 by scanning for config keys with no
+    backend reader.
+    """
+    captured: dict[str, object] = {}
+
+    original_init = httpx.Client.__init__
+
+    def fake_init(self, *args, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        return original_init(self, *args, **kwargs)
+
+    def fake_get(self, url, params=None, headers=None):
+        return _FakeResponse(200, {"results": []})
+
+    monkeypatch.setattr(httpx.Client, "__init__", fake_init)
+    monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+    web_search.search("hi", "http://127.0.0.1:8080", timeout=3)
+    assert captured["timeout"] == 3.0
+
+    # No argument keeps the historical default rather than becoming "no timeout".
+    web_search.search("hi", "http://127.0.0.1:8080")
+    assert captured["timeout"] == web_search.DEFAULT_TIMEOUT_SECONDS
+
+
+def test_a_nonsense_timeout_is_clamped_not_passed_through(monkeypatch):
+    """The config file is hand-editable, so 0 or -1 must not reach httpx.
+
+    A zero timeout makes every search fail instantly, which reads as "the feature
+    is broken" rather than "the value is invalid"; a huge one pins a chat turn.
+    """
+    captured: dict[str, object] = {}
+    original_init = httpx.Client.__init__
+
+    def fake_init(self, *args, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        return original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "__init__", fake_init)
+    monkeypatch.setattr(
+        httpx.Client,
+        "get",
+        lambda self, url, params=None, headers=None: _FakeResponse(200, {"results": []}),
+    )
+
+    for bad in (0, -5, None, "soon"):
+        web_search.search("hi", "http://127.0.0.1:8080", timeout=bad)
+        assert captured["timeout"] == web_search.DEFAULT_TIMEOUT_SECONDS, bad
+
+    web_search.search("hi", "http://127.0.0.1:8080", timeout=10_000)
+    assert captured["timeout"] == web_search.MAX_TIMEOUT_SECONDS
+
+
 def test_validate_refuses_a_remote_endpoint_by_default():
     with pytest.raises(web_search.WebSearchError, match="loopback"):
         web_search.validate_endpoint("http://192.168.1.20:8080", allow_remote=False)
@@ -135,13 +194,230 @@ def test_the_execute_route_refuses_search_when_the_setting_is_off(monkeypatch):
             )
         )
     assert caught.value.status_code == 400
-    assert "not enabled" in str(caught.value.detail)
+    # 与 web_fetch 共用 `web_fetch.gate_reason` 的同一句可读原因——两把锁
+    # 一把钥匙，报错文案也必须同源，否则"为什么 search 报 A、fetch 报 B"
+    # 会让人以为它们是两个开关。
+    #
+    # 文案在 2026-11-30 改过一次：开关不再是"联网总闸"（默认开着），而是
+    # "应用内是否启用搜索"，所以措辞要说明是设置里的开关。
+    assert caught.value.detail == "联网搜索已在设置里关闭"
 
 
-def test_search_is_absent_from_the_config_by_default(monkeypatch):
-    """The offline promise: a fresh install must not be able to reach the network."""
+def test_search_is_usable_out_of_the_box_with_a_keyless_provider():
+    """A fresh install must be able to search **without configuring anything**.
+
+    The earlier contract asserted the opposite (``web_search_enabled is False``).
+    That was reverted at the user's direction: it shipped a headline capability that
+    could only be switched on by standing up a SearXNG instance and pasting its URL.
+    The safety gate is the per-call approval card, not a dead default.
+
+    What must still hold for the defaults: the selected provider needs no key and no
+    endpoint, and no credential is shipped.
+    """
     import config as backend_config
 
     defaults = backend_config.DEFAULT_CONFIG
-    assert defaults["web_search_enabled"] is False
+    assert defaults["web_search_enabled"] is True
+    assert defaults["web_search_provider"] == "wikipedia"
     assert defaults["web_search_endpoint"] == ""
+    assert defaults["web_search_api_key"] == ""
+
+
+def test_the_frontend_provider_list_matches_the_backend_closed_set():
+    """A provider offered in the UI that the backend refuses is a dead option.
+
+    The settings dropdown is a hand-written list (`SEARCH_PROVIDERS` in
+    `SystemTab.tsx`) because it also needs a label key and two boolean prerequisites
+    per row. That duplication is only safe if it is **reconciled in both
+    directions**: a provider added on one side alone would either 400 on save or
+    never appear in the picker.
+    """
+    from pathlib import Path
+
+    import config as backend_config
+    from core import web_search_providers
+
+    # The two backend sources of truth must agree with each other first.
+    assert set(backend_config.WEB_SEARCH_PROVIDERS) == set(web_search_providers.PROVIDERS)
+    assert [item.id for item in web_search_providers.PROVIDER_INFO] == list(
+        web_search_providers.PROVIDERS
+    )
+
+    tab = Path(__file__).resolve().parents[2] / "ui" / "src" / "features" / "settings" / "tabs" / "SystemTab.tsx"
+    source = tab.read_text(encoding="utf-8")
+    block = source.split("const SEARCH_PROVIDERS = [", 1)
+    assert len(block) == 2, "cannot find SEARCH_PROVIDERS in SystemTab.tsx"
+    offered = set()
+    for line in block[1].split("] as const", 1)[0].splitlines():
+        stripped = line.strip()
+        if stripped.startswith("{ id: '"):
+            offered.add(stripped.split("'")[1])
+    assert offered, "SEARCH_PROVIDERS parsed as empty; the scan is not seeing it"
+    assert offered == set(web_search_providers.PROVIDERS), (
+        "the settings dropdown and the backend closed set disagree: "
+        f"ui-only={sorted(offered - set(web_search_providers.PROVIDERS))}, "
+        f"backend-only={sorted(set(web_search_providers.PROVIDERS) - offered)}"
+    )
+
+
+def _capture_client_kwargs(monkeypatch, payload):
+    """Record every `httpx.Client(...)` the provider layer builds."""
+    from core import web_search_providers as providers
+
+    seen: list[dict[str, object]] = []
+    original_init = httpx.Client.__init__
+
+    def fake_init(self, *args, **kwargs):
+        seen.append(dict(kwargs))
+        return original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "__init__", fake_init)
+    monkeypatch.setattr(
+        httpx.Client,
+        "get",
+        lambda self, url, params=None, headers=None: _FakeResponse(200, payload),
+    )
+    monkeypatch.setattr(
+        httpx.Client,
+        "post",
+        lambda self, url, params=None, headers=None, json=None: _FakeResponse(200, payload),
+    )
+    assert providers is not None
+    return seen
+
+
+def test_remote_providers_honour_the_system_proxy_while_loopback_endpoints_do_not(monkeypatch):
+    """§2.10 is about **loopback**; getting the polarity backwards breaks search.
+
+    Measured 2026-11-30 on this machine: it reaches the internet only through
+    `https_proxy=http://127.0.0.1:7890`. The provider layer forced
+    `trust_env=False` on every client — the right rule for a local health probe and
+    the wrong one for outbound internet access. A Wikipedia query died at the TLS
+    handshake while `curl` through the same proxy returned 200, so every user whose
+    browser works fine would have reported "search is broken".
+
+    So a built-in public provider must let httpx use the configured proxy, while a
+    user-supplied endpoint (loopback by default) must still bypass it.
+    """
+    from core import web_search_providers as providers
+
+    seen = _capture_client_kwargs(monkeypatch, {"query": {"search": []}})
+    providers.search("q", provider="wikipedia", timeout=5)
+    assert seen, "the Wikipedia provider built no client"
+    for kwargs in seen:
+        assert kwargs.get("trust_env") is not False, (
+            "a remote provider must not disable the environment proxy: on a "
+            "proxy-only network that turns every search into a timeout"
+        )
+        assert kwargs.get("follow_redirects") is False, (
+            "search must never follow a redirect to a host the approval card never named"
+        )
+        headers = kwargs.get("headers") or {}
+        assert any(key.lower() == "user-agent" for key in headers), (
+            "Wikimedia answers 403 to a client with no User-Agent; every provider "
+            "request must identify itself"
+        )
+
+    seen.clear()
+    providers.search("q", provider="custom", endpoint="http://127.0.0.1:8080", timeout=5)
+    assert seen, "the custom-endpoint provider built no client"
+    for kwargs in seen:
+        assert kwargs.get("trust_env") is False, (
+            "a user-supplied (loopback by default) endpoint must never travel "
+            "through a system proxy"
+        )
+
+
+def test_the_provider_user_agent_is_a_contactable_identifier():
+    """The header is not cosmetic: without it Wikimedia returns 403.
+
+    Pins the reason it exists so a later "simplify the client" change cannot drop it
+    and reintroduce a search that fails only against the real service.
+    """
+    from core import web_search_providers as providers
+
+    assert "LunarShroud" in providers.USER_AGENT
+    assert "http" in providers.USER_AGENT, (
+        "provider policies ask for a contactable identifier, not a bare product name"
+    )
+
+
+# ---------------------------------------------------------------------------
+# web_fetch: the second egress. Its URL comes from the *model*, so the validator
+# is the boundary — not a convenience check.
+# ---------------------------------------------------------------------------
+
+
+def test_fetch_refuses_cloud_metadata_and_link_local_addresses():
+    """`169.254.169.254` is not a web page; it is this machine's cloud identity.
+
+    Audit M4 (2026-11-29) noted that `web_fetch` accepts any http(s) host with only
+    the approval card as a control. Loopback has to stay (a user runs local doc
+    servers, and the card names the exact URL), but the link-local block has no
+    legitimate use: on any cloud VM it answers with instance credentials, so "fetch
+    a URL" would become "read the machine's cloud keys".
+
+    Both directions are asserted: the refusals prove the guard exists, and the
+    acceptances prove it is not a blanket "refuse anything unusual" — an over-broad
+    guard would silently break the feature for everyone.
+    """
+    from core import web_fetch
+
+    for refused in (
+        "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+        "http://169.254.0.1/",
+        "http://169.254.255.255/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fe80::1]/",
+    ):
+        with pytest.raises(web_fetch.WebFetchError, match="metadata|link-local"):
+            web_fetch.validate_url(refused)
+
+    for accepted in (
+        "http://127.0.0.1:8080/docs",  # loopback stays: local doc servers are real
+        "https://example.com/page?q=1",
+        "http://10.0.0.5:9000/",  # a private LAN address is not link-local
+    ):
+        assert web_fetch.validate_url(accepted) == accepted
+
+
+def test_fetch_honours_the_system_proxy_but_never_follows_a_redirect(monkeypatch):
+    """Same polarity as search: outbound may use the proxy; a redirect is refused.
+
+    `web_fetch` forced `trust_env=False`, which is §2.10 applied to the wrong
+    traffic — the rule protects *loopback* health probes, while a fetch targets a
+    public page. On a proxy-only network that made every fetch time out while the
+    user's browser worked (measured 2026-11-30).
+    """
+    from core import web_fetch
+
+    captured: dict[str, object] = {}
+    original_init = httpx.Client.__init__
+
+    def fake_init(self, *args, **kwargs):
+        captured.update(kwargs)
+        return original_init(self, *args, **kwargs)
+
+    class _Response:
+        status_code = 200
+        headers = {"content-type": "text/html"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def iter_bytes(self):
+            yield b"<html><body>ok</body></html>"
+
+    monkeypatch.setattr(httpx.Client, "__init__", fake_init)
+    monkeypatch.setattr(
+        httpx.Client, "stream", lambda self, *a, **k: _Response(), raising=False
+    )
+    web_fetch.fetch("https://example.com/")
+
+    assert captured.get("trust_env") is not False, (
+        "a public fetch must honour the configured system proxy"
+    )
+    assert captured.get("follow_redirects") is False

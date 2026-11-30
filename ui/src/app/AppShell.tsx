@@ -1,10 +1,12 @@
 import { useEffect, useRef } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { PanelLeftOpen, Settings } from 'lucide-react';
+import { toast } from 'sonner';
 import { systemApi } from '@/lib/api';
 import { useUiStore } from '@/lib/stores/ui';
 import { useInstanceStore } from '@/lib/stores/instances';
-import { translate } from '@/lib/i18n';
+import { useHandoffStore } from '@/lib/stores/handoff';
+import { localizeBackendError, translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { Sidebar } from '@/app/Sidebar';
 import { Toolbar } from '@/app/Toolbar';
@@ -12,40 +14,138 @@ import { StatusBar } from '@/app/StatusBar';
 import { CommandPalette } from '@/app/CommandPalette';
 import { PageHost } from '@/app/PageHost';
 import { SettingsSheet } from '@/features/settings/SettingsSheet';
+import { ModelPickerDialog } from '@/features/models/ModelPickerDialog';
 
 /**
  * The window shell.
  *
- * Three fixed bands and one scrolling region, because this is an application
- * window, not a page: the sidebar and status bar never scroll away, and each pane
- * owns its own scroll container.
- *
  * ```
  * ┌─────────────────────────────────────────────┐
- * │ toolbar (48)                                │
+ * │ toolbar (brand · page title · model capsule)│
  * ├──────────┬──────────────────────────────────┤
- * │ sidebar  │ page (own scroll)                │
- * │ (280)    │                                  │
+ * │ sidebar  │ ╭ page (rounded, inset) ────────╮ │
+ * │          │ │ own scroll                    │ │
+ * │          │ ╰───────────────────────────────╯ │
  * ├──────────┴──────────────────────────────────┤
- * │ status bar (28)                             │
+ * │ status bar                                  │
  * └─────────────────────────────────────────────┘
  * ```
  *
- * The sidebar is collapsible to zero width, and the only way back is the toggle
- * that replaces it — a 1.0 lesson: hiding a column behind a third control in the
- * far corner means nobody finds it again.
+ * The main pane is a **rounded inset card** on a canvas ground, which is the
+ * macOS window language the rest of the tokens already follow (the brand moved to
+ * the toolbar for the same reason: a sidebar header competing with the window's
+ * top band reads as two title bars).
+ *
+ * The sidebar is collapsible to a narrow rail; the way back is the toggle that
+ * replaces it — a 1.0 lesson: hiding a column behind a third control in the far
+ * corner means nobody finds it again. The collapse control now also exists in the
+ * expanded sidebar (bottom row, next to settings) and on Ctrl/Cmd+B, which the
+ * Shortcuts tab had been advertising with no handler.
  */
+
+/**
+ * The scale the browser has actually applied, read at call time.
+ *
+ * Read from the computed custom property rather than from a store field: the
+ * property is what `app.css` turns into the root font size, and reading it can
+ * never disagree with what is on screen (a React re-render may not have landed
+ * yet when a pointermove arrives).
+ */
+function currentScale(): number {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue('--ui-scale');
+  const value = Number.parseFloat(raw);
+  return Number.isFinite(value) && value > 0 ? value : 1;
+}
+
 export function AppShell() {
   const collapsed = useUiStore((state) => state.sidebarCollapsed);
   const setCollapsed = useUiStore((state) => state.setSidebarCollapsed);
-  const width = useUiStore((state) => state.sidebarWidth);
+  const storeWidth = useUiStore((state) => state.sidebarWidth);
   const setWidth = useUiStore((state) => state.setSidebarWidth);
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
 
+  /**
+   * Width bounds come from the backend that *enforces* them.
+   *
+   * These were four hardcoded numbers in this file plus a fifth in the Appearance
+   * tab, all of them drifted from `validate_config` — dragging to 430 produced a
+   * `PUT` answered with 400 while the UI looked like it had saved.
+   *
+   * **Ratio first, pixels second** (2026-11-29). A fixed 224–440 range meant the
+   * sidebar could never be proportional: on a 1024px window 440 is 43% of the
+   * screen, on 2560px it is 17%. The backend publishes `min_ratio`/`max_ratio`
+   * next to the absolute range, and the effective bound is the intersection of
+   * "the fraction of the window the design allows" and "the absolute pixels a
+   * sidebar must have to be usable". A narrow window therefore clamps to the
+   * pixel floor, a very wide one to the ratio ceiling.
+   *
+   * The unresolved state is ±Infinity, i.e. **no clamp**, rather than a numeric
+   * fallback: a fallback would be a sixth copy of the bound that only disagrees
+   * with the server on the day the server changes.
+   */
+  const limits = useQuery({
+    queryKey: ['system', 'layout-limits'],
+    queryFn: systemApi.layoutLimits,
+    staleTime: Infinity,
+  });
+  const absoluteMin = limits.data?.sidebar.min ?? Number.NEGATIVE_INFINITY;
+  const absoluteMax = limits.data?.sidebar.max ?? Number.POSITIVE_INFINITY;
+  const minRatio = limits.data?.sidebar.min_ratio ?? 0;
+  const maxRatio = limits.data?.sidebar.max_ratio ?? 1;
+  const boundsKnown = Number.isFinite(absoluteMin) && Number.isFinite(absoluteMax);
+  /** The effective logical-px bounds for the current window width. */
+  const effectiveBounds = () => {
+    const vw = Math.max(320, window.innerWidth);
+    // Ratios are of the **CSS** window width; the logical value the config stores
+    // is that divided by the UI scale (same conversion the drag applies).
+    const ratioMin = (vw * minRatio) / currentScale();
+    const ratioMax = (vw * maxRatio) / currentScale();
+    return {
+      min: Math.max(absoluteMin, ratioMin),
+      max: Math.min(absoluteMax, ratioMax),
+    };
+  };
+  const clampToLimits = (value: number) => {
+    if (!boundsKnown) return value;
+    const { min, max } = effectiveBounds();
+    // A window narrow enough that the ratio floor exceeds the ratio ceiling is a
+    // degenerate case (very small window); prefer the floor so the column never
+    // collapses onto its own labels.
+    return max < min ? min : Math.min(max, Math.max(min, value));
+  };
+
+  /**
+   * The scale, from the same query `App` already owns (shared cache, no second
+   * request). Used for *rendering* the sidebar; the drag path reads the live CSS
+   * value instead.
+   */
+  const config = useQuery({ queryKey: ['system', 'config'], queryFn: systemApi.getConfig });
+  const scale =
+    typeof config.data?.ui_scale === 'number' && Number.isFinite(config.data.ui_scale)
+      ? config.data.ui_scale
+      : 1;
+
+  /**
+   * A stored width is a **logical** px (what the settings tab shows and the config
+   * stores), so it is clamped against the logical range and then multiplied by the
+   * UI scale for painting. Without the multiplication the sidebar would stay 272
+   * CSS px while its labels grew to 140% and started truncating.
+   */
+  const width = clampToLimits(storeWidth);
+  const renderedWidth = Math.round(width * scale);
+
   const dragging = useRef(false);
-  // Fire-and-forget write of the dragged width into backend config (see onUp).
+  /**
+   * Persist the dragged width into backend config.
+   *
+   * On pointer-up, not on every move: a write per pointermove would issue dozens
+   * of PUTs per second. A failure here is **not** cosmetic — it is the difference
+   * between "your layout comes back next launch" and "it silently didn't save".
+   */
   const saveWidth = useMutation({
     mutationFn: (body: { chat_sidebar_width: number }) => systemApi.updateConfig(body),
+    onError: (error) =>
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
   });
 
   // Sidebar resize. Pointer capture keeps the drag alive when the cursor leaves
@@ -53,18 +153,14 @@ export function AppShell() {
   useEffect(() => {
     const onMove = (event: PointerEvent) => {
       if (!dragging.current) return;
-      const next = Math.min(440, Math.max(224, event.clientX));
-      setWidth(next);
+      /**
+       * Divide by the scale: the sidebar starts at x=0, so `clientX` is its width
+       * in **CSS** px, while the width we store is logical (rendered size ÷
+       * scale). Using `clientX` directly at 140% would set a logical width 1.4×
+       * the pointer distance and the edge would run away from the cursor.
+       */
+      setWidth(clampToLimits(event.clientX / currentScale()));
     };
-    /**
-     * Persist the width to backend config **on pointer-up**, not on every move.
-     *
-     * The local store is the source of truth during a drag (a write per pointermove
-     * would issue dozens of PUTs per second), but the config copy is what makes the
-     * layout follow a user to another machine — the reason those keys exist at all.
-     * A failed write is swallowed on purpose: the local value already applied, and a
-     * toast for a layout preference would be noise.
-     */
     const onUp = () => {
       if (dragging.current) {
         saveWidth.mutate({ chat_sidebar_width: useUiStore.getState().sidebarWidth });
@@ -78,10 +174,43 @@ export function AppShell() {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  }, [setWidth, saveWidth]);
+    // `min`/`max` are in the closure via `clampToLimits`; re-registering when they
+    // arrive is what makes the very first drag use the server bounds.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setWidth, saveWidth, limits.data]);
 
+  /**
+   * Ctrl/Cmd+B toggles the sidebar.
+   *
+   * The Shortcuts tab has listed this since the setting existed; nothing listened
+   * for it. Shell-level because it must work from every page and inside the
+   * parameter editor (where there is a modal, but the shortcut is not a form key).
+   */
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      if (event.key.toLowerCase() !== 'b') return;
+      event.preventDefault();
+      useUiStore.getState().setSidebarCollapsed(!useUiStore.getState().sidebarCollapsed);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  /*
+    The shell's ground is `--shell-ground`, not `--canvas` directly.
+
+    `--canvas` is opaque, so painting it here covered the wallpaper layer that
+    `body::before` exists to show — the second half of the "wallpaper invisible"
+    defect (the first was the layer's `z-index: -1`). `App.tsx` sets
+    `--shell-ground: transparent` only while a wallpaper is on, and removes it
+    otherwise so the default stays one opaque canvas.
+
+    `isolate` creates a stacking context, so the fixed wallpaper layers (z-index
+    0 and 1) can never paint over the app's own content.
+  */
   return (
-    <div className="flex h-full min-w-0 flex-col bg-[var(--canvas)] text-[var(--text)]">
+    <div className="relative isolate flex h-full min-w-0 flex-col bg-[var(--shell-ground,var(--canvas))] text-[var(--text)]">
       <Toolbar />
       <div className="flex min-h-0 min-w-0 flex-1">
         {collapsed ? (
@@ -90,7 +219,7 @@ export function AppShell() {
               type="button"
               onClick={() => setCollapsed(false)}
               aria-label={translate('sidebar.expand')}
-              title={translate('sidebar.expand')}
+              title={`${translate('sidebar.expand')} · Ctrl+B`}
               className={cn(
                 'grid size-8 place-items-center rounded-[var(--radius-sm)] text-[length:var(--text-sm)] text-[var(--text-secondary)]',
                 'hover:bg-[var(--hover)] hover:text-[var(--text)]',
@@ -115,15 +244,20 @@ export function AppShell() {
           </div>
         ) : (
           <>
-            <Sidebar width={width} />
-            {/* Resize handle: a real separator with a keyboard path. */}
+            <Sidebar width={renderedWidth} onCollapse={() => setCollapsed(true)} />
+            {/* Resize handle: a real separator with a keyboard path. A 3px target is
+                too small to grab, so the hit area is 7px while the visible line
+                stays a hairline. */}
             <div
               role="separator"
               aria-orientation="vertical"
               aria-label={translate('sidebar.resize')}
-              aria-valuemin={224}
-              aria-valuemax={440}
-              aria-valuenow={width}
+              // Announced in logical px (the unit the setting speaks). Omitted
+              // until the bounds arrive: an `aria-valuemin` of `-Infinity` is a
+              // lie, and a guessed number is the drift this migrates away from.
+              aria-valuemin={boundsKnown ? Math.round(effectiveBounds().min) : undefined}
+              aria-valuemax={boundsKnown ? Math.round(effectiveBounds().max) : undefined}
+              aria-valuenow={Math.round(width)}
               tabIndex={0}
               onPointerDown={(event) => {
                 event.preventDefault();
@@ -131,23 +265,58 @@ export function AppShell() {
                 document.body.style.cursor = 'col-resize';
               }}
               onKeyDown={(event) => {
+                // Arrow steps are logical px, so they land inside the configured
+                // range exactly as a drag would; `width` is already clamped.
                 if (event.key === 'ArrowLeft') {
                   event.preventDefault();
-                  setWidth(Math.max(224, width - 16));
+                  setWidth(clampToLimits(width - 16));
                 } else if (event.key === 'ArrowRight') {
                   event.preventDefault();
-                  setWidth(Math.min(440, width + 16));
+                  setWidth(clampToLimits(width + 16));
                 }
               }}
               className={cn(
-                'w-[3px] shrink-0 cursor-col-resize bg-transparent',
-                'hover:bg-[var(--border-strong)] focus-visible:bg-[var(--border-focus)] focus-visible:outline-none',
-                'transition-colors duration-100',
+                // No negative margin: `-mx-[2px]` pulled the 7px hit area **over**
+                // the sidebar's last 2px, so a pointerdown at the handle's centre
+                // landed on the nav and the drag never started (measured: the
+                // saved width stayed 0 while the sidebar visibly widened during
+                // the gesture).
+                'group/sep relative w-[7px] shrink-0 cursor-col-resize',
+                'focus-visible:outline-none',
               )}
-            />
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'absolute inset-y-0 start-1/2 w-[3px] -translate-x-1/2 bg-transparent',
+                  'transition-colors duration-100',
+                  'group-hover/sep:bg-[var(--border-strong)]',
+                  'group-focus-visible/sep:bg-[var(--border-focus)]',
+                )}
+              />
+            </div>
           </>
         )}
 
+        {/*
+          **The chat surface rounds its own corners; nothing is lifted off the page.**
+
+          An earlier revision wrapped every page in a bordered, shadowed card with an
+          8px inset. That was the wrong reading of "give the chat box rounded
+          corners": it detached the content into a floating panel and painted an
+          opaque `--chat-well` card over the wallpaper, so the picture showed only in
+          the 8px gutter around it — a grey overlay with the image peeking out.
+          (Measured 2026-11-29, from the user's own screenshot.)
+
+          What was asked for is a **rounded chat surface**, so the radius belongs to
+          the surfaces themselves:
+          - the transcript/composer area rounds its top-left and bottom-left corners,
+            where it meets the sidebar (`--radius-pane`);
+          - no border, no shadow, no inset — the pane is the page, not a card on it;
+          - the ground stays transparent while a wallpaper is on so the picture is
+            visible **through** the chat area, which is what `wallpaper_visibility`
+            and `wallpaper_conversation_visibility` are for.
+        */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <PageHost />
         </main>
@@ -155,7 +324,43 @@ export function AppShell() {
       <StatusBar />
       <CommandPalette />
       <SettingsSheet />
+      <ModelPicker />
     </div>
+  );
+}
+
+/**
+ * Ctrl+L model picker, mounted once for the whole window.
+ *
+ * Selecting a model writes the handoff slot and navigates to the parameter page,
+ * which is where a model actually gets launched.
+ */
+function ModelPicker() {
+  const open = useUiStore((state) => state.modelPickerOpen);
+  const setOpen = useUiStore((state) => state.setModelPickerOpen);
+  const navigate = useUiStore((state) => state.navigate);
+  const requestModel = useHandoffStore((state) => state.requestModel);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'l') {
+        event.preventDefault();
+        useUiStore.getState().setModelPickerOpen(!useUiStore.getState().modelPickerOpen);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  return (
+    <ModelPickerDialog
+      open={open}
+      onClose={() => setOpen(false)}
+      onPick={(path) => {
+        requestModel(path);
+        navigate('params');
+      }}
+    />
   );
 }
 

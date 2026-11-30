@@ -451,9 +451,34 @@ def chunk_sections(
     chunk_chars: int = DEFAULT_CHUNK_CHARS,
     overlap: int = DEFAULT_CHUNK_OVERLAP,
 ) -> list[Chunk]:
-    """Split sections into bounded, overlapping chunks with source metadata."""
+    """Split sections into bounded, overlapping chunks with source metadata.
+
+    **The step is a floor, not a leftover** (audit M17, 2026-11-29).
+
+    The old loop advanced with `next_start = max(start + 1, end - step)` where
+    `step = min(overlap, size - 1)`. Two things could make that collapse to
+    `start + 1`:
+
+    - `overlap >= chunk_chars` (a single mistyped number): `step` becomes `size - 1`,
+      and the newline-alignment branch below shrinks `end` below `start + size`, so
+      `end - step` lands at or before `start`;
+    - a section whose text is one long line: the alignment search finds nothing, but
+      a short final window still leaves `end - step <= start`.
+
+    At `start + 1` per chunk a 1 MiB document produces ~1,000,000 chunks, each of
+    which re-scans the whole text for its article label — the single index thread is
+    pinned for hours, and cancellation is only checked at document boundaries.
+
+    The fix keeps the intent (overlap up to one character less than the window) but
+    guarantees forward progress of at least half a window. Progress dominates
+    overlap: a chunk boundary that moves less than half a window is not a chunk, it
+    is a character-by-character rescan wearing a chunk's clothes.
+    """
     size = max(MIN_CHUNK_CHARS, min(int(chunk_chars or DEFAULT_CHUNK_CHARS), MAX_CHUNK_CHARS))
     step = max(0, min(int(overlap or 0), size - 1))
+    #: The smallest advance that still counts as progress. Half a window keeps real
+    #: overlap (up to 50%) while making O(n) chunks impossible.
+    min_advance = max(1, size // 2)
     chunks: list[Chunk] = []
     for section in sections:
         text = re.sub(r"\n{3,}", "\n\n", section.text or "").strip()
@@ -481,6 +506,8 @@ def chunk_sections(
                 )
             if end >= len(text):
                 break
-            next_start = max(start + 1, end - step)
-            start = next_start
+            # Forward progress is guaranteed, overlap is best-effort. See the
+            # docstring: without the floor, `overlap >= chunk_chars` advances one
+            # character at a time and a 1 MiB document becomes a million chunks.
+            start = max(start + min_advance, end - step)
     return chunks

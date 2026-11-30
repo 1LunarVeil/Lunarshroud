@@ -1,58 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { MessageSquarePlus, Server, Sparkles } from 'lucide-react';
+import { ArrowDown, MessageSquarePlus, Server, Sparkles } from 'lucide-react';
 import type { ChatMessage, ChatToolCall, Instance } from '@/lib/api/types';
 import { translate } from '@/lib/i18n';
-import { cn } from '@/lib/utils';
+import { basename, cn } from '@/lib/utils';
 import { contextUsage } from '@/lib/ported/chatStream';
 import { MessageRow, type ChatIdentity } from '@/components/chat/MessageRow';
 import { Composer, type ComposerHandle, type PendingAttachment } from '@/components/chat/Composer';
+import { ToolActivityStrip } from '@/components/chat/ToolActivityStrip';
+import { useToolActivity } from '@/features/chat/toolActivity';
 import { EmptyState, LoadingState } from '@/components/ui/Feedback';
 
 interface LiveStreamShape {
   content: string;
   reasoning: string;
   toolCalls: unknown[];
-}
-
-/** Chat background: a data URL plus the two knobs that keep text readable. */
-export interface ChatBackground {
-  image: string;
-  opacity: number;
-  blur: number;
-}
-
-/**
- * The background layer.
- *
- * Two stacked elements instead of one: the image is blurred and scaled slightly
- * up (so the blur has no transparent edge), and a theme-coloured scrim sits on
- * top. That order matters — putting the scrim under a blurred image would blur
- * the scrim too and produce a halo. `pointer-events: none` keeps every click on
- * the transcript below.
- */
-function BackgroundLayer({ background }: { background: ChatBackground }) {
-  if (!background.image) return null;
-  return (
-    <>
-      <div
-        aria-hidden="true"
-        data-testid="chat-background"
-        className="pointer-events-none absolute inset-0 -z-10"
-        style={{
-          backgroundImage: `url("${background.image}")`,
-          backgroundSize: 'cover',
-          backgroundPosition: 'center',
-          filter: background.blur > 0 ? `blur(${background.blur}px)` : undefined,
-          transform: background.blur > 0 ? 'scale(1.04)' : undefined,
-        }}
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 -z-10"
-        style={{ backgroundColor: 'var(--canvas)', opacity: background.opacity }}
-      />
-    </>
-  );
+  /**
+   * The `usage` frame from the stream, when the server sent one.
+   *
+   * Optional because a reply can end before any usage frame arrives (cancelled
+   * turn, engine without usage reporting). `chat_stats_mode: 'live'` renders
+   * whatever is present and omits the rest, rather than printing zeros.
+   */
+  usage?: Record<string, number> | null;
 }
 
 /**
@@ -67,6 +36,23 @@ function BackgroundLayer({ background }: { background: ChatBackground }) {
  * - switching conversations resets to the bottom instantly (no smooth scroll from
  *   the previous conversation's position).
  */
+
+/**
+ * `chat_tool_display` → the reasoning panel's own vocabulary.
+ *
+ * The panel already speaks `auto` / `expand` / `collapse`; the config key uses
+ * `streaming` for the same thing `auto` means ("open while thinking, collapse
+ * when done"). Translating here keeps both names meaningful in their own layer
+ * instead of forcing one to adopt the other's spelling.
+ */
+function mapToolDisplay(
+  value: 'collapse' | 'expand' | 'streaming',
+): 'auto' | 'expand' | 'collapse' {
+  if (value === 'expand') return 'expand';
+  if (value === 'collapse') return 'collapse';
+  return 'auto';
+}
+
 export function ChatThread({
   messages,
   live,
@@ -77,7 +63,6 @@ export function ChatThread({
   toolRoot,
   toolResults,
   identity,
-  background,
   draft,
   onDraftChange,
   onSend,
@@ -89,14 +74,31 @@ export function ChatThread({
   onBranchMessage,
   onEditMessage,
   onRegenerateMessage,
-  onOpenPrompts,
   onApproveTool,
   onDenyTool,
-  onChooseToolRoot,
-  onClearToolRoot,
+  sessionAllowedNames,
+  canSessionAllowTool,
+  onSessionAllowTool,
+  permissionLevel,
+  composerPills,
   sendKey = 'enter',
   showStats = true,
   showTimestamps = false,
+  autoScroll = 'auto',
+  showModelName = false,
+  showReplyTime = false,
+  toolDisplay = 'collapse',
+  statsMode = 'done',
+  liveElapsed = 0,
+  threadWidth = 'default',
+  composerPosition = 'bottom',
+  pasteThreshold = 4000,
+  onToggleDictation,
+  dictationState = 'idle',
+  dictationError = null,
+  onTranscribeAudio,
+  onSpeak,
+  speaking = false,
 }: {
   messages: ChatMessage[];
   live: LiveStreamShape;
@@ -109,26 +111,58 @@ export function ChatThread({
   /** Show the per-message stats row. */
   showStats?: boolean;
   showTimestamps?: boolean;
+  /** `manual` stops following the stream even at the bottom. See `AppConfig`. */
+  autoScroll?: 'auto' | 'manual';
+  /** Show which model produced each assistant reply. */
+  showModelName?: boolean;
+  /** Show the completion time under a reply. */
+  showReplyTime?: boolean;
+  /** Default open state for tool and reasoning blocks. */
+  toolDisplay?: 'collapse' | 'expand' | 'streaming';
+  /** `chat_stats_mode`: refresh counters during generation or only when done. */
+  statsMode?: 'done' | 'live';
+  /** Elapsed milliseconds of the in-flight turn; only used by `statsMode: 'live'`. */
+  liveElapsed?: number;
+  /** Conversation column width from `chat_width`. */
+  threadWidth?: 'narrow' | 'default' | 'wide' | 'full';
+  /** `chat_composer_position`: the composer docks above the transcript when `top`. */
+  composerPosition?: 'bottom' | 'top';
+  /** `chat_paste_threshold`: a longer paste becomes a `.txt` attachment; `0` disables. */
+  pasteThreshold?: number;
+  /** Omitted when no speech engine is configured; the microphone then does not render. */
+  onToggleDictation?: () => void;
+  dictationState?: 'idle' | 'recording' | 'transcribing';
+  /** A readable reason the last dictation attempt failed (mic denied, dead engine). */
+  dictationError?: string | null;
+  /** Transcribe an attached audio file; omitted when no engine is configured. */
+  onTranscribeAudio?: (file: File) => Promise<string | null>;
+  /** Read one assistant reply aloud; omitted when TTS is off or unavailable. */
+  onSpeak?: (message: ChatMessage) => void;
+  speaking?: boolean;
   toolRoot: string | null;
   toolResults: Record<string, { ok: boolean; content: string }>;
   identity?: ChatIdentity;
-  background?: ChatBackground;
   draft: string;
   onDraftChange: (value: string) => void;
   onSend: (attachments: PendingAttachment[]) => void | Promise<void>;
   onStop: () => void;
   composerRef: React.RefObject<ComposerHandle | null>;
   onNewConversation: () => void;
-  onNavigate: (page: 'params' | 'dashboard') => void;
+  onNavigate: (page: 'params' | 'observability') => void;
   onDeleteMessage: (message: ChatMessage) => void | Promise<void>;
   onBranchMessage: (message: ChatMessage) => void | Promise<void>;
   onEditMessage: (message: ChatMessage, content: string) => void | Promise<void>;
   onRegenerateMessage: () => void | Promise<void>;
-  onOpenPrompts: () => void;
   onApproveTool: (call: ChatToolCall) => void | Promise<void>;
   onDenyTool: (call: ChatToolCall) => void | Promise<void>;
-  onChooseToolRoot: () => void | Promise<void>;
-  onClearToolRoot: () => void | Promise<void>;
+  /** Tools allowed for this session; their approval cards render without decisions. */
+  sessionAllowedNames?: ReadonlySet<string>;
+  /** Consent level (`agent_tool_permission`) for this run. */
+  permissionLevel?: string;
+  canSessionAllowTool?: (name: string) => boolean;
+  onSessionAllowTool?: (call: ChatToolCall) => void;
+  /** The composer's capability pill row; the page owns the state it writes. */
+  composerPills?: React.ReactNode;
 }) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
@@ -140,23 +174,65 @@ export function ChatThread({
     [messages, instance?.context_size],
   );
 
+  /**
+   * The label shown when `chat_show_model_name` is on.
+   *
+   * Prefers the file name over the instance nickname: a nickname is user-chosen
+   * and says nothing about which weights answered, while the GGUF name does. Falls
+   * back to the runtime label, then to nothing (in which case the row omits the
+   * part rather than printing "unknown").
+   */
+  const modelLabel = useMemo(() => {
+    const fromPath = instance?.model_path ? basename(instance.model_path) : '';
+    if (fromPath) return fromPath;
+    return instance?.name || instance?.runtime_label || null;
+  }, [instance?.model_path, instance?.name, instance?.runtime_label]);
+
   // Track whether the reader is at the bottom, with a small tolerance so a 1px
   // rounding difference does not disable autoscroll.
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
   const onScroll = () => {
     const node = scrollerRef.current;
     if (!node) return;
     const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
-    stickToBottom.current = distance < 48;
+    const atBottom = distance < 48;
+    stickToBottom.current = atBottom;
+    /*
+      This state exists only to show the "back to bottom" affordance. It is a hook
+      rather than a ref because it drives rendering — the previous version tracked
+      `stickToBottom` in a ref and the docstring promised a button that was never
+      built.
+    */
+    setAwayFromBottom(!atBottom);
+  };
+
+  /** Jump to the newest message and re-arm autoscroll for the rest of the stream. */
+  const jumpToLatest = () => {
+    const node = scrollerRef.current;
+    if (!node) return;
+    stickToBottom.current = true;
+    setAwayFromBottom(false);
+    node.scrollTop = node.scrollHeight;
   };
 
   // Follow the stream.
   useEffect(() => {
     const node = scrollerRef.current;
     if (!node || !stickToBottom.current) return;
+    /*
+      `chat_auto_scroll = manual` means "never pull the view down while tokens
+      arrive". The at-the-bottom check above already covers the common case (a
+      reader who scrolled up is left alone); `manual` additionally keeps the view
+      still even when the reader *is* at the bottom, which is what someone reading
+      the tail of a long answer while new text streams actually wants.
+    */
+    if (autoScroll === 'manual') return;
     node.scrollTop = node.scrollHeight;
-  }, [messages.length, live.content, live.reasoning]);
+  }, [messages.length, live.content, live.reasoning, autoScroll]);
 
-  // A conversation switch always lands at the bottom.
+  // A conversation switch always lands at the bottom — regardless of the setting:
+  // opening a conversation anywhere but its newest message is disorienting, and
+  // "manual" is about following a stream, not about where a conversation opens.
   useEffect(() => {
     const node = scrollerRef.current;
     if (!node) return;
@@ -205,9 +281,55 @@ export function ChatThread({
 
   const showEmpty = !loading && messages.length === 0 && !streaming;
 
+  /*
+    Live tool-status strip. Sourced from the same buffer the streaming row renders
+    from (`live.toolCalls`, accumulated by `useChatStream`), debounced by the hook
+    so a sub-300 ms call never flashes. Rendered inside the composer's sticky
+    container (the `statusStrip` slot) — it must stay visible while the transcript
+    scrolls, which is the Unsloth contract's whole point.
+  */
+  const activity = useToolActivity(live.toolCalls, streaming);
+
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      {background ? <BackgroundLayer background={background} /> : null}
+    /*
+      `chat_width` is applied by overriding `--thread-max` on the transcript's own
+      subtree rather than by adding width classes to every message row. The token
+      is the single source of the column width (messages and the composer both read
+      it), so one override moves both and nothing can drift out of alignment.
+      `full` is deliberately a very large value, not `none`: `max-w-none` would
+      also drop the centring margins that keep a narrow window readable.
+    */
+    <div
+      className="relative isolate flex min-h-0 flex-1 flex-col"
+      style={
+        threadWidth === 'default'
+          ? undefined
+          : ({
+              ['--thread-max' as string]:
+                threadWidth === 'narrow'
+                  ? '38rem'
+                  : threadWidth === 'wide'
+                    ? '64rem'
+                    : '200rem',
+            } as React.CSSProperties)
+      }
+    >
+      {/*
+        **No background layer is mounted here any more** (2026-11-30).
+
+        The transcript used to paint its own copy of the image plus a `--canvas`
+        scrim at `1 - conversation_visibility`. That is two faults at once: a second
+        copy of the same picture at a different `cover` geometry (so its edges never
+        matched the page-level one — half of "同一张壁纸在我们这又是另一种效果"), and a
+        full-bleed canvas layer that at the default `0` was **fully opaque**. That was
+        the "不透明浮层" the user kept reporting, and it looked like it vanished only
+        while the parameter dialog unmounted this page.
+
+        There is one picture (`body::before`) and one scrim, both decided in
+        `App.tsx` from the settings. Readability over it comes from the opaque
+        `--surface` behind message bubbles and the composer — not from veiling the
+        picture.
+      */}
       <div
         ref={scrollerRef}
         onScroll={onScroll}
@@ -254,10 +376,10 @@ export function ChatThread({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onNavigate('dashboard')}
-                      className="inline-flex h-[var(--control-h)] items-center gap-1.5 rounded-[var(--radius-md)] border border-[var(--border-control)] px-3 text-[length:var(--text-sm)] text-[length:var(--text-sm)] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                      onClick={() => onNavigate('observability')}
+                      className="inline-flex h-[var(--control-h)] items-center gap-1.5 rounded-[var(--radius-md)] border border-[var(--border-control)] px-3 text-[length:var(--text-sm)] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
                     >
-                      {translate('nav.dashboard')}
+                      {translate('nav.observability')}
                     </button>
                   </div>
                 }
@@ -270,13 +392,27 @@ export function ChatThread({
               <MessageRow
                 key={message.id}
                 message={message}
-                reasoningMode={reasoningMode}
                 toolRoot={toolRoot}
                 toolResults={resolvedToolResults}
                 identity={identity}
                 toolNamesByCallId={toolNamesByCallId}
+                /*
+                  `chat_tool_display` supersedes the reasoning-only `chat_reasoning`
+                  for *default open state*, because two settings that both claim to
+                  control the same block would disagree the moment one changed.
+                  `chat_reasoning` still wins when set to an explicit
+                  expand/collapse, since that is the older, more specific choice.
+                */
+                reasoningMode={
+                  reasoningMode === 'auto' ? mapToolDisplay(toolDisplay) : reasoningMode
+                }
                 showStats={showStats}
                 showTimestamp={showTimestamps}
+                showReplyTime={showReplyTime}
+                showModelName={showModelName}
+                modelName={modelLabel}
+                onSpeak={onSpeak}
+                speaking={speaking}
                 canRegenerate={index === lastAssistantIndex && !streaming}
                 onDelete={(item) => void onDeleteMessage(item)}
                 onBranch={(item) => void onBranchMessage(item)}
@@ -284,6 +420,10 @@ export function ChatThread({
                 onRegenerate={() => void onRegenerateMessage()}
                 onApproveTool={(call) => void onApproveTool(call)}
                 onDenyTool={(call) => void onDenyTool(call)}
+                sessionAllowedNames={sessionAllowedNames}
+                canSessionAllowTool={canSessionAllowTool}
+                onSessionAllowTool={(call) => void onSessionAllowTool?.(call)}
+                permissionLevel={permissionLevel}
                 editing={editingId === message.id}
                 onEditCancel={() => setEditingId(null)}
                 onEditSubmit={(content) => {
@@ -302,12 +442,34 @@ export function ChatThread({
                   content: live.content,
                   reasoning: live.reasoning,
                   tool_call_id: null,
-                  stats: {},
+                  /*
+                    `chat_stats_mode` decides whether the stats row ticks *during*
+                    generation (`live`) or only once the turn settles (`done`).
+                    The switch existed in Settings with no consumer at all; the
+                    `live` half needs real counters here, so they come from the
+                    stream's own `usage` frame rather than from a synthetic
+                    estimate. With `done`, this stays `{}` and the row appears
+                    when the message is persisted — the previous behaviour.
+                  */
+                  stats:
+                    statsMode === 'live'
+                      ? {
+                          ...(live.usage ?? {}),
+                          // `elapsed` from `useChatStream` is already milliseconds
+                          // (`performance.now() - startedAt`), so it is used as-is.
+                          elapsed_ms: Math.round(liveElapsed),
+                        }
+                      : {},
                   created_at: Date.now() / 1000,
                   attachments: [],
                 }}
                 streaming
-                reasoningMode={reasoningMode}
+                /* `live` keeps the row visible while text arrives. */
+                showStats
+                streamingStatsHidden={statsMode !== 'live'}
+                reasoningMode={
+                  reasoningMode === 'auto' ? mapToolDisplay(toolDisplay) : reasoningMode
+                }
                 toolRoot={toolRoot}
                 toolResults={resolvedToolResults}
                 identity={identity}
@@ -316,6 +478,25 @@ export function ChatThread({
           </div>
         )}
       </div>
+
+      {/*
+        "Back to bottom". Only while the reader has scrolled away — a permanently
+        visible button would sit over the transcript for no reason. The docstring
+        at the top of this file has promised this since 2.0; it now exists.
+      */}
+      {awayFromBottom ? (
+        <button
+          type="button"
+          data-testid="chat-jump-latest"
+          onClick={jumpToLatest}
+          aria-label={translate('chat.scrollBottom')}
+          title={translate('chat.scrollBottom')}
+          className="absolute bottom-[7.5rem] end-4 z-[var(--z-sticky)] flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[length:var(--text-2xs)] text-[var(--text-secondary)] shadow-[var(--shadow-pop)] hover:text-[var(--text)]"
+        >
+          <ArrowDown size={12} aria-hidden="true" />
+          {translate('chat.scrollBottom')}
+        </button>
+      ) : null}
 
       <Composer
         ref={composerRef}
@@ -331,15 +512,16 @@ export function ChatThread({
         })}
         contextPercent={usage.used === null ? null : Math.round(usage.ratio * 100)}
         sendKey={sendKey}
+        position={composerPosition}
+        pasteThreshold={pasteThreshold}
+        onToggleDictation={onToggleDictation}
+        dictationState={dictationState}
+        dictationError={dictationError}
+        onTranscribeAudio={onTranscribeAudio}
+        pills={composerPills}
+        statusStrip={activity.visible ? <ToolActivityStrip activity={activity} /> : null}
       />
 
-      <ToolFolderBar
-        instance={instance}
-        toolRoot={toolRoot}
-        onChoose={onChooseToolRoot}
-        onClear={onClearToolRoot}
-        onOpenPrompts={onOpenPrompts}
-      />
 
       {/* Reasoning-mode hint: the inspector owns the full control; this states which
           mode is active so the value is visible from the transcript too. */}
@@ -351,86 +533,24 @@ export function ChatThread({
 }
 
 /**
- * The tool-folder control.
+ * **The tool-folder bar is gone** (2026-11-30).
  *
- * 2.0 shipped the whole read-only tool path — declarations, approval bar, backend
- * executor — but no way to authorize a folder, so `tool_root` was always empty, no
- * tools were ever declared, and the feature was unreachable (the same class of
- * defect as 1.0's "the filter could never match"). This bar is the missing
- * entrance, and it states the two states that actually matter:
+ * It was a full-width strip under the transcript that merged three unrelated
+ * things: a prompt-library button (a feature nobody wanted), a status sentence
+ * about the authorized folder, and a folder picker. The user's words: *"界面下栏
+ * 包括提示词库与工具目录设定提醒可以取消了…工具目录提醒更是云里雾里"*.
  *
- * - instance started with `--tools`: llama-server runs its own tools server-side;
- *   a folder here would be a second, weaker implementation, so the bar explains
- *   rather than offering a picker.
- * - otherwise: pick a folder, and the read-only tools become available under
- *   per-call approval.
+ * All three had a better home or no reason to exist:
+ * - the prompt library was removed entirely;
+ * - authorizing a folder is a **capability decision**, so it belongs in the tool
+ *   pill's popover next to the tool list it enables, not in a permanent strip that
+ *   repeats the same sentence in every conversation;
+ * - the instance's own `--tools` state is reported by the tools pill too.
+ *
+ * Removing the strip does not remove the capability: `toolRoot` still comes from
+ * the project's working folder or the pill's picker, and the backend still refuses
+ * filesystem tools without one.
  */
-function ToolFolderBar({
-  instance,
-  toolRoot,
-  onChoose,
-  onClear,
-  onOpenPrompts,
-}: {
-  instance: Instance | null;
-  toolRoot: string | null;
-  onChoose: () => void | Promise<void>;
-  onClear: () => void | Promise<void>;
-  onOpenPrompts: () => void;
-}) {
-  if (!instance) return null;
-  const nativeTools = instance.declared_tools ?? [];
-  return (
-    <div
-      data-testid="tool-folder-bar"
-      className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] bg-[var(--panel)] px-3 py-1.5 text-[length:var(--text-2xs)]"
-    >
-      {/*
-        Prompt library lives here rather than in the composer: it is a text
-        utility, and the composer's row is already dense with attach / send /
-        context meter. This bar exists for exactly this kind of secondary action.
-      */}
-      <button
-        type="button"
-        data-testid="open-prompt-library"
-        onClick={onOpenPrompts}
-        className="h-6 rounded-[var(--radius-sm)] border border-[var(--border-control)] px-2 text-[length:var(--text-2xs)] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
-      >
-        {translate('chat.prompts')}
-      </button>
-      <span aria-hidden="true" className="text-[var(--border-strong)]">|</span>
-      {nativeTools.length ? (
-        <span className="text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
-          {translate('chat.toolNativeActive', { list: nativeTools.join(', ') })}
-        </span>
-      ) : (
-        <>
-          <span className="text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
-            {toolRoot ? translate('chat.toolRootNote', { root: toolRoot }) : translate('chat.toolNoRoot')}
-          </span>
-          <button
-            type="button"
-            data-testid="choose-tool-root"
-            onClick={() => void onChoose()}
-            className="h-6 rounded-[var(--radius-sm)] border border-[var(--border-control)] px-2 text-[length:var(--text-2xs)] text-[length:var(--text-sm)] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
-          >
-            {translate('chat.toolRoot')}
-          </button>
-          {toolRoot ? (
-            <button
-              type="button"
-              data-testid="clear-tool-root"
-              onClick={() => void onClear()}
-              className="h-6 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)] text-[length:var(--text-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover)]"
-            >
-              {translate('chat.toolRootClear')}
-            </button>
-          ) : null}
-        </>
-      )}
-    </div>
-  );
-}
 
 export { elapsedDuration };
 function elapsedDuration(ms: number): string {

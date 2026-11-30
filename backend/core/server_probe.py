@@ -856,6 +856,3 @@ def list_devices(exe_path: str | Path, *, timeout: float = DEVICES_TIMEOUT) -> l
     return devices
 
 
-def clear_devices_cache() -> None:
-    with _DEVICES_LOCK:
-        _DEVICES_CACHE.clear()

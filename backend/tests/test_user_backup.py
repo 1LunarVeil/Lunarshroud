@@ -12,8 +12,8 @@ from core import user_backup
 def _make_data(root: Path, value: str) -> None:
     root.mkdir(parents=True, exist_ok=True)
     (root / "config.json").write_text(json.dumps({"theme": value}), encoding="utf-8")
-    (root / "presets").mkdir(exist_ok=True)
-    (root / "presets" / f"{value}.json").write_text("{}", encoding="utf-8")
+    (root / "model-defaults").mkdir(exist_ok=True)
+    (root / "model-defaults" / f"{value}.json").write_text("{}", encoding="utf-8")
     for name in ("history.db", "chats.db"):
         with closing(sqlite3.connect(root / name)) as conn:
             with conn:
@@ -72,7 +72,7 @@ def test_staged_restore_replaces_data_and_keeps_pre_restore(tmp_path):
     user_backup.create_backup(data_dir=data, name="alpha-backup")
 
     (data / "config.json").write_text(json.dumps({"theme": "beta"}), encoding="utf-8")
-    (data / "presets" / "extra.json").write_text("{}", encoding="utf-8")
+    (data / "model-defaults" / "extra.json").write_text("{}", encoding="utf-8")
     for name in ("history.db", "chats.db"):
         with closing(sqlite3.connect(data / name)) as conn:
             with conn:
@@ -90,8 +90,8 @@ def test_staged_restore_replaces_data_and_keeps_pre_restore(tmp_path):
     assert json.loads((data / "config.json").read_text(encoding="utf-8"))["theme"] == "alpha"
     assert _read_marker(data / "history.db") == "alpha"
     assert _read_marker(data / "chats.db") == "alpha"
-    assert (data / "presets" / "alpha.json").is_file()
-    assert not (data / "presets" / "extra.json").exists()
+    assert (data / "model-defaults" / "alpha.json").is_file()
+    assert not (data / "model-defaults" / "extra.json").exists()
     assert not (data / "restore-pending.json").exists()
     assert any(
         item["name"].startswith("pre-restore-")
@@ -108,3 +108,56 @@ def test_cannot_delete_pending_backup(tmp_path):
     user_backup.stage_restore("alpha-backup", data)
     with pytest.raises(ValueError, match="pending restore"):
         user_backup.delete_backup("alpha-backup", data)
+
+
+def test_a_failed_restore_puts_back_the_files_it_already_replaced(tmp_path, monkeypatch):
+    """Audit M18: the pre-restore backup existed but was never used.
+
+    The old path created `pre-restore-<ts>` and then, on failure, only wrote a
+    `.failed.json` marker. Files replaced before the failure stayed at the **backup's**
+    version while the rest stayed at the old one, and the application started
+    normally on that mixture — the worst outcome for the most irreversible operation
+    in the product.
+
+    The injected failure is a checksum mismatch on the **last** file, so the earlier
+    ones have already been overwritten. That ordering is the point: failing on the
+    first file would leave nothing to roll back and the test would pass on the broken
+    code.
+    """
+    data = tmp_path / "data"
+    _make_data(data, "alpha")
+    user_backup.create_backup(data_dir=data, name="alpha-backup")
+
+    # Move the live data to "beta", so a partial restore is observable.
+    (data / "config.json").write_text(json.dumps({"theme": "beta"}), encoding="utf-8")
+    for name in ("history.db", "chats.db"):
+        with closing(sqlite3.connect(data / name)) as conn:
+            with conn:
+                conn.execute("UPDATE marker SET value = 'beta'")
+
+    real_restore_file = user_backup._restore_file
+    written = {"n": 0}
+
+    def flaky_restore(source: Path, target: Path) -> None:
+        real_restore_file(source, target)
+        written["n"] += 1
+        # Corrupt the **third** file after it lands, so at least two files were
+        # already replaced when the hash check below fails.
+        if written["n"] == 3:
+            target.write_text("corrupted", encoding="utf-8")
+
+    monkeypatch.setattr(user_backup, "_restore_file", flaky_restore)
+    user_backup.stage_restore("alpha-backup", data)
+    result = user_backup.apply_pending_restore(data)
+    monkeypatch.setattr(user_backup, "_restore_file", real_restore_file)
+
+    assert result["status"] == "failed", result
+    assert written["n"] >= 3, "the failure did not happen mid-restore"
+    assert result["rolled_back"] is True, result
+    # The live data must be **beta** again — the state the user was in before they
+    # pressed restore — not a mix of alpha files and beta files.
+    assert json.loads((data / "config.json").read_text(encoding="utf-8"))["theme"] == "beta"
+    assert _read_marker(data / "history.db") == "beta"
+    assert _read_marker(data / "chats.db") == "beta"
+    # And the diagnosis is still on disk.
+    assert (data / "restore-pending.failed.json").exists()

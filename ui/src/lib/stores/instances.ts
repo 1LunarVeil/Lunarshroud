@@ -19,8 +19,6 @@ import { create } from 'zustand';
 interface InstanceState {
   instances: Instance[];
   socketStatus: 'connecting' | 'connected' | 'reconnecting' | 'closed';
-  /** Last time a snapshot arrived, for the "stale" hint in the status bar. */
-  updatedAt: number | null;
   setSnapshot: (instances: Instance[]) => void;
   setSocketStatus: (status: InstanceState['socketStatus']) => void;
 }
@@ -28,15 +26,11 @@ interface InstanceState {
 export const useInstanceStore = create<InstanceState>((set) => ({
   instances: [],
   socketStatus: 'connecting',
-  updatedAt: null,
-  setSnapshot: (instances) => set({ instances, updatedAt: Date.now() }),
+  setSnapshot: (instances) => set({ instances }),
   setSocketStatus: (socketStatus) => set({ socketStatus }),
 }));
 
 /** Selector helpers so components do not re-render on unrelated fields. */
-export const selectChatInstances = (state: InstanceState): Instance[] =>
-  state.instances.filter((instance) => instance.serves_chat && instance.status === 'running');
-
 export const selectRunningCount = (state: InstanceState): number =>
   state.instances.filter((instance) => instance.status === 'running' || instance.status === 'starting').length;
 
@@ -91,13 +85,6 @@ export function useInstanceFeed(): void {
       watcher.close();
     };
   }, [setSnapshot, setSocketStatus]);
-}
-
-/** Look up one instance by id without subscribing to the whole list. */
-export function useInstance(id: string | null | undefined): Instance | null {
-  const instances = useInstanceStore((state) => state.instances);
-  if (!id) return null;
-  return instances.find((instance) => instance.id === id) ?? null;
 }
 
 /** Backend overview (CPU/RAM/GPU), polled slowly — this is ambient, not live. */

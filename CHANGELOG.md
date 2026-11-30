@@ -2,6 +2,1215 @@
 
 Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) structure.
 
+## [Unreleased]
+
+The frontend redesign round (2026-11-29): the parameter editor, the shell, the
+wallpaper renderer, the project/agent boundary, the consent dial and voice.
+Followed by the structure-and-audit round (2026-11-30): three dead surfaces removed
+and the remaining audit findings closed.
+
+### Removed — three surfaces that promised what the code did not do (2026-11-30)
+
+All three shared one defect shape, and the fix for each had to keep the *capability*
+while deleting the *control*:
+
+- **Agent mode.** The per-conversation checkbox and its `params.agent_mode` key are
+  gone. `chatToolDeclarations` had stopped reading the flag when the project model
+  landed ("an authorized folder IS the Agent capability"), so checking the box
+  changed nothing while its label promised `write_file` / `edit_file` /
+  `run_command`. The key is also out of `PARAM_KEYS`, so old conversations drop it on
+  the next write. Write and command tools are still gated by the folder plus a
+  per-call approval.
+- **The prompt library.** Removed at every layer: four routes, the client methods,
+  the dialog, the store functions, 20 i18n keys and the entry in the transcript
+  footer. The `prompts` table stays in the schema — dropping it would destroy rows
+  that help nobody to delete.
+- **The tool-folder bar.** A full-width strip under every transcript that repeated
+  the authorized-folder sentence ("工具目录提醒更是云里雾里"). The picker moved into
+  the composer's **tools pill**, next to the tools it enables; the inspector keeps
+  its own folder row. Removing the strip does not remove the capability.
+
+`test_frontend_contracts.py` pins all three in both directions (old marker gone,
+capability still reachable), and the code-only scan ignores comments so the
+explanation of a removal cannot be mistaken for the control coming back.
+
+### Fixed — the remaining audit findings (2026-11-29 report)
+
+Each was red-greened: the defect was restored, the test observed to fail, then the
+fix reinstated.
+
+- **M17 — chunking could collapse to one character per chunk.** `overlap >=
+  chunk_chars` made the step `size - 1`, and the newline-alignment branch shrank
+  `end` below `start + size`, so the loop advanced by 1. Measured: a 200k-character
+  document produced **199,501 chunks** (≈1 MiB → ~1,000,000), each re-scanning the
+  whole text for its article label on the single index thread. The advance now has a
+  floor of half a window; the same input produces **4,009** chunks in 0.02 s, and a
+  test asserts the count.
+- **M18 — a failed restore never rolled back.** The `pre-restore` snapshot was
+  created and then never read: files replaced before the failure stayed at the
+  backup's version while the rest stayed old, and the app started normally on the
+  mixture. A failure now restores exactly the paths the attempt had written, verified
+  by hash, and reports `rolled_back` in `restore-result.json`.
+- **M11 — scheduled tasks could pick a knowledge-base service.** `_pick_instance`
+  filtered on RUNNING only, so the "most recently started" pick was likely to be the
+  `[KB] …` embedding server a just-finished index had left running — every tick
+  answered 400. The filter is now `is_serving_model` (the same property the gateway
+  and chat dropdown use); a *pinned* non-chat instance is refused with
+  `instance_not_chat_capable` rather than silently swapped.
+- **M16 — MCP servers inherited the launcher's whole environment.** Only
+  `LUNARSHROUD_*` was stripped, so an `OPENAI_API_KEY` or cloud credential in the
+  launcher's environment reached every third-party server (the red-green run printed
+  exactly that). The child now gets `minimal_child_env()` — the allow-list
+  `agent_commands` already used — plus the server's own `env` block; a pasted
+  `LUNARSHROUD_*` in the registry is dropped.
+- **M20 — a slow conversation load could land in the wrong chat.** `createRequestGate`
+  was **named by AGENTS §2.22 and never implemented** (`grep` found nothing), so
+  `loadConversation` had no generation check. The helper now exists
+  (`ui/src/lib/requestGate.ts`), `ChatPage` uses it, and a contract test asserts the
+  guard sits between the `await` and the first `setMessages` — the weaker "the file
+  mentions it" version passed with the guard deleted.
+- **M21 — a timed-out download lost its cancel button.** The request has a ~3 hour
+  timeout; when it expired `busy` went false, the button disappeared, and the backend
+  kept writing. Cancel now tracks `downloading`, which survives a timeout, and closing
+  the dialog signals a cancel first. The name sent to `/cancel` also strips the query
+  string — `model.gguf?download=true` used to 400, so the cancel never reached the
+  backend.
+- **M8 — conversations exported but could not be imported.** `/api/chats/import` went
+  through the generic 2 MiB body limit while export has no ceiling. It now shares the
+  widened limit with the attachment endpoints.
+- **M9 — the publish job never recomputed the checksums.** It only checked that
+  `SHA256SUMS.txt` was non-empty, so a list that was internally consistent but
+  described a different zip would be published as-is. The job now runs
+  `sha256sum -c` before `gh release create`.
+
+### Changed — the parameter editor answers only "will this model start"
+
+
+- **Scope is a schema fact now.** `GROUP_SCOPE` derives `launch` / `runtime` /
+  `service` / `conversation` per `ParamMeta` and the API sends it; the editor renders
+  `launch` only. The 12 sampling parameters, the listen address/key and the
+  tool/MCP switches left the form — sampling moved to the chat inspector, where it is
+  tuned per turn, and the other two belong to the API server page and to settings.
+- **One control per row, prose behind `?`.** The summary line and the
+  "展开说明 / Show description" link are gone; a `?` trigger opens a tooltip with the
+  short and the long text. Rows are `--control-h` tall, group separators are gone, and
+  the browser gate measures the height with `getBoundingClientRect` rather than
+  reading a class name.
+- **`depends_on*` is applied.** A parameter whose precondition is unmet is hidden and
+  counted at the end of its group, instead of staying editable while the command
+  builder silently drops it.
+- **"Remember settings for <model>" moved to the backend's per-model defaults**
+  (`/api/models/defaults`, `data/model-defaults/*.json`). The checkbox is now read in
+  both directions; the localStorage draft (`paramMemory.ts`) is deleted. It survives
+  a data-directory move, which is also why the backup PowerShell script copies
+  `model-defaults/` instead of `presets/`.
+- **Launching closes the editor and lands in chat**, bound to the new instance via the
+  handoff slot, with the toast carrying the real name and port. `Ctrl+Enter` launches.
+  The model library's "Load now" really launches when the model has remembered
+  settings, and opens the editor when it does not.
+
+### Removed — presets, in every layer
+
+`api/presets.py`, `core/preset_store.py`, the page, the API client, nine client
+methods, 148 i18n keys, the nav entry, the handoff slot and every test that pinned
+them. The nine routes are not merely unrouted: they do not exist.
+`test_frontend_contracts.py::test_the_preset_feature_is_gone_from_every_layer`
+asserts absence on both sides and the presence of the replacement.
+
+### Changed — the shell reads as one window
+
+- **The toolbar carries the brand and the page title.** The sidebar's own header and
+  its first row ("Chat", which only navigated to the page the app opens on) are gone;
+  that row is now **New chat**. Group separators removed.
+- **The sidebar collapses from inside itself** (`PanelLeftClose` next to Settings) and
+  on `Ctrl/Cmd+B`, which the Shortcuts tab had advertised with no handler. Width
+  bounds are `min_ratio`/`max_ratio` from `layout-limits` intersected with the pixel
+  range, so the same setting is not 43% of a 1024px window and 17% of a 2560px one.
+- **The page is a rounded, inset card** (`--radius-pane`, 8px gap) on the shell
+  ground — the macOS window language the tokens already described.
+- **Three font roles** (`font_ui` / `font_chat` / `font_code`) with px sizes and a
+  local font import (`data:font/…`, ≤2 MiB decoded). The single `font_preset` is
+  migrated away; a closed family set is validated on the backend and reconciled
+  against `tokens.css` per role by `test_ui_tokens.py`.
+
+### Changed — wallpaper: one image layer, one meaning per number
+
+`chat_background_opacity` and `background_whole_window` are replaced by
+`wallpaper_visibility` (image alpha), `wallpaper_conversation_visibility`,
+`wallpaper_fade` (a **mask**, not a grey overlay), `wallpaper_fit`,
+`wallpaper_position` and `wallpaper_scope`. The unconditional 46/16/46 veil, the
+fixed panel mixes and the extra transcript scrim are gone; the panels derive their
+translucency from the same visibility number. Settings gain two live previews
+(new chat / conversation), matching the reference app's layout.
+
+### Fixed — the wallpaper had a second renderer underneath it (2026-11-30)
+
+Reported after real use: *"不透明浮层仍然存在，且无论是对话时还是启动前都无法消除，
+仅有在参数选择的时候会漏出原貌"*.
+
+`ChatThread` still mounted its own `BackgroundLayer`: a second copy of the image plus a
+`--canvas` scrim at `1 - wallpaper_conversation_visibility`. At the shipped default
+(`0`) that scrim resolved to **opacity 1.0** — the whole transcript covered by solid
+canvas. The "参数选择时露出原貌" detail was the parameter dialog unmounting the page.
+
+Both layers are gone, not retuned. There is now one picture (`body::before`), and
+`wallpaper_conversation_visibility` is a second alpha applied to it while a
+conversation is open. `chat-background` / `chat-background-scrim` no longer exist, and
+the browser gate asserts their absence plus the computed alpha on entry (80 → 25).
+The same pass removed the rounded left edge on the chat surface: the radius belongs to
+the composer and message surfaces, not to the seam between two columns, which is what
+made the pane read as a floating card.
+
+### Added — web search is usable out of the box (2026-11-30)
+
+Search shipped **on but dead**: it needed a user-supplied endpoint, so the only way to
+use it was to stand up SearXNG. It now has a provider catalogue
+(`core/web_search_providers.py`) with a keyless default — Wikipedia — plus DuckDuckGo,
+SearXNG, Tavily and any compatible endpoint. `web_search_enabled` defaults to `True`;
+the in-app switch is the user's own choice. Every call is still approved individually.
+
+Three defects were found by running it rather than testing it:
+
+- **Wikimedia answers `403` without a User-Agent.** Remote providers now send one
+  honest identifier with a project URL instead of impersonating a browser.
+- **`trust_env=False` was applied to outbound traffic.** §2.10 protects *loopback*
+  probes; forcing it on a public provider made search time out on every machine that
+  can only reach the internet through a system proxy while `curl` through that proxy
+  returned 200. Loopback endpoints keep `trust_env=False`; public providers honour the
+  proxy. Red-green verified by restoring the wrong value (`assert False is not False`).
+- **`web_fetch` had the same proxy mistake**, and accepted any host (audit M4). It now
+  refuses `169.254.0.0/16`, IPv6 link-local and `metadata.google.internal` — the cloud
+  credential endpoints — while keeping loopback and private-LAN URLs working.
+
+`open_path` (audit M6) now refuses executable suffixes: `ShellExecuteW` on `.exe`
+*starts a process*, and every caller is a "reveal in folder" button, so a click would
+have been the only thing between a path and code execution.
+
+### Changed — projects own their section (2026-11-30)
+
+*"项目区虽然独立规划出，但是仍然可以通过对话进行项目新建"*. The creation item is gone
+from the conversation `⋯` menu; `project-create-open` in the Projects header is the
+only entry point. Moving an existing conversation into a project stays on the row
+(`chat.projectAssign`) because that is the conversation's own property.
+`test_frontend_contracts.py::test_project_creation_has_exactly_one_entry_point` pins
+both directions, and the browser spec — which had kept clicking the removed menu item
+without being re-run — now asserts the menu no longer offers it.
+
+### Fixed — projects, consent and voice
+
+- **A project's working folder becomes `tool_root` on assignment too**, not only on
+  creation; leaving or deleting a project clears only the *inherited* folder.
+  Per-project "new chat" and folder editing exist; the folder is required to create
+  a project from the UI.
+- **The consent dial reaches chat.** `/api/chat/tools/execute` and `/preview` accept
+  `permission_level`; `full` no longer requires an authorized folder; the composer
+  has a permission pill. `web_search`/`web_fetch` still ask every time at every level.
+- **Rootless tools are declared without a folder**, so search, memory and thinking
+  are usable in a plain chat instead of the pill being a no-op.
+- **Voice has its own settings section** with a microphone test and a TTS preview;
+  dictation errors are rendered in the composer; audio attachments are transcribed to
+  text (no audio bytes in the database); read-aloud strips Markdown; `speech_tts_auto`
+  reads each completed reply once.
+
+## [2.1.1] - 2026-11-27
+
+Version consolidation, the dead-path sweep, the restored 1.0 surfaces, and the
+agent tool consent levels. The waves shipped as `[Unreleased] — 2.2 ...` sections,
+which never matched the version any manifest declared: `tauri.conf.json`,
+`Cargo.toml`, `Cargo.lock` and `ui/package.json` all said `2.1.0` while the
+changelog announced 2.2, and the repository root `package.json` said `0.0.0`. One
+number now, everywhere, enforced by a gate that covers every manifest instead of
+five of them.
+
+### Changed — the agent capability moved into chat; two pages deleted (2026-11-28)
+
+- **The Agent workbench page is gone.** It was the wrong shape: a separate screen
+  with a required folder and a "task" box, as if the capability were a lab bench.
+  Chat already ran a multi-turn tool loop with per-call approvals, so the page only
+  added a second conversation surface. `/api/agent/*` and its client stay as the
+  documented external run API (six methods recorded in `INTENTIONALLY_UNWIRED` with
+  that reason).
+- **Compare and dashboard pages deleted.** Compare was a read-only experiment that
+  persisted nothing and could not call tools; the dashboard duplicated the toolbar
+  capsule. Four lifecycle actions that lived *only* on the dashboard — restart,
+  remove, instance diagnosis, copy launch command — moved to a new **Instances** tab
+  on the observability page, next to the logs that make their effects visible. The
+  zero-call gate caught their loss the moment the page was deleted, which is how the
+  capability regression would otherwise have shipped.
+- **The parameter editor is a group rail + one group at a time.** Eight entries on
+  the left (with parameter counts), a single column of `label … control` rows on the
+  right, and a search that spans every group instead of filtering the selected one.
+  The 92-control scroll was the "又臭又长" complaint.
+- **Parameter memory.** The editor remembers the values a model was last launched
+  with, keyed by runtime + model path, and offers a one-click restore/clear. Stored
+  in `localStorage` only (documented): the config file is application settings and
+  per-model launch drafts would grow it without bound.
+- **Presets can finally be used.** "Open in parameter editor" applies the whole set
+  through a handoff slot; "Launch with this preset" starts an instance through the
+  same preflight gate. Until now `presetsApi` had no caller outside the presets page
+  — editable, clonable, exportable, unusable.
+- **Composer pills are icon-only.** A 28px square with an active-state dot replaces
+  the glyph-plus-label button; the name lives in the tooltip and `aria-label`.
+
+### Added — workbench run options and multiple knowledge bases (2026-11-28)
+
+- **The Agent workbench can bind MCP servers and enable tool packs.** Both were
+  backend-only; the start form now offers them, and an untouched form sends a
+  byte-identical request (`mcp_server_ids` only when non-empty,
+  `include_tool_packs` only when true) — pinned at the object level with
+  `Object.keys` and on the wire with a captured request body. A server disabled
+  on the Tools page after being ticked is dropped from the payload instead of
+  being silently ignored by the backend. Adding the workbench to the axe page
+  list surfaced a real `scrollable-region-focusable` defect on the event console
+  (tall enough to scroll, no keyboard entry point); fixed with a focusable,
+  labelled region rather than by removing the page from the gate.
+- **A conversation can bind up to 8 knowledge bases.** `knowledge_base_ids`
+  lands as a lazily-migrated JSON column and is mirrored both ways with the
+  legacy `knowledge_base_id`, so old clients keep working and the two channels
+  cannot drift. Retrieval is one `search_many` call: embeddings batched per
+  embedding model, passages de-duplicated by `(base_id, chunk_id)`,
+  score-ordered, and **capped at the single-base budget** — binding more bases
+  must not push the chat history out of the context window, and the UI says so
+  in the selector. A broken base no longer kills the turn: the rest are searched
+  and the skipped ones are named in a new CORS-exposed
+  `X-LunarShroud-Knowledge-Notes` header. Citations and the Markdown export
+  attribute each passage to its base.
+
+### Added — agent tools, MCP and the composer pills (2026-11-28)
+
+The "model can act" surface was rebuilt, tripled, and moved into the chat
+composer. Three channels now exist, and every one of them reuses the guards the
+originals already paid for:
+
+**16 built-in tools.** `backend/core/agent_declarations.py` declares them; the
+frontend mirrors the same name set in `ui/src/lib/ported/chatTools.ts`, and a
+contract test fails the moment the two drift. The 1.0 module had only three
+read-only tools and 2.0 carried exactly that. Added `list_directory`,
+`get_file_info`, `create_directory`, `move_path`, `sequential_thinking` and
+three persistent-memory tools. Every path tool resolves through the same
+`resolve_inside` sandbox as the originals; write-class tools — including memory
+writes — ask on **every call**; and the memory tools manage the same
+`chat_store` the memory panel shows, so an approved note is exactly the text the
+panel will later display.
+
+**MCP.** A client for servers *the user already runs*, never an installer:
+`mcp_registry.py` (the registry is `mcp_servers.json` inside the data directory;
+stdio / SSE / streamableHttp; loopback-only URLs unless
+`LUNARSHROUD_ALLOW_REMOTE_ENGINES=1`; env values masked on every response path),
+`mcp_client.py` (newline-delimited JSON-RPC over stdio, httpx for HTTP;
+`shell=False`; `which_on_path` re-resolution at **every** spawn — a planted
+same-named executable in the backend's working directory is refused, measured;
+`sanitized_child_env()` base plus the user's env on top; 1 MiB line and 32 MiB
+session budgets; a timeout kills the whole process tree; `trust_env=False`,
+`follow_redirects=False`) and `mcp_tools.py` (wire names
+`mcp__<server>__<tool>`, at most 63 characters, deterministic dedupe computed
+across all enabled servers; a 60-second listing cache; MCP calls always grade
+**high**, so `delegate` asks every time; `disabled_tools` is filtered at
+declaration and still refused, readably, at execution;
+`disabled_auto_approve_tools` never session-approves). The global gate
+`mcp_enabled` defaults to **false**, and the session binding is the
+conversation's `enabled_mcp_servers` parameter.
+
+**Tool packs.** A second no-code channel: drop
+`DATA_DIR/tools/<pack>/tool.json` (name / description / command / args / env)
+into the data directory. Enable state lives in `tools-state.json` — the user's
+manifest is never rewritten; packs start **disabled**, and a pack whose command
+cannot be resolved is refused enable instead of enabled-and-broken. Execution
+uses a fixed argv (the model supplies no arguments this round — model-provided
+argv is the first source of command injection), the `minimal_child_env()`
+allow-list plus the manifest env, no shell, and re-resolves `argv[0]` on every
+run. Wire name: `tool_<pack>`.
+
+**One catalogue API.** `GET /api/tools/catalog` serves builtins, MCP servers and
+packs in a single reply and is cache-only by contract — zero spawns, zero
+network on a GET. Alongside it: MCP CRUD
+(`POST/PUT/DELETE /api/tools/mcp-servers`, `/probe`, `/refresh`) and pack
+enable/scan. The new **Tools page** (nav: 工具, wrench icon) renders that reply:
+a built-in grid, MCP server management (add / edit / delete / probe / refresh,
+env masked) and a tool-directory section showing the pack path with an
+"open folder" action.
+
+**The composer pills.** The chat input is now the first-class surface for what a
+conversation may reach: 工具 (a builtin checklist over the real catalogue plus
+MCP binding rows and a manage entry), 联网搜索 (rendered only when the global
+gate could actually pass; the tooltip names the endpoint host), 知识库, and
+Agent (the tooltip states the global consent level). Every pill writes through
+the same conversation-params path the right-hand inspector uses — no parallel
+store — and a new `enabled_tools` conversation param means absent = all tools,
+`[]` = none, a list = exactly those. A live status strip above the composer
+announces in-flight calls (300 ms debounce, `aria-live="polite"`); it informs,
+it never decides.
+
+**Approval hardening.** A pending card stays pinned expanded and auto-scrolls
+into view once. A third decision — 「本会话总是允许此工具」 — grants in-memory,
+per conversation, and is offered **only** for the 16 static built-ins (never for
+`mcp__*`, `tool_*`, `web_search` or `web_fetch`, whose consent is per call). The
+auto-run loop it unlocks is capped at 8 executions and aborts on Stop.
+
+**`web_fetch`** (landed with the backend wave, recorded here because it
+completes the same surface): a second network egress sharing web_search's gate,
+any http(s) URL, per-call approval showing the full URL, redirects refused
+(pinned against a real loopback 302 server), 256 KiB response cap.
+
+**The Agent workbench start route** accepts optional `mcp_server_ids` /
+`include_tool_packs`. The backend wiring is done; the UI picker is not built
+yet, and the docs describe the API surface, not an interface that does not
+exist.
+
+### Changed — tree hygiene alongside the tools round (2026-11-28)
+
+- The `api.*` i18n namespace is gone: zero `api.*` keys remain in any of the
+  three dictionaries.
+- Module docstrings under `backend/api/` no longer point at the excluded
+  internal roadmap ("ROADMAP §P1") — the §2.34 class of defect, in source
+  comments this time.
+- `backend/api/__init__.py`'s domain list and `__all__` now match the routed
+  modules (`chat_instances` left with the deleted 1.0 iframe; the domains added
+  since 2.0 listed, `tools` included).
+- `docs/README.md` gained the two indexes it was missing: `ASSETS.md` (asset
+  licensing and icon regeneration) and the dated RAG design notes under
+  `docs/design/`.
+
+### Fixed — the first full browser run on a real desktop (2026-11-28)
+
+- `POST /api/computer/capture` returned a **500** when the Win32 driver was
+  registered but the session could not reach the desktop (a bare
+  `RuntimeError("BitBlt failed …")` escaping the policy layer). The policy now
+  wraps any driver failure into `ComputerUseError("screen capture failed: …")`
+  (cause chained), so every route answers a readable 400 — AGENTS §2.39.
+  Pinned by `test_a_driver_failure_is_a_readable_error_never_a_raw_exception`.
+- `nav-order.spec.ts`'s exact navigation list did not know about the new Tools
+  page; `settings-search.spec.ts` still asserted the pre-consent-levels copy
+  block. Both updated to the current reality, and the ten i18n keys orphaned by
+  that copy's removal (`settings.securityAlwaysAsk*` / `securityNoBypass`) are
+  deleted from both locales.
+- `computer-use.spec.ts` assumed "source run ⇒ no screen driver" — false on any
+  machine with a desktop session (§6.9). It now branches on the observed
+  `driver` state and restores the shipped default in `test.afterEach`, so a
+  failing test can no longer leak `computer_use_enabled: true` into later specs
+  on the shared backend (measured: it cascaded three failures across runs).
+
+### Added — agent tool consent levels (2026-11-27)
+
+Four tiers, replacing an arrangement where "every write asks" was the only policy
+and the Security page stated, as a product fact, that no bypass existed. That was
+true of the code and false as a policy: an agent workbench needs a middle setting
+and an explicit high-trust setting, and a tool that cannot be trusted by degree
+sends people looking for a looser one.
+
+| Level | Asks | Confined to the authorized folder |
+|---|---|---|
+| `request` (default) | every write and command | yes |
+| `delegate` | only when `preview.risk == "high"` | yes |
+| `auto` | never | yes |
+| `full` | never | **no** |
+
+`auto` and `full` are deliberately different: "stop asking me about the folder I
+picked" and "I no longer care which folder" are different decisions, and the level
+that grants the first must not silently grant the second.
+
+**No level changes four things**, because they are integrity checks rather than
+trust decisions: `argv[0]` is still resolved through `which_on_path` (a bare name
+handed to `CreateProcess` lets the *parent's* cwd decide what runs); child
+processes still get `sanitized_child_env()`; commands still run without a shell;
+and UNC paths are still refused at every level, including `full` — a network share
+is an outbound connection, which is a different question from which local files
+the model may name. An unknown level is refused rather than coerced.
+
+The level is stored **on the run**, so a change mid-run affects the next tool
+rather than retroactively re-gating work already planned.
+
+Two defects found while building it, both by tests written for this change:
+
+- **`full` reported the wrong path.** `read_file` returns a path relative to the
+  root it was given, and `full` rebases the root to the target's parent — so the
+  tool result said `note.txt` for a file several directories away. The transcript
+  and the log would both have named a path that exists nowhere the user can look.
+- **The first version of the tier tests could not tell `full` from broken.** Every
+  assertion was a refusal. `test_full_accepts_an_absolute_path_outside_the_root`
+  and `test_full_reports_the_path_it_actually_read` assert the positive behaviour,
+  because a suite that only checks refusals passes when every path is rejected.
+
+### Added — 1.0 surfaces that 2.0 dropped (2026-11-27)
+
+Each of these had complete backend support and complete bilingual copy, and no
+renderer. The i18n keys were the map: an orphaned key group is a feature a
+translator was paid for and a user cannot reach.
+
+- **First-run setup banner** (`setup.*`, 6 keys) with 1.0's two variants — no
+  server, and server-but-no-model-directory — and its two actions (settings,
+  guide). It also fixes the detection: a **registered runtime** with a non-empty
+  executable path counts as configured, which 1.0 got right and 2.0 reduced to
+  "is `llama_server_path` non-empty".
+- **Pre-launch gate** (`preflight.*`, 6 keys). Both launch paths used to render the
+  checks inline and `return` on a blocking one — pressing Launch did nothing at
+  all, with no dialog and no navigation. They now open a dialog the user answers;
+  warnings offer "launch anyway", a blocking error does not (it would fail anyway).
+  A failed preflight itself still does not block: that is a diagnostic failure, not
+  evidence the launch is bad.
+- **Diagnosis dialog actions** (`diag.openLogs`, `diag.openGuide`). "Open logs"
+  hands the instance id to the log panel, which is why it is a handoff and not a
+  link: navigating alone lands on whatever was selected last, and a *failed*
+  instance is by definition not in the running list the picker showed.
+- **Six built-in prompts** (`chat.prompt*`, 12 keys). Explain / Review / Tests /
+  Summarize / Translate / Debug, rendered above the saved list and inserted at the
+  caret through the same path a saved prompt uses.
+- **Ctrl+L model picker** (`picker.*`, 9 keys) plus the toolbar capsule as its
+  second entry point. Arrow keys move the highlight without re-rendering the list;
+  selection commits on click.
+- **Model detail: copy path and launch now** (`models.copyPath`, `models.launchNow`),
+  with companion files explaining why they cannot be launched instead of offering a
+  button that fails one step later.
+- **Copy with thinking** now emits `<label>\n\n<reasoning>\n\n<content>`, 1.0's
+  format, instead of `…\n\n---\n\n…`. The `---` was lost the moment the text was
+  pasted somewhere that renders markdown as a rule, and is noise where it does not.
+  The label is translated; 1.0 hard-coded English "Reasoning" even in the Chinese UI.
+
+### Added — data the backend already computed
+
+- **GPU process table** in the monitor. `main.py` has passed the launcher's own
+  instance PIDs into `gpu_processes` since the monitor was written, and
+  `GpuProcess` has been in `types.ts` the whole time; nothing rendered it. Follows
+  1.0's rule: show only the launcher's own processes when there are any, otherwise
+  show everything. A driver that reports a process without its footprint shows
+  `N/A`, not `NaN GB`.
+- **Runtime device table** — `devices`, `backend.family`, `probe.option_count` and
+  `domains` were all in `RuntimeProfile` and all unrendered, so "which build am I
+  running and which devices does it see" required opening `runtimes.json`.
+- **The native context ceiling is real.** The parameter page had
+  `const nativeContext = 0` with a comment saying the fix was "one backend field".
+  That field now exists (`context_length` on the VRAM estimate, read from the GGUF
+  the estimate already opens), so the `ctx_size` warning and the field's `max`
+  finally engage.
+
+### Fixed — two defects found while wiring the above
+
+- **The VRAM estimate ignored the form.** It sent only `model`, so
+  `estimate_for_model` fell back to `ctx_size=8192` / `f16` caches regardless of
+  what the user had selected. The KV term is linear in `ctx_size` and halves again
+  with a `q8_0` cache, so the panel could report "fits comfortably" for a
+  configuration it had never estimated. It now sends the current values.
+- **"Native context unavailable" only appeared when the estimate succeeded** — that
+  is, never in the case where the model could not be probed and the ceiling was
+  genuinely unknown. Moved out of the success branch.
+
+### Fixed — controls that were rendered but did nothing
+
+- **`chat_stats_mode`, `chat_tool_display`, `chatRightView`.** All three were
+  written by the settings sheet, validated by the backend and persisted to
+  `config.json`, with no reader: the first had no consumer at all, the second's
+  receiving component accepted a prop its caller never passed, and the third was a
+  persisted store value no component read. All three now work; `chatRightView`
+  drives the inspector's 1.0 two-view split (Configuration / Integrations).
+- **`window.prompt` in the runtime-rename control.** WebView2 returns `null`
+  immediately, so rename was a silent no-op in the packaged build. Replaced with an
+  inline row — the pattern `ChatSidebarList` had already proved.
+- **Four client type lies** corrected against their routes, and
+  `GET /api/skills/{id}` given the client method it never had.
+
+### Changed — the gates that let this happen
+
+- **The version gate read five places.** It now reads eight (both lock files, both
+  `package.json` files, both READMEs) and rejects a document that calls a
+  superseded version current.
+- **New gate: a config key the UI writes must be read outside the settings sheet.**
+  It strips comments before matching — the first version matched prose and passed
+  on a key that had already been unwired. Keys whose consumer is not the React
+  layer are listed with a `backend:` / `shell:` prefix and a reason.
+- **The client-method sweep now scans `lib/agent/client.ts`** as well as
+  `lib/api/index.ts`. It immediately found three methods that had been invisible to
+  both the sweep and its freeze list.
+- **Deleted paths that pointed at the 1.0 tree**: five root `package.json` scripts
+  running `node --test frontend/tests/*.test.mjs`, both READMEs' `Push-Location
+  frontend` blocks, and `ui/scripts/port-locales.mjs` (whose own header said to
+  delete it in the change that removed the old frontend).
+
+### Removed — repository cleanup (2026-11-27)
+
+Three independent audits (backend, frontend, docs/directories) were run to answer
+one question: what is in this tree that nothing uses? Everything below was
+confirmed to have **zero** production callers before deletion; nothing was removed
+because it "looked old".
+
+**Two settings that changed nothing.** `web_search_timeout_seconds` and
+`model_download_max_bytes` were rendered in Settings, validated, persisted — and
+ignored, because `core/web_search.py` used its own 10-second constant and
+`core/model_download.py` compared against its own 32 GiB constant. Both now read
+the configured value (clamped where it is used, since the config file is
+hand-editable). A user who set "3 seconds" or "1 MiB" was silently getting 10 and
+32 GiB.
+
+**Backend symbols with no caller:**
+
+- `engine_client.collect_chat` — a second copy of `chat_collect.collect_reply`,
+  plus `_merge_calls` (byte-identical to `chat_collect`'s), `estimate_tokens`,
+  `estimate_messages`, `probe_sync`, and the ratios they used (~180 lines).
+- `schedule_rules.missed_occurrences` and `month_bounds` — neither is called;
+  the first claimed to be "used for reporting" and nothing reports.
+- `gguf_probe.clear_vocab_cache`, `server_probe.clear_devices_cache` — reachable
+  twins of the sibling `clear_*_cache` functions, with zero references anywhere.
+- `main._runtime_error` — byte-identical duplicate of `api/runtimes.py`'s.
+- `Instance._stderr_thread` (declared, never assigned or read) and the
+  per-instance `subscribe_status`/`unsubscribe_status` pair — a second
+  notification mechanism with no subscriber; `/ws/instances` uses the
+  manager-level broadcast. Its two tests now assert that channel instead.
+
+**Frontend dead weight:**
+
+- `features/chat/queries.ts`: six hooks (`useCreateConversation`,
+  `useUpdateConversation`, `useDeleteConversation`, `useBranchConversation`,
+  `usePromptLibrary`, `useConversation`) that no component imported — the sidebar
+  calls `chatsApi` directly. 119 → ~35 lines.
+- Five dead store members (`setInspectorWidth`, `setSettingsTab`,
+  `UI_STORAGE_KEYS`, `selectChatInstances`, `useInstance`, plus
+  `InstanceState.updatedAt`, which was written and never read).
+- Five `export { X };` tails whose `X` nothing imported from that module.
+
+**A documented route that only the deleted 1.0 frontend used:**
+`backend/api/chat_instances.py` and its client method are gone. It served the
+iframe embed, which 2.0 removed; the gateway has its own model listing.
+
+**Docs deleted as stale and internally contradictory.** Five internal files went:
+the evolution index (still at 0.9.0-beta.1 and still describing a dual-channel
+product with an installer), a completed chat-parity plan whose own exclusion note
+said it only misleads, a finished handover task queue that asserted "this is not a
+git repository" about a repository with 28 commits, the fork/publish record, and a
+gitignored `CLAUDE.md` describing the 0.9 installer pipeline. Their names are not
+repeated here: a changelog entry that points at a deleted file sends the reader to
+a 404.
+
+**Three published files pointed at paths that do not exist** — the audit found
+these are what a reader actually follows, so they were fixed rather than deleted:
+`ASSETS.md` named `frontend/assets/logo.png` (now `ui/public/logo.png`),
+`tools/README.md` named `frontend/tests/browser/` (now `ui/tests/browser/`), and
+`docs/ARCHITECTURE.md` said "the frontend is static HTML/CSS/JavaScript" in a
+document whose own first section says it is React.
+
+**Two documentation statements were made false by this release:** the Security
+page said the approval prompt could not be turned off (four levels now exist), and
+`docs/AGENT_WORKBENCH.md` opened with "every write and every command asks first".
+Both now describe the level table and, separately, the four guards that no level
+changes.
+
+**`AGENTS.md` §5 was an entire section about deleted code.** It described
+`panel_views.emptyStateHtml`, `renderSidebarList`, `appCtx.refreshList()`,
+`.panel-list-item` — every symbol zero-hit in `ui/src` since `frontend/` was
+removed. §2.27 had the same problem plus a claim about the browser gate that is no
+longer true. Both were rewritten against the React tree; the principles survived,
+the 1.0 vocabulary did not.
+
+### Verified
+
+```text
+python -m pytest backend/tests -q        → 1701 passed, 1 skipped (2m32s)
+python -m ruff check backend tools       → All checks passed
+cd ui && npm run build                   → typecheck + vite build clean
+cd ui && npx vitest run                  → 160 passed (8 files)
+python tools/check_release_mirror.py     → CLEAN (367 files)
+```
+
+The two new gates were red-green checked: removing `timeout=` from the search call
+makes the enforcement gate fail naming `web_search_timeout_seconds`, and reverting
+`ui/package.json` to an old version makes the manifest gate name that file.
+
+### Fixed — the chat background image never displayed (2026-11-28)
+
+Reported from real use with screenshots: a background set in Settings showed
+nothing. Both delivery paths were dead, and neither threw an error.
+
+- **Thread background.** The layer is `position: absolute; z-index: -10` inside the
+  transcript container, which was `position: relative; z-index: auto` — **not** a
+  stacking context. So the layer joined the *root* stacking context and painted
+  before the opaque backgrounds of non-positioned ancestors (`--chat-well` on the
+  page shell, `--canvas` on the app root): the picture was drawn and then covered.
+  Reproduced with a runtime-generated diagnostic stripe image — the layer existed,
+  1165×824, `backgroundImage` set, screen uniformly grey. Fixed with
+  `isolation: isolate` on the container; verified in a real browser: stripes
+  visible, scrim applied.
+- **Whole-window wallpaper.** `body::before` painted the picture, but every pane
+  (`--panel`, `--chat-well`) painted its full opaque theme colour on top — "铺满整窗"
+  was true of the layer and false of what anyone could see. Fixed by deriving
+  translucent surface tokens with `color-mix` from the **current** theme value when
+  the wallpaper is on (one code path for both themes, recomputed on theme switch);
+  `--surface` stays opaque so messages remain readable.
+- A connected defect: with the whole-window wallpaper on, the picture painted
+  **twice** (fixed layer + thread layer, different `cover` geometry, a seam at the
+  pane edges). The thread layer now keeps only its readable scrim when the
+  whole-window mode is on.
+
+### Fixed — tool calling: the silent dead state and the copy that pointed nowhere (2026-11-28)
+
+Reported alongside the background issue, with screenshots: Agent 模式 checked, no
+tool folder selected, and the model had no tools at all. That is exactly what the
+code does — `chatToolDeclarations` returns `[]` without an authorized folder, so a
+checked box with no folder declared **nothing**, silently. Three fixes:
+
+- **The state is now named where it happens.** The tool folder bar (and the
+  inspector's Agent 模式 checkbox) shows an amber warning when Agent 模式 is on
+  without a folder: "不选目录时不会声明任何工具（读文件、写文件、运行命令都不可用）".
+  Verified in a real browser: checking the box with no folder shows the warning.
+- **The stale copy is gone.** `chat.toolNoRoot` said "点击工具栏的「工具目录」先授权"
+  — the toolbar has no such button (the button lives in the bar itself). Replaced
+  with copy that describes what a folder enables, in both languages.
+- The folder bar now receives the conversation's `agent_mode` so its warning can
+  reflect the actual state instead of guessing.
+
+Also verified while here: `web_search` returning "I cannot access the internet" with
+no endpoint configured is the designed triply-gated behaviour, not a tool bug.
+
+### Packaged (2026-11-28)
+
+Rebuilt and re-verified end to end — this zip is the first to contain everything
+above:
+
+```text
+release/LunarShroud-2.1.1-portable-x64.zip   40.7 MiB, 772 entries
+  zip      sha256 00ca47586de74d9d2f450892319c6fddb42340deef57ec25e184f0cc895cf583
+  launcher sha256 068e3cb6069a01bfc75d194d7b5fa70fbb022c33e1009c82ab89a73cece92611
+  backend  sha256 74269ee24141a2b1670a21fc00ff7cda212392f34fd9d127783f20b2d5b6bb84
+```
+
+`ui/dist` was confirmed newer than every frontend edit **before** the launcher
+build (the previous round nearly shipped a stale embed), and the fixes were
+confirmed present in the shipped assets (`不会声明任何工具`, `relative isolate`).
+Extracted to a clean directory: window created and visible, backend startup
+complete, WebSocket accepted, no-token 401 / forged-session 404, `data/` beside the
+extraction, taskkill leaves zero processes, maintainer's `%LOCALAPPDATA%` config
+untouched.
+
+Real backend (`tools/dev_backend.py`, isolated data dir) driven with Chromium:
+the four consent tiers render and a click saves (`persisted: delegate` read back
+from `/api/system/config`); an unknown level answers 400; the GPU process panel
+renders; Ctrl+L opens the picker; the inspector renders both views; the built-in
+prompts are listed. **Console errors: none.**
+
+### 2.2 waves 5–7 — voice, the browser decision, computer use (2026-11-26)
+
+Voice, the built-in-browser decision, and computer use.
+
+#### Added — voice (wave 5)
+
+- **Speech-to-text through an engine the user runs**, not a bundled model. Whisper
+  is a different binary with a different API, and every local option
+  (faster-whisper, openai-whisper) pulls in torch and CUDA wheels that would take
+  the portable package from 40 MB to gigabytes — `AGENTS.md` §4 rules that out.
+  Users who want local speech already run a whisper.cpp or faster-whisper server;
+  both expose `/v1/audio/transcriptions`, so the launcher registers one like any
+  other engine and asks it.
+- **Recording is local.** `MediaRecorder`, not `SpeechRecognition` — the latter is
+  backed by Microsoft's cloud in WebView2, which would quietly break "everything
+  stays on this machine".
+- **Text-to-speech uses the system voices** (`speechSynthesis`): no model download,
+  no network. The voice list is read through `voiceschanged` because Chromium
+  populates it asynchronously — reading once at mount finds nothing.
+- The microphone renders **only** when an engine is configured and the webview
+  exposes both `MediaRecorder` and `getUserMedia`.
+
+#### Decided — no built-in browser (wave 6)
+
+Loading an arbitrary site inside the app requires widening `frame-src` on the very
+WebView that carries the session token and the management UI, and `iframe` is not
+an alternative (most sites send `X-Frame-Options: DENY`). External links keep going
+through `open_external_url` (`ShellExecuteW`) to the system browser, with
+`on_new_window` registered so `target="_blank"` reaches it. Two gates now fail if
+anyone adds a remote origin to `frame-src` / `connect-src`, or removes the
+new-window handler.
+
+#### Added — computer use (wave 7)
+
+Screen capture and input injection behind four boundaries, each a separate
+mechanism rather than a flag:
+
+1. **Off by default.** Every route is a 403 while `computer_use_enabled` is false,
+   and the panel does not mount.
+2. **The allow-list is necessary.** The foreground process must match it; an empty
+   or unknown process name is refused rather than guessed.
+3. **The never-touch list wins over the allow-list.** `cmd`, PowerShell, terminals,
+   `regedit`, `diskpart`, password managers and the logon/elevation UI are refused
+   *even when allow-listed* — approving Notepad must not become approving "Notepad,
+   then whatever it opens".
+4. **The escape hatch is checked before every injection.** A pointer in any screen
+   corner revokes control for that action; an unreadable pointer counts as revoked.
+
+Coordinates are **refused, not clamped**, when they fall outside the capture they
+claim to come from — clamping turns a model's arithmetic error into a click
+somewhere it did not intend. An unknown action kind is refused rather than ignored,
+because silently doing nothing teaches the model that its call succeeded.
+
+The policy (`backend/core/computer_use.py`) is pure logic over an injected driver,
+so all 46 boundary tests run without a display.
+
+**The driver is real, not a stub.** `backend/core/computer_use_win32.py` reaches GDI
+and `SendInput` through `ctypes` — the backend is a separate process from the Rust
+shell, so a Rust command would have needed a new IPC channel with its own auth. It is
+registered at startup by `lifespan`, and a platform without it reports `driver:
+false` instead of pretending the switch works.
+
+#### Verified against the real desktop
+
+```text
+driver registered at startup            → /api/computer/status {enabled:false, driver:true}
+capture, feature off                    → 403
+capture, no allow-list                  → 403 "哔哩哔哩.exe is not on the allow-list"
+                                          (the refusal names the real foreground process)
+capture, allow-listed                   → 200, 1707×1067, 751,943-byte PNG,
+                                          every chunk CRC valid
+act, approved:false                     → 403 "this action has not been approved"
+act, approved:true (move to 300,300)    → 200, pointer really moved, then restored
+act while pointer in a screen corner    → 403 "control was taken back", pointer unchanged
+```
+
+`type` uses Unicode injection (layout-independent, so CJK is typed as itself); `key`
+presses in order and releases in reverse so `ctrl+shift+s` is not seen as three
+separate shortcuts. A key name the table does not know is refused rather than
+skipped.
+
+#### Two defects found while building the driver
+
+1. **`GetDC` lives in `user32`, not `gdi32`.** Binding it on gdi32 raised
+   `function 'GetDC' not found` at construction — caught because `build_driver()` was
+   exercised directly instead of only through a mock.
+2. **A `GetDIBits` DIB is bottom-up by default.** Without a **negative** `biHeight`
+   the capture is vertically mirrored and every click lands at the mirrored y.
+
+Neither is reachable through a fake driver, which is why the driver was run against
+the real desktop before this entry was written.
+
+#### Gates
+
+```text
+python -m pytest backend/tests -q             → 1658 passed, 1 skipped
+python -m ruff check backend tools            → All checks passed
+cd ui && npm run build                        → typecheck + build clean
+cd ui && npx vitest run                       → 160 passed (8 files)
+cd ui && npx playwright test                  → 55 passed, 1 skipped
+python tools/check_release_mirror.py          → CLEAN (365 files)
+```
+
+New gates: `test_no_remote_origin_is_allowed_to_frame_or_connect` (red-green checked
+by adding `https://example.com` to `frame-src`),
+`test_the_shell_opens_external_links_in_the_system_browser`,
+`test_computer_use.py` (38 policy assertions), `test_computer_use_api.py` (8 route
+assertions), `test_computer_use_win32.py` (8 driver/encoder assertions, including
+PNG chunk CRCs and a red-green on the colour type), and four browser specs for the
+disabled/enabled states.
+
+#### A process failure worth recording, again
+
+The first computer-use browser run failed because the dev backend was still the
+process started **nine minutes before** the route file was written: `/api/computer/status`
+answered `unknown endpoint`. This is the second time in this session that a stale
+process produced a "product defect" that was really a stale process — the first was
+a stale `ui/dist`. **Check what is actually running before believing a red test.**
+
+#### Packaged build rebuilt and verified for waves 5–7
+
+```text
+backend   PyInstaller onedir, run from backend/ (see below)
+launcher  cargo tauri build --no-bundle (CARGO_TARGET_DIR outside the repo)
+zip       40.7 MiB, 772 entries
+  sha256 (zip)      4db7a01101d2ffce010358c6d389bceb2430c53658796b11b580736cafa267b0
+  sha256 (launcher) 47d7aa9663484f80def6269aac7f29697882ad86e9c9ebc0d0714a10308887e5
+  sha256 (backend)  46914c993d1aaaeaba0a6c1592d0328054474afb8a420ef867327cfe22d98bd1
+```
+
+Extracted to a clean directory and driven through the real UI/API:
+
+```text
+launcher-boot.log
+  setup: main window created · hwnd=0x1210c0 visible_before=true visible_after=true
+backend.log
+  computer use: Win32 screen driver registered
+  Uvicorn running on http://127.0.0.1:17520
+  "WebSocket /ws/instances" [accepted]
+GET /api/computer/status without a token  → 401
+GET /api/computer/status with the token   → {enabled:false, driver:true}
+                                  ← ctypes binds GDI/SendInput inside PyInstaller
+capture while disabled                    → 403
+capture with an empty allow-list          → 403 "<foreground>.exe is not on the allow-list"
+capture, foreground allow-listed          → 200, 1707×1067, 1,735,101-byte PNG,
+                                            chunks IHDR/IDAT/IEND, all CRCs valid
+act while pointer is held in a corner     → 403 "control was taken back"
+```
+
+#### Three defects this packaging round found
+
+1. **`PyInstaller` was run from the repository root**, so it wrote `<repo>/dist/`
+   and left the **previous** build in `backend/dist/`. The deployer copied the stale
+   one and the shipped exe was missing `computer_use_win32`, `model_download` and
+   `computer_use` entirely. Nothing failed: both directories are a valid onedir
+   runtime, `build.rs` was satisfied, and every unit test passed. Caught by reading
+   the exe's mtime (nine minutes older than the source) and searching the binary for
+   the new module names. Pinned by
+   `test_a_built_runtime_is_not_older_than_the_source_it_ships`, and
+   `docs/BUILDING.md` now says the `Set-Location backend` is load-bearing.
+2. **The corner escape hatch was single-sample and therefore unreliable.** Measured
+   on a real desktop: an injected move to `(0, 0)` read back `(1, 1)`, then
+   `(0, 46)`, then `(0, 7)` — a foreground application with mouse capture was moving
+   the pointer. A single read either misses the gesture or fires on a transient.
+   The check now takes three samples and requires **all** of them inside the corner
+   region; a user holding the pointer there satisfies it, an application nudging it
+   does not. Two tests pin it (jitter is not a gesture; one corner sample is not
+   enough), both red-green verified.
+3. **`docs/BUILDING.md` was ambiguous about where the runtime lands**, which is what
+   produced defect 1. It now states the consequence explicitly.
+
+#### Not verified
+
+- **`type` and `key` were not exercised against a live application.** They are
+  structurally verified (Unicode event pairs, press/release order, an unknown key
+  refused) but nobody has typed into a real window through this path. `move` and
+  `click` were verified end to end on the real desktop.
+- **Multi-monitor capture is not implemented.** `monitor != 0` is refused rather than
+  silently treated as the primary display, so a user asking for monitor 2 is not
+  shown monitor 1 and told it worked.
+- **Some windows capture black.** `CAPTUREBLT` includes layered windows, but hardware
+  overlay surfaces (certain video players) do not composite into a GDI capture. That
+  is a documented Windows limitation, not a defect here.
+- **No live transcription.** There is no whisper server on this machine, so the
+  transcription path is verified against a stand-in HTTP endpoint that records what
+  it received; it was not run against real audio.
+- **TTS was not heard.** The hook and the settings are wired and typechecked; nobody
+  has listened to a reply being read out.
+- **The packaged build was not rebuilt** after waves 5–7. The driver is inside the
+  Python backend, so it will ship with the next PyInstaller build without further
+  change — but that has not been run.
+
+### 2.2 wave 4 — the optional model downloader (2026-11-26)
+
+The optional model downloader, built to the six constraints `docs/OFFLINE.md` had
+written down before any code existed.
+
+#### Added
+
+- **`backend/core/model_download.py`** — one model file from a source the user
+  types. Bytes stream to `<dest>.part` while a SHA-256 is computed; `os.replace`
+  only after the digest and the declared length agree. A truncated body, an LFS
+  pointer and a captive-portal HTML page all fail that check. The declared size is
+  compared against what arrived, because a resume that transfers nothing is
+  otherwise indistinguishable from a completed download.
+- **`POST /api/models/download`** and **`/cancel`**. Three conditions are enforced
+  in the route, not only in the UI: the feature is enabled, a directory is
+  configured, and the request carries a URL. Missing any one means nothing is
+  fetched.
+- **Settings → General → Model downloads**, off by default: the switch, a target
+  directory (empty falls back to the default model directory) and a per-download
+  ceiling. The download entry point on the Models page **does not render** while
+  the feature is off — a button that always answers 403 reads as a broken app, not
+  as an opt-in feature.
+- **A download dialog** that shows the finished file's byte count and SHA-256. It
+  shows the digest as a fact the user can check; it does not say "verified",
+  because the launcher verified that the bytes match *what arrived*, not that they
+  are the file the publisher intended.
+
+#### Bound, and tested as bound
+
+- No built-in mirror: the module contains no remote host literal, and a gate reads
+  it to keep that true.
+- `follow_redirects=False` (a redirect is a different host than the one typed) and
+  `trust_env=False` (an inherited proxy is not a host the user named).
+- Cancellation is a marker file read fail-closed, and it is **not** a mirror
+  failure. Worth recording: the first implementation **cleared the marker at the
+  start of `download()`**, so a cancel that arrived while the transfer was running
+  was silently erased — the cancel test caught it (`assert 'done' == 'cancelled'`),
+  and the clear moved into the `finally` block.
+- A 32 GiB ceiling checked against both the declared length and the bytes actually
+  read, plus a free-space check before the first chunk.
+
+#### Verified end to end, not only in unit tests
+
+```text
+disabled            → 403 "the model downloader is disabled; enable it in Settings"
+enabled + download  → 200 {'bytes': 200008, 'sha256': '9fe9363a…', 'state': 'done'}
+sha256 matches the source file byte for byte
+404 source          → 502 "the source answered HTTP 404"
+non-.gguf name      → 400 "the source URL must end in a .gguf file name"
+remote cleartext    → 400 "plain http is only allowed for a loopback source…"
+credentials in URL  → 400 "credentials in the URL are refused…"
+after four failures → no .part files left behind
+```
+
+#### Deliberately not done
+
+- **No search, no listing, no quantisation picker.** The user pastes a URL. A
+  catalogue would need a remote service to keep current, which is the thing the
+  offline contract exists to avoid.
+- **No resumable transfer.** `.part` is removed on failure rather than kept: a
+  resume needs an ETag/If-Range negotiation, and getting it wrong produces a file
+  that looks complete and is not. Refusing to resume is the honest behaviour until
+  that negotiation exists.
+- **No background queue.** One download at a time, foreground. A background job
+  needs persistence for "what was downloading when the app closed", which is a
+  design of its own.
+
+### 2.2 wave 3 — settings surface and chat preferences (2026-11-26)
+
+The settings surface was eleven flat entries, ordered by when each feature was
+built, with no way to find anything and ten chat preferences that existed on the
+wire and nowhere in the UI. This wave groups it, makes it searchable, and wires
+the chat side.
+
+#### Added — settings surface
+
+- **Grouped into four sections with a search box**: Personal (Profile / General /
+  Appearance / Chat / Shortcuts), Connections (Local API / Server & ports / System
+  & engines), Capabilities (Knowledge base / Scheduled tasks / Usage), Data &
+  diagnostics (Security / Data / Developer / About). The search matches the
+  translated label **and** a keyword list, so "rag" finds the knowledge base and
+  "壁纸" finds appearance. A miss says "no matching settings" rather than showing
+  an empty column that reads like a crash.
+- **Profile** — your name and the assistant's, moved out of the Chat section: they
+  are app-wide identity, not a property of one conversation. The config keys did
+  not change, so existing values keep working.
+- **Security** — one page that states which actions always ask (writes, commands,
+  web search), plus the pre-launch guardrail. It deliberately offers **no** way to
+  turn that off: a "run everything automatically" switch would demote AGENTS §2.37
+  from an invariant to a suggestion.
+- **Shortcuts** — what each key does. Only the send key is editable, because it is
+  the only binding backed by a config key; the rest are listed, not promised.
+- **Knowledge base** — a pointer to the per-base settings page, not a second copy
+  of the same nine fields.
+
+#### Added — chat preferences (10 new config keys, all closed sets)
+
+`chat_queue_mode` · `chat_auto_scroll` · `chat_stats_mode` · `chat_show_model_name`
+· `chat_show_reply_time` · `chat_tool_display` · `chat_paste_threshold` ·
+`chat_share_draft` · `chat_width` · `chat_composer_position`
+
+Every one is validated as a closed set or a bounded integer, matching the existing
+`accent_preset` reasoning: a free string would let the UI render a value the
+backend then rejects with 400.
+
+- **Sending while a reply streams** now does something. `queue` holds the message
+  and sends it when the turn settles (one per pass, so the second message's history
+  is not built from a stale transcript); `steer` aborts and sends immediately, and
+  the partial answer is still persisted. Before this the button was disabled and
+  the follow-up could not be sent at all.
+- **`chat_width`** overrides `--thread-max` on the transcript's own subtree, so
+  messages and the composer move together and cannot drift out of alignment.
+- **`chat_tool_display`** maps onto the reasoning panel's existing vocabulary;
+  `chat_reasoning` still wins when set to an explicit expand/collapse, because it
+  is the older, more specific choice.
+- **Reply time and model name** are derived from real values (`stats.completed_at`,
+  else send time + elapsed; the GGUF file name rather than an instance nickname)
+  and omitted when unknown instead of printing "unknown".
+- **Long pastes become `.txt` attachments** (`chat_paste_threshold`, default 4000,
+  `0` disables). The length check applies to the *pasted* text only — a 5 KB paste
+  into an existing draft must not move the text the user did not paste.
+- **`chat_share_draft`** keeps a draft per conversation when off (previous
+  behaviour — one global draft — is what "on" restores). Drafts are memory-only:
+  an unsubmitted prompt is not saved content.
+
+#### Fixed
+
+- **Conversation export is no longer JSON-only.** 1.0 shipped Markdown and JSON;
+  2.0 kept the JSON writer and left the two `chat.exportJson` / `chat.exportMarkdown`
+  keys in the dictionary with nothing behind them. The export button now offers
+  both. Markdown keeps reasoning in a collapsed block, citations as a numbered
+  list, tool output as a quote, and names images instead of inlining megabytes of
+  base64.
+- **Five destructive actions asked for no confirmation** while smaller ones did:
+  deleting a preset, a knowledge base, the whole launch history, a backup, and an
+  instance. Each of their `*.confirmDelete` / `*.confirmClear` / `dash.confirmRemove`
+  strings already existed in both dictionaries with no caller — the copy was
+  written, the gate was not.
+- **History "clear all" swallowed its errors.** It now reports them: a failed clear
+  that looks like a success is worse than no button.
+- **Four labels named the wrong thing.** The launch dialog's context-size field was
+  labelled with the *port* help sentence ("leave empty and a free port is picked")
+  and its GPU-layer field with "runtime (optional)"; the instance card repeated the
+  port sentence over the context row; the model detail panel showed
+  "Quantization" twice, once over a byte count; and the gateway log export said
+  "CSV" while writing `.jsonl`. Wrong labels make a user fill in the wrong value,
+  so these are defects even though nothing throws.
+- **"Copy with thinking" copied only the answer.** `MessageRow` falls back to
+  `navigator.clipboard` because `ChatThread` passes no `onCopy`, and that fallback
+  ignored `includeReasoning` — the one button whose entire purpose is the reasoning
+  text produced identical bytes to plain copy.
+- **"Back to bottom" now exists.** `ChatThread`'s own docstring has promised it
+  since 2.0 and `chat.scrollBottom` had no consumer; it renders only once the
+  reader has scrolled away.
+- **`persist_instance_logs` got a control.** The setting was persisted and honoured
+  by the backend with copy in both dictionaries, and could only be changed by
+  editing `config.json`.
+
+#### Gates
+
+```text
+python -m pytest backend/tests -q             → 1558 passed, 1 skipped
+python -m ruff check backend tools            → All checks passed
+cd ui && npm run build                        → typecheck + build clean
+cd ui && npx vitest run                       → 160 passed (8 files)
+cd ui && npx playwright test                  → 43 passed, 1 skipped
+python tools/check_release_mirror.py          → CLEAN (350 files)
+```
+
+New gates: `test_release_mirror_gate.py::test_readme_settings_sections_match_the_code`
+was rewritten to count grouped entries (and caught the README still saying "eleven"
+once the count became fifteen); `ui/tests/i18n.test.ts` gained
+`every settings.* literal referenced by the source exists in the dictionary`,
+because ten new labels lived in lookup tables the `translate('…')` scan cannot see.
+
+#### Fixed — documentation that was not true
+
+- **`docs/ENGINES.md` claimed a chat path that did not exist.** Its table listed
+  "Chat: `POST /v1/chat/completions`" and `engine_client.chat_stream` was
+  implemented and covered by `manual_engine_e2e.py`, but **no route ever called
+  it**: a user could register an engine, watch it probe green, and have no way to
+  send it a message. Added `POST /api/engines/{id}/chat/completions` (SSE relay),
+  `enginesApi.chatStream`, and a **Test a message** button on each engine row —
+  a probe only proves the address answers, not that the engine will reply. Pinned
+  by `test_the_chat_route_relays_a_real_sse_stream`, which drives the real handler
+  against a real HTTP server and asserts the configured model wins over the
+  request body (red-green checked by removing that override).
+- **`docs/BUILDING.md` omitted a required flag.** It told maintainers to run
+  `Publish-PortableRuntime.ps1` after building, but the script's default launcher
+  path is `src-tauri/target/release/`, which does not exist when
+  `CARGO_TARGET_DIR` is set — and this project requires an out-of-repo target dir
+  because an in-repo one fails on `ring`. Following the document literally fails
+  with `Launcher source does not exist`. The `-LauncherSource` invocation is now
+  in the document.
+
+#### A process failure worth recording
+
+I tried to prune "unreferenced" i18n keys with a script that rewrote the three
+dictionary files line by line. It produced broken TypeScript, and recovering with
+`git checkout` also discarded every key this round had added. Two lessons: the
+"unreferenced" audit was wrong in the first place (it counted keys that are built
+at runtime as `translate('badge.' + status)`), and a generated-dictionary file is
+not a safe target for bulk edits. The keys were rebuilt by hand and the gates are
+green again; the audit was abandoned rather than repeated.
+
+### 2.2 waves 1 + 2 — capability return (2026-11-26)
+
+A capability-return round. Two things drove it: a full-repository audit of
+"backend has it, UI cannot reach it", and a re-examination of what the reference
+apps (Unsloth Studio, Cherry Studio) actually do. Both are AGPL-3.0, so this round
+read their **architecture and failure lists** and wrote its own implementation;
+no code was copied.
+
+#### Fixed — four panels that rendered nothing
+
+Each of these was an HTTP 200 with a well-formed body and an empty view, which is
+why no unit test and no type check could see them. Every one now has a gate that
+fails on the pre-fix code (red-green verified).
+
+- **History tab was always "no records".** `GET /api/history` returns a **bare
+  array**; the client was typed `{records: HistoryRecord[]}` and read
+  `data.records`. Now a bare array on both sides, pagination reads its length.
+- **Logs tab was always empty.** The instance log socket sent
+  `{timestamp, source, line}` with **no `type`**, while the consumer gated on
+  `payload.type === 'logs'` — every row was dropped. The frame now carries
+  `type: "logs"` from a single producer (`log_frame`), the history replay and the
+  live path both go through it, `logs_dropped` is surfaced as a visible count, and
+  the client's socket union lost its `{type: string; [key: string]: unknown}`
+  catch-all member (that member is why the missing field type-checked cleanly).
+- **"Connect from your tools" never rendered.** `/api/api-server/recipes` returns
+  one **flat dictionary**; the client expected `{recipes: [...]}`. Now typed
+  `ApiServerRecipes` and rendered as curl / Python / PowerShell with the base URL
+  and the key's environment variable shown.
+- **Backup sizes were always `—`.** Rows carry `bytes` / `valid` /
+  `include_logs`; the type said `size` / `verified` / `includes_logs`. Fixed
+  names, `created_at` is now `number` (epoch seconds), and a failed verification
+  is shown as a failure rather than as nothing.
+
+Two more type lies: `chatsApi.updateMessage` claimed `{deleted, title}` while the
+route returns `{message, deleted, conversation_title}` — so an edit to the first
+user message left a stale title; and `modelsApi.vramEstimate` / `paramsApi.recipes`
+were `Record<string, unknown>` / a wrong entry shape.
+
+#### Fixed — vision chat never sent an image
+
+`streamTurn` built its history from `message.content` and hard-coded
+`attachments: []`, with a comment claiming the pictures were already in the user
+message. They were in the **database**, not in the request: nothing populated
+`request.attachments`, so `buildMessagePayloadContent` was never reached with a
+non-empty list and the model never saw an image. Attachments are now derived from
+the last user turn (kind derived from content, since the backend stores no `kind`
+column), and `StreamRequest.attachments` no longer demands the composer's
+`PendingAttachment` — whose `id`/`size` do not exist on a stored row, which is what
+pushed callers to pass the empty list.
+
+#### Fixed — capabilities that were complete but unreachable
+
+- **Per-model defaults** (`GET/PUT/DELETE /api/models/defaults`): the parameter
+  page now shows this model's manifest and user defaults, applies them on request
+  only, and can save or clear them.
+- **Parameter recipes** (`GET /api/params/recipes`): one-click "chat / embeddings /
+  rerank / read-only tools / agent" intent switching. Keys the local build rejects
+  are skipped **and named**, never silently dropped.
+- **Failure diagnosis** (`GET /api/instances/{id}/diagnosis`): a "why didn't it
+  start?" dialog on failed instances, mapping the backend's codes to the 45
+  bilingual `diag.<code>.title` / `.fix` pairs that had no consumer.
+- **Copy launch command** (`GET /api/instances/{id}/command`): the argv as the
+  backend redacted it, so a launch can be reproduced in a terminal.
+- **Clear all conversations** now uses `POST /api/chats/clear`. It previously ran
+  `purge({keep: 0})`, which never deletes **pinned** conversations — the label
+  promised "clear all" and left the pinned ones behind.
+- **Data-directory rollback** (`DELETE /api/system/data-dir/location`): the
+  migrate help has promised "delete the pointer to roll back" since the feature
+  landed, with no button to do it.
+- **Prompt editing** (`PATCH /api/prompts/{id}`): prompts could be created,
+  inserted and deleted but not edited.
+- **Project rename / delete** (`PATCH`/`DELETE /api/projects/{id}`): the confirm
+  text says the conversations are kept and only the grouping goes.
+- **Scheduled-task editing**: reuses the create form and loads from
+  `GET /api/scheduled-tasks/{id}`, so a wrong prompt no longer means deleting the
+  task and losing its run history.
+
+#### Fixed — found while doing the above
+
+- **Creating a preset always returned 400.** The sheet posted
+  `{name, params: {}}`; `_validate_preset_data` requires a non-empty params object
+  and a model. It now seeds from the parameter defaults. (The validator is right —
+  a preset with no model cannot launch anything — so the fix is on the caller.)
+- **The composer placeholder failed WCAG AA in both themes.** `--text-quaternary`
+  measured 3.18:1 on white; axe reported it once the chat page was actually
+  exercised. Downgraded to `--text-tertiary` (5.03:1 / 5.90:1), the same move
+  AGENTS §2.44 records for the sidebar search placeholder.
+- **`apiServer.requestLogHint` rendered its own placeholder** (`Last {count}
+  entries`) because no interpolation argument was passed.
+- **The VRAM panel read `estimated_bytes`**, which no route sends — it showed `—`
+  for every model. It now shows the GPU and total halves from `VramEstimate`. The
+  native-context ceiling is **not** faked: that value exists in the GGUF probe as
+  `context_length` and is absent from this response, so the panel says so instead
+  of enforcing a check that never fires.
+
+#### Removed
+
+- `backend/core/agent_messages.py` — zero importers, including its own tests, and
+  a second copy of `agent_transcript.with_system_prompt`. Pinned by
+  `test_every_core_module_is_reachable_from_something`.
+
+#### Gates
+
+```text
+python -m pytest backend/tests -q             → 1558 passed, 1 skipped
+python -m ruff check backend tools            → All checks passed
+cd ui && npm run build                        → typecheck + build clean
+cd ui && npx vitest run                       → 153 passed (8 files)
+cd ui && npx playwright test                  → 41 passed (real backend + a real
+                                                 llama-server instance)
+python tools/check_release_mirror.py          → CLEAN (350 files)
+```
+
+#### Known gaps, stated plainly
+
+- **Wave 3 is not in this entry**: settings-surface reorganisation with search,
+  the eleven new chat preference keys, queued sends, turn navigation and the
+  context breakdown. They are planned, not delivered.
+- **The model downloader, voice, the built-in browser and computer control are
+  in scope but not built.** `AGENTS.md` §4 and `docs/OFFLINE.md` now carry the
+  constraints each must satisfy; none of them exists yet.
+- **`context_length` is still not exposed by the vram-estimate route**, so the
+  parameter page cannot warn about a `ctx_size` above the model's native length.
+  The old code pretended it could; the panel now says it cannot.
+- **`modelsApi.browse` remains unwired** (path fields use the native dialog) and
+  is listed in `INTENTIONALLY_UNWIRED` with that reason.
+- **No packaged-build re-verification this round.** All of the above was verified
+  against the source-run channel (`tools/dev_backend.py`) with a real
+  `llama-server` and real GGUFs; the portable zip was not rebuilt.
+
 ## [2.1.0] - 2026-11-25
 
 2.0.1 made the app usable; 2.1 makes it a workspace. A hands-on review found that the

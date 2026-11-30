@@ -1,6 +1,6 @@
 """运行时注册表的路由（用户自选的 llama-server 构建：列表/注册/偏好/探测/改删）。
 
-自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/presets.py`` 的模板。
+自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/history.py`` 的模板。
 
 ``_runtime_error`` 与 ``_runtime_for_launch`` 不同：前者只把异常翻译成 HTTP 状态，
 没有被任何测试 patch（``test_manifest_runtime.py`` patch 的是

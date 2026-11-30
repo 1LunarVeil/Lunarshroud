@@ -10,14 +10,53 @@ delivery path that could drift from the first.
 """
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
 from typing import Any
 
-from core import agent_approvals, agent_progress, agent_state
+from core import agent_approvals, agent_progress, agent_state, tool_permissions
 from core.agent_transcript import Turn
 
+LOGGER = logging.getLogger("lunarshroud.agent.registry")
+
 AgentRun = agent_progress.AgentRun
+
+
+def _configured_permission_level() -> str:
+    """The level from config, or the strict default.
+
+    A broken/unreadable config must not turn into a permissive run: any failure
+    here yields `request`, which is the behaviour every earlier version had.
+
+    **Two bugs lived here and both failed safe, which is why nothing caught them.**
+
+    1. The import was `from core import config`. `config` is a *top-level* module
+       (`backend/config.py`), so that raised `ImportError` on every call.
+    2. The bare `except Exception` swallowed it and returned `DEFAULT_LEVEL`, so
+       the function looked like it worked — it always answered `request` while
+       `config.json` could say `full`. Every run was gated at `request` no matter
+       what the user chose, and the Settings radio group silently did nothing.
+
+    An `ImportError` is a programming error, not a runtime condition, so it is no
+    longer caught: a config file that cannot be read is still handled, but a
+    missing module must fail loudly rather than disable the feature.
+    """
+    import config  # top-level module, not `core.config`
+
+    try:
+        return tool_permissions.normalize(
+            config.get_config().get("agent_tool_permission")
+        )
+    except tool_permissions.UnknownLevel:
+        # A hand-edited file with a bad value: refuse, do not guess. The config
+        # validator rejects this at save time, so reaching here means someone
+        # edited the file directly.
+        LOGGER.warning("ignoring an unknown agent_tool_permission value; using %s",
+                       tool_permissions.DEFAULT_LEVEL)
+        return tool_permissions.DEFAULT_LEVEL
+    except (OSError, ValueError, KeyError, TypeError):
+        return tool_permissions.DEFAULT_LEVEL
 
 
 def _drive(run: AgentRun) -> None:
@@ -37,10 +76,26 @@ def start_run(
     params: dict[str, Any],
     system_prompt: str = "",
     client: Any | None = None,
+    permission_level: str | None = None,
+    mcp_server_ids: list[str] | None = None,
+    include_tool_packs: bool = False,
 ) -> AgentRun:
-    """Create a run and start it on a worker thread."""
+    """Create a run and start it on a worker thread.
+
+    ``permission_level`` is validated here rather than in the route, so every
+    caller (the API, and any future internal trigger) passes through the same
+    closed set. `None` means "use the configured level", never "be permissive".
+
+    ``mcp_server_ids`` / ``include_tool_packs`` are the run's dynamic tool
+    bindings; both default to "off", so existing callers keep exactly the
+    pre-MCP declaration set.
+    """
     if not root:
         raise agent_progress.AgentLoopError("an authorized folder is required to run tools")
+
+    level = tool_permissions.normalize(
+        permission_level if permission_level else _configured_permission_level()
+    )
 
     state = agent_state.RunState(
         id="run_" + uuid.uuid4().hex[:16],
@@ -51,6 +106,9 @@ def start_run(
         transcript=list(transcript),
         params=dict(params),
         system_prompt=system_prompt,
+        permission_level=level,
+        mcp_server_ids=[str(item) for item in (mcp_server_ids or [])],
+        include_tool_packs=bool(include_tool_packs),
     )
     run = AgentRun(state, client=client)
     _remember(run)

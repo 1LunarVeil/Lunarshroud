@@ -792,7 +792,6 @@ def test_config_supports_new_keys(monkeypatch, tmp_path):
 
     config_file = tmp_path / "config.json"
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
     monkeypatch.setattr(backend_config, "_config", None)
 
@@ -808,6 +807,59 @@ def test_config_supports_new_keys(monkeypatch, tmp_path):
 
     with pytest.raises(ValueError, match="persist_instance_logs"):
         backend_config.update_config({"persist_instance_logs": "yes"})
+
+
+def test_every_parameter_declares_a_scope_and_only_launch_is_editable():
+    """Every parameter says *where it belongs*, and the classification is real.
+
+    The launch editor is the one screen that must stay short: it answers "will
+    this model start". Sampling is tuned while chatting, the listen address is the
+    API server page's job, and tool switches live on the conversation and in
+    settings. Repeatedly adding "just one more field here" produced 92 rows in a
+    single column — the user's report was that even scrolling hard it takes ages to
+    reach the bottom. `scope` is the schema-level fact the editor filters on, so the
+    rule cannot drift back into a component-only condition.
+    """
+    from core.param_schema import (
+        GROUP_SCOPE,
+        PARAM_DEFINITIONS,
+        PARAM_SCOPES,
+        ParamGroup,
+        get_schema_for_frontend,
+        param_scope,
+    )
+
+    # Every group is classified, and every scope value is one the contract names.
+    assert set(GROUP_SCOPE) == set(ParamGroup), (
+        "every ParamGroup needs a scope; unclassified groups fold to 'launch' and "
+        "silently lengthen the launch form"
+    )
+    assert set(GROUP_SCOPE.values()) <= set(PARAM_SCOPES), GROUP_SCOPE
+
+    schema = get_schema_for_frontend()
+    missing = [p["key"] for p in schema["params"] if not p.get("scope")]
+    assert not missing, f"parameters with no scope: {missing}"
+    unknown = sorted({p["scope"] for p in schema["params"]} - set(PARAM_SCOPES))
+    assert not unknown, f"unknown scope values: {unknown}"
+
+    # The three non-launch groups must never leak into the launch editor.
+    non_launch = {
+        ParamGroup.SAMPLING: "runtime",
+        ParamGroup.SERVER: "service",
+        ParamGroup.AGENT: "conversation",
+    }
+    for param in PARAM_DEFINITIONS:
+        expected = non_launch.get(param.group)
+        if expected is not None:
+            assert param_scope(param) == expected, (
+                f"{param.key} ({param.group.value}) must be scoped {expected}"
+            )
+
+    # The two launch-critical controls must be launch-scoped, or "advanced off"
+    # would have nothing to show.
+    by_key = {p["key"]: p for p in schema["params"]}
+    assert by_key["ctx_size"]["scope"] == "launch"
+    assert by_key["n_gpu_layers"]["scope"] == "launch"
 
 
 def test_every_parameter_has_a_short_summary_and_a_long_help():

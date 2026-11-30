@@ -175,34 +175,240 @@ def _command_declarations() -> list[dict[str, Any]]:
     ]
 
 
+def _fs_extra_declarations() -> list[dict[str, Any]]:
+    """目录浏览、元信息与目录级写操作。
+
+    描述文本是**契约**：前端镜像（ui/src/lib/ported/chatTools.ts）逐字对齐，
+    改这里的文案必须同步改那边（test_frontend_contracts 的目录一致性测试会红）。
+    """
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "list_directory",
+                "description": "列出授权目录内一个子目录的直接子项（名称、类型、大小）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "目录相对路径；空串表示授权根目录",
+                        }
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_file_info",
+                "description": "查看授权目录内一个文件或目录的元信息（大小、修改时间、类型）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "相对路径"}
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_directory",
+                "description": "在授权目录内创建一个目录（含必要的父目录）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "新目录相对路径"}
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "move_path",
+                "description": "移动或重命名授权目录内的一个文件/目录；两端都必须留在授权目录内。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string", "description": "源相对路径"},
+                        "destination": {"type": "string", "description": "目标相对路径"},
+                    },
+                    "required": ["source", "destination"],
+                },
+            },
+        },
+    ]
+
+
+def _sequential_thinking_declarations() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "sequential_thinking",
+                "description": (
+                    "把一次复杂推理拆成带编号的思考步骤并自我校对；返回结构化的思考记录与下一步建议。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "thought": {"type": "string", "description": "当前步骤的思考内容"},
+                        "thought_number": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "当前步骤编号（从 1 开始）",
+                        },
+                        "total_thoughts": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "预计总步数",
+                        },
+                        "next_thought_needed": {
+                            "type": "boolean",
+                            "description": "是否还需要下一步",
+                        },
+                    },
+                    "required": ["thought", "thought_number", "total_thoughts", "next_thought_needed"],
+                },
+            },
+        }
+    ]
+
+
+def _memory_declarations() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "memory_read_notes",
+                "description": "读取跨会话持久化的记忆笔记（personal 或 project:<id> 作用域）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {
+                            "type": "string",
+                            "description": "作用域：personal（缺省）或 project:<id>",
+                        }
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "memory_add_note",
+                "description": "把一条笔记追加进持久记忆，供之后的对话注入。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "笔记内容（1..500 字）"},
+                        "scope": {
+                            "type": "string",
+                            "description": "作用域：personal（缺省）或 project:<id>",
+                        },
+                    },
+                    "required": ["text"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "memory_remove_note",
+                "description": "按序号删除一条持久记忆笔记（序号来自 memory_read_notes 的输出）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "index": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "要删除的笔记序号（1 起）",
+                        },
+                        "scope": {
+                            "type": "string",
+                            "description": "作用域：personal（缺省）或 project:<id>",
+                        },
+                    },
+                    "required": ["index"],
+                },
+            },
+        },
+    ]
+
+
 def tool_declarations(
     *,
     web_search_enabled: bool = False,
     allowed_tools: list[str] | None = None,
+    enabled_tools: list[str] | None = None,
+    mcp_server_ids: list[str] | None = None,
+    include_packs: bool = False,
 ) -> list[dict[str, Any]]:
     """Every tool the workbench may offer the model, in a stable order.
 
-    `web_search` is appended **only** when the feature is enabled and an endpoint
-    is configured. Offering it otherwise produces a declaration the model can call
-    and the executor must refuse — a dead entry in the tool list, and a failed turn
-    for the user.
+    `web_search` **and** `web_fetch` are appended only when the network-egress
+    gate passes (`web_search_enabled`): the two share one gate variable on
+    purpose — see `core/web_fetch.py` for why splitting it would be a switch
+    that does not control the real boundary. Offering either one otherwise
+    produces a declaration the model can call and the executor must refuse — a
+    dead entry in the tool list, and a failed turn for the user.
 
-    `allowed_tools` filters the result when a skill is active:
+    `allowed_tools` (a skill's allow-list) and `enabled_tools` (the conversation's
+    own tool selection) both narrow the result, and they share the same semantics:
     ``None`` means "no restriction" (every tool), `[]` means "no tools at all".
     Those are different answers, so a caller must not pass `[]` to mean "unset".
+    Both filters apply when both are given.
 
-    **The filter is applied here, not at the executor.** A declaration the executor
-    would refuse is worse than no declaration: the model spends a turn forming a
-    call that cannot run, and the approval card has nothing valid to show.
+    `mcp_server_ids` merges the MCP servers bound to this run: ``None`` or `[]`
+    means MCP is off for the run; a non-empty list merges
+    `mcp_tools.mcp_tool_declarations(ids)` **only when the global `mcp_enabled`
+    config gate passes**. The dynamic `mcp__<server>__<tool>` names are data
+    driven — they are never part of the static catalogue the UI mirrors.
+
+    `include_packs` merges the enabled tool-directory packs (`tool_<name>`
+    dynamic names, same "not in the static mirror" rule).
+
+    **The filter is applied here, not at the executor.** A declaration the
+    executor would refuse is worse than no declaration: the model spends a turn
+    forming a call that cannot run, and the approval card has nothing valid to
+    show.
     """
     declarations: list[dict[str, Any]] = []
     declarations.extend(_read_only_declarations())
+    declarations.extend(_fs_extra_declarations())
     declarations.extend(_write_declarations())
     declarations.extend(_command_declarations())
+    declarations.extend(_sequential_thinking_declarations())
+    declarations.extend(_memory_declarations())
     if web_search_enabled:
-        from core import web_search
+        from core import web_fetch, web_search
 
+        # 一扇门、两个声明（见 web_fetch 模块 docstring 第 1 条）。
         declarations.append(web_search.declaration())
+        declarations.append(web_fetch.declaration())
+    if mcp_server_ids:
+        from config import get_config
+
+        from core import mcp_tools
+
+        if get_config().get("mcp_enabled"):
+            declarations.extend(mcp_tools.mcp_tool_declarations(list(mcp_server_ids)))
+    if include_packs:
+        from core import tools_dir
+
+        declarations.extend(tools_dir.pack_tool_declarations())
+    if enabled_tools is not None:
+        permitted = {str(name) for name in enabled_tools}
+        declarations = [
+            declaration
+            for declaration in declarations
+            if declaration["function"]["name"] in permitted
+        ]
     if allowed_tools is not None:
         permitted = {str(name) for name in allowed_tools}
         declarations = [

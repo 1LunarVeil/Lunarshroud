@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { BookOpen, Cpu, Search, Sliders, Sparkles, Wrench } from 'lucide-react';
+import { BookOpen, Cpu, Sliders, Sparkles, Wrench } from 'lucide-react';
 import { chatsApi, knowledgeApi, skillsApi, systemApi } from '@/lib/api';
 import { pickPath } from '@/lib/api/client';
 import type { Conversation, Instance } from '@/lib/api/types';
@@ -10,6 +10,8 @@ import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { Field, Input } from '@/components/ui/Input';
 import { resolveChatSettings, type ResolvedChatSettings, type ThinkingMode } from '@/features/chat/settings';
+import { KnowledgeMultiSelect } from '@/features/chat/KnowledgeMultiSelect';
+import { useUiStore } from '@/lib/stores/ui';
 
 /**
  * The chat inspector: how **this conversation** generates, and what it may use.
@@ -49,6 +51,13 @@ export function ChatInspector({
   const resolved = useMemo(() => resolveChatSettings(conversation), [conversation]);
   const [draft, setDraft] = useState(() => ({ ...resolved }));
   const [saving, setSaving] = useState(false);
+  /*
+    Which half of the inspector is showing. Persisted in the UI store, so the
+    choice survives a reload — that is what makes it a preference rather than a
+    transient tab. The store value had no reader before this.
+  */
+  const view_ = useUiStore((state) => state.chatRightView);
+  const setChatRightView = useUiStore((state) => state.setChatRightView);
 
   // Re-seed when the conversation changes; keeping the old draft would apply one
   // conversation's prompt to another.
@@ -78,7 +87,14 @@ export function ChatInspector({
 
       await chatsApi.update(conversation.id, {
         instance_id: draft.instanceId,
-        knowledge_base_id: draft.knowledgeBaseId,
+        /*
+          The array is the only binding field on the wire. The backend mirrors
+          `knowledge_base_id = ids[0]` itself (both columns are written from one
+          body), so sending the scalar as well would be a second opinion about the
+          primary — the one thing the server cannot arbitrate. `setKnowledgeBases`
+          in ChatPage follows the same rule.
+        */
+        knowledge_base_ids: draft.knowledgeBaseIds,
         params,
       });
       onSaved(draft);
@@ -125,13 +141,64 @@ export function ChatInspector({
         </Button>
       </header>
 
+      {/*
+        The two-view split is 1.0's: *Configuration* is what shapes the reply
+        (instance, knowledge base, system prompt, sampling); *Integrations* is
+        what the model may reach (tool root, agent mode, skills, memory, web
+        search). `chatRightView` and its whole i18n vocabulary
+        (`chat.inspectorViews` / `chat.viewConfig` / `chat.viewIntegrations`)
+        already existed in the store and both dictionaries — nothing read them, so
+        the persisted preference did nothing.
+      */}
+      {conversation ? (
+        <div
+          role="tablist"
+          aria-label={translate('chat.inspectorViews')}
+          data-testid="inspector-view-tabs"
+          className="flex gap-1 border-b border-[var(--border)] px-3 py-1.5"
+        >
+          {(
+            [
+              ['config', 'chat.viewConfig'],
+              ['integrations', 'chat.viewIntegrations'],
+            ] as const
+          ).map(([view, labelKey]) => (
+            <button
+              key={view}
+              type="button"
+              role="tab"
+              aria-selected={view === view_}
+              data-testid={`inspector-view-${view}`}
+              onClick={() => setChatRightView(view)}
+              className={cn(
+                'h-7 flex-1 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)]',
+                view_ === view
+                  ? 'bg-[var(--selected)] font-medium text-[var(--text)]'
+                  : 'text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text)]',
+              )}
+            >
+              {translate(labelKey)}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
         {!conversation ? (
           <p className="text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
             {translate('chat.inspectorHint')}
           </p>
+        ) : view_ === 'integrations' ? (
+          <IntegrationsView
+            draft={draft}
+            patchParams={patchParams}
+            toolRoot={toolRoot}
+            chooseRoot={chooseRoot}
+            skills={skills}
+            webSearchAvailable={webSearchAvailable}
+          />
         ) : (
-          <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-4" data-testid="inspector-config-view">
             <Field label={<IconLabel icon={<Cpu size={12} />} text={translate('chat.contextSection')} />}>
               <select
                 aria-label={translate('chat.contextSection')}
@@ -149,21 +216,23 @@ export function ChatInspector({
             </Field>
 
             <Field label={<IconLabel icon={<BookOpen size={12} />} text={translate('nav.knowledge')} />}>
-              <select
-                aria-label={translate('nav.knowledge')}
-                value={draft.knowledgeBaseId ?? ''}
-                onChange={(event) =>
-                  setDraft({ ...draft, knowledgeBaseId: event.target.value || null })
-                }
-                className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-xs)]"
-              >
-                <option value="">{translate('chat.knowledgeNone')}</option>
-                {bases.map((base) => (
-                  <option key={base.id} value={base.id}>
-                    {base.name}
-                  </option>
-                ))}
-              </select>
+              {/*
+                The SAME component the composer pill renders. The old control was a
+                `<select>`, which could only ever express one base — the column's
+                multi-base payload existed but had no surface. Extracting the list
+                is what keeps the two surfaces one state (AGENTS §2.27): this one
+                edits the *draft*, the pill writes the record directly, and both
+                read the same `knowledgeBaseIds` shape.
+              */}
+              <div className="rounded-[var(--radius-md)] border border-[var(--border)]">
+                <KnowledgeMultiSelect
+                  bases={bases}
+                  value={draft.knowledgeBaseIds}
+                  onChange={(ids) => setDraft((current) => ({ ...current, knowledgeBaseIds: ids }))}
+                  testIdPrefix="inspector-knowledge"
+                  className="max-h-[min(18rem,40vh)]"
+                />
+              </div>
             </Field>
 
             <Field
@@ -249,112 +318,6 @@ export function ChatInspector({
                 onChange={(value) => patchParams({ repeat_penalty: value })}
               />
             </fieldset>
-
-            <Field label={<IconLabel icon={<Wrench size={12} />} text={translate('chat.toolRoot')} />}>
-              <div className="flex gap-1.5">
-                <Input readOnly value={toolRoot ?? ''} placeholder={translate('chat.toolNoRoot')} />
-                <Button variant="secondary" size="sm" onClick={() => void chooseRoot()}>
-                  {translate('settings.browse')}
-                </Button>
-              </div>
-            </Field>
-
-            {/*
-              Agent mode is per conversation and stored in `params.agent_mode`.
-              Turning it on adds write_file / edit_file / run_command to the
-              declared tool set; every one of them still asks before running.
-              It is off by default because "let the model write files" is a
-              decision, not a convenience.
-            */}
-            <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] p-2">
-              <input
-                type="checkbox"
-                checked={Boolean(draft.params.agent_mode)}
-                onChange={(event) => patchParams({ agent_mode: event.target.checked })}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span className="flex-1">
-                <span className="block text-[length:var(--text-xs)] font-medium">
-                  {translate('chat.agentMode')}
-                </span>
-                <span className="block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                  {translate('chat.agentModeHelp')}
-                </span>
-              </span>
-            </label>
-
-            {/*
-              Skills: a pinned choice wins over an `@mention`. Listing only enabled
-              ones is deliberate — a disabled skill must not be selectable, and the
-              server refuses to resolve one even if a stale id arrives.
-            */}
-            {skills.length ? (
-              <Field label={<IconLabel icon={<Sparkles size={12} />} text={translate('chat.skillLabel')} />}>
-                <select
-                  aria-label={translate('chat.skillLabel')}
-                  value={String(draft.params.skill_id ?? '')}
-                  onChange={(event) => patchParams({ skill_id: event.target.value || null })}
-                  className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-xs)]"
-                >
-                  <option value="">{translate('chat.skillNone')}</option>
-                  {skills
-                    .filter((skill) => skill.enabled)
-                    .map((skill) => (
-                      <option key={skill.id} value={skill.id}>
-                        {skill.name}
-                      </option>
-                    ))}
-                </select>
-              </Field>
-            ) : null}
-
-            {/*
-              Memory is per conversation, like agent mode: turning it on for a
-              project chat must not silently inject notes into every other
-              conversation. The editor lives in Settings → 聊天; this is the switch
-              that decides whether *this* conversation reads it.
-            */}
-            <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] p-2">
-              <input
-                type="checkbox"
-                checked={Boolean(draft.params.memory)}
-                onChange={(event) => patchParams({ memory: event.target.checked })}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span className="flex-1">
-                <span className="block text-[length:var(--text-xs)] font-medium">
-                  {translate('chat.useMemory')}
-                </span>
-                <span className="block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                  {translate('chat.useMemoryHelp')}
-                </span>
-              </span>
-            </label>
-
-            {/*
-              Web search: shown only when the backend has it enabled and an
-              endpoint is configured, because a toggle that cannot work is worse
-              than no toggle. The confirm dialog states that the query leaves the
-              machine — that is the one place in this app where it does.
-            */}
-            {webSearchAvailable ? (
-              <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] p-2">
-                <input
-                  type="checkbox"
-                  checked={Boolean(draft.params.web_search)}
-                  onChange={(event) => patchParams({ web_search: event.target.checked })}
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span className="flex-1">
-                  <span className="block text-[length:var(--text-xs)] font-medium">
-                    {translate('chat.webSearch')}
-                  </span>
-                  <span className="block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                    {translate('chat.webSearchHelp')}
-                  </span>
-                </span>
-              </label>
-            ) : null}
           </div>
         )}
       </div>
@@ -411,4 +374,132 @@ function NumberRow({
   );
 }
 
-export { Search };
+
+/**
+ * The integrations half of the inspector.
+ *
+ * Everything here answers "what may this conversation reach", as opposed to the
+ * configuration half which answers "how does it generate". 1.0 made the same
+ * split and the copy for it was carried over wholesale
+ * (`chat.agentStatus` / `chat.kbServices` / `chat.apiGateway` / …), but 2.0
+ * rendered both halves in one column, so the tab control was the only missing
+ * piece.
+ *
+ * The controls are unchanged — only grouped. That matters: moving them must not
+ * change what a save writes, and every one of these writes through the same
+ * `patchParams` the previous single-column layout used.
+ */
+function IntegrationsView({
+  draft,
+  patchParams,
+  toolRoot,
+  chooseRoot,
+  skills,
+  webSearchAvailable,
+}: {
+  draft: ResolvedChatSettings & { params: Record<string, unknown> };
+  patchParams: (patch: Record<string, unknown>) => void;
+  toolRoot: string | null;
+  chooseRoot: () => Promise<void> | void;
+  skills: Array<{ id: string; name: string; enabled: boolean }>;
+  webSearchAvailable: boolean;
+}) {
+  return (
+    <div className="flex flex-col gap-4" data-testid="inspector-integrations-view">
+      <Field label={<IconLabel icon={<Wrench size={12} />} text={translate('chat.toolRoot')} />}>
+        <div className="flex gap-1.5">
+          <Input readOnly value={toolRoot ?? ''} placeholder={translate('chat.toolNoRoot')} />
+          <Button variant="secondary" size="sm" onClick={() => void chooseRoot()}>
+            {translate('settings.browse')}
+          </Button>
+        </div>
+      </Field>
+
+      {/*
+        **The Agent-mode checkbox is gone** (2026-11-30).
+
+        It was cosmetic for two releases. The declaration path stopped reading that
+        conversation param when the project model landed ("having a working folder IS
+        the Agent capability"), so checking it changed nothing — while its label
+        promised it "allows write_file / edit_file / run_command". A control that
+        promises a behaviour the code does not implement is worse than no control:
+        the user concludes the write tools are broken, not that the switch is dead.
+        Write and command tools are still gated — by the authorized folder plus a
+        per-call approval — which is where the boundary actually lives.
+      */}
+
+      {/*
+        Skills: a pinned choice wins over an `@mention`. Listing only enabled ones
+        is deliberate — a disabled skill must not be selectable, and the server
+        refuses to resolve one even if a stale id arrives.
+      */}
+      {skills.length ? (
+        <Field label={<IconLabel icon={<Sparkles size={12} />} text={translate('chat.skillLabel')} />}>
+          <select
+            aria-label={translate('chat.skillLabel')}
+            value={String(draft.params.skill_id ?? '')}
+            onChange={(event) => patchParams({ skill_id: event.target.value || null })}
+            className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-xs)]"
+          >
+            <option value="">{translate('chat.skillNone')}</option>
+            {skills
+              .filter((skill) => skill.enabled)
+              .map((skill) => (
+                <option key={skill.id} value={skill.id}>
+                  {skill.name}
+                </option>
+              ))}
+          </select>
+        </Field>
+      ) : null}
+
+      {/*
+        Memory is per conversation, like agent mode: turning it on for a project
+        chat must not silently inject notes into every other conversation. The
+        editor lives in Settings → 聊天; this is the switch that decides whether
+        *this* conversation reads it.
+      */}
+      <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] p-2">
+        <input
+          type="checkbox"
+          checked={Boolean(draft.params.memory)}
+          onChange={(event) => patchParams({ memory: event.target.checked })}
+          className="mt-0.5 accent-[var(--accent)]"
+        />
+        <span className="flex-1">
+          <span className="block text-[length:var(--text-xs)] font-medium">
+            {translate('chat.useMemory')}
+          </span>
+          <span className="block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+            {translate('chat.useMemoryHelp')}
+          </span>
+        </span>
+      </label>
+
+      {/*
+        Web search: shown only when the backend has it enabled and an endpoint is
+        configured, because a toggle that cannot work is worse than no toggle. The
+        confirm dialog states that the query leaves the machine — that is the one
+        place in this app where it does.
+      */}
+      {webSearchAvailable ? (
+        <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] p-2">
+          <input
+            type="checkbox"
+            checked={Boolean(draft.params.web_search)}
+            onChange={(event) => patchParams({ web_search: event.target.checked })}
+            className="mt-0.5 accent-[var(--accent)]"
+          />
+          <span className="flex-1">
+            <span className="block text-[length:var(--text-xs)] font-medium">
+              {translate('chat.webSearch')}
+            </span>
+            <span className="block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+              {translate('chat.webSearchHelp')}
+            </span>
+          </span>
+        </label>
+      ) : null}
+    </div>
+  );
+}

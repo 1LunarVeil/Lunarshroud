@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AGENT_TOOL_DECLARATIONS,
   buildToolResultMessage,
   chatToolDeclarations,
   describeToolExecution,
@@ -11,6 +12,7 @@ import {
   resolveToolPath,
   selectToolDeclarations,
   TOOL_DECLARATIONS,
+  TOOL_RISK,
 } from '@/lib/ported/chatTools';
 
 /**
@@ -110,18 +112,44 @@ describe('isExecutableTool', () => {
 });
 
 describe('chatToolDeclarations', () => {
-  it('offers read-only tools when only a folder is authorized', () => {
+  /*
+    **A working folder IS the Agent capability** (2026-11-28).
+
+    These two tests used to split the declaration set: reads with a folder, and
+    writes/commands only with a folder *plus* an `agent_mode` toggle. The toggle
+    was removed from the UI in favour of the project model — a chat inside a
+    project carries the project's folder, a plain chat carries none — so the old
+    split would have left a project chat unable to write: the folder was set and
+    the write tools were still suppressed by a switch nobody could reach.
+
+    The rule the tests now pin is the user-visible one: the folder decides *which*
+    tools exist; approval decides *whether each call runs*.
+  */
+  it('offers every tool that reaches the folder once a folder is authorized', () => {
     const names = chatToolDeclarations({ toolRoot: ROOT }).map((tool) => tool.function.name);
-    expect(names).toEqual(['read_file', 'file_glob_search', 'grep_search']);
+    expect(names).toEqual([
+      'read_file',
+      'file_glob_search',
+      'grep_search',
+      'list_directory',
+      'get_file_info',
+      'create_directory',
+      'move_path',
+      'sequential_thinking',
+      'memory_read_notes',
+      'memory_add_note',
+      'memory_remove_note',
+      'write_file',
+      'edit_file',
+      'run_command',
+    ]);
   });
 
-  it('adds the write/command tools only in agent mode', () => {
-    const names = chatToolDeclarations({ toolRoot: ROOT, agentMode: true }).map(
-      (tool) => tool.function.name,
-    );
-    expect(names).toContain('write_file');
-    expect(names).toContain('edit_file');
-    expect(names).toContain('run_command');
+  it('offers nothing that touches the filesystem without a folder', () => {
+    // No folder ⇒ no file tools at all. That is the whole difference between a
+    // plain chat and a project chat.
+    expect(chatToolDeclarations({ toolRoot: null })).toEqual([]);
+    expect(chatToolDeclarations({ toolRoot: '   ' })).toEqual([]);
   });
 
   it('offers web search only when it is both enabled and configured', () => {
@@ -145,13 +173,57 @@ describe('chatToolDeclarations', () => {
     expect(disabled).not.toContain('web_search');
   });
 
+  it('web_fetch rides the exact same gate as web_search', () => {
+    // Both gates open: the outbound pair appears together.
+    const open = chatToolDeclarations({
+      toolRoot: ROOT,
+      webSearchEnabled: true,
+      webSearchConfigured: true,
+    }).map((tool) => tool.function.name);
+    expect(open).toContain('web_search');
+    expect(open).toContain('web_fetch');
+
+    // Endpoint missing: neither outbound tool is declared — declaring the fetch
+    // while the search waits for the endpoint would split "what may leave the
+    // machine" across two switches.
+    const halfConfigured = chatToolDeclarations({
+      toolRoot: ROOT,
+      webSearchEnabled: true,
+    }).map((tool) => tool.function.name);
+    expect(halfConfigured).not.toContain('web_search');
+    expect(halfConfigured).not.toContain('web_fetch');
+
+    // Global switch off: same.
+    const disabled = chatToolDeclarations({
+      toolRoot: ROOT,
+      webSearchEnabled: false,
+      webSearchConfigured: true,
+    }).map((tool) => tool.function.name);
+    expect(disabled).not.toContain('web_fetch');
+  });
+
+  it('enabledTools=null keeps everything, [] keeps nothing, a list filters by name', () => {
+    const all = chatToolDeclarations({ toolRoot: ROOT, enabledTools: null }).map(
+      (tool) => tool.function.name,
+    );
+    expect(all).toContain('read_file');
+
+    expect(chatToolDeclarations({ toolRoot: ROOT, enabledTools: [] })).toEqual([]);
+
+    const narrowed = chatToolDeclarations({
+      toolRoot: ROOT,
+      enabledTools: ['read_file', 'run_command'],
+    }).map((tool) => tool.function.name);
+    expect(narrowed).toEqual(['read_file', 'run_command']);
+  });
+
   it('offers nothing without an authorized folder', () => {
-    expect(chatToolDeclarations({ toolRoot: '', agentMode: true })).toEqual([]);
+    expect(chatToolDeclarations({ toolRoot: '' })).toEqual([]);
   });
 
   it('server-side --tools still wins over every client declaration', () => {
     expect(
-      chatToolDeclarations({ declaredTools: ['read_file'], toolRoot: ROOT, agentMode: true }),
+      chatToolDeclarations({ declaredTools: ['read_file'], toolRoot: ROOT }),
     ).toEqual([]);
   });
 });
@@ -217,6 +289,60 @@ describe('describeToolExecution', () => {
     const plan = describeToolExecution('file_glob_search', '{"pattern":"*.md"}', ROOT);
     expect(plan.summary).toBe('D:/fixture-root/project :: *.md');
   });
+
+  it('previews the 2.2 tools instead of refusing them as unknown', () => {
+    // An empty path means "the authorized root itself" for the listing/info pair.
+    expect(
+      describeToolExecution('list_directory', '{"path":""}', ROOT),
+    ).toMatchObject({ ok: true, summary: ROOT });
+    expect(
+      describeToolExecution('get_file_info', '{"path":"a.txt"}', ROOT),
+    ).toMatchObject({ ok: true, summary: 'D:/fixture-root/project/a.txt' });
+    expect(
+      describeToolExecution('create_directory', '{"path":"new/dir"}', ROOT),
+    ).toMatchObject({ ok: true, summary: 'D:/fixture-root/project/new/dir' });
+    const moved = describeToolExecution(
+      'move_path',
+      '{"source":"a.txt","destination":"b.txt"}',
+      ROOT,
+    );
+    expect(moved.ok).toBe(true);
+    expect(moved.summary).toContain('a.txt');
+    expect(moved.summary).toContain('b.txt');
+    // A move out of the root is refused on either end.
+    expect(
+      describeToolExecution('move_path', '{"source":"a.txt","destination":"../b.txt"}', ROOT),
+    ).toMatchObject({ ok: false, reason: 'outside-root' });
+    expect(
+      describeToolExecution('sequential_thinking', '{"thought":"x","thought_number":1,"total_thoughts":3,"next_thought_needed":true}', ROOT),
+    ).toMatchObject({ ok: true, summary: '1/3 x' });
+    expect(
+      describeToolExecution('memory_add_note', '{"text":"remember this"}', ROOT),
+    ).toMatchObject({ ok: true, summary: 'personal :: remember this' });
+    expect(
+      describeToolExecution('memory_remove_note', '{"index":2,"scope":"project:p1"}', ROOT),
+    ).toMatchObject({ ok: true, summary: 'project:p1 :: #2' });
+    // The URL is the sensitive part of a fetch; it is shown in full.
+    expect(
+      describeToolExecution('web_fetch', '{"url":"https://example.com/a"}', ROOT),
+    ).toMatchObject({ ok: true, summary: 'https://example.com/a' });
+  });
+});
+
+describe('declaration table parity', () => {
+  // The backend contract test unions both tables; this is the UI-side canary so a
+  // tool added to one table without the other reds here first, with names.
+  it('TOOL_DECLARATIONS and AGENT_TOOL_DECLARATIONS name the same tools', () => {
+    const chatNames = TOOL_DECLARATIONS.map((entry) => entry.function.name).sort();
+    const workbenchNames = AGENT_TOOL_DECLARATIONS.map((entry) => entry.function.name).sort();
+    expect(workbenchNames).toEqual(chatNames);
+  });
+
+  it('every declared name carries a risk class', () => {
+    for (const entry of [...TOOL_DECLARATIONS, ...AGENT_TOOL_DECLARATIONS]) {
+      expect(TOOL_RISK[entry.function.name]).toBeDefined();
+    }
+  });
 });
 
 describe('buildToolResultMessage', () => {
@@ -259,7 +385,7 @@ describe('selectToolDeclarations', () => {
     expect(selectToolDeclarations([], '')).toEqual([]);
   });
 
-  it('declares all read-only tools when the instance has none and a root is set', () => {
+  it('declares the full chat-page table when the instance has none and a root is set', () => {
     // The 1.0 bug: filtering by an `enabled` list that was necessarily empty in
     // this branch, so the whole client-side tool path was dead code.
     const declarations = selectToolDeclarations([], ROOT);
@@ -268,6 +394,26 @@ describe('selectToolDeclarations', () => {
       'read_file',
       'file_glob_search',
       'grep_search',
+      'list_directory',
+      'get_file_info',
+      'create_directory',
+      'move_path',
+      'sequential_thinking',
+      'memory_read_notes',
+      'memory_add_note',
+      'memory_remove_note',
+      'write_file',
+      'edit_file',
+      'run_command',
+      'web_fetch',
     ]);
+  });
+
+  it('enabledTools narrows the table without touching the gates', () => {
+    const narrowed = selectToolDeclarations([], ROOT, TOOL_DECLARATIONS, ['grep_search']);
+    expect(narrowed.map((entry) => entry.function.name)).toEqual(['grep_search']);
+    // [] is "none", not "no restriction" — collapsing the two would silently
+    // re-enable everything the user just turned off.
+    expect(selectToolDeclarations([], ROOT, TOOL_DECLARATIONS, [])).toEqual([]);
   });
 });

@@ -367,24 +367,25 @@ def test_config_resolver_identity_falls_back_to_path(tmp_path, monkeypatch):
     assert second["sources"]["threads"] == "user"
 
 
-def test_runtime_id_from_body_prefers_explicit_then_preset(monkeypatch):
+def test_runtime_id_from_body_uses_the_explicit_id_only():
+    """Presets used to pin a runtime; with that channel gone only `runtime_id` counts.
+
+    An explicit id must win, and an absent one must resolve to "nothing named" so
+    the caller's preference resolver runs — not to a 404 for a stored `preset_id`
+    the user can no longer see (old clients keep sending it, and the launch request
+    is otherwise perfectly valid).
+    """
     import main
 
-    monkeypatch.setattr(
-        main,
-        "get_preset",
-        lambda preset_id: {"runtime_id": "rt_from_preset"} if preset_id == "pinned" else None,
-    )
-    assert main._runtime_id_from_body({"preset_id": "pinned"}) == "rt_from_preset"
-    assert (
-        main._runtime_id_from_body({"preset_id": "pinned", "runtime_id": "rt_explicit"})
-        == "rt_explicit"
-    )
-    assert main._runtime_id_from_body({"preset_id": "missing"}) is None
+    assert main._runtime_id_from_body({"runtime_id": "rt_explicit"}) == "rt_explicit"
+    assert main._runtime_id_from_body({"preset_id": "pinned"}) is None
+    assert main._runtime_id_from_body(
+        {"preset_id": "pinned", "runtime_id": "rt_explicit"}
+    ) == "rt_explicit"
     assert main._runtime_id_from_body({}) is None
 
 
-def test_diagnose_uses_preset_pinned_runtime(monkeypatch):
+def test_diagnose_uses_the_requested_runtime(monkeypatch):
     import asyncio
 
     import main
@@ -396,26 +397,22 @@ def test_diagnose_uses_preset_pinned_runtime(monkeypatch):
         seen["server_path"] = server_path
         return {"checks": [], "summary": {"errors": 0, "warnings": 0, "infos": 0}}
 
-    monkeypatch.setattr(
-        main,
-        "get_preset",
-        lambda preset_id: {
-            "name": "Pinned preset",
-            "runtime_id": "rt_pinned",
-            "params": {"model": r"D:\model.gguf"},
-        },
-    )
+    pinned_exe = "D:" + "\\" + "runtimes" + "\\" + "pinned" + "\\" + "llama-server.exe"
     monkeypatch.setattr(
         main,
         "_runtime_for_launch",
-        lambda runtime_id: (runtime_id, "Pinned", r"D:\runtimes\pinned\llama-server.exe"),
+        lambda runtime_id: (runtime_id, "Pinned", pinned_exe),
     )
     monkeypatch.setattr(main, "preflight", fake_preflight)
 
-    result = asyncio.run(main.api_diagnose({"preset_id": "pinned"}))
+    result = asyncio.run(
+        main.api_diagnose(
+            {"runtime_id": "rt_pinned", "params": {"model": "D:" + "\\" + "model.gguf"}}
+        )
+    )
 
     assert result["summary"]["errors"] == 0
-    assert seen["server_path"] == r"D:\runtimes\pinned\llama-server.exe"
+    assert seen["server_path"] == pinned_exe
 
 
 def test_history_relaunch_runtime_falls_back_when_profile_is_gone(monkeypatch):

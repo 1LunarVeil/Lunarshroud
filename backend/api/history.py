@@ -1,6 +1,6 @@
 """启动历史的路由（列表 / 详情 / 删除 / 清空 / 重新启动）。
 
-自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/presets.py`` 的模板。
+自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/history.py`` 的模板。
 
 ``relaunch`` 经 ``main`` 延迟取得 ``get_process_manager`` / ``_runtime_for_launch`` /
 ``_record_launch_history``：``test_regressions.py`` 用

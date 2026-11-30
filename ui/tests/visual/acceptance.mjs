@@ -25,18 +25,12 @@ const OUT = 'shots/acceptance';
 await mkdir(OUT, { recursive: true });
 
 const WIDTHS = [1440, 1280, 1024, 800, 600];
-const PAGES = [
-  'chat',
-  'agent',
-  'dashboard',
-  'models',
-  'params',
-  'presets',
-  'knowledge',
-  'serving',
-  'observability',
-  'help',
-];
+/*
+  Every page the shell can render. `agent`, `dashboard`, `compare` and `presets`
+  were removed between 2026-11-28 and 2026-11-29; `knowledge` and `tools` moved into
+  Settings, and `params` is a modal route reachable from the toolbar/palette.
+*/
+const PAGES = ['chat', 'models', 'params', 'serving', 'observability', 'help'];
 
 const findings = [];
 const record = (entry) => {
@@ -59,16 +53,45 @@ page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${error.message}`
 await page.goto(BASE, { waitUntil: 'domcontentloaded' });
 await page.waitForSelector('[data-testid="nav-chat"]', { timeout: 20000 });
 
-const NAV_LABELS = { params: 'Load model', help: 'Getting started' };
+/*
+  The palette matches the **translated label**, so these have to be labels, not
+  route ids. `observability` reads "Logs" and `serving` "Local API".
+*/
+const NAV_LABELS = {
+  params: 'Load model',
+  help: 'Getting started',
+  serving: 'Local API',
+  observability: 'Logs',
+};
+
+/**
+ * Dismiss any open overlay before navigating.
+ *
+ * `params` is a **modal** now (2026-11-29), not a page: opening it puts a scrim over
+ * the whole window, so the next `page.click` lands on the scrim instead of the nav
+ * and the run times out with a message about pointer interception rather than about
+ * the thing being measured.
+ */
+async function dismissOverlays() {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if ((await page.locator('[data-state="open"][role="dialog"], [role="dialog"]').count()) === 0) {
+      return;
+    }
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(250);
+  }
+}
 
 async function goTo(name) {
+  await dismissOverlays();
   const direct = await page.locator(`[data-testid="nav-${name}"]`).count();
   if (direct) {
     await page.click(`[data-testid="nav-${name}"]`);
   } else {
     await page.keyboard.press('Control+k');
     await page.waitForTimeout(250);
-    await page.fill('input[role="combobox"]', NAV_LABELS[name] ?? name);
+    await page.fill("input[role=\"combobox\"]",
+      NAV_LABELS[name] ?? name);
     await page.waitForTimeout(250);
     await page.keyboard.press('Enter');
   }
@@ -261,7 +284,7 @@ await page.evaluate(() => {
 // renders an empty state rather than a blank pane.
 {
   await page.waitForTimeout(400);
-  for (const name of ['chat', 'models', 'presets', 'knowledge', 'observability']) {
+  for (const name of ['chat', 'models', 'observability']) {
     await goTo(name);
     const state = await page.evaluate(() => {
       const main = document.querySelector('main');

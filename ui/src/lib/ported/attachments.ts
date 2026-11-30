@@ -27,6 +27,18 @@ export const ATTACHMENT_ACCEPT = ATTACHMENT_EXTENSIONS.map((ext) => `.${ext}`).j
 /** Image extensions, kept separate because their admission rule differs. */
 export const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] as const;
 
+/**
+ * Audio extensions (2026-11-29).
+ *
+ * An audio clip is **transcribed to text** before it becomes an attachment: the
+ * chat store only has text and images, and storing raw audio would put multi-MB
+ * blobs into `chats.db` (and into every backup). The file name is kept so the user
+ * can tell which recording a transcript came from.
+ */
+export const AUDIO_EXTENSIONS = ['mp3', 'wav', 'm4a', 'ogg', 'oga', 'webm', 'flac'] as const;
+/** 25 MiB, matching OpenAI's transcription endpoint limit. */
+export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+
 export const MAX_ATTACHMENTS = 5;
 export const MAX_ATTACHMENT_CHARS = 200_000;
 export const MAX_MESSAGE_ATTACHMENT_CHARS = 500_000;
@@ -35,6 +47,7 @@ export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 
 const EXTENSION_SET = new Set<string>(ATTACHMENT_EXTENSIONS);
 const IMAGE_SET = new Set<string>(IMAGE_EXTENSIONS);
+const AUDIO_SET = new Set<string>(AUDIO_EXTENSIONS);
 
 /** Matches the backend's `_IMAGE_DATA_URL_RE` intent: a supported image data URL. */
 const IMAGE_DATA_URL = /^data:image\/(png|jpeg|jpg|webp|gif|bmp);base64,/i;
@@ -58,6 +71,11 @@ export function isSupportedAttachmentName(name: string | null | undefined): bool
 
 export function isImageAttachmentName(name: string | null | undefined): boolean {
   return IMAGE_SET.has(attachmentExtension(name));
+}
+
+/** Whether the file is audio that should go through transcription. */
+export function isAudioAttachmentName(name: string | null | undefined): boolean {
+  return AUDIO_SET.has(attachmentExtension(name));
 }
 
 export interface ClassifyFileResult {

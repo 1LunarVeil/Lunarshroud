@@ -293,30 +293,28 @@ def test_search_treats_like_wildcards_literally(chats):
     assert [item["id"] for item in chats.search_conversations("_")] == [underscore["id"]]
 
 
-def test_prompt_library_crud_and_bounds(chats, monkeypatch):
-    assert chats.list_prompts() == []
-    first = chats.create_prompt("  Summarize  ", "Summarize this text:")
-    assert first["title"] == "Summarize"
-    assert chats.list_prompts()[0]["id"] == first["id"]
+def test_the_prompt_library_store_functions_are_gone(chats):
+    """The prompt library was removed whole on 2026-11-30.
 
-    updated = chats.update_prompt(first["id"], title="TL;DR", content="Give a TL;DR:")
-    assert updated["title"] == "TL;DR"
-    assert updated["content"] == "Give a TL;DR:"
-    assert chats.delete_prompt(first["id"]) is True
-    assert chats.delete_prompt(first["id"]) is False
-    with pytest.raises(KeyError):
-        chats.update_prompt("missing", title="x")
-    with pytest.raises(ValueError):
-        chats.create_prompt("", "   ")
-    with pytest.raises(ValueError):
-        chats.create_prompt("", "x" * 20_001)
+    It solved a problem the product does not have — reusable text has projects,
+    per-conversation system prompts and the model's own memory notes — while it
+    occupied a permanent strip under every transcript. Retiring it means retiring
+    the **store layer** too: leaving `create_prompt` alive next to a deleted route
+    is how a repository accumulates a feature museum (§2.49).
 
-    monkeypatch.setattr(chat_store, "MAX_PROMPTS", 2)
-    chats.create_prompt("", "one")
-    chats.create_prompt("", "two")
-    with pytest.raises(ValueError, match="prompt limit"):
-        chats.create_prompt("", "three")
-    assert {item["content"] for item in chats.list_prompts()} == {"one", "two"}
+    The `prompts` table stays in the schema on purpose (destroying rows helps
+    nobody), so the assertion is about the functions, not the table.
+    """
+    for name in (
+        "list_prompts",
+        "create_prompt",
+        "update_prompt",
+        "delete_prompt",
+    ):
+        assert not hasattr(chats, name), (
+            f"chat_store.{name} still exists; the prompt library was deleted and a "
+            "half-removed channel is what this gate exists to catch"
+        )
 
 
 def test_validation_rejects_bad_input(chats):
@@ -674,33 +672,37 @@ def test_params_reject_numbers_that_cannot_be_floats(chats):
         )
 
 
-def test_agent_mode_and_web_search_are_persisted_as_booleans(chats):
-    """两个会话级工具开关必须能存住，且必须是真布尔。
+def test_web_search_is_persisted_as_a_real_boolean(chats):
+    """The conversation-level switch must survive a reload, and must be a real bool.
 
-    这个缺陷是本轮自己引入又自己抓到的：检查器把 `agent_mode` / `web_search`
-    写进 `params`，而 `PARAM_KEYS` 是**允许列表** —— 不在里面就被静默丢弃，
-    于是"勾上保存、刷新没了"，没有任何报错。
+    This test used to cover `agent_mode` alongside `web_search`. `agent_mode` was
+    **removed** on 2026-11-30: `chatToolDeclarations` had stopped reading it when
+    the project model landed ("an authorized folder IS the Agent capability"), so
+    the checkbox promised write/command access while changing nothing. The lesson
+    it taught is still pinned: a conversation param that the UI writes must be in
+    the `PARAM_KEYS` allow-list, or it is silently dropped ("check it, save, refresh,
+    gone"), and a string `"false"` must never become an authorization decision
+    because it is truthy in Python.
 
-    第二条断言同样重要：`"false"` 在 Python 里为真。一个手改成
-    `"agent_mode": "false"` 的配置会静默打开写文件与命令工具，而这两个键的
-    语义恰好是"要不要把危险工具交给模型" —— 字符串拼写绝不能变成一个授权
-    决定。红-绿：把这两个键从 PARAM_KEYS 删掉，前两条必红。
+    The removal half matters too: `agent_mode` must now be *dropped* rather than
+    persisted, so an old conversation cannot resurrect a switch no code reads.
     """
     conversation = chats.create_conversation(title="tools")
     updated = chats.update_conversation(
         conversation["id"], {"params": {"agent_mode": True, "web_search": False}}
     )
-    assert updated["params"]["agent_mode"] is True
     assert updated["params"]["web_search"] is False
+    assert "agent_mode" not in updated["params"], (
+        "agent_mode is no longer a PARAM_KEY; it must not be persisted again"
+    )
 
     # Read back through a fresh query: persistence, not just the return value.
     detail = chats.get_conversation(conversation["id"])
-    assert detail["params"]["agent_mode"] is True
     assert detail["params"]["web_search"] is False
 
     with pytest.raises(ValueError, match="must be a boolean"):
         chats.update_conversation(
-            conversation["id"], {"params": {"agent_mode": "false"}}
+            conversation["id"], {"params": {"web_search": "false"}}
         )
 
 
@@ -835,3 +837,160 @@ def test_a_null_param_means_unset_and_must_not_block_conversation_creation(chats
     with pytest.raises(ValueError, match="must be a number"):
         chats.create_conversation(title="bad", params={"seed": "abc"})
 
+
+
+# ---------------------------------------------------------------------------
+# 多知识库绑定
+# ---------------------------------------------------------------------------
+
+
+def test_knowledge_base_ids_validation_matrix(chats):
+    """畸形绑定必须在写入前变成可读 ValueError（路由翻成 400），不是 500。
+
+    矩阵覆盖每个分支：非列表 / 非字符串项 / 超长 / 非法字符 / 超过上限。
+    上限是 8（`MAX_KNOWLEDGE_BASES`），理由写在常量旁边：每库一次检索与一份
+    提示预算，8 个 2k-token 的库已经吃掉典型本地模型上下文的一半。
+    """
+    conversation = chats.create_conversation(title="matrix")
+    for bad, match in (
+        (["kb_a"], None),  # 合法基线
+        ("kb_a", "list of strings"),
+        ({"a": 1}, "list of strings"),
+        ([1], "only strings"),
+        ([None], "only strings"),
+        ([["kb_a"]], "only strings"),
+        (["kb_" + "x" * 62], "1-64 characters"),
+        (["kb_a!"], "1-64 characters"),
+        (["kb a"], "1-64 characters"),
+        ([""], "1-64 characters"),
+        ([f"kb_{index}" for index in range(9)], "at most 8"),
+    ):
+        if match is None:
+            chats.update_conversation(conversation["id"], {"knowledge_base_ids": bad})
+            continue
+        with pytest.raises(ValueError, match=match):
+            chats.update_conversation(conversation["id"], {"knowledge_base_ids": bad})
+    # 失败写入不改变已有绑定：8 个合法 id 仍然完整。
+    eight = [f"kb_{index}" for index in range(8)]
+    chats.update_conversation(conversation["id"], {"knowledge_base_ids": eight})
+    assert chats.get_conversation(conversation["id"])["knowledge_base_ids"] == eight
+
+
+def test_knowledge_base_ids_collapse_duplicates_in_first_occurrence_order(chats):
+    conversation = chats.create_conversation(title="dedupe")
+    updated = chats.update_conversation(
+        conversation["id"],
+        {"knowledge_base_ids": ["kb_b", "kb_a", "kb_b", "kb_c", "kb_a"]},
+    )
+    assert updated["knowledge_base_ids"] == ["kb_b", "kb_a", "kb_c"]
+    # 主绑定 = 第一个出现项（镜像规则的下半截）。
+    assert updated["knowledge_base_id"] == "kb_b"
+
+
+def test_knowledge_binding_mirrors_both_ways(chats):
+    """`knowledge_base_ids[0]` ⇄ `knowledge_base_id` 双向镜像。
+
+    这条规则是旧客户端（只认单字符串）与新 UI（只认列表）**不会各说各话**的
+    唯一原因。红-绿：把 `_conversation_knowledge_columns` 里的列表分支改成
+    `primary = ids[-1]`，或删掉单字段分支的列表推导，本测试必红。
+    """
+    # 列表 → 单列镜像
+    listed = chats.create_conversation(
+        title="list first", knowledge_base_ids=["kb_one", "kb_two"]
+    )
+    assert listed["knowledge_base_ids"] == ["kb_one", "kb_two"]
+    assert listed["knowledge_base_id"] == "kb_one"
+
+    # 单字段 → 列表镜像
+    single = chats.create_conversation(title="single first", knowledge_base_id="kb_solo")
+    assert single["knowledge_base_ids"] == ["kb_solo"]
+    assert single["knowledge_base_id"] == "kb_solo"
+
+    # PATCH 单字段：列表跟着变成一项（不是保留旧的两项）
+    patched = chats.update_conversation(listed["id"], {"knowledge_base_id": "kb_three"})
+    assert patched["knowledge_base_id"] == "kb_three"
+    assert patched["knowledge_base_ids"] == ["kb_three"]
+
+    # PATCH 列表：单列跟着变成第一项
+    patched = chats.update_conversation(listed["id"], {"knowledge_base_ids": ["kb_x", "kb_y"]})
+    assert patched["knowledge_base_ids"] == ["kb_x", "kb_y"]
+    assert patched["knowledge_base_id"] == "kb_x"
+
+    # 解绑：空列表与空串都清空两列
+    for clearing in ({"knowledge_base_ids": []}, {"knowledge_base_id": ""}, {"knowledge_base_id": None}):
+        cleared = chats.update_conversation(listed["id"], clearing)
+        assert cleared["knowledge_base_ids"] == []
+        assert cleared["knowledge_base_id"] is None
+
+
+def test_legacy_rows_read_as_a_single_element_list(chats):
+    """旧库只有单列：读出来必须是 `[knowledge_base_id]`，不能是 `[]`。
+
+    升级后用户已有的单库绑定不能凭空消失。红-绿：把
+    `_conversation_knowledge_ids` 的回落分支删掉（只读新列），本测试必红。
+    """
+    conversation = chats.create_conversation(title="legacy", knowledge_base_id="kb_old")
+    with closing(sqlite3.connect(chats._db_path())) as conn:
+        with conn:
+            conn.execute(
+                "UPDATE conversations SET knowledge_base_ids = NULL WHERE id = ?",
+                (conversation["id"],),
+            )
+    detail = chats.get_conversation(conversation["id"])
+    assert detail["knowledge_base_id"] == "kb_old"
+    assert detail["knowledge_base_ids"] == ["kb_old"]
+
+    # 两列都空 → 空数组（"永远是数组"契约，前端不需要判空值）。
+    bare = chats.create_conversation(title="bare")
+    assert bare["knowledge_base_id"] is None
+    assert bare["knowledge_base_ids"] == []
+
+
+def test_existing_database_gains_the_knowledge_base_ids_column(chats):
+    """旧 chats.db 没有 `knowledge_base_ids` 列：惰性迁移必须补上。
+
+    用真实旧表结构（只有单列）重建 conversations 表、写入一条旧会话，再
+    清掉初始化缓存让 `init_db()` 重跑迁移。断言 ALTER 真的执行了（新列可查），
+    且旧行读出来是 `[单列值]`。
+    """
+    path = chats._db_path()
+    with closing(sqlite3.connect(path)) as conn:
+        with conn:
+            conn.execute("DROP TABLE conversations")
+            conn.execute(
+                """
+                CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    instance_id TEXT,
+                    model TEXT,
+                    params_json TEXT NOT NULL DEFAULT '{}',
+                    knowledge_base_id TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO conversations "
+                "(id, title, knowledge_base_id, created_at, updated_at) "
+                "VALUES ('legacy', 'legacy chat', 'kb_pre_column', 1.0, 1.0)"
+            )
+    chats._initialized_paths.clear()
+    chats.init_db()
+
+    with closing(sqlite3.connect(path)) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(conversations)")}
+    assert "knowledge_base_ids" in columns
+
+    listed = chats.list_conversations()
+    assert [item["id"] for item in listed] == ["legacy"]
+    assert listed[0]["knowledge_base_id"] == "kb_pre_column"
+    assert listed[0]["knowledge_base_ids"] == ["kb_pre_column"]
+
+    # 迁移后 PATCH 走列表：两列一起更新，旧值被替换而不是并存。
+    updated = chats.update_conversation(
+        "legacy", {"knowledge_base_ids": ["kb_new_a", "kb_new_b"]}
+    )
+    assert updated["knowledge_base_ids"] == ["kb_new_a", "kb_new_b"]
+    assert updated["knowledge_base_id"] == "kb_new_a"

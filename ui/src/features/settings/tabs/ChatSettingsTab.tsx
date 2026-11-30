@@ -12,6 +12,23 @@ import { SkillSettings } from '@/features/settings/tabs/SkillSettings';
  * this round: it was already a config key and already persisted, but `ChatThread`
  * hard-coded `"auto"` for every message, so changing it did nothing.
  */
+
+/**
+ * The segmented-button class used by every closed-set control here.
+ *
+ * One helper, not eight copies: the eight inline versions were identical except
+ * for the value they compared, which is exactly the kind of duplication that
+ * drifts (one of them had already lost its focus ring).
+ */
+function segmentClass(active: boolean): string {
+  return (
+    'min-h-[var(--control-h)] flex-1 rounded-[var(--radius-md)] border px-2 text-[length:var(--text-xs)] ' +
+    'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)] ' +
+    (active
+      ? 'border-[var(--accent)] bg-[var(--accent-subtle)] font-medium text-[var(--accent-text)]'
+      : 'border-[var(--border-control)] text-[var(--text-secondary)] hover:bg-[var(--hover)]')
+  );
+}
 export function ChatSettingsTab() {
   const { draft, patch, save, saving, dirty, config } = useConfigForm();
   if (config.isPending || !draft) {
@@ -140,6 +157,247 @@ export function ChatSettingsTab() {
         label={translate('settings.chatShowTimestamps')}
         description={translate('settings.chatShowTimestampsHelp')}
       />
+
+      {/*
+        New in 2.1.1. Everything below is a closed set or a boolean in
+        `validate_config`; a free-text field here would let the UI render a value
+        the backend then rejects with 400.
+      */}
+      <Field
+        label={translate('settings.chatQueueMode')}
+        hint={translate('settings.chatQueueModeHelp')}
+        htmlFor="settings-chat-queue-mode"
+      >
+        <div className="flex gap-2">
+          {(
+            [
+              ['queue', 'settings.chatQueueModeQueue'],
+              ['steer', 'settings.chatQueueModeSteer'],
+            ] as const
+          ).map(([value, key]) => {
+            const active = (draft.chat_queue_mode ?? 'queue') === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                id={value === 'queue' ? 'settings-chat-queue-mode' : undefined}
+                aria-pressed={active}
+                onClick={() => patch({ chat_queue_mode: value })}
+                className={segmentClass(active)}
+              >
+                {translate(key)}
+              </button>
+            );
+          })}
+        </div>
+      </Field>
+
+      <Field
+        label={translate('settings.chatAutoScroll')}
+        hint={translate('settings.chatAutoScrollHelp')}
+        htmlFor="settings-chat-auto-scroll"
+      >
+        <div className="flex gap-2">
+          {(
+            [
+              ['auto', 'settings.chatAutoScrollAuto'],
+              ['manual', 'settings.chatAutoScrollManual'],
+            ] as const
+          ).map(([value, key]) => {
+            const active = (draft.chat_auto_scroll ?? 'auto') === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                id={value === 'auto' ? 'settings-chat-auto-scroll' : undefined}
+                aria-pressed={active}
+                onClick={() => patch({ chat_auto_scroll: value })}
+                className={segmentClass(active)}
+              >
+                {translate(key)}
+              </button>
+            );
+          })}
+        </div>
+      </Field>
+
+      <Field
+        label={translate('settings.chatStatsMode')}
+        hint={translate('settings.chatStatsModeHelp')}
+        htmlFor="settings-chat-stats-mode"
+      >
+        <div className="flex gap-2">
+          {(
+            [
+              ['done', 'settings.chatStatsModeDone'],
+              ['live', 'settings.chatStatsModeLive'],
+            ] as const
+          ).map(([value, key]) => {
+            const active = (draft.chat_stats_mode ?? 'done') === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                id={value === 'done' ? 'settings-chat-stats-mode' : undefined}
+                aria-pressed={active}
+                onClick={() => patch({ chat_stats_mode: value })}
+                className={segmentClass(active)}
+              >
+                {translate(key)}
+              </button>
+            );
+          })}
+        </div>
+      </Field>
+
+      <Field
+        label={translate('settings.chatToolDisplay')}
+        hint={translate('settings.chatToolDisplayHelp')}
+        htmlFor="settings-chat-tool-display"
+      >
+        <div className="flex gap-2">
+          {(
+            [
+              ['collapse', 'settings.chatToolDisplayCollapse'],
+              ['expand', 'settings.chatToolDisplayExpand'],
+              ['streaming', 'settings.chatToolDisplayStreaming'],
+            ] as const
+          ).map(([value, key]) => {
+            const active = (draft.chat_tool_display ?? 'collapse') === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                id={value === 'collapse' ? 'settings-chat-tool-display' : undefined}
+                aria-pressed={active}
+                onClick={() => patch({ chat_tool_display: value })}
+                className={segmentClass(active)}
+              >
+                {translate(key)}
+              </button>
+            );
+          })}
+        </div>
+      </Field>
+
+      <Field
+        label={translate('settings.chatWidth')}
+        hint={translate('settings.chatWidthHelp')}
+        htmlFor="settings-chat-width"
+      >
+        <div className="flex gap-2">
+          {(
+            [
+              ['narrow', 'settings.chatWidthNarrow'],
+              ['default', 'settings.chatWidthDefault'],
+              ['wide', 'settings.chatWidthWide'],
+              ['full', 'settings.chatWidthFull'],
+            ] as const
+          ).map(([value, key]) => {
+            const active = (draft.chat_width ?? 'default') === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                id={value === 'default' ? 'settings-chat-width' : undefined}
+                aria-pressed={active}
+                onClick={() => patch({ chat_width: value })}
+                className={segmentClass(active)}
+              >
+                {translate(key)}
+              </button>
+            );
+          })}
+        </div>
+      </Field>
+
+      <Field
+        label={translate('settings.chatComposerPosition')}
+        hint={translate('settings.chatComposerPositionHelp')}
+        htmlFor="settings-chat-composer-position"
+      >
+        <div className="flex gap-2">
+          {(
+            [
+              ['bottom', 'settings.chatComposerBottom'],
+              ['top', 'settings.chatComposerTop'],
+            ] as const
+          ).map(([value, key]) => {
+            const active = (draft.chat_composer_position ?? 'bottom') === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                id={value === 'bottom' ? 'settings-chat-composer-position' : undefined}
+                aria-pressed={active}
+                onClick={() => patch({ chat_composer_position: value })}
+                className={segmentClass(active)}
+              >
+                {translate(key)}
+              </button>
+            );
+          })}
+        </div>
+      </Field>
+
+      <Field
+        label={translate('settings.chatPasteThreshold')}
+        hint={translate('settings.chatPasteThresholdHelp')}
+        htmlFor="settings-chat-paste-threshold"
+      >
+        <Input
+          id="settings-chat-paste-threshold"
+          type="number"
+          min={0}
+          max={200000}
+          step={500}
+          value={draft.chat_paste_threshold ?? 4000}
+          onChange={(event) => {
+            const next = Number(event.target.value);
+            if (Number.isFinite(next) && next >= 0 && next <= 200000) {
+              patch({ chat_paste_threshold: Math.trunc(next) });
+            }
+          }}
+        />
+      </Field>
+
+      <Switch
+        checked={Boolean(draft.chat_show_model_name)}
+        onCheckedChange={(next) => patch({ chat_show_model_name: next })}
+        label={translate('settings.chatShowModelName')}
+        description={translate('settings.chatShowModelNameHelp')}
+      />
+      <Switch
+        checked={Boolean(draft.chat_show_reply_time)}
+        onCheckedChange={(next) => patch({ chat_show_reply_time: next })}
+        label={translate('settings.chatShowReplyTime')}
+        description={translate('settings.chatShowReplyTimeHelp')}
+      />
+      <Switch
+        checked={Boolean(draft.chat_share_draft)}
+        onCheckedChange={(next) => patch({ chat_share_draft: next })}
+        label={translate('settings.chatShareDraft')}
+        description={translate('settings.chatShareDraftHelp')}
+      />
+      {/*
+        `persist_instance_logs` has had copy in both dictionaries since 1.0 and no
+        control anywhere: the setting was real, persisted and honoured by the
+        backend, but a user could only change it by editing `config.json`.
+      */}
+      <Switch
+        checked={draft.persist_instance_logs !== false}
+        onCheckedChange={(next) => patch({ persist_instance_logs: next })}
+        label={translate('settings.persistLogs')}
+        description={translate('settings.persistLogsHelp')}
+        id="settings-persist-logs"
+      />
+
+      {/*
+        Voice moved to its own section (2026-11-29). This tab keeps chat
+        *behaviour* (reasoning, send key, drafts, streaming); a voice engine and a
+        TTS voice are not chat behaviour, and having them here meant scrolling past
+        startup timeouts to find them.
+      */}
 
       <div className="grid gap-3 sm:grid-cols-2">
         <Field

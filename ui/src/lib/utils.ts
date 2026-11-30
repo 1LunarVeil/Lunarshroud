@@ -102,27 +102,6 @@ export function formatTime(
 }
 
 /** Relative time for list rows: "just now", "12m", "3h", "5d". */
-export function formatRelative(
-  value: string | number | null | undefined,
-  now = Date.now(),
-): string {
-  const date = toDate(value);
-  if (!date) return '';
-  const then = date.getTime();
-  const delta = Math.max(0, now - then);
-  const minutes = Math.floor(delta / 60000);
-  if (minutes < 1) return 'just now';
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d`;
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
 const HEX_PATTERN = /^#?([0-9a-f]{6})$/i;
 
 /** 0xRRGGBB → {r,g,b}. */

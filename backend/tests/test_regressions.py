@@ -31,38 +31,6 @@ def test_frontend_file_resolution_cannot_escape_static_root(monkeypatch, tmp_pat
     assert backend_main.resolve_frontend_file("../private.txt") is None
 
 
-def test_preset_ids_cannot_escape_preset_directory(monkeypatch, tmp_path):
-    from core import preset_store
-
-    monkeypatch.setattr(preset_store, "PRESETS_DIR", tmp_path / "presets")
-    with pytest.raises(ValueError, match="preset ID"):
-        preset_store.get_preset("../outside")
-
-
-def test_preset_ids_reject_escape_forms_beyond_dotdot(monkeypatch, tmp_path):
-    """预设 ID 是白名单正则校验的路径片段，把 Windows 特有与编码变体钉死。
-
-    §7 指出：此前只测过 `../` 一种形态。
-    """
-    from core import preset_store
-
-    monkeypatch.setattr(preset_store, "PRESETS_DIR", tmp_path / "presets")
-    for bad in (
-        "..\\outside",
-        "C:\\evil",
-        "c:/evil",
-        "\\\\host\\share",
-        "%2e%2e%2foutside",
-        "a..b",
-        "UPPER",
-        "a b",
-        "a\x00b",
-        "x" * 65,
-    ):
-        with pytest.raises(ValueError, match="preset ID"):
-            preset_store.get_preset(bad)
-
-
 def test_frontend_file_resolution_rejects_windows_style_escapes(monkeypatch, tmp_path):
     """Windows 特有的逃逸形态：反斜杠、绝对路径、盘符相对、UNC。
 
@@ -212,7 +180,6 @@ def test_config_rejects_invalid_values_before_persisting(monkeypatch, tmp_path):
 
     config_file = tmp_path / "config.json"
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
     monkeypatch.setattr(backend_config, "_config", None)
 
@@ -1058,24 +1025,23 @@ def test_frozen_data_dir_falls_back_when_appdata_is_unwritable(tmp_path, monkeyp
 
 
 def test_fallback_data_dir_seeds_config_once_without_overwriting(tmp_path):
-    """受限环境回退到另一目录时，用户配置/预设要复制过去，且只复制一次。
+    """受限环境回退到另一目录时，用户配置要复制过去，且只复制一次。
 
     不复制的话，用户看到的是一个空白配置的"新应用"；每次都复制则会覆盖用户
-    在回退目录里做的修改。历史库刻意不复制（可能很大/被占用）。
+    在回退目录里做的修改。历史库刻意不复制（可能很大/被占用）；模型逐模型设置
+    同样不复制 —— 它们是按绝对模型路径哈希的，换目录后那些哈希不再指向同一个
+    文件，复制过去只会得到一批永远匹配不上的条目。
     """
     from config import _seed_fallback_data_dir
 
     preferred = tmp_path / "roaming" / "LunarShroud"
     preferred.mkdir(parents=True)
     (preferred / "config.json").write_text('{"theme": "dark"}', encoding="utf-8")
-    (preferred / "presets").mkdir()
-    (preferred / "presets" / "qwen.json").write_text('{"name": "qwen"}', encoding="utf-8")
     (preferred / "history.db").write_bytes(b"do not copy")
     chosen = tmp_path / "appdata" / "data"
 
     _seed_fallback_data_dir(preferred, chosen)
     assert (chosen / "config.json").read_text(encoding="utf-8") == '{"theme": "dark"}'
-    assert (chosen / "presets" / "qwen.json").read_text(encoding="utf-8") == '{"name": "qwen"}'
     assert not (chosen / "history.db").exists()
 
     # 第二次启动不得覆盖回退目录里的修改
@@ -1302,7 +1268,6 @@ def test_config_write_failure_preserves_the_previous_file(monkeypatch, tmp_path)
     original = backend_config.DEFAULT_CONFIG.copy()
     config_file.write_text(json.dumps(original), encoding="utf-8")
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
 
     def interrupted_dump(data, stream, **kwargs):
@@ -1370,7 +1335,6 @@ def test_stale_atomic_tmp_files_are_swept_on_config_load(monkeypatch, tmp_path):
     unrelated.write_text("keep", encoding="utf-8")
 
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", tmp_path / "config.json")
 
     backend_config._load_config_from_file()
@@ -1380,30 +1344,41 @@ def test_stale_atomic_tmp_files_are_swept_on_config_load(monkeypatch, tmp_path):
     assert unrelated.exists(), "非原子写形态的 .tmp 被误删"
 
 
-def test_preset_write_failure_preserves_the_previous_file(monkeypatch, tmp_path):
-    """Preset updates use the same atomic durability guarantee as settings."""
-    import core.preset_store as preset_store
+def test_model_defaults_write_failure_preserves_the_previous_file(monkeypatch, tmp_path):
+    """Per-model settings use the same atomic durability guarantee as settings.
 
-    preset_dir = tmp_path / "presets"
-    preset_dir.mkdir()
-    preset_file = preset_dir / "stable.json"
-    original = {"id": "stable", "name": "before", "params": {"model": "x"}}
-    preset_file.write_text(json.dumps(original), encoding="utf-8")
-    monkeypatch.setattr(preset_store, "PRESETS_DIR", preset_dir)
+    `save_user_defaults` is what "Remember settings for <model>" writes. A torn
+    write there would either lose the user's tuned draft or — worse — leave a
+    half-written JSON that the next launch **silently ignores** (the loader treats
+    an unreadable file as "no memory"), which looks like the feature forgetting.
+    """
+    import config
+    from core import config_resolver
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    model = tmp_path / "stable.gguf"
+    model.write_bytes(b"gguf")
+
+    path = config_resolver._defaults_path(model)
+    original = {"schema_version": 1, "params": {"ctx_size": 4096}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(original), encoding="utf-8")
 
     def interrupted_dump(data, stream, **kwargs):
         stream.write('{"truncated":')
         raise OSError("simulated disk failure")
 
-    monkeypatch.setattr(preset_store.json, "dump", interrupted_dump)
+    original_dump = config_resolver.atomic_write_json
+
+    def failing_write(target, data, **kwargs):
+        return original_dump(target, data, dumper=interrupted_dump)
+
+    monkeypatch.setattr(config_resolver, "atomic_write_json", failing_write)
 
     with pytest.raises(OSError, match="simulated disk failure"):
-        preset_store.save_preset(
-            {"id": "stable", "name": "after", "params": {"model": "x"}},
-            validate=False,
-        )
+        config_resolver.save_user_defaults(model, {"ctx_size": 8192})
 
-    assert json.loads(preset_file.read_text(encoding="utf-8")) == original
+    assert json.loads(path.read_text(encoding="utf-8")) == original
 
 
 def test_file_logging_survives_windowed_backend_without_stdout(tmp_path):
@@ -1568,7 +1543,6 @@ def test_update_config_rejects_unknown_keys(monkeypatch, tmp_path):
 
     config_file = tmp_path / "config.json"
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
     monkeypatch.setattr(backend_config, "_config", None)
 
@@ -1588,7 +1562,6 @@ def test_corrupt_config_is_backed_up_and_rebuilt(monkeypatch, tmp_path):
     config_file = tmp_path / "config.json"
     config_file.write_text("{not valid json", encoding="utf-8")
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
     monkeypatch.setattr(backend_config, "_config", None)
 
@@ -1629,7 +1602,6 @@ def test_non_utf8_config_is_quarantined_not_fatal(monkeypatch, tmp_path, case, s
     config_file.write_bytes(raw)
 
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
     monkeypatch.setattr(backend_config, "_config", None)
 
@@ -1658,7 +1630,6 @@ def test_utf16_config_is_salvaged_not_discarded(monkeypatch, tmp_path):
     config_file.write_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-16"))
 
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
     monkeypatch.setattr(backend_config, "_config", None)
 
@@ -1692,7 +1663,6 @@ def test_backend_import_survives_an_undecodable_config(monkeypatch, tmp_path):
         f"sys.path.insert(0, {backend_dir!r})\n"
         "import config\n"
         "config.DATA_DIR = Path(sys.argv[1])\n"
-        "config.PRESETS_DIR = config.DATA_DIR / 'presets'\n"
         "config.CONFIG_FILE = config.DATA_DIR / 'config.json'\n"
         "config._config = None\n"
         "import main\n"
@@ -1726,7 +1696,6 @@ def test_update_config_never_exposes_empty_singleton(monkeypatch, tmp_path):
     import config as backend_config
 
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", tmp_path / "config.json")
     monkeypatch.setattr(backend_config, "_config", None)
     backend_config.get_config()
@@ -1852,7 +1821,6 @@ def test_bom_prefixed_config_is_read_not_reset(monkeypatch, tmp_path):
     config_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
 
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
 
     loaded = backend_config._load_config_from_file()
@@ -2030,6 +1998,51 @@ def test_error_responses_carry_cors_headers(monkeypatch):
     )
     assert preflight.status_code == 200
     assert preflight.headers.get("access-control-allow-origin") == "http://tauri.localhost"
+
+
+def test_chat_import_is_not_blocked_by_the_generic_body_limit():
+    """Audit M8: a conversation could be exported but not imported back.
+
+    Export has no size ceiling — it serialises the whole conversation, attachments
+    included — while `POST /api/chats/import` went through the generic 2 MiB transfer
+    wall. A 500-message conversation therefore exported fine and imported as a 413,
+    which reads as "the file is corrupt" rather than "the launcher refused it".
+
+    The route needs the same widened limit as the two endpoints that already had it.
+    The real admission control lives below (`import_conversation` validates the
+    message count and each message's length), so widening the transport cannot let a
+    hostile payload through unnoticed.
+
+    Asserted on `_request_limit` directly: the middleware runs before routing, and a
+    TestClient request large enough to exceed 2 MiB would just be slow without adding
+    information about **which** limit applies.
+    """
+    import main as backend_main
+    from api import middleware
+
+    # Sanity: the generic limit really is the 2 MiB one.
+    assert middleware._request_limit("/api/system/config") == getattr(
+        backend_main, "MAX_REQUEST_BYTES", middleware.MAX_REQUEST_BYTES
+    )
+    widened = middleware._request_limit("/api/chats/import")
+    assert widened == middleware.CHAT_ATTACHMENT_MAX_REQUEST_BYTES
+    assert widened > middleware.MAX_REQUEST_BYTES
+
+    # The endpoints that already relied on the wide limit must keep it; a rewrite of
+    # this function could otherwise fix import by breaking attachments.
+    assert (
+        middleware._request_limit("/api/chats/chat_abc/messages")
+        == middleware.CHAT_ATTACHMENT_MAX_REQUEST_BYTES
+    )
+    assert (
+        middleware._request_limit("/v1/chat/completions")
+        == middleware.CHAT_ATTACHMENT_MAX_REQUEST_BYTES
+    )
+    # And an ordinary admin route keeps the tight one.
+    assert (
+        middleware._request_limit("/api/backups")
+        == getattr(backend_main, "MAX_REQUEST_BYTES", middleware.MAX_REQUEST_BYTES)
+    )
 
 
 def test_readiness_probe_needs_no_token_and_never_sees_one(monkeypatch):
@@ -2229,7 +2242,6 @@ def test_launcher_port_env_override_wins_but_is_not_persisted(monkeypatch, tmp_p
 
     config_file = tmp_path / "config.json"
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
     monkeypatch.setattr(backend_config, "_config", None)
 
@@ -2263,7 +2275,6 @@ def test_the_env_port_override_is_not_baked_in_by_an_unrelated_save(monkeypatch,
 
     config_file = tmp_path / "config.json"
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
     monkeypatch.setattr(backend_config, "_config", None)
     monkeypatch.setattr(backend_config, "_env_port_override_value", None)
@@ -2596,7 +2607,6 @@ def test_test_suite_never_uses_the_repository_data_directory():
 
     repo_data = (Path(__file__).resolve().parents[2] / "data").resolve()
     assert Path(config.DATA_DIR).resolve() != repo_data
-    assert Path(config.PRESETS_DIR).resolve() != repo_data / "presets"
     assert Path(config.HISTORY_DB).resolve().parent != repo_data
     assert Path(history_store.HISTORY_DB).resolve().parent != repo_data
 
@@ -3201,42 +3211,6 @@ def test_non_windows_system_tools_stay_disabled():
     assert server_probe.system_tool("taskkill.exe") is None
 
 
-def test_bom_prefixed_preset_is_listed_and_readable(monkeypatch, tmp_path, caplog):
-    """带 BOM 的预设必须照常出现，且坏预设要留下日志。
-
-    预设读写用 ``utf-8`` 而配置/清单用 ``utf-8-sig``：用户用记事本"UTF-8"
-    另存过一次，``json.load`` 抛 JSONDecodeError，``list_presets`` 的 except
-    再把它静默跳过 —— 文件还在盘上，UI 里却凭空少一个预设，而且没有任何
-    线索指向真正的原因。
-    """
-    import logging
-
-    from core import preset_store
-
-    presets_dir = tmp_path / "presets"
-    presets_dir.mkdir()
-    monkeypatch.setattr(preset_store, "PRESETS_DIR", presets_dir)
-
-    payload = {"id": "bom_preset", "name": "带 BOM", "params": {"ctx_size": 4096}}
-    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    (presets_dir / "bom_preset.json").write_bytes(b"\xef\xbb\xbf" + raw)
-    (presets_dir / "good.json").write_bytes(
-        json.dumps({**payload, "id": "good"}).encode("utf-8")
-    )
-    (presets_dir / "broken.json").write_text("{not valid json", encoding="utf-8")
-
-    with caplog.at_level(logging.WARNING, logger="lunarshroud.presets"):
-        listed = preset_store.list_presets()
-
-    assert {p["id"] for p in listed} == {"bom_preset", "good"}, (
-        "带 BOM 的预设被静默丢弃，或坏预设连带拖垮了列表"
-    )
-    got = preset_store.get_preset("bom_preset")
-    assert got is not None, "get_preset 读不了带 BOM 的文件"
-    assert got["params"]["ctx_size"] == 4096
-    assert "broken.json" in caplog.text, "跳过的预设没有任何可见记录"
-
-
 def test_branching_at_the_conversation_cap_refuses_and_never_deletes_the_source(
     monkeypatch, tmp_path
 ):
@@ -3479,35 +3453,189 @@ def test_nvml_unavailable_memory_sentinel_is_unknown():
     assert _nvml_memory_mb(1024 * 1024 * 512) == 512
 
 
-def test_release_version_is_consistent_across_manifests():
-    """版本号必须在所有发布入口一致。
+def _all_declared_versions(root):
+    """Every place the project states its own version, as {label: version}.
 
-    三处声明（tauri.conf.json / Cargo.toml / Cargo.lock）任一处漏改，产物名、
-    安装包升级逻辑与文档就会各说各话；CHANGELOG 与 README 是用户看到的版本。
+    Reading them from one helper (rather than inline in the test) is what lets the
+    red-green check below mutate exactly one entry and prove the gate notices.
     """
     import json
+    import re
+
+    def _re(path, pattern):
+        text = (root / path).read_text(encoding="utf-8")
+        found = re.search(pattern, text, re.MULTILINE)
+        assert found, f"{path}: could not find a version declaration"
+        return found.group(1)
+
+    return {
+        "src-tauri/tauri.conf.json": json.loads(
+            (root / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
+        )["version"],
+        "src-tauri/Cargo.toml": _re(
+            "src-tauri/Cargo.toml", r'^version\s*=\s*"([^"]+)"'
+        ),
+        "src-tauri/Cargo.lock": _re(
+            "src-tauri/Cargo.lock", r'name = "lunarshroud"\nversion = "([^"]+)"'
+        ),
+        "ui/package.json": json.loads(
+            (root / "ui" / "package.json").read_text(encoding="utf-8")
+        )["version"],
+        # Two entries in the lock: the root document and the `""` package record
+        # that `npm ci` actually validates against.
+        "ui/package-lock.json": json.loads(
+            (root / "ui" / "package-lock.json").read_text(encoding="utf-8")
+        )["version"],
+        "ui/package-lock.json#packages['']": json.loads(
+            (root / "ui" / "package-lock.json").read_text(encoding="utf-8")
+        )["packages"][""]["version"],
+        # The repository root manifest said `0.0.0` for three releases. It is
+        # published in the release mirror, so a reader cloning the repo saw a
+        # version no other file agreed with.
+        "package.json": json.loads(
+            (root / "package.json").read_text(encoding="utf-8")
+        )["version"],
+        "package-lock.json": json.loads(
+            (root / "package-lock.json").read_text(encoding="utf-8")
+        )["version"],
+    }
+
+
+def test_release_version_is_consistent_across_manifests():
+    """版本号必须在**每一个**清单里一致，而不只是发布入口那几处。
+
+    这条测试此前只比对 tauri.conf.json / Cargo.toml / Cargo.lock / CHANGELOG /
+    README.md 五处。它**不读** `ui/package.json`、**不读** `README.en.md`、
+    **不读** 仓库根 `package.json`，于是"改了 tauri 忘了改 UI"一直是绿的 ——
+    同一个缺陷在 `tools/package_portable.py` 上已经踩过一次（见
+    `test_packaging_version_source.py` 的模块文档）。
+
+    现在两套前端的清单、两份 README 与两份 changelog 都必须说同一个号。
+    """
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    declared = _all_declared_versions(root)
+    unique = set(declared.values())
+    assert len(unique) == 1, (
+        "manifests disagree about the version: "
+        + ", ".join(f"{k}={v}" for k, v in sorted(declared.items()))
+    )
+    version = unique.pop()
+
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## [{version}]" in changelog, f"CHANGELOG 缺少 {version} 小节"
+
+    # Both READMEs, not only the Chinese one: `README.en.md` carried a stale
+    # `2.0.0` in a sentence that described the *current* stability position.
+    for name in ("README.md", "README.en.md"):
+        text = (root / name).read_text(encoding="utf-8")
+        assert f"`{version}`" in text, f"{name} 未声明当前版本 {version}"
+
+
+def test_a_document_never_calls_a_superseded_version_the_current_one():
+    """反向检查：过期的版本号不得留在"当前版本"语境里。
+
+    `README.md` 曾写着「因此 `2.0.0` 不宣称生产级稳定」—— 那句在 2.1.0 时说
+    2.1.0 的事。只断言"新版本号出现过"抓不到这种：两份 README 都同时含有
+    正确的新号和错误的旧号，`in` 判断对两者都成立。
+
+    这里钉的是具体措辞：任何"因此 `<v>` 不宣称"都必须用当前版本号。
+    """
     import re
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[2]
-    tauri = json.loads(
-        (root / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
-    )["version"]
-    cargo = re.search(
-        r'^version\s*=\s*"([^"]+)"',
-        (root / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8"),
-        re.MULTILINE,
-    ).group(1)
-    lock = re.search(
-        r'name = "lunarshroud"\nversion = "([^"]+)"',
-        (root / "src-tauri" / "Cargo.lock").read_text(encoding="utf-8"),
-    ).group(1)
+    version = set(_all_declared_versions(root).values()).pop()
 
-    assert tauri == cargo == lock, (tauri, cargo, lock)
-    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert f"## [{tauri}]" in changelog, f"CHANGELOG 缺少 {tauri} 小节"
-    readme = (root / "README.md").read_text(encoding="utf-8")
-    assert f"`{tauri}`" in readme, f"README 未声明当前版本 {tauri}"
+    # 中英各一条会把当前版本当作稳定性结论主语的句子。
+    patterns = (
+        re.compile(r"因此\s*`(\d+\.\d+\.\d+)`\s*不宣称"),
+        re.compile(r"so\s+`(\d+\.\d+\.\d+)`\s+does not claim"),
+    )
+    problems = []
+    for name in ("README.md", "README.en.md"):
+        text = (root / name).read_text(encoding="utf-8")
+        for pattern in patterns:
+            for found in pattern.finditer(text):
+                if found.group(1) != version:
+                    problems.append(f"{name}: says `{found.group(1)}` is current")
+    assert not problems, "; ".join(problems)
+
+
+def test_the_source_run_version_comes_from_a_manifest_not_a_literal():
+    """源码通道的版本号必须来自清单，而不是一个编出来的字面量。
+
+    `backend/main.py` 曾回落到字面量 `0.0.0-dev`，而「关于」页把这个值原样
+    显示给用户 —— 于是源码运行时版本号是一个任何清单都没声明过、也没有任何
+    门禁检查的字符串。真正的修复不是把它改成当前版本号（那会变成第二个需要
+    手工同步的地方），而是让它读 `ui/package.json`。
+
+    扫描时剥掉注释与文档字符串：这段历史本身就写在 `_source_run_version` 的
+    文档字符串里，用裸 `in` 判断会把解释文字当成违规 —— 第一版实现正是这样
+    误报的（AGENTS §2.49 记录过同一个陷阱）。
+    """
+    import ast
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "main.py"
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    # 只保留真正的字符串常量（会参与运行的赋值），不要 docstring。
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            body = getattr(node, "body", [])
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                docstrings.add(id(body[0].value))
+
+    literals = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstrings
+    ]
+    offenders = [text for text in literals if text.startswith("0.0.0")]
+    assert not offenders, (
+        f"main.py assigns a dev version literal again: {offenders!r}; the About "
+        "page would show a number no manifest declares"
+    )
+    assert "_source_run_version" in source
+
+
+def test_the_source_run_version_helper_survives_a_missing_manifest(tmp_path):
+    """读不到清单时必须返回"未知"，而不是崩掉或编一个号。
+
+    这个 helper 在模块导入期就被调用，早于 `LOGGER` 的创建 —— 第一版实现里
+    `except` 分支调用了 `LOGGER.debug`，于是"清单读不到"会变成 `NameError`
+    把整个后端导入弄挂。
+    """
+    import importlib
+    import sys
+    from pathlib import Path
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(backend_dir))
+    try:
+        module = importlib.import_module("main")
+    finally:
+        sys.path.pop(0)
+
+    original = module._SOURCE_MANIFEST
+    try:
+        module._SOURCE_MANIFEST = tmp_path / "does-not-exist.json"
+        assert module._source_run_version() == "unknown-source"
+    finally:
+        module._SOURCE_MANIFEST = original
 
 
 # ---------------------------------------------------------------------------
@@ -3793,14 +3921,29 @@ def test_chat_background_image_is_a_bounded_local_data_url():
         with pytest.raises(ValueError, match=field):
             backend_config.validate_config({**backend_config.DEFAULT_CONFIG, field: bad})
 
+    # The limit is in **decoded image bytes**, not base64 characters.
+    #
+    # The previous version fed `MAX_BYTES + 100` characters and expected a refusal;
+    # with the corrected accounting that string decodes to 75% of the limit and is
+    # legitimately accepted. base64 inflates by 4/3, so overshooting by 100 bytes of
+    # image needs ~4/3 × (limit + 100) characters.
+    #
+    # This assertion is what proves the unit is right: if someone "fixes" the check
+    # back to comparing string length, a payload of exactly this size passes and the
+    # test goes red.
+    oversize_encoded = (backend_config.CHAT_BACKGROUND_MAX_BYTES + 100) * 4 // 3 + 8
     with pytest.raises(ValueError, match=field):
         backend_config.validate_config(
             {
                 **backend_config.DEFAULT_CONFIG,
-                field: "data:image/jpeg;base64,"
-                + "A" * (backend_config.CHAT_BACKGROUND_MAX_BYTES + 100),
+                field: "data:image/jpeg;base64," + "A" * oversize_encoded,
             }
         )
+    # And the boundary itself: exactly at the limit is accepted, one byte over is not.
+    at_limit_encoded = (backend_config.CHAT_BACKGROUND_MAX_BYTES // 3) * 4
+    assert backend_config.validate_config(
+        {**backend_config.DEFAULT_CONFIG, field: "data:image/jpeg;base64," + "A" * at_limit_encoded}
+    )[field]
     with pytest.raises(ValueError, match=field):
         backend_config.validate_config({**backend_config.DEFAULT_CONFIG, field: 123})
 
@@ -3818,25 +3961,29 @@ def test_config_missing_new_keys_are_filled_with_defaults_on_upgrade():
     """
     import config as backend_config
 
-    # 模拟升级：去掉所有本轮新增的键
+    # 模拟升级：去掉所有壁纸相关的新键
     legacy = {
         key: value
         for key, value in backend_config.DEFAULT_CONFIG.items()
-        if not key.startswith("chat_background") and key != "pinned"
+        if not key.startswith("chat_background")
+        and not key.startswith("wallpaper_")
+        and key != "pinned"
     }
     assert "chat_background_image" not in legacy
+    assert "wallpaper_visibility" not in legacy
 
     validated = backend_config.validate_config(dict(legacy))
     assert validated["chat_background_image"] == ""
-    assert validated["chat_background_opacity"] == 0.35
+    assert validated["wallpaper_visibility"] == 70
+    assert validated["wallpaper_conversation_visibility"] == 0
     assert validated["chat_background_blur"] == 0
     # 旧值必须原样保留，不能被默认值覆盖
     for key, value in legacy.items():
         assert validated[key] == value, f"{key} lost its stored value"
 
     # 损坏的值仍然要被抓（补默认值不能变成"什么都放过"）
-    bad = {**backend_config.DEFAULT_CONFIG, "chat_background_opacity": 9}
-    with pytest.raises(ValueError, match="chat_background_opacity"):
+    bad = {**backend_config.DEFAULT_CONFIG, "wallpaper_visibility": 300}
+    with pytest.raises(ValueError, match="wallpaper_visibility"):
         backend_config.validate_config(bad)
 
     # 未知键仍然拒绝写入（补全只作用于 DEFAULT_CONFIG 里已有的键）
@@ -3844,25 +3991,35 @@ def test_config_missing_new_keys_are_filled_with_defaults_on_upgrade():
         backend_config.update_config({"not_a_real_key": 1})
 
 
-def test_chat_background_opacity_and_blur_are_ranged():
-    """不透明度 0–1、模糊 0–40 px。
+def test_wallpaper_visibility_and_blur_are_ranged():
+    """壁纸可见度 0–100、模糊 0–40 px。
 
-    布尔必须拒：``True`` 在 Python 里等于 1，一个"忘记填"会静默变成"完全不
-    透明"，界面上表现为背景图完全不显示 —— 看不出是配置错误。
+    布尔必须拒：``True`` 在 Python 里等于 1，一个"忘记填"会静默变成"几乎完全
+    不可见"，界面上表现为壁纸不显示 —— 看不出是配置错误。
+
+    旧键 `chat_background_opacity` **必须不再存在**：它和 `wallpaper_visibility`
+    语义相反（"遮罩多厚" vs "图片多可见"），两者同时在配置里，任何一处读错就是
+    一台机器上的壁纸和另一台不一致。
     """
     import config as backend_config
 
-    assert backend_config.DEFAULT_CONFIG["chat_background_opacity"] == 0.35
+    assert "chat_background_opacity" not in backend_config.DEFAULT_CONFIG
+    assert backend_config.DEFAULT_CONFIG["wallpaper_visibility"] == 70
+    assert backend_config.DEFAULT_CONFIG["wallpaper_conversation_visibility"] == 0
     assert backend_config.DEFAULT_CONFIG["chat_background_blur"] == 0
+    assert backend_config.DEFAULT_CONFIG["wallpaper_fade"] is True
+    assert backend_config.DEFAULT_CONFIG["wallpaper_fit"] == "cover"
+    assert backend_config.DEFAULT_CONFIG["wallpaper_position"] == "center"
+    assert backend_config.DEFAULT_CONFIG["wallpaper_scope"] == "all"
 
-    for value in (0, 0.35, 0.5, 1):
+    for value in (0, 35, 70, 100):
         assert backend_config.validate_config(
-            {**backend_config.DEFAULT_CONFIG, "chat_background_opacity": value}
-        )["chat_background_opacity"] == value
-    for bad in (-0.01, 1.01, True, "0.5", None, float("inf")):
-        with pytest.raises(ValueError, match="chat_background_opacity"):
+            {**backend_config.DEFAULT_CONFIG, "wallpaper_visibility": value}
+        )["wallpaper_visibility"] == value
+    for bad in (-1, 101, True, "70", None, 70.5):
+        with pytest.raises(ValueError, match="wallpaper_visibility"):
             backend_config.validate_config(
-                {**backend_config.DEFAULT_CONFIG, "chat_background_opacity": bad}
+                {**backend_config.DEFAULT_CONFIG, "wallpaper_visibility": bad}
             )
 
     for value in (0, 1, 40):
@@ -3874,6 +4031,71 @@ def test_chat_background_opacity_and_blur_are_ranged():
             backend_config.validate_config(
                 {**backend_config.DEFAULT_CONFIG, "chat_background_blur": bad}
             )
+
+    # Enum-ish knobs are closed sets: an invented value must be refused, not
+    # stored and silently ignored by the renderer.
+    for key, bad in (
+        ("wallpaper_fit", "stretch"),
+        ("wallpaper_position", "middle"),
+        ("wallpaper_scope", "sidebar"),
+        ("wallpaper_fade", "yes"),
+    ):
+        with pytest.raises(ValueError, match=key):
+            backend_config.validate_config({**backend_config.DEFAULT_CONFIG, key: bad})
+
+
+def test_a_wrong_past_default_reaches_existing_config_files_once():
+    """Fixing `DEFAULT_CONFIG` alone never reaches an existing `config.json`.
+
+    Measured on a packaged build 2026-11-30: the user's file said
+    `web_search_enabled: false` — the default when the file was first written —
+    so a release that switched search on left it off. `_load_config_from_file`
+    merges defaults only for **absent** keys, which is correct (it must not clobber
+    a choice) and is exactly why a wrong past default needs a one-time correction.
+
+    Both halves matter:
+    - the correction happens (otherwise the shipped fix looks broken), and
+    - it happens **once**, so a user who turns search off afterwards stays off.
+    """
+    import config as backend_config
+
+    stale = dict(backend_config.DEFAULT_CONFIG)
+    stale.update(
+        {
+            "web_search_enabled": False,
+            "chat_background_image": "data:image/png;base64,AAAA",
+            "wallpaper_scope": "conversation",
+            "wallpaper_visibility": 81,
+            "wallpaper_conversation_visibility": 0,
+        }
+    )
+
+    once = backend_config._apply_one_time_default_updates(stale)
+    assert once["web_search_enabled"] is True, "the shipped-on default never reached this file"
+    assert once["wallpaper_conversation_visibility"] == 81, (
+        "scope=conversation with visibility 0 shows the picture nowhere; the "
+        "correction should adopt the master visibility"
+    )
+    assert 1 in once["_default_migrations"]
+
+    # A later explicit opt-out must survive: re-running the migration is a no-op.
+    opted_out = {**once, "web_search_enabled": False}
+    again = backend_config._apply_one_time_default_updates(opted_out)
+    assert again["web_search_enabled"] is False, (
+        "the migration overwrote a user's later choice; it must run once and stop"
+    )
+    assert again["_default_migrations"] == once["_default_migrations"]
+
+    # A deliberate "no picture in conversations" is expressed by the scope, not by
+    # a contradictory pair, and must not be rewritten.
+    intentional = {
+        **backend_config.DEFAULT_CONFIG,
+        "chat_background_image": "data:image/png;base64,AAAA",
+        "wallpaper_scope": "all",
+        "wallpaper_conversation_visibility": 0,
+    }
+    kept = backend_config._apply_one_time_default_updates(intentional)
+    assert kept["wallpaper_conversation_visibility"] == 0
 
 
 def test_chat_sidebar_widths_are_ranged_or_zero():
@@ -4046,7 +4268,6 @@ def test_preferences_endpoint_mirrors_the_default_runtime_into_config(
     runtime_registry, data_dir = isolated_runtime_registry
     monkeypatch.setattr(backend_config, "DATA_DIR", data_dir)
     monkeypatch.setattr(backend_config, "CONFIG_FILE", data_dir / "config.json")
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", data_dir / "presets")
     monkeypatch.setattr(backend_config, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(backend_config, "CHATS_DB", data_dir / "chats.db")
     monkeypatch.setattr(backend_config, "_config", None)
@@ -4087,7 +4308,6 @@ def test_config_repair_returns_validated_values_when_persisting_the_repair_fails
     config_file.write_text(json.dumps(invalid), encoding="utf-8")
 
     monkeypatch.setattr(backend_config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backend_config, "PRESETS_DIR", tmp_path / "presets")
     monkeypatch.setattr(backend_config, "CONFIG_FILE", config_file)
     monkeypatch.setattr(backend_config, "_config", None)
     monkeypatch.setattr(backend_config, "_config_load_failed", False)
@@ -4176,7 +4396,7 @@ def test_instance_reports_vision_support_only_when_mmproj_is_passed():
     "key,value",
     [
         # 每个值都能被 json.loads 解析（配置不是"损坏"，只是值不对）。
-        ("chat_background_opacity", 3.0),
+        ("wallpaper_visibility", 300),
         ("chat_assistant_name", None),
         ("chat_background_blur", None),
         ("api_server_key", None),
@@ -4226,20 +4446,16 @@ def test_the_backend_loads_a_hostile_but_parseable_config(monkeypatch, tmp_path)
 
     target = tmp_path / "config.json"
     hostile = dict(config.DEFAULT_CONFIG)
-    hostile["chat_background_opacity"] = 3.0
+    hostile["wallpaper_visibility"] = 300
     hostile["theme"] = []
     hostile["api_server_key"] = None
     target.write_text(json.dumps(hostile), encoding="utf-8")
 
     monkeypatch.setattr(config, "CONFIG_FILE", target)
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(config, "PRESETS_DIR", tmp_path / "presets")
 
     loaded = config._load_config_from_file()
-    assert (
-        loaded["chat_background_opacity"]
-        == config.DEFAULT_CONFIG["chat_background_opacity"]
-    )
+    assert loaded["wallpaper_visibility"] == config.DEFAULT_CONFIG["wallpaper_visibility"]
     assert loaded["theme"] == config.DEFAULT_CONFIG["theme"]
 
 

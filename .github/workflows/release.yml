@@ -233,6 +233,20 @@ jobs:
             echo "SHA256SUMS.txt 缺失或为空，用户将无从校验" >&2
             exit 1
           fi
+          # **复算校验和**（审计 M9，2026-11-29）。
+          #
+          # 上面只证明"文件非空"。校验和在构建 job 里生成，产物经
+          # upload-artifact / download-artifact 到发布 job —— 中间是一次独立的
+          # 传输，而发布出去的东西是用户唯一的取证依据。一份自洽的
+          # SHA256SUMS（文件名与摘要都写对了）完全可以描述一份已经变过的 zip。
+          #
+          # `sha256sum -c` 用清单本身去校验，所以它同时证明两件事：清单描述的是
+          # 这一份文件，以及这份文件没在两步之间被换过。
+          echo "verifying the published zip against SHA256SUMS.txt"
+          if ! ( cd dist && sha256sum -c SHA256SUMS.txt ); then
+            echo "dist/ 里的产物与 SHA256SUMS.txt 不符；拒绝发布" >&2
+            exit 1
+          fi
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}

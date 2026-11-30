@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -232,6 +233,34 @@ def test_release_workflow_publishes_the_portable_zip_and_no_installer():
     assert not (root / "src-tauri" / "nsis").exists(), "nsis/ 目录（安装脚本）被加回来了"
 
 
+def test_the_publish_job_recomputes_the_checksums_instead_of_trusting_them():
+    """审计 M9：发布 job 只检查 `SHA256SUMS.txt` 非空，从不复算。
+
+    校验和在构建 job 里生成，产物再经 upload-artifact / download-artifact 到发布
+    job。这是两次独立的传输，而发布出去的东西是用户唯一的取证依据 —— 一份
+    **自洽**的清单（文件名和摘要都写对了）完全可以描述一个已经变过的 zip。
+
+    这条门禁钉的是"复算"这个动作本身：`sha256sum -c` 必须出现在发布 job 里，
+    而且必须在 `gh release create` **之前**。只断言文件存在的话，把校验步骤整个
+    删掉测试照样绿 —— 那正是这次审计发现的状态。
+    """
+    root = Path(__file__).resolve().parents[2]
+    text = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    assert "sha256sum -c" in text, (
+        "release.yml 不再复算 SHA256SUMS；一份自洽但描述旧产物的清单会被原样发布"
+    )
+    # 顺序：复算必须在真正发布之前。
+    verify_at = text.index("sha256sum -c")
+    publish_at = text.index("gh release create")
+    assert verify_at < publish_at, "复算发生在发布之后，此时坏产物已经上线"
+
+    # 非空检查必须仍在：复算和"文件存在"是两件事，不能用一个替掉另一个。
+    assert "SHA256SUMS.txt 缺失或为空" in text, (
+        "「清单非空」的检查被删了；复算不能替代它（空清单会让 sha256sum 直接成功）"
+    )
+
+
 def test_every_gh_command_in_the_publish_job_names_the_repository():
     """发布 job 里的每条 `gh ...` 都必须带 `-R`。
 
@@ -302,8 +331,11 @@ def test_readme_settings_sections_match_the_code():
     source = (repo / "ui" / "src" / "features" / "settings" / "SettingsSheet.tsx").read_text(
         encoding="utf-8"
     )
-    tabs_block = source.split("const TABS", 1)[1].split("];", 1)[0]
-    tab_count = len(re.findall(r"id: '", tabs_block))
+    tabs_block = source
+    # 2.1.1 把扁平的 `const TABS` 换成了分组的 `TAB_GROUPS`。计数改为统计
+    # 每个 `{ id: '…', labelKey: … }` 条目 —— 与浏览器套件（它从同一份源码
+    # 派生列表）用的是同一个判据，两边不会对"什么算一个分区"产生分歧。
+    tab_count = len(re.findall(r"\{\s*id:\s*'(\w+)',\s*labelKey:", tabs_block))
     assert tab_count > 0, "cannot count the settings tabs"
 
     zh = (repo / "README.md").read_text(encoding="utf-8")
@@ -323,6 +355,11 @@ def test_readme_settings_sections_match_the_code():
         13: "十三",
         14: "十四",
         15: "十五",
+        16: "十六",
+        17: "十七",
+        18: "十八",
+        19: "十九",
+        20: "二十",
     }
     zh_expected = zh_words.get(tab_count, str(tab_count))
     assert (
@@ -543,3 +580,69 @@ def test_the_mirrored_gitignore_names_no_local_toolchain():
             f"镜像的 .gitignore 出现了 {marker!r}；"
             "公开文件里不该出现本机工具链或内部材料的名字"
         )
+
+
+def test_agents_md_names_only_paths_that_exist():
+    """`AGENTS.md` 里提到的每个仓库内路径都必须真实存在。
+
+    这是 AGENTS §2.34 的自我应用：那份文件是协作规约，读者会照着它跑命令、找测试。
+    2026-11-26 实测：2.0 删除 `frontend/` 之后，`AGENTS.md` 里仍有 **6 处**指向
+    `frontend/tests/...`（其中三个文件 `deep-paths.test.mjs` / `adversarial.test.mjs`
+    / `layout.test.mjs` 从未被移植）。照着做会撞墙，而所有测试仍然全绿 —— 这正是
+    §2.34 描述的那类静默漂移。
+
+    只检查**明确写成代码路径**的片段（反引号内、含 `/` 且扩展名可识别），避免把
+    自然语言里的斜杠当成路径。GitHub 的 `github/` 镜像里没有 `AGENTS.md` 之外的
+    上下文，所以路径按仓库根解析。
+    """
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "AGENTS.md").read_text(encoding="utf-8")
+
+    # Backticked tokens that look like repo-relative file paths.
+    candidates = set(
+        re.findall(r"`([A-Za-z0-9_./-]+\.(?:py|ts|tsx|mjs|rs|json|yml|yaml|md|ps1|css))`", text)
+    )
+    # Backticked directory references (a trailing slash marks them unambiguously).
+    candidates |= set(re.findall(r"`([A-Za-z0-9_-]+/(?:[A-Za-z0-9_./*-]+/)?)`", text))
+
+    assert candidates, "no path-like tokens found; the scan is broken"
+
+    # A path named in order to say it is **gone** is not a broken reference — the
+    # install channel was deleted on purpose and §4 documents that fact by naming the
+    # directories that no longer exist. Recognising that by grammar (the same line
+    # carries a removal marker) is narrower than a hand-maintained allowlist and
+    # cannot silently absorb a genuinely stale path: to skip one, the author has to
+    # write "removed"/"deleted" next to it, which is exactly the statement a stale
+    # reference never makes.
+    removal_markers = ("移除", "已删", "删除", "不再存在", "no longer exists", "removed")
+    lines = text.splitlines()
+
+    def _is_historical(token: str) -> bool:
+        # The removal statement often wraps: "…已移除…因此 `a/` 与 `b/` 都不再存在".
+        # Check the token's own line plus one line either side so a wrapped sentence
+        # still counts, without letting the marker drift far from what it describes.
+        for index, line in enumerate(lines):
+            if f"`{token}`" not in line:
+                continue
+            window = lines[max(0, index - 1) : index + 2]
+            if any(marker in surrounding for surrounding in window for marker in removal_markers):
+                return True
+        return False
+
+    missing: list[str] = []
+    for raw in sorted(candidates):
+        # `test_x.py::test_name` and glob fragments are references, not paths.
+        token = raw.split("::", 1)[0].rstrip("/")
+        if any(char in token for char in "*?[]"):
+            continue
+        # A bare filename with no directory is ambiguous (mentions in prose); only
+        # validate tokens that carry a directory or are uniquely located.
+        if "/" not in token and not (root / token).exists():
+            continue
+        if not (root / token).exists() and not _is_historical(raw):
+            missing.append(raw)
+
+    assert not missing, (
+        "AGENTS.md points at paths that do not exist in this tree; a reader would "
+        f"follow them and hit a wall: {missing}"
+    )

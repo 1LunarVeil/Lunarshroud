@@ -32,6 +32,10 @@ async def api_create_project(body: dict):
             body.get("name"),
             body.get("description", ""),
             body.get("knowledge_base_id"),
+            # Absolute directory this project grants file access to. A chat created
+            # inside the project inherits it as its `tool_root`, which is how the
+            # "Agent" capability is scoped to a place rather than to a mode switch.
+            body.get("working_folder"),
         )
     except ValueError as error:
         raise HTTPException(400, str(error)) from error

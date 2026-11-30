@@ -18,14 +18,11 @@ type PageComponent = ComponentType;
 
 const ROUTES: Record<PageId, PageComponent> = {
   chat: lazy(() => import('@/features/chat/ChatPage')),
-  compare: lazy(() => import('@/features/compare/ComparePage')),
-  agent: lazy(() => import('@/features/agent/AgentPage')),
-  dashboard: lazy(() => import('@/features/dashboard/DashboardPage')),
   models: lazy(() => import('@/features/models/ModelsPage')),
   params: lazy(() => import('@/features/params/ParamsPage')),
-  presets: lazy(() => import('@/features/presets/PresetsPage')),
   knowledge: lazy(() => import('@/features/knowledge/KnowledgePage')),
   serving: lazy(() => import('@/features/serving/ServingPage')),
+  tools: lazy(() => import('@/features/tools/ToolsPage')),
   observability: lazy(() => import('@/features/observability/ObservabilityPage')),
   settings: lazy(() => import('@/features/chat/ChatPage')),
   help: lazy(() => import('@/features/help/HelpPage')),

@@ -60,6 +60,10 @@ class RunProgress:
                 self.state.system_prompt,
                 client=self.client,
                 instance=self.state.instance,
+                # 本次运行绑定的动态工具集。run 开局定死（agent_state 的注释），
+                # 中途改设置不会把用户开局没看到的服务器注入声明表。
+                mcp_server_ids=self.state.mcp_server_ids,
+                include_packs=self.state.include_tool_packs,
             )
         except agent_turn.TurnError as error:
             self.fail(str(error))

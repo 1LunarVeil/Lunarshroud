@@ -38,6 +38,12 @@ MAX_RESULTS = 10
 MAX_TITLE_CHARS = 200
 MAX_SNIPPET_CHARS = 500
 DEFAULT_TIMEOUT_SECONDS = 10.0
+# Bounds for the user-configured timeout (`web_search_timeout_seconds`). A zero or
+# negative value would make every search fail instantly; a very large one would pin
+# a chat turn on a dead endpoint. The config validator checks the range too — this is
+# the second guard, because the file is hand-editable.
+MIN_TIMEOUT_SECONDS = 1.0
+MAX_TIMEOUT_SECONDS = 60.0
 # Loopback-only by default: a search endpoint on another machine is allowed only
 # with the same opt-in the engine registry uses.
 ALLOW_REMOTE_ENV = "LUNARSHROUD_ALLOW_REMOTE_ENGINES"
@@ -93,13 +99,25 @@ def validate_endpoint(value: Any, *, allow_remote: bool = False) -> str:
     return text.rstrip("/")
 
 
-def search(query: Any, endpoint: str, *, limit: int = 5) -> dict[str, Any]:
+def search(
+    query: Any,
+    endpoint: str,
+    *,
+    limit: int = 5,
+    timeout: float | None = None,
+) -> dict[str, Any]:
     """Run one query against the configured endpoint.
 
     The endpoint is expected to be a SearXNG-compatible JSON API
     (`GET <endpoint>/search?q=…&format=json`). A different server is fine as long
     as it answers `{"results": [{"title", "url", "content"}]}` — the shape is read
     defensively and anything else reads as "no results", not a crash.
+
+    ``timeout`` is the configured `web_search_timeout_seconds`. It used to be
+    ignored: the route passed `limit` but not a timeout, so this module always used
+    its own `DEFAULT_TIMEOUT_SECONDS`. The setting was rendered in Settings, saved
+    to `config.json`, and read by nothing — the user's "5 seconds" was silently
+    10. Clamped where it is used, because the config is hand-editable.
     """
     text = str(query or "").strip()
     if not text:
@@ -109,10 +127,15 @@ def search(query: Any, endpoint: str, *, limit: int = 5) -> dict[str, Any]:
 
     base = validate_endpoint(endpoint, allow_remote=_allow_remote())
     count = max(1, min(MAX_RESULTS, int(limit) if isinstance(limit, int) else 5))
+    effective_timeout = DEFAULT_TIMEOUT_SECONDS
+    if isinstance(timeout, (int, float)) and timeout > 0:
+        # Same floor/ceiling reasoning as `limit`: a 0 or negative timeout turns
+        # every search into an instant failure, and an enormous one pins the turn.
+        effective_timeout = max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, float(timeout)))
 
     try:
         with httpx.Client(
-            timeout=DEFAULT_TIMEOUT_SECONDS,
+            timeout=effective_timeout,
             # A search query is user text. It must not travel through a proxy the
             # user did not configure for this app (Clash/V2Ray leftovers are the
             # common case on Windows), and a redirect must not silently move it.

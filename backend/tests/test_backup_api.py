@@ -20,20 +20,18 @@ AUTH_HEADERS = {"X-LunarShroud-Token": AUTH_TOKEN}
 def backup_client(monkeypatch, tmp_path):
     import config
     import main
-    from core import chat_store, history_store, preset_store, process_manager, user_backup
+    from core import chat_store, history_store, process_manager, user_backup
 
     data_dir = tmp_path / "data"
-    preset_dir = data_dir / "presets"
-    preset_dir.mkdir(parents=True)
+    defaults_dir = data_dir / "model-defaults"
+    defaults_dir.mkdir(parents=True)
     (data_dir / "config.json").write_text("{}", encoding="utf-8")
-    (preset_dir / "one.json").write_text("{}", encoding="utf-8")
+    (defaults_dir / "one.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(config, "DATA_DIR", data_dir)
-    monkeypatch.setattr(config, "PRESETS_DIR", preset_dir)
     monkeypatch.setattr(config, "CONFIG_FILE", data_dir / "config.json")
     monkeypatch.setattr(config, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(config, "CHATS_DB", data_dir / "chats.db")
     monkeypatch.setattr(config, "_config", config.DEFAULT_CONFIG.copy())
-    monkeypatch.setattr(preset_store, "PRESETS_DIR", preset_dir)
     monkeypatch.setattr(history_store, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(chat_store, "CHATS_DB", data_dir / "chats.db")
     monkeypatch.setattr(chat_store, "_initialized_paths", set())
@@ -87,22 +85,30 @@ def test_backup_crud_and_restore_staging(backup_client, monkeypatch):
     assert user_backup.list_backups(data_dir) == []
 
 
-def test_backup_restore_carries_saved_prompts(backup_client):
+def test_backup_restore_carries_saved_conversations(backup_client):
+    """A backup is only useful if user content survives the round trip.
+
+    This used to assert the **prompt library** round-tripped. That feature was
+    removed on 2026-11-30 (routes, client, dialog, store functions), so the test
+    was asserting a capability the product no longer has. Conversations are the
+    same kind of data — rows in `chats.db`, snapshotted through the SQLite backup
+    API — and are what a user would actually miss.
+    """
     client, main, data_dir, user_backup = backup_client
-    created = client.post(
-        "/api/prompts", json={"title": "Backup me", "content": "Summarize this"}
-    ).json()
+    created = client.post("/api/chats", json={"title": "Backup me"}).json()
+    assert created["id"].startswith("chat_")
     name = client.post("/api/backups", json={}).json()["name"]
 
-    assert client.delete(f"/api/prompts/{created['id']}").status_code == 200
-    assert client.get("/api/prompts").json()["prompts"] == []
+    assert client.delete(f"/api/chats/{created['id']}").status_code == 200
+    titles = [row["title"] for row in client.get("/api/chats").json()["conversations"]]
+    assert "Backup me" not in titles
 
     staged = client.post("/api/backups/restore", json={"name": name})
     assert staged.status_code == 200
     result = user_backup.apply_pending_restore(data_dir)
     assert result["status"] == "restored"
-    prompts = client.get("/api/prompts").json()["prompts"]
-    assert [prompt["title"] for prompt in prompts] == ["Backup me"]
+    titles = [row["title"] for row in client.get("/api/chats").json()["conversations"]]
+    assert "Backup me" in titles
 
 
 def test_restore_rejects_active_instances(backup_client, monkeypatch):

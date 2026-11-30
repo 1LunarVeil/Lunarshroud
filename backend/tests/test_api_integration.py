@@ -32,16 +32,13 @@ WS_SUBPROTOCOLS = ["lunarshroud", AUTH_TOKEN]
 def api_client(monkeypatch, tmp_path):
     import config
     import main
-    from core import history_store, preset_store, process_manager
+    from core import history_store, process_manager
 
     data_dir = tmp_path / "data"
-    preset_dir = data_dir / "presets"
     monkeypatch.setattr(config, "DATA_DIR", data_dir)
-    monkeypatch.setattr(config, "PRESETS_DIR", preset_dir)
     monkeypatch.setattr(config, "CONFIG_FILE", data_dir / "config.json")
     monkeypatch.setattr(config, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(config, "_config", config.DEFAULT_CONFIG.copy())
-    monkeypatch.setattr(preset_store, "PRESETS_DIR", preset_dir)
     monkeypatch.setattr(history_store, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(main, "DATA_DIR", data_dir)
     monkeypatch.setattr(main, "SESSION_TOKEN", AUTH_TOKEN)
@@ -132,89 +129,6 @@ def test_chunked_request_body_is_capped(api_client):
     assert small.status_code == 400
 
 
-def test_preset_crud_diff_import_export(api_client):
-    # 启动器不再内置任何预设：初始为空，全部由用户创建
-    assert api_client.get("/api/presets").json() == []
-
-    payload = {
-        "name": "integration",
-        "description": "test",
-        "tags": ["test"],
-        "params": {"model": r"D:\model.gguf", "ctx_size": 4096},
-    }
-    created = api_client.post("/api/presets", json=payload)
-    assert created.status_code == 200
-    preset_id = created.json()["id"]
-    assert api_client.get(f"/api/presets/{preset_id}").status_code == 200
-
-    # 客户端自带的 id 一律不采信，由服务端重新派生
-    supplied_id = api_client.post(
-        "/api/presets",
-        json={**payload, "name": "server-owned-id", "id": "some_handmade_id"},
-    )
-    assert supplied_id.status_code == 200
-    assert supplied_id.json()["id"] != "some_handmade_id"
-
-    updated = api_client.put(
-        f"/api/presets/{preset_id}",
-        json={**payload, "description": "updated"},
-    )
-    assert updated.json()["description"] == "updated"
-
-    clone = api_client.post(
-        f"/api/presets/{preset_id}/clone", json={"name": "clone"}
-    )
-    assert clone.status_code == 200
-    clone_id = clone.json()["id"]
-
-    other = api_client.post(
-        "/api/presets", json={**payload, "name": "other", "params": {"model": r"D:\model.gguf", "ctx_size": 2048}}
-    )
-    other_id = other.json()["id"]
-
-    diff = api_client.post(
-        "/api/presets/diff", json={"id1": preset_id, "id2": other_id}
-    )
-    assert diff.status_code == 200
-    assert diff.json()["summary"]["changed_count"] > 0
-
-    exported = api_client.get(f"/api/presets/{preset_id}/export")
-    assert exported.status_code == 200
-    imported = api_client.post(
-        "/api/presets/import",
-        json={"name": "imported", "params": {"model": "", "ctx_size": 2048}},
-    )
-    assert imported.status_code == 200
-
-    assert api_client.delete(f"/api/presets/{preset_id}").status_code == 200
-    assert api_client.delete(f"/api/presets/{clone_id}").status_code == 200
-    assert api_client.get("/api/presets/missing").status_code == 404
-
-
-def test_preset_runtime_id_round_trip_and_preserved_on_update(api_client):
-    payload = {
-        "name": "runtime-pinned",
-        "params": {"model": r"D:\model.gguf", "ctx_size": 4096},
-        "runtime_id": "rt_cuda12_test",
-    }
-    created = api_client.post("/api/presets", json=payload)
-    assert created.status_code == 200
-    preset_id = created.json()["id"]
-    assert created.json()["runtime_id"] == "rt_cuda12_test"
-
-    # 编辑表单不提交 runtime_id 时必须保留，否则一次改名就悄悄解绑运行环境
-    updated = api_client.put(
-        f"/api/presets/{preset_id}",
-        json={"name": "runtime-pinned-2", "params": payload["params"]},
-    )
-    assert updated.status_code == 200
-    assert updated.json()["runtime_id"] == "rt_cuda12_test"
-
-    clone = api_client.post(f"/api/presets/{preset_id}/clone", json={"name": "runtime-clone"})
-    assert clone.status_code == 200
-    assert clone.json()["runtime_id"] == "rt_cuda12_test"
-
-
 def test_history_records_runtime_identity(api_client):
     from core import history_store
 
@@ -245,21 +159,6 @@ def test_sensitive_params_are_not_persisted(api_client):
     from core import history_store
 
     secret = "a-very-sensitive-api-key"
-    created = api_client.post(
-        "/api/presets",
-        json={
-            "name": "secret-safe",
-            "params": {
-                "model": r"D:\model.gguf",
-                "ctx_size": 4096,
-                "api_key": secret,
-            },
-        },
-    )
-    assert created.status_code == 200
-    assert secret not in created.text
-    assert created.json()["params"]["api_key"] == ""
-
     record_id = history_store.record_launch(
         instance_id="secret-history",
         preset_id=None,

@@ -3,7 +3,6 @@ import { useQuery } from '@tanstack/react-query';
 import { usageApi } from '@/lib/api';
 import type { UsageSummary } from '@/lib/api/types';
 import { translate } from '@/lib/i18n';
-import { formatBytes } from '@/lib/utils';
 import { LoadingState, SectionHeader } from '@/components/ui/Feedback';
 import { cn } from '@/lib/utils';
 
@@ -235,4 +234,3 @@ function DailyChart({ daily }: { daily: Array<{ date: string; tokens: number; re
   );
 }
 
-export { formatBytes };

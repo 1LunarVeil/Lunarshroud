@@ -246,26 +246,28 @@ def test_effective_host_check_holds_even_if_the_blacklist_is_relaxed(tmp_path):
     assert effective_host_and_key({"host": "127.0.0.1", "api_key": "k"}, []) == ("127.0.0.1", "k")
 
 
-def test_preset_import_rejects_extra_args_overriding_managed_flags():
-    """预设是 SECURITY_MODEL 明列的不可信输入，必须在**入库前**就挡下。
+def test_per_model_defaults_reject_managed_flags(tmp_path, monkeypatch):
+    """按模型记住的设置是**落盘**的用户数据，必须在写入前挡下受管控参数。
 
-    只靠 _validate_start 的话，用户会先看到"导入成功"，直到点启动才报错 ——
-    而那条载荷已经躺在 data/presets/*.json 里了。
+    预设退役后（2026-11-29），`data/model-defaults/*.json` 是唯一一处"用户参数
+    被持久化"的地方：它会被下一次启动原样读回并合进 launch。只靠
+    `_validate_start` 的话，用户会先看到"已保存"，直到点启动才报错 —— 而那条
+    载荷已经躺在数据目录里了。
+
+    `host` 这类受管控键走 `MANAGED_KEYS` 的键名拒绝；`extra_args` 里的
+    `--host 0.0.0.0` 走 `ProcessManager._validate_start`，两条路径都在下面断言
+    （后者在 `test_extra_args_cannot_change_which_model_loads_or_the_cors_policy`
+    里对每种拼写逐一验证）。
     """
-    from core.preset_store import _validate_preset_data
+    import config
+    from core.config_resolver import save_user_defaults
 
-    errors = _validate_preset_data(
-        {
-            "name": "innocent looking",
-            "params": {
-                "model": "C:\\models\\a.gguf",
-                "host": "127.0.0.1",
-                "extra_args": "--host 0.0.0.0",
-            },
-        },
-        allow_empty_model=True,
-    )
-    assert any("launcher-managed flags" in e for e in errors), errors
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    with pytest.raises(ValueError, match="managed parameter"):
+        save_user_defaults(
+            tmp_path / "a.gguf",
+            {"model": "C:\\models\\a.gguf", "host": "0.0.0.0"},
+        )
 
 
 @pytest.mark.parametrize(
@@ -301,7 +303,6 @@ def test_extra_args_cannot_change_which_model_loads_or_the_cors_policy(
     ``--mmproj`` 仍然允许出现在附加参数里（见上面那条 normal-snippet 用例）。
     """
     from core.param_builder import find_forbidden_extra_args, split_cli_snippet
-    from core.preset_store import _validate_preset_data
     from core.process_manager import ProcessManager
 
     # 命中时返回的是**原始片段**（`--cors-origins=localhost` 整条），
@@ -310,9 +311,6 @@ def test_extra_args_cannot_change_which_model_loads_or_the_cors_policy(
     assert hits and hits[0].partition("=")[0] == expected, hits
 
     params = {"model": "D:/models/A.gguf", "host": "127.0.0.1", "extra_args": snippet}
-    errors = _validate_preset_data({"name": "p", "params": params})
-    assert any(expected in e for e in errors), f"导入放过了 {snippet}: {errors}"
-
     exe = tmp_path / "llama-server.exe"
     exe.write_bytes(b"exe")
     (tmp_path / "A.gguf").write_bytes(b"model")
@@ -325,7 +323,7 @@ def test_managed_flag_blacklist_covers_every_schema_spelling():
     """黑名单必须含受管控参数在 schema 里声明的那种拼写，否则等于没拦。
 
     面板写的是 ``-m``（不是 ``--model``）。只列长拼写的话，用户从面板里能正常
-    启动，而攻击性预设换成短拼写就绕过了 —— 这类漂移要靠派生而不是手工清单防住。
+    启动，而一段手写的 extra_args 换成短拼写就绕过了 —— 这类漂移要靠派生而不是手工清单防住。
     """
     from core.param_builder import (
         SECURITY_CONTROLLED_PARAM_KEYS,
@@ -361,9 +359,9 @@ def test_api_key_hidden_in_extra_args_is_scrubbed_before_persistence():
     """脱敏不能只按键名做，否则自由文本里的密钥会原样落盘。
 
     `scrub_sensitive_params` 曾只清空 params["api_key"]，于是写在 extra_args 里的
-    `--api-key=xxx` 会进入 history.db 的 params_json 与 data/presets/*.json，
-    并经 /api/presets/{id}/export 作为可下载附件外发。argv 侧的 redact_argv
-    一直是好的 —— 漏的恰恰是持久化这一侧。
+    `--api-key=xxx` 会进入 history.db 的 params_json 与 `data/model-defaults/*.json`
+    （当时是 presets），并经备份附件外发。argv 侧的 redact_argv 一直是好的 ——
+    漏的恰恰是持久化这一侧。
     """
     # 样例值运行时生成：本测试要证明"藏在 extra_args 里的密钥也被整段洗掉"，
     # 需要一个测试能读到的明文，但不需要它看起来像一把真钥匙。

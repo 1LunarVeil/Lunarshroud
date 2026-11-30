@@ -480,10 +480,8 @@ class Instance:
         default_factory=threading.Lock, repr=False
     )
     _log_subscribers: list[Callable[[LogEntry], None]] = field(default_factory=list)
-    _status_subscribers: list[Callable[[Instance], None]] = field(default_factory=list)
     _monitor_thread: threading.Thread | None = None
     _stdout_thread: threading.Thread | None = None
-    _stderr_thread: threading.Thread | None = None
     # 读线程在 process 被并发置空后仍需要这个句柄；finalize 只有在读线程
     # 已退出时才关闭/清空它。
     _stdout_stream: TextIO | None = field(default=None, repr=False)
@@ -1875,23 +1873,6 @@ class ProcessManager:
         except ValueError:
             pass
 
-    def subscribe_status(self, instance_id: str, callback: Callable[[Instance], None]) -> bool:
-        """订阅实例状态变更"""
-        instance = self.get_instance(instance_id)
-        if instance is None:
-            return False
-        instance._status_subscribers.append(callback)
-        return True
-
-    def unsubscribe_status(self, instance_id: str, callback: Callable[[Instance], None]) -> None:
-        instance = self.get_instance(instance_id)
-        if instance is None:
-            return
-        try:
-            instance._status_subscribers.remove(callback)
-        except ValueError:
-            pass
-
     def subscribe_instance_changes(self, callback: Callable[[], None]) -> None:
         """订阅任意实例的状态变化（供 /ws/instances 广播使用）"""
         with self._lock:
@@ -1908,13 +1889,6 @@ class ProcessManager:
         """通知状态变更，并同步启动历史记录状态"""
         # 同步历史记录状态
         self._sync_history(instance)
-        for sub in list(instance._status_subscribers):
-            try:
-                sub(instance)
-            except Exception:
-                LOGGER.warning(
-                    "status subscriber failed for instance %s", instance.id, exc_info=True
-                )
         # 管理器级广播：任意实例状态变化都通知 /ws/instances 订阅者
         with self._lock:
             listeners = list(self._instance_change_listeners)

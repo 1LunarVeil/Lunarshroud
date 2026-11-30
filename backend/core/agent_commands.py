@@ -36,7 +36,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from core import agent_kill, chat_tools
+from core import agent_kill, agent_writes, chat_tools
 from core.agent_writes import AgentToolError
 from core.server_probe import sanitized_child_env, which_on_path
 
@@ -59,10 +59,30 @@ HIGH_RISK_COMMANDS = frozenset({
     "reg", "regedit", "takeown", "icacls", "cacls", "bcdedit", "diskpart",
     "powershell", "pwsh", "cmd", "wsl", "netsh", "schtasks", "sc", "wmic",
     "python", "python3", "pythonw", "node", "deno", "bun", "perl", "ruby", "php",
+    # LOLBins: signed Windows binaries that execute attacker-supplied code or
+    # fetch remote payloads. Measured 2026-11-27 — every one of these classified
+    # `normal`, so at the `delegate` level they ran with no approval prompt:
+    #   wscript/mshta        run a script / an HTA (arbitrary code)
+    #   rundll32/regsvr32    load a DLL export
+    #   certutil/bitsadmin   download a file from a URL
+    #   forfiles             spawn a command per matched file
+    #   installutil          run .NET assembly code
+    #   msbuild              run a task from a project file
+    #   odbcconf             load a DLL
+    #   cscript               the CLI twin of wscript
+    #   hh                    opens a compiled help file (historic code exec)
+    #   wmic is already listed; /FORMAT: can load a remote XSL, so the fragment
+    #   check below covers the flag rather than the binary alone.
+    "wscript", "cscript", "mshta", "rundll32", "regsvr32", "certutil", "bitsadmin",
+    "forfiles", "installutil", "msbuild", "odbcconf", "hh", "pcalua", "cmdkey",
 })
 
 # Substrings that turn an otherwise ordinary command into a destructive one.
-RISKY_FRAGMENTS = ("rm -rf", "rm -fr", "del /s", "del /f", "format ", "> /dev/sda")
+RISKY_FRAGMENTS = (
+    "rm -rf", "rm -fr", "del /s", "del /f", "format ", "> /dev/sda",
+    # `wmic ... /format:"http://…"` loads a remote XSL stylesheet.
+    "/format:",
+)
 
 # Interpreter flags that take an inline program. Their presence escalates the risk level.
 INLINE_PROGRAM_FLAGS = frozenset({"-c", "/c", "-e", "--eval", "-command", "-encodedcommand", "--exec"})
@@ -120,20 +140,41 @@ def minimal_child_env() -> dict[str, str]:
     return allowed
 
 
-def command_risk(argv: list[str]) -> str:
+def command_risk(argv: list[str], root: Any = None) -> str:
     """Classify a command for the approval card: ``high`` or ``normal``.
 
-    Conservative on purpose: an interpreter flag or a script extension escalates, because
-    "run arbitrary code" is what those mean. Not a safety guarantee — a signal that stops a
-    destructive command from looking identical to a test runner.
+    Conservative on purpose: an interpreter flag or a script extension escalates,
+    because "run arbitrary code" is what those mean. Not a safety guarantee — a
+    signal that stops a destructive command from looking identical to a test runner.
+
+    The name is normalized the way Windows normalizes it before comparison.
+    Measured 2026-11-27: `["cmd.exe.", "/k", …]` classified `normal` (stem
+    `cmd.exe`, no suffix) and therefore ran with **no approval prompt** at the
+    `delegate` level, while Windows created and executed `cmd.exe`. Trailing dots
+    and spaces are stripped from the last component by the OS, so they must be
+    stripped here too.
+
+    **`root` escalates a command that names an absolute path outside it.** Command
+    arguments cannot be path-confined in general — a resolver like `which_on_path`
+    returns System32 paths, so "no absolute programs" would block everything. But
+    an argument that *is* an absolute path outside the authorized folder is exactly
+    the case a human should see, so it grades `high` and therefore prompts at the
+    `delegate` level. Measured 2026-11-27: at `auto`,
+    `["C:\\Windows\\System32\\cmd.exe", "/c", "echo x > C:\\outside\\f"]` ran with no
+    prompt at all; this does not stop that (see `docs/AGENT_WORKBENCH.md`, which
+    states `auto` does not confine commands), but it does make `delegate` ask.
     """
     if not argv:
         return "normal"
-    executable = Path(argv[0]).name.lower()
+    # `windows_effective_name` is the single definition of "what does this name
+    # actually become"; sharing it with `target_risk` keeps the two classifications
+    # from disagreeing about the same trick.
+    normalized = agent_writes.windows_effective_name(argv[0]).lower()
+    executable = Path(normalized).name.lower()
     stem = executable.rsplit(".", 1)[0]
     if stem in HIGH_RISK_COMMANDS or executable in HIGH_RISK_COMMANDS:
         return "high"
-    if Path(argv[0]).suffix.lower() in FORBIDDEN_EXECUTABLE_SUFFIXES:
+    if Path(normalized).suffix.lower() in FORBIDDEN_EXECUTABLE_SUFFIXES:
         return "high"
     joined = " ".join(argv).lower()
     for fragment in RISKY_FRAGMENTS:
@@ -142,10 +183,61 @@ def command_risk(argv: list[str]) -> str:
     lowered_args = {item.lower() for item in argv[1:]}
     if lowered_args & INLINE_PROGRAM_FLAGS:
         return "high"
+    if root is not None and _names_a_path_outside(argv, root):
+        return "high"
     return "normal"
 
 
-def _workdir(root: Any, cwd: Any) -> Path:
+def _names_a_path_outside(argv: list[str], root: Any) -> bool:
+    """Whether any argv element is an absolute path outside the authorized root.
+
+    A *heuristic*, stated as such: argv elements are not typed, so an element is
+    only treated as a path when it parses as absolute and exists. That keeps
+    `--flag=/a/b` and version strings from being mistaken for files while still
+    catching `C:\\Windows\\…` and `\\\\server\\share\\…`.
+
+    UNC counts as outside regardless of `root` — a share is not the authorized
+    folder under any permission level.
+    """
+    try:
+        base = Path(str(root)).resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    for item in argv:
+        text = str(item).strip()
+        if not text:
+            continue
+        if text.startswith(("\\\\", "//")):
+            return True
+        looks_absolute = Path(text).is_absolute() or (len(text) > 1 and text[1] == ":")
+        if not looks_absolute:
+            continue
+        try:
+            candidate = Path(text).resolve(strict=False)
+        except (OSError, RuntimeError):
+            continue
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            return True
+    return False
+
+
+def _workdir(root: Any, cwd: Any, *, confined: bool = True) -> Path:
+    """Resolve the child's working directory.
+
+    ``confined=False`` (the `full` level) must resolve **exactly** as
+    `agent_preview._command_plan` does, or the approval card and the process
+    disagree about where the command runs. Measured 2026-11-27:
+
+    * preview of `cwd="sub"` at `full` named the *backend's* `…\\sub`, while this
+      function returned `<root>\\sub`;
+    * preview of `cwd="C:\\\\Windows"` at `full` was accepted, while this function
+      refused it — so the card showed "ok" for a call that could not run.
+
+    The unconfined branch mirrors the preview: a relative cwd is anchored to the
+    authorized folder (still the meaningful base), an absolute one is taken as-is.
+    """
     try:
         base = chat_tools._normalize_root(root)  # noqa: SLF001 - one sandbox
     except chat_tools.ToolError as error:
@@ -153,6 +245,22 @@ def _workdir(root: Any, cwd: Any) -> Path:
 
     if cwd is None or cwd == "":
         return base
+
+    if not confined:
+        text = str(cwd).strip()
+        is_absolute = Path(text).is_absolute() or (len(text) > 1 and text[1] == ":")
+        try:
+            candidate = (
+                Path(text).resolve(strict=False)
+                if is_absolute
+                else (base / text).resolve(strict=False)
+            )
+        except (OSError, RuntimeError) as error:
+            raise AgentToolError(f"could not resolve cwd: {error}") from error
+        if not candidate.is_dir():
+            raise AgentToolError("cwd must be an existing directory")
+        return candidate
+
     verdict = chat_tools.search_root_verdict(base, cwd)
     if not verdict.get("ok") or not verdict.get("path"):
         raise AgentToolError(str(verdict.get("reason") or "cwd rejected"))
@@ -197,6 +305,15 @@ def resolve_program(name: str, workdir: Path) -> str:
     candidate = str(name).strip()
     if not candidate:
         raise AgentToolError("argv[0] must not be empty")
+    # A network share is not "somewhere on this machine". Refused at every
+    # permission level, including `full`, because reaching one is an outbound
+    # connection rather than a local path (docs/OFFLINE.md). Measured
+    # 2026-11-27: a UNC `argv[0]` was accepted and, at `delegate`/`auto`, ran with
+    # no prompt.
+    if candidate.startswith(("\\\\", "//")) or chat_tools.is_unc_spelling(candidate):
+        raise AgentToolError(
+            "UNC paths are not allowed; a network share is an outbound connection"
+        )
 
     is_absolute = Path(candidate).is_absolute() or (len(candidate) > 1 and candidate[1] == ":")
     if is_absolute:
@@ -268,6 +385,8 @@ def run_command(
     timeout_seconds: Any = None,
     cwd: Any = None,
     cancel: Any | None = None,
+    *,
+    confined: bool = True,
 ) -> dict[str, Any]:
     """Run one program inside the authorized root, without a shell.
 
@@ -286,7 +405,7 @@ def run_command(
     if any(not item for item in argv):
         raise AgentToolError("argv elements must not be empty")
 
-    workdir = _workdir(root, cwd)
+    workdir = _workdir(root, cwd, confined=confined)
     program = resolve_program(argv[0], workdir)
     command = [program, *argv[1:]]
 

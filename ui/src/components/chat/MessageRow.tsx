@@ -1,4 +1,4 @@
-import { Check, Copy, Pencil, RefreshCw, Split, Trash2 } from 'lucide-react';
+import { Check, Copy, Pencil, RefreshCw, Split, Trash2, Volume2, VolumeX } from 'lucide-react';
 import { memo, useState } from 'react';
 import type { ChatAttachment, ChatMessage, ChatToolCall } from '@/lib/api/types';
 import { classifyAttachmentContent, formatAttachmentSize } from '@/lib/ported/attachments';
@@ -43,15 +43,46 @@ export interface MessageRowProps {
   identity?: ChatIdentity;
   /** Show the stats row (config `chat_show_stats`). Defaults to on. */
   showStats?: boolean;
+  /**
+   * Hide the stats row while the reply is still streaming.
+   *
+   * Defaults to `true`; `chat_stats_mode: 'live'` passes `false` so the counters
+   * appear during generation instead of only when the turn settles.
+   */
+  streamingStatsHidden?: boolean;
   /** Show when the message was created (config `chat_show_timestamps`). */
   showTimestamp?: boolean;
+  /** Show the completion time under an assistant reply (`chat_show_reply_time`). */
+  showReplyTime?: boolean;
+  /** Show which model answered (`chat_show_model_name`). */
+  showModelName?: boolean;
+  /**
+   * The model label for this row, supplied by the transcript.
+   *
+   * A message row cannot derive it: the conversation stores `model_key` and the
+   * live instance carries `runtime_label`/`model_path`, but which one answered
+   * *this* message is only meaningful relative to the conversation's binding. So
+   * the value is passed in and `showModelName` decides whether it is shown.
+   */
+  modelName?: string | null;
   onCopy?: (message: ChatMessage, includeReasoning: boolean) => void;
   onEdit?: (message: ChatMessage) => void;
   onBranch?: (message: ChatMessage) => void;
   onRegenerate?: (message: ChatMessage) => void;
   onDelete?: (message: ChatMessage) => void;
+  /** Read this reply aloud. Omitted when TTS is off or the webview has no synthesis. */
+  onSpeak?: (message: ChatMessage) => void;
+  /** True while anything is being spoken; only one reply can play at a time. */
+  speaking?: boolean;
   onApproveTool?: (call: ChatToolCall) => void;
   onDenyTool?: (call: ChatToolCall) => void;
+  /** Tools allowed for this session — their calls render without decisions. */
+  sessionAllowedNames?: ReadonlySet<string>;
+  /** Whether the "always allow this session" decision is offered for a tool name. */
+  canSessionAllowTool?: (name: string) => boolean;
+  /** Consent level for this run; forwards to the tool card's preview + auto state. */
+  permissionLevel?: string;
+  onSessionAllowTool?: (call: ChatToolCall) => void;
   canRegenerate?: boolean;
   /** Render this row as an editor (user messages only). */
   editing?: boolean;
@@ -207,12 +238,22 @@ export const MessageRow = memo(function MessageRow({
   onBranch,
   onRegenerate,
   onDelete,
+  onSpeak,
+  speaking = false,
   onApproveTool,
   onDenyTool,
+  sessionAllowedNames,
+  canSessionAllowTool,
+  onSessionAllowTool,
+  permissionLevel,
   canRegenerate = false,
   identity,
   showStats = true,
+  streamingStatsHidden = true,
   showTimestamp = false,
+  showReplyTime = false,
+  showModelName = false,
+  modelName = null,
   editing = false,
   onEditCancel,
   onEditSubmit,
@@ -225,16 +266,59 @@ export const MessageRow = memo(function MessageRow({
 
   const toolCalls = Array.isArray(message.stats?.tool_calls) ? (message.stats.tool_calls as ChatToolCall[]) : [];
   const sources = Array.isArray(message.stats?.sources)
-    ? (message.stats.sources as Array<{ index: number; title: string; page?: number | null; heading?: string | null; snippet: string; ocr?: boolean }>)
+    ? (message.stats.sources as Array<{
+        index: number;
+        title: string;
+        page?: number | null;
+        heading?: string | null;
+        snippet: string;
+        ocr?: boolean;
+        base_id?: string;
+        base_name?: string;
+      }>)
+    : [];
+  /*
+    Bases the backend skipped for this turn (`X-LunarShroud-Knowledge-Notes`,
+    persisted into `stats.knowledge_notes`). The notes are prose produced by the
+    backend (it names the base id and the reason), so they are rendered **as-is**
+    inside a localised frame — translating the reason would mean inventing a
+    mapping for text that can also carry upstream error detail.
+  */
+  const knowledgeNotes = Array.isArray(message.stats?.knowledge_notes)
+    ? (message.stats.knowledge_notes as unknown[])
+        .filter((note): note is string => typeof note === 'string' && note.trim().length > 0)
+        .slice(0, 16)
     : [];
   const durationMs =
     typeof message.stats?.elapsed_ms === 'number' ? (message.stats.elapsed_ms as number) : null;
 
   const copy = async (includeReasoning: boolean) => {
+    /*
+      The fallback path has to honour `includeReasoning` too. It used to write
+      `message.content` unconditionally, so "copy with thinking" — a button that
+      exists precisely for the reasoning text — produced the same bytes as plain
+      copy. `ChatThread` does not pass `onCopy`, so this branch is the live one.
+    */
     if (onCopy) {
       onCopy(message, includeReasoning);
     } else if (typeof navigator !== 'undefined') {
-      await navigator.clipboard.writeText(message.content);
+      const reasoning = includeReasoning ? String(message.reasoning ?? '').trim() : '';
+      /*
+        1.0's format, restored: a labelled block, then the answer, separated only by
+        blank lines. 2.0 emitted `<reasoning>\n\n---\n\n<content>`, which loses the
+        distinction between "this is my thinking" and "this is my answer" the moment
+        the text is pasted somewhere that renders `---` as a horizontal rule — and
+        pastes into a terminal or a chat box with no markdown at all, where the
+        separator line is just noise.
+
+        The label is the translated `chat.thinking` rather than 1.0's hard-coded
+        English "Reasoning", which stayed English even in the Chinese UI.
+      */
+      const label = translate('chat.thinking');
+      const text = reasoning
+        ? `${label}\n\n${reasoning}\n\n${message.content}`
+        : message.content;
+      await navigator.clipboard.writeText(text);
     }
     setCopied(true);
     setTimeout(() => setCopied(false), 1400);
@@ -254,6 +338,20 @@ export const MessageRow = memo(function MessageRow({
       {message.reasoning ? (
         <IconAction label={translate('chat.copyWithThinking')} onClick={() => void copy(true)}>
           <Copy size={13} aria-hidden="true" />
+        </IconAction>
+      ) : null}
+      {/*
+        Read aloud. Assistant rows only: the reply is what a user wants to hear, and a
+        speaker on their own message would mostly be noise. The button toggles to a
+        stop icon because `speechSynthesis.cancel()` is global — a second reply
+        replaces the first.
+      */}
+      {!isUser && onSpeak && message.content.trim() ? (
+        <IconAction
+          label={speaking ? translate('chat.speechStopSpeaking') : translate('chat.speak')}
+          onClick={() => onSpeak(message)}
+        >
+          {speaking ? <VolumeX size={13} aria-hidden="true" /> : <Volume2 size={13} aria-hidden="true" />}
         </IconAction>
       ) : null}
       {isUser && onEdit ? (
@@ -408,6 +506,10 @@ export const MessageRow = memo(function MessageRow({
             pending={!streaming}
             onApprove={onApproveTool}
             onDeny={onDenyTool}
+            sessionAllowedNames={sessionAllowedNames}
+            canSessionAllow={canSessionAllowTool}
+            onSessionAllow={onSessionAllowTool}
+            permissionLevel={permissionLevel ?? 'request'}
           />
         ) : null}
         {message.content ? (
@@ -421,6 +523,7 @@ export const MessageRow = memo(function MessageRow({
             <span className="size-1.5 animate-bounce rounded-full bg-[var(--text-quaternary)]" />
           </div>
         ) : null}
+        {knowledgeNotes.length ? <KnowledgeNotes notes={knowledgeNotes} /> : null}
         {sources.length ? <Citations sources={sources} /> : null}
         {/*
           Per-message statistics, restored from 1.0: tokens · tok/s · elapsed.
@@ -433,9 +536,19 @@ export const MessageRow = memo(function MessageRow({
         <MessageStats
           stats={message.stats}
           streaming={streaming}
+          /*
+            `chat_stats_mode: 'live'` is the only case where the row shows while
+            the reply is still arriving. Everything else keeps the 1.0 behaviour:
+            no counters until the turn is persisted, because a half-filled row
+            ("12 tokens · — tok/s") reads as a defect rather than as progress.
+          */
+          streamingStatsHidden={streamingStatsHidden ?? true}
           show={showStats}
           createdAt={message.created_at}
           showTimestamp={showTimestamp}
+          showReplyTime={showReplyTime}
+          showModelName={showModelName}
+          modelName={modelName}
         />
         {actions}
       </div>
@@ -443,21 +556,73 @@ export const MessageRow = memo(function MessageRow({
   );
 });
 
+/**
+ * Which bound knowledge bases the backend skipped for this turn.
+ *
+ * A **notice**, not an error: the answer still came from the remaining bases, so
+ * this must not read like a failure of the turn. It is a `<p>` (not a dialog, not
+ * `role="alert"`) because nothing needs to be acknowledged — replacing the reply
+ * with a warning would hide the very answer the user asked for.
+ *
+ * The note text itself is backend prose (base id + reason, possibly with upstream
+ * detail). It is rendered verbatim inside a localised frame rather than
+ * pattern-matched into a translation: a "reason" the UI half-translated would be
+ * worse than the original sentence, and `localizeBackendError` is for errors, not
+ * for notices.
+ */
+function KnowledgeNotes({ notes }: { notes: string[] }) {
+  return (
+    <div
+      data-testid="knowledge-notes"
+      className="my-2 rounded-[var(--radius-md)] border border-[var(--warning)] bg-[var(--warning-subtle)] px-2.5 py-1.5"
+    >
+      <p className="text-[length:var(--text-2xs)] font-medium text-[var(--warning)]">
+        {translate('chat.knowledgeNotesTitle', { count: notes.length })}
+      </p>
+      <ul className="mt-0.5 flex list-disc flex-col gap-0.5 ps-4">
+        {notes.map((note, index) => (
+          <li
+            key={`${index}-${note.slice(0, 24)}`}
+            className="text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
+          >
+            {note}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function MessageStats({
   stats,
   streaming,
+  streamingStatsHidden = true,
   show = true,
   createdAt,
   showTimestamp = false,
+  showReplyTime = false,
+  showModelName = false,
+  modelName,
 }: {
   stats?: Record<string, unknown>;
   streaming?: boolean;
+  /**
+   * Suppress the row while streaming. Defaults to `true` (the 1.0 behaviour);
+   * `chat_stats_mode: 'live'` passes `false` so counters tick during generation.
+   */
+  streamingStatsHidden?: boolean;
   /** `chat_show_stats === 'never'` hides the whole row. */
   show?: boolean;
   createdAt?: number | string | null;
   showTimestamp?: boolean;
+  /** `chat_show_reply_time`: the completion time, distinct from the sent-at stamp. */
+  showReplyTime?: boolean;
+  /** `chat_show_model_name`: which model answered. */
+  showModelName?: boolean;
+  /** The model label to show; omitted means "unknown", and nothing is rendered. */
+  modelName?: string | null;
 }) {
-  if (streaming) return null;
+  if (streaming && streamingStatsHidden) return null;
   const number = (key: string): number | null => {
     const value = stats?.[key];
     return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -494,10 +659,35 @@ function MessageStats({
     }
   }
 
+  /*
+    Reply time: `stats.completed_at` when the backend recorded one, otherwise the
+    send time + elapsed. Both are real values; nothing is invented when neither is
+    available, because a made-up clock reading is worse than a missing one.
+  */
+  if (showReplyTime) {
+    const completed = number('completed_at');
+    const elapsed = number('elapsed_ms');
+    const sent = typeof createdAt === 'number' ? createdAt : Number(createdAt);
+    const at =
+      completed ?? (Number.isFinite(sent) && elapsed !== null ? sent + elapsed / 1000 : null);
+    if (at !== null) {
+      parts.push(translate('chat.repliedAt', { time: new Date(at * 1000).toLocaleTimeString() }));
+    }
+  }
+
+  // Model name: labelled, so "MiMo-V2.6" in a stats line is not mistaken for a
+  // token count.
+  if (showModelName && modelName) {
+    parts.push(translate('chat.repliedBy', { model: modelName }));
+  }
+
   if (!parts.length) return null;
 
   return (
-    <p className="mt-1 text-[length:var(--text-2xs)] tnum text-[var(--text-quaternary)]" data-testid="message-stats">
+    <p
+      className="mt-1 text-[length:var(--text-2xs)] tnum text-[var(--text-tertiary)]"
+      data-testid="message-stats"
+    >
       {parts.join(' · ')}
     </p>
   );

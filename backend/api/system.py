@@ -1,6 +1,6 @@
 """系统接口的路由（health / ready / config / overview / capabilities）。
 
-自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/presets.py`` 的模板。
+自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/history.py`` 的模板。
 
 **本模块刻意不持有 ``SESSION_ID`` / ``readiness_proof`` / ``get_monitor`` /
 ``_runtime_for_launch`` 的模块级引用**：它们在 ``main`` 里被
@@ -16,7 +16,18 @@ import os
 from pathlib import Path
 from typing import Any
 
-from config import get_config, update_config
+from config import (
+    CHAT_PANEL_WIDTH_DEFAULT,
+    CHAT_PANEL_WIDTH_RANGE,
+    CHAT_SIDEBAR_WIDTH_DEFAULT,
+    CHAT_SIDEBAR_WIDTH_RANGE,
+    CHAT_SIDEBAR_WIDTH_RATIO,
+    UI_SCALE_DEFAULT,
+    UI_SCALE_RANGE,
+    UI_SCALE_STEP,
+    get_config,
+    update_config,
+)
 from core import runtime_registry
 from core.capabilities import build_capabilities
 from core.server_probe import resolve_server_path
@@ -128,6 +139,52 @@ async def api_update_config(body: dict):
     if str(response.get("api_server_key") or ""):
         response["api_server_key"] = ""
     return response
+
+
+@router.get("/api/system/layout-limits")
+async def api_layout_limits():
+    """布局约束的**唯一真相**：侧栏/面板宽度区间与全局缩放范围。
+
+    这组数字曾经同时写在四处并互相漂移：后端校验是 (200,420)/(260,420)，
+    拖拽手柄是 224–440，外观设置页的 `<input max>` 是 420，`tokens.css` 里的
+    `--sidebar-w-min/max` 是一份**没人读**的值。可复现的后果：用户把侧栏拖到
+    430 → 前端照拖、PUT 被后端 400 拒 → 保存 mutation 没有 onError，错误被
+    吞 → 重启后布局静默丢失，界面上没有任何一处提示。
+
+    所以约束由**校验它的那一侧**发出，UI 启动时读一次。值来自 `config.py`
+    的常量（本模块不重复字面量）：改区间只改一处，端点与校验自动同步。
+
+    前端滑杆按 `min + step * n` 计算位置，浮点结果可能比 `max` 高一个 ULP
+    （0.8 + 0.05×12 = 1.4000000000000001）。`_is_number_in_range` 因此带
+    1e-9 容差 —— 否则端点说"1.4 可用"，而前端自己的滑杆顶格产生的值被 400
+    拒掉，正是本端点要消灭的那个缺陷换了个形式。
+
+    纯函数、不读 `main`：这里没有任何需要 `monkeypatch.setattr(main, …)` 的
+    全局（见模块 docstring 的约定）。
+    """
+    return {
+        "sidebar": {
+            "min": CHAT_SIDEBAR_WIDTH_RANGE[0],
+            "max": CHAT_SIDEBAR_WIDTH_RANGE[1],
+            "default": CHAT_SIDEBAR_WIDTH_DEFAULT,
+            # Fraction of the window the column may occupy. The frontend intersects
+            # this with the pixel range: a narrow window clamps to the pixel floor,
+            # a very wide one to the ratio ceiling.
+            "min_ratio": CHAT_SIDEBAR_WIDTH_RATIO[0],
+            "max_ratio": CHAT_SIDEBAR_WIDTH_RATIO[1],
+        },
+        "panel": {
+            "min": CHAT_PANEL_WIDTH_RANGE[0],
+            "max": CHAT_PANEL_WIDTH_RANGE[1],
+            "default": CHAT_PANEL_WIDTH_DEFAULT,
+        },
+        "scale": {
+            "min": UI_SCALE_RANGE[0],
+            "max": UI_SCALE_RANGE[1],
+            "step": UI_SCALE_STEP,
+            "default": UI_SCALE_DEFAULT,
+        },
+    }
 
 
 @router.get("/api/system/overview")
@@ -405,7 +462,7 @@ async def api_system_paths():
         "backend_log": str(data_dir / "logs" / "backend.log"),
         "instances_log_dir": str(data_dir / "logs" / "instances"),
         "config_file": str(data_dir / "config.json"),
-        "presets_dir": str(data_dir / "presets"),
+        "model_defaults_dir": str(data_dir / "model-defaults"),
         "chats_db": str(data_dir / "chats.db"),
         "history_db": str(data_dir / "history.db"),
         "knowledge_db": str(data_dir / "knowledge.db"),

@@ -1,25 +1,34 @@
 """Talking to an external OpenAI-compatible engine.
 
-Two operations, and both are deliberately smaller than the llama.cpp equivalents:
+Three operations, each deliberately smaller than the llama.cpp equivalent:
 
 * `probe(engine)` — reachability and model list, via ``GET /v1/models``. There is no
   ``/health`` on a generic server, and inventing one (a HEAD to the chat endpoint, say)
   would report "healthy" for a server that cannot serve the configured model.
-* `chat(engine, payload)` — forward a chat request with the engine's model name and
-  optional bearer token, and relay the stream.
+* `chat_stream(engine, payload)` — forward a chat request with the engine's model name
+  and optional bearer token, and hand the caller the open stream to relay.
+* `transcribe(engine, audio)` — speech to text through the user's own server.
 
-**What is missing on purpose.** llama.cpp's ``/tokenize`` does not exist here, so token
-counts are *estimated* (see `estimate_tokens`) and every caller that surfaces a number
-must label it as approximate. A precise-looking count derived from a character heuristic
-is worse than an honest "about N": it makes the context meter and the trim decision look
-authoritative when they are guesses.
+**What is missing on purpose.** llama.cpp's ``/tokenize`` does not exist here, so a
+token count from this path can only ever be a character heuristic. Nothing on the
+current engine surface reports one: `chat_stream` relays the engine's own bytes, and
+the only caller is the Settings "try a message" probe, which shows the first text
+fragment and no numbers.
+
+This module used to carry `estimate_tokens` / `estimate_messages` / `collect_chat`
+for that purpose. All three were unreachable — `collect_chat` was a second copy of
+`chat_collect.collect_reply`, and nothing called the estimators — so they were
+deleted on 2026-11-27 rather than kept "for later". **The requirement they encoded
+still stands**: if an engine chat path ever displays a token count, it must label it
+as an estimate, because a precise-looking number derived from character counts makes
+a context meter look authoritative when it is a guess. That constraint lives in
+`docs/ENGINES.md`; it does not need dead code to hold it.
 
 The HTTP client uses ``trust_env=False`` for the same reason the loopback probes do —
 a dead local proxy must not swallow traffic to a loopback engine.
 """
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 import httpx
@@ -42,13 +51,6 @@ MAX_MODELS_SEEN = 200
 # A generation can run for minutes; the caller owns cancellation.
 CHAT_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
-# Rough characters-per-token ratios. English and code sit near 4; CJK is far denser
-# per character because a Character is a token or more. These are *estimates* and are
-# labelled as such wherever they surface.
-CHARS_PER_TOKEN_LATIN = 4.0
-CHARS_PER_TOKEN_CJK = 1.6
-
-
 class EngineUnavailable(Exception):
     """The engine could not be reached, or refused the request."""
 
@@ -59,49 +61,6 @@ def _headers(engine: Engine) -> dict[str, str]:
     if key:
         headers["Authorization"] = "Bearer " + key
     return headers
-
-
-def _count_cjk(text: str) -> int:
-    return sum(
-        1
-        for char in text
-        if "\u4e00" <= char <= "\u9fff"
-        or "\u3040" <= char <= "\u30ff"
-        or "\uac00" <= char <= "\ud7af"
-    )
-
-
-def estimate_tokens(text: str) -> int:
-    """Approximate a token count for an engine with no tokenizer endpoint.
-
-    Splits by script rather than applying one ratio: CJK text is roughly 2.5× denser per
-    character, and a single ratio under-counts a Chinese prompt badly enough to break a
-    context budget. Still an estimate — callers must say so.
-    """
-    if not text:
-        return 0
-    cjk = _count_cjk(text)
-    other = len(text) - cjk
-    return max(1, int(cjk / CHARS_PER_TOKEN_CJK + other / CHARS_PER_TOKEN_LATIN))
-
-
-def estimate_messages(messages: list[dict[str, Any]]) -> int:
-    """Estimate a whole conversation, adding a small per-message overhead.
-
-    Chat templates add role markers and separators; a flat few tokens per message keeps
-    the estimate from drifting low on many short turns.
-    """
-    total = 0
-    for message in messages:
-        content = message.get("content")
-        if isinstance(content, str):
-            total += estimate_tokens(content)
-        elif isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    total += estimate_tokens(part["text"])
-        total += 4
-    return total
 
 
 async def probe(engine: Engine) -> dict[str, Any]:
@@ -216,91 +175,87 @@ async def chat_stream(engine: Engine, payload: dict[str, Any]) -> tuple[httpx.As
     return client, response
 
 
-async def collect_chat(engine: Engine, payload: dict[str, Any]) -> dict[str, Any]:
-    """Send one chat request and collect the streamed reply into a single result.
+# ---------------------------------------------------------------------------
+# Speech to text, through an engine the user already runs.
+# ---------------------------------------------------------------------------
 
-    Mirrors `chat_collect.collect_reply` for the llama.cpp path so the agent loop can
-    treat both engines identically.
+MAX_AUDIO_BYTES = 32 * 1024 * 1024
+AUDIO_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=60.0, pool=10.0)
+
+
+async def transcribe(
+    engine: Engine,
+    audio: bytes,
+    *,
+    filename: str = "audio.wav",
+    language: str = "",
+    model: str = "",
+) -> dict[str, Any]:
+    """Transcribe one audio clip with an OpenAI-compatible ``/v1/audio/transcriptions``.
+
+    **Why an external engine and not a bundled model.** Whisper is not llama.cpp:
+    it is a different binary with a different API, and every local option
+    (faster-whisper, openai-whisper) drags in torch and CUDA wheels that would take
+    the portable package from 40 MB to several gigabytes — which `AGENTS.md` §4
+    rules out. Users who want local speech already run one of the small servers
+    that expose this exact endpoint, so the launcher registers it like any other
+    engine and asks it. That keeps the dependency budget unchanged and the audio
+    on the user's own machine.
+
+    The response is deliberately **not** normalised into a chat-shaped object: an
+    endpoint that answers `{"text": ...}` is the contract, and a missing `text`
+    key is reported as the engine's fault rather than silently becoming "".
     """
-    import json
+    if not audio:
+        raise EngineUnavailable("the recording was empty")
+    if len(audio) > MAX_AUDIO_BYTES:
+        raise EngineUnavailable(
+            f"the recording is larger than {MAX_AUDIO_BYTES // (1024 * 1024)} MiB"
+        )
 
-    client, response = await chat_stream(engine, payload)
-    content: list[str] = []
-    reasoning: list[str] = []
-    tool_calls: list[dict[str, Any]] = []
-    usage: dict[str, Any] | None = None
-    finish_reason: str | None = None
+    form: dict[str, str] = {"response_format": "json"}
+    if language:
+        form["language"] = language
+    if model:
+        form["model"] = model
+    else:
+        configured = (engine.model or "").strip()
+        if configured:
+            form["model"] = configured
+
+    client = httpx.AsyncClient(trust_env=False, timeout=AUDIO_TIMEOUT)
+    try:
+        response = await client.post(
+            engine.base_url + "/v1/audio/transcriptions",
+            files={"file": (filename, audio, "application/octet-stream")},
+            data=form,
+            headers=_headers(engine),
+        )
+    except httpx.HTTPError as error:
+        await client.aclose()
+        raise EngineUnavailable(_describe(error)) from error
     try:
         if response.status_code >= 400:
-            detail = (await response.aread()).decode("utf-8", "replace")[:500]
+            detail = response.text[:500]
             raise EngineUnavailable(
-                "the engine returned HTTP " + str(response.status_code) + ": " + detail
+                f"the speech engine returned HTTP {response.status_code}: {detail}"
             )
-        async for line in response.aiter_lines():
-            if not line or not line.startswith("data:"):
-                continue
-            raw = line[5:].strip()
-            if raw == "[DONE]":
-                break
-            try:
-                chunk = json.loads(raw)
-            except ValueError:
-                continue
-            if chunk.get("usage"):
-                usage = chunk["usage"]
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            choice = choices[0]
-            delta = choice.get("delta") or {}
-            if isinstance(delta.get("content"), str):
-                content.append(delta["content"])
-            piece = delta.get("reasoning_content")
-            if not isinstance(piece, str):
-                piece = delta.get("reasoning")
-            if isinstance(piece, str):
-                reasoning.append(piece)
-            calls = delta.get("tool_calls")
-            if isinstance(calls, list):
-                _merge_calls(tool_calls, calls)
-            if choice.get("finish_reason"):
-                finish_reason = str(choice["finish_reason"])
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise EngineUnavailable(
+                "the speech engine did not return JSON; check that it implements "
+                "/v1/audio/transcriptions"
+            ) from error
     finally:
-        await response.aclose()
         await client.aclose()
 
-    return {
-        "content": "".join(content),
-        "reasoning": "".join(reasoning),
-        "tool_calls": tool_calls,
-        "usage": usage,
-        "finish_reason": finish_reason,
-        # No tokenizer endpoint exists on a generic server, so this is flagged.
-        "usage_estimated": usage is None,
-    }
-
-
-def _merge_calls(accumulated: list[dict[str, Any]], deltas: list[Any]) -> None:
-    for delta in deltas:
-        if not isinstance(delta, dict):
-            continue
-        index = delta.get("index")
-        position = index if isinstance(index, int) else 0
-        while len(accumulated) <= position:
-            accumulated.append(
-                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-            )
-        target = accumulated[position]
-        function = target.setdefault("function", {"name": "", "arguments": ""})
-        if isinstance(delta.get("id"), str) and delta["id"]:
-            target["id"] = delta["id"]
-        piece = delta.get("function") or {}
-        if isinstance(piece.get("name"), str) and piece["name"]:
-            function["name"] = piece["name"]
-        if isinstance(piece.get("arguments"), str) and piece["arguments"]:
-            function["arguments"] += piece["arguments"]
-
-
-def probe_sync(engine: Engine) -> dict[str, Any]:
-    """Blocking wrapper for callers that are not async (the agent worker thread)."""
-    return asyncio.run(probe(engine))
+    if not isinstance(payload, dict) or "text" not in payload:
+        raise EngineUnavailable(
+            "the speech engine returned no `text` field; it may not be a "
+            "transcription endpoint"
+        )
+    text = payload.get("text")
+    if not isinstance(text, str):
+        raise EngineUnavailable("the speech engine returned a non-text transcript")
+    return {"text": text, "language": str(payload.get("language") or language or "")}

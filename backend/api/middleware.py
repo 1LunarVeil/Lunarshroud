@@ -1,4 +1,4 @@
-"""HTTP 中间件与 CORS 装配（ROADMAP §P1 的 ``api/middleware.py``）。
+"""HTTP 中间件与 CORS 装配（应用级中间件的注册入口）。
 
 自 ``main.py`` 原样搬入（逻辑未改），改为一个 ``register_middleware(app)``。
 
@@ -57,6 +57,14 @@ def _request_limit(path: str) -> int:
     if path.endswith("/chat/completions") or (
         path.startswith("/api/chats/") and path.endswith("/messages")
     ):
+        return CHAT_ATTACHMENT_MAX_REQUEST_BYTES
+    # **导入会话走同一档**（审计 M8，2026-11-29）。
+    #
+    # 导出没有体积上限：一个 500 条消息、带附件的会话轻松超过 2 MiB。而导回来的
+    # 请求体走的是通用 2 MiB 传输墙 —— 于是"能导出、导不回"，而且是 413 而
+    # 不是一条关于会话本身的错误。导入的准入在更下层（`import_conversation`
+    # 校验消息条数与单条长度），这里只负责不让传输层先把它打发掉。
+    if path == "/api/chats/import":
         return CHAT_ATTACHMENT_MAX_REQUEST_BYTES
     return getattr(main, "MAX_REQUEST_BYTES", MAX_REQUEST_BYTES)
 
@@ -198,6 +206,10 @@ def register_middleware(app: FastAPI) -> None:
                 "X-LunarShroud-Dropped-Turns",
                 "X-LunarShroud-Sources",
                 "X-LunarShroud-Knowledge",
+                # 多库知识：说出哪些绑定库被跳过（缺失 / 空库 / 服务故障），
+                # 同时这一轮仍然在剩下的库上作答。§2.31 —— 前端读取而清单遗漏
+                # 的头只在安装版里是 null。
+                "X-LunarShroud-Knowledge-Notes",
                 # Added with the memory feature: the UI reads it to state that the
                 # saved notes were used. §2.31 — a header the frontend reads and
                 # this list omits is `null` in the packaged build only.

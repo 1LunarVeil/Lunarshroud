@@ -13,14 +13,21 @@ import { LocaleToggle } from '@/app/LocaleToggle';
 /**
  * Toolbar.
  *
- * Centred model capsule + window-level actions. The capsule is the single
- * strongest element in the window only when a model is loaded; with nothing
- * loaded it reads as a quiet prompt ("Choose a model"), because an empty app
- * should ask for the one thing it needs rather than show zeroes.
+ * **The top band carries the product identity and the page title** (2026-11-29).
+ * The brand used to sit on its own line inside the sidebar, which gave the window
+ * two competing title bars; the first sidebar row was "Chat", whose only job was
+ * to navigate to the page the app already opens on. Both were removed, and this
+ * band now reads: `🐙 LunarShroud │ <current page>` on the left, the model capsule
+ * in the middle, window actions on the right — the layout every desktop chat app
+ * converges on.
  *
- * The stop button lives here rather than on the dashboard: stopping the model is
- * the action a user reaches for *while chatting*, and making them change pages to
- * find it was a 1.0 complaint.
+ * The capsule is the single strongest element in the window only when a model is
+ * loaded; with nothing loaded it reads as a quiet prompt ("Choose a model"),
+ * because an empty app should ask for the one thing it needs rather than show
+ * zeroes.
+ *
+ * The stop button lives here rather than on a page: stopping the model is the
+ * action a user reaches for *while chatting*.
  */
 export function Toolbar() {
   const navigate = useUiStore((state) => state.navigate);
@@ -32,6 +39,7 @@ export function Toolbar() {
   const setInspectorOpen = useUiStore((state) => state.setInspectorOpen);
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
   const setSettingsTab = useUiStore((state) => state.openSettings);
+  const setModelPickerOpen = useUiStore((state) => state.setModelPickerOpen);
 
   const active = instances.find((instance) => instance.status === 'running' && instance.serves_chat) ?? null;
 
@@ -49,26 +57,41 @@ export function Toolbar() {
   };
 
   return (
-    <header className="drag-region flex h-[var(--toolbar-h)] shrink-0 items-center gap-2 border-b border-[var(--border)] bg-[var(--panel)] px-3">
+    /*
+      **Equal thirds** keep the capsule at the window's centre no matter what the
+      sides contain. `mx-auto` alone centred it within the *remaining* space, so a
+      wide right-hand cluster pushed it visibly left of centre.
+    */
+    <header className="drag-region grid h-[var(--toolbar-h)] shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-[var(--border)] bg-[var(--panel)] px-3">
       {/*
-        Three bands: breadcrumb (hugs its text), the model capsule (centred in the
-        remaining space, capped), and the actions. The previous version had
-        `flex-1` on both the left and right bands, which pushed the capsule into a
-        wide dead zone and left a large empty gap under the breadcrumb — the
-        "功能键间隔很大、浪费空间" complaint. `me-auto` on the breadcrumb gives the
-        capsule its centring without a third greedy column.
+        Brand + page title. The brand is `select-none` so a drag that starts on it
+        still moves the window (it is inside `.drag-region`), and the title is
+        truncated rather than wrapped — a page name is a label, not content.
       */}
-      <div className="flex min-w-0 max-w-[12rem] shrink items-center">
-        <span className="truncate text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
+      <div className="flex min-w-0 shrink items-center gap-2">
+        <img
+          src="./logo.png"
+          alt=""
+          aria-hidden="true"
+          className="size-4 shrink-0 select-none rounded-[var(--radius-xs)]"
+        />
+        <span className="shrink-0 select-none text-[length:var(--text-sm)] font-semibold tracking-[var(--tracking-tight)]">
+          LunarShroud
+        </span>
+        <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-[var(--border)]" />
+        <span
+          data-testid="page-title"
+          className="min-w-0 truncate text-[length:var(--text-xs)] text-[var(--text-tertiary)]"
+        >
           {translate(`nav.${route}`)}
         </span>
       </div>
 
-      {/* Model capsule: centred via auto margins, never wider than 36rem. */}
-      <div className="no-drag mx-auto flex min-w-0 max-w-[36rem] flex-1 justify-center">
+      {/* Model capsule: the centre column, never wider than 36rem. */}
+      <div className="no-drag flex min-w-0 max-w-[36rem] justify-center">
         <div
           className={cn(
-            'flex h-[30px] min-w-0 items-center gap-1 rounded-[var(--radius-pill)] border ps-1 pe-1',
+            'flex h-[var(--nav-row-h)] min-w-0 items-center gap-1 rounded-[var(--radius-pill)] border ps-1 pe-1',
             active
               ? 'border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-sm)]'
               : 'border-dashed border-[var(--border-strong)] bg-transparent',
@@ -77,8 +100,18 @@ export function Toolbar() {
           <button
             type="button"
             data-testid="model-capsule"
-            onClick={() => navigate('models')}
-            title={active ? active.model_path : translate('app.modelCapsuleIdle')}
+            /*
+              Clicking the capsule opens the model picker (Ctrl+L) when nothing is
+              loaded, and the parameter editor when something is — it is the
+              "current model" control, so its click should act on that model.
+            */
+            onClick={() => {
+              if (active) navigate('params');
+              else setModelPickerOpen(true);
+            }}
+            title={
+              active ? active.model_path : `${translate('app.modelCapsuleIdle')} · Ctrl+L`
+            }
             className={cn(
               // Explicit 24px height: the pill is 30px tall, but a text button inside it
               // collapsed to its 18.6px line box and failed the WCAG 2.5.8 target floor.
@@ -95,12 +128,21 @@ export function Toolbar() {
                 active ? 'bg-[var(--success)]' : 'bg-[var(--text-quaternary)]',
               )}
             />
-            <span className={cn('truncate', active ? 'text-[var(--text)]' : 'text-[length:var(--text-xs)] text-[var(--text-tertiary)]')}>
+            <span
+              className={cn(
+                'truncate',
+                active ? 'text-[var(--text)]' : 'text-[var(--text-tertiary)]',
+              )}
+            >
               {active
                 ? active.name || translate('app.modelCapsuleLoaded')
                 : translate('app.modelCapsuleIdle')}
             </span>
-            <ChevronDown size={13} aria-hidden="true" className="shrink-0 text-[length:var(--text-xs)] text-[var(--text-tertiary)]" />
+            <ChevronDown
+              size={13}
+              aria-hidden="true"
+              className="shrink-0 text-[var(--text-tertiary)]"
+            />
           </button>
           {active ? (
             <button
@@ -113,7 +155,7 @@ export function Toolbar() {
               className={cn(
                 // 24px, not 20: WCAG 2.5.8 sets a 24x24 CSS px floor for a pointer target.
                 'grid size-[24px] shrink-0 place-items-center rounded-full',
-                'text-[length:var(--text-xs)] text-[var(--text-tertiary)] hover:bg-[var(--danger-subtle)] hover:text-[var(--danger)]',
+                'text-[var(--text-tertiary)] hover:bg-[var(--danger-subtle)] hover:text-[var(--danger)]',
                 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--border-focus)]',
                 'disabled:cursor-not-allowed disabled:text-[var(--text-quaternary)]',
               )}
@@ -124,7 +166,7 @@ export function Toolbar() {
         </div>
       </div>
 
-      <div className="no-drag ms-auto flex shrink-0 items-center gap-1">
+      <div className="no-drag flex shrink-0 items-center justify-end gap-1">
         {runningCount > 0 ? (
           <span
             className="me-1 hidden items-center gap-1.5 rounded-[var(--radius-pill)] bg-[var(--success-subtle)] px-2 py-[2px] text-[length:var(--text-2xs)] font-medium text-[var(--success)] sm:inline-flex"
@@ -135,9 +177,9 @@ export function Toolbar() {
           </span>
         ) : null}
         {/*
-          Inspector toggle. It is on the toolbar rather than inside the chat page
-          because the panel changes the width of the transcript and users look for
-          that control next to the window chrome, not buried in a message.
+          Inspector toggle. On the toolbar rather than inside the chat page because
+          the panel changes the width of the transcript, and users look for that
+          control next to the window chrome.
         */}
         <button
           type="button"
@@ -157,8 +199,7 @@ export function Toolbar() {
         </button>
         {/*
           Settings is reachable from the toolbar as well as the sidebar footer:
-          with the sidebar collapsed the footer disappears, and a user who hid the
-          sidebar had no way back to settings at all (2.0.0).
+          with the sidebar collapsed the footer disappears.
         */}
         <button
           type="button"

@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Cpu, HardDrive, MemoryStick, Pencil, RefreshCw, Plus, Trash2, Zap } from 'lucide-react';
+import { Cpu, HardDrive, MemoryStick, Pencil, Play, RefreshCw, Plus, Trash2, Zap } from 'lucide-react';
 import { enginesApi, runtimesApi, systemApi } from '@/lib/api';
 import { pickPath, openPath } from '@/lib/api/client';
-import type { EngineRecord, StorageReport } from '@/lib/api/types';
+import type { AppConfig, EngineRecord, StorageReport } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { cn, formatBytes } from '@/lib/utils';
 import { Badge, EmptyState, LoadingState, SectionHeader } from '@/components/ui/Feedback';
@@ -92,16 +92,42 @@ export function SystemTab() {
 }
 
 /**
- * Optional web search.
+ * Web search: a **provider catalogue**, the way the reference apps do it.
  *
- * Two fields, both required, and the copy says plainly that enabling this makes
- * the app send the user's query to the endpoint they name. It is the only
- * outbound call in an otherwise offline product, so it is not hidden in an
- * "advanced" section and the endpoint is visible rather than a built-in provider.
+ * The previous shape asked the user to stand up a SearXNG instance and paste its
+ * URL before the feature did anything — a headline capability that was unusable out
+ * of the box. The user's correction: 数据保存在本地，不意味着不能从外界获取信息.
+ *
+ * So the block now offers the same list Cherry Studio / Unsloth Studio offer:
+ * DuckDuckGo (no key), a SearXNG you run, Tavily (API key), or any compatible JSON
+ * endpoint. The endpoint/key rows appear **only for the providers that need them** —
+ * a form that always shows four fields makes every choice look equally demanding.
+ *
+ * The copy still states plainly which host a query goes to, because "my search went
+ * somewhere I did not choose" is the failure this block has to prevent.
  */
+/**
+ * Providers the backend accepts, with their prerequisites.
+ *
+ * Duplicated from `core/web_search_providers.PROVIDER_INFO` **on purpose and
+ * guarded**: `test_web_search.py` reconciles this list against the backend's closed
+ * set in both directions, so a provider added on one side alone is a red test.
+ * Fetching it from an endpoint would be a third source of truth for three strings.
+ */
+const SEARCH_PROVIDERS = [
+  { id: 'wikipedia', labelKey: 'settings.webSearchProviderWikipedia', needsEndpoint: false, needsKey: false },
+  { id: 'duckduckgo', labelKey: 'settings.webSearchProviderDdg', needsEndpoint: false, needsKey: false },
+  { id: 'searxng', labelKey: 'settings.webSearchProviderSearxng', needsEndpoint: true, needsKey: false },
+  { id: 'tavily', labelKey: 'settings.webSearchProviderTavily', needsEndpoint: false, needsKey: true },
+  { id: 'custom', labelKey: 'settings.webSearchProviderCustom', needsEndpoint: true, needsKey: false },
+] as const;
+
 function WebSearchBlock() {
   const { draft, patch, save, saving, dirty, config } = useConfigForm();
   if (config.isPending || !draft) return null;
+  const provider = String(draft.web_search_provider ?? 'wikipedia');
+  const info =
+    SEARCH_PROVIDERS.find((item) => item.id === provider) ?? SEARCH_PROVIDERS[0];
 
   return (
     <section className="flex flex-col gap-3 border-t border-[var(--border)] pt-5">
@@ -116,18 +142,57 @@ function WebSearchBlock() {
         description={translate('settings.webSearchEnableHelp')}
       />
       <Field
-        label={translate('settings.webSearchEndpoint')}
-        hint={translate('settings.webSearchEndpointHelp')}
-        htmlFor="settings-web-search-endpoint"
+        label={translate('settings.webSearchProvider')}
+        hint={translate('settings.webSearchProviderHelp')}
+        htmlFor="settings-web-search-provider"
       >
-        <Input
-          id="settings-web-search-endpoint"
-          value={draft.web_search_endpoint}
-          placeholder="http://127.0.0.1:8080"
-          onChange={(event) => patch({ web_search_endpoint: event.target.value })}
-          className="font-mono"
-        />
+        <select
+          id="settings-web-search-provider"
+          data-testid="web-search-provider"
+          value={provider}
+          onChange={(event) =>
+            patch({ web_search_provider: event.target.value as AppConfig['web_search_provider'] })
+          }
+          className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-sm)]"
+        >
+          {SEARCH_PROVIDERS.map((item) => (
+            <option key={item.id} value={item.id}>
+              {translate(item.labelKey)}
+            </option>
+          ))}
+        </select>
       </Field>
+      {info.needsEndpoint ? (
+        <Field
+          label={translate('settings.webSearchEndpoint')}
+          hint={translate('settings.webSearchEndpointHelp')}
+          htmlFor="settings-web-search-endpoint"
+        >
+          <Input
+            id="settings-web-search-endpoint"
+            value={draft.web_search_endpoint}
+            placeholder="http://127.0.0.1:8080"
+            onChange={(event) => patch({ web_search_endpoint: event.target.value })}
+            className="font-mono"
+          />
+        </Field>
+      ) : null}
+      {info.needsKey ? (
+        <Field
+          label={translate('settings.webSearchApiKey')}
+          hint={translate('settings.webSearchApiKeyHelp')}
+          htmlFor="settings-web-search-key"
+        >
+          <Input
+            id="settings-web-search-key"
+            type="password"
+            value={draft.web_search_api_key}
+            placeholder="tvly-…"
+            onChange={(event) => patch({ web_search_api_key: event.target.value })}
+            className="font-mono"
+          />
+        </Field>
+      ) : null}
       <div className="grid gap-3 sm:grid-cols-2">
         <Field
           label={translate('settings.webSearchResults')}
@@ -151,7 +216,9 @@ function WebSearchBlock() {
             id="settings-web-search-timeout"
             type="number"
             min={1}
-            max={120}
+            /* 60, not 120: `core/web_search.py` clamps to MAX_TIMEOUT_SECONDS = 60,
+               so a 120 field would let the user pick a value the backend refuses. */
+            max={60}
             value={draft.web_search_timeout_seconds}
             onChange={(event) => patch({ web_search_timeout_seconds: Number(event.target.value) })}
           />
@@ -255,6 +322,15 @@ function RuntimeBlock() {
   const runtimes = useQuery({ queryKey: ['runtimes'], queryFn: runtimesApi.list });
   const preferences = useQuery({ queryKey: ['runtimes', 'preferences'], queryFn: runtimesApi.preferences });
   const [path, setPath] = useState('');
+  /*
+    Which runtime is being renamed, and the text being typed.
+    This replaced a `window.prompt`, which WebView2 does not implement: the call
+    returns `null` immediately, so "rename" in the packaged build was a no-op that
+    looked like the user had cancelled. `ChatSidebarList` had already recorded the
+    same lesson and used an inline row; this is the same pattern.
+  */
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
 
   /** The registry names the default under the `gguf` preference key. */
   const defaultRuntimeId = preferences.data?.preferences?.gguf ?? null;
@@ -322,9 +398,47 @@ function RuntimeBlock() {
             className="flex flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
           >
             <div className="min-w-0 flex-1">
-              <p className="truncate text-[length:var(--text-xs)] font-medium">
-                {runtime.display_name || runtime.id}
-              </p>
+              {renamingId === runtime.id ? (
+                /* Inline rename: Enter saves, Escape cancels, both explicit. */
+                <form
+                  className="flex gap-1.5"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const name = renameDraft.trim();
+                    if (name && name !== runtime.display_name) {
+                      renameRuntime.mutate({ id: runtime.id, name });
+                    }
+                    setRenamingId(null);
+                  }}
+                >
+                  <Input
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(event) => setRenameDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Escape') setRenamingId(null);
+                    }}
+                    aria-label={translate('settings.systemRenameRuntime')}
+                    inputSize="sm"
+                    data-testid={`runtime-rename-${runtime.id}`}
+                  />
+                  <Button variant="primary" size="sm" type="submit">
+                    {translate('common.save')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    onClick={() => setRenamingId(null)}
+                  >
+                    {translate('common.cancel')}
+                  </Button>
+                </form>
+              ) : (
+                <p className="truncate text-[length:var(--text-xs)] font-medium">
+                  {runtime.display_name || runtime.id}
+                </p>
+              )}
               <p className="break-anywhere font-mono text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
                 {runtime.executable_path}
               </p>
@@ -333,6 +447,58 @@ function RuntimeBlock() {
                   {runtime.version}
                   {runtime.build_text ? ` · ${runtime.build_text}` : ''}
                 </p>
+              ) : null}
+              {/*
+                Backend and device facts the registry already probes. The 1.0
+                runtimes page showed all of these; 2.0 kept the type
+                (`RuntimeProfile.backend.family`, `.devices`, `.probe.option_count`,
+                `.domains`) and rendered none of it, so "which build am I actually
+                running and which devices does it see" was unanswerable without
+                reading `runtimes.json`.
+
+                Only rendered when the probe produced them: an unprobed profile has
+                no device list, and an empty table would read as "no devices" rather
+                than "not asked yet".
+              */}
+              {runtime.probe?.probed ? (
+                <p
+                  className="mt-0.5 flex flex-wrap gap-x-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+                  data-testid={`runtime-facts-${runtime.id}`}
+                >
+                  {runtime.backend?.family ? (
+                    <span>{translate('runtimes.backend')}: {String(runtime.backend.family)}</span>
+                  ) : null}
+                  {runtime.probe.option_count ? (
+                    <span>{translate('runtimes.options')}: {runtime.probe.option_count}</span>
+                  ) : null}
+                  {runtime.domains?.length ? (
+                    <span>{translate('runtimes.domains')}: {runtime.domains.join(', ')}</span>
+                  ) : null}
+                </p>
+              ) : null}
+              {runtime.devices?.length ? (
+                <div className="mt-1" data-testid={`runtime-devices-${runtime.id}`}>
+                  <p className="text-[length:var(--text-2xs)] font-medium text-[var(--text-secondary)]">
+                    {translate('runtimes.devices')}
+                  </p>
+                  <ul className="flex flex-col gap-0.5">
+                    {runtime.devices.map((device, index) => (
+                      <li
+                        key={`${device.name}-${index}`}
+                        className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+                      >
+                        {/* `selected` is the build's own marker, so it is shown as
+                            a glyph rather than a new i18n key the dictionaries do
+                            not have. */}
+                        <span className="font-mono">
+                          {device.selected ? '● ' : ''}
+                          {device.name}
+                        </span>
+                        {device.description ? ` — ${device.description}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               ) : null}
             </div>
             <Badge tone={runtime.probe?.probed ? 'success' : 'neutral'} dot>
@@ -360,12 +526,7 @@ function RuntimeBlock() {
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => {
-                const name = window.prompt(translate('settings.systemRenameRuntime'), runtime.display_name || runtime.id);
-                if (name && name.trim() && name.trim() !== runtime.display_name) {
-                  renameRuntime.mutate({ id: runtime.id, name: name.trim() });
-                }
-              }}
+              onClick={() => setRenamingId(runtime.id)}
               aria-label={translate('settings.systemRenameRuntime')}
             >
               <Pencil size={12} aria-hidden="true" />
@@ -451,6 +612,76 @@ function EngineBlock({ onChanged }: { onChanged: () => void }) {
       toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
   });
 
+  /** Which engine's trial message is in flight, if any. */
+  const [trying, setTrying] = useState<string | null>(null);
+
+  /**
+   * Send one short message and show the first fragment of the reply.
+   *
+   * A reachability probe says nothing about whether the engine will actually answer,
+   * so this exercises the same path chat would: POST the completion, read the SSE
+   * stream, and report either the first text fragment or the engine's own error.
+   *
+   * The loop stops at the first `delta.content` rather than collecting the whole
+   * reply: this is a connectivity check, and a long generation would leave the
+   * button spinning for no extra information.
+   */
+  const tryEngine = async (id: string) => {
+    setTrying(id);
+    try {
+      const response = await enginesApi.chatStream(id, {
+        messages: [{ role: 'user', content: 'Reply with the single word: ready' }],
+        max_tokens: 16,
+        stream: true,
+      });
+      if (!response.ok) {
+        toast.error(`${translate('settings.systemEngineTryFailed')} HTTP ${response.status}`);
+        return;
+      }
+      const reader = response.body?.getReader();
+      if (!reader) return;
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let text = '';
+      while (!text) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        for (const line of buffer.split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const data = trimmed.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(data) as {
+              choices?: Array<{ delta?: { content?: string } }>;
+              error?: string;
+            };
+            if (parsed.error) {
+              toast.error(parsed.error);
+              return;
+            }
+            text = parsed.choices?.[0]?.delta?.content ?? '';
+          } catch {
+            // A partial JSON line: keep reading, the next chunk completes it.
+          }
+        }
+      }
+      void reader.cancel();
+      if (text) {
+        toast.success(
+          translate('settings.systemEngineTryOk', { reply: text.trim().slice(0, 80) }),
+        );
+      } else {
+        toast.warning(translate('settings.systemEngineTryEmpty'));
+      }
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setTrying(null);
+    }
+  };
+
   const list: EngineRecord[] = engines.data?.engines ?? [];
   const allowRemote = engines.data?.allow_remote ?? false;
 
@@ -502,9 +733,30 @@ function EngineBlock({ onChanged }: { onChanged: () => void }) {
                 {engine.capabilities.join(', ')}
               </span>
             ) : null}
-            <Button variant="ghost" size="sm" onClick={() => probe.mutate(engine.id)} loading={probe.isPending}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => probe.mutate(engine.id)}
+              loading={probe.isPending}
+            >
               <RefreshCw size={13} aria-hidden="true" />
               {translate('settings.systemProbe')}
+            </Button>
+            {/*
+              "Try a message". Probing answers "can I reach it"; it does not answer
+              "does it actually reply". Before this button the only way to find out
+              was to route a real conversation, which the UI could not do — the chat
+              route did not exist at all (see `enginesApi.chatStream`).
+            */}
+            <Button
+              variant="ghost"
+              size="sm"
+              data-testid={`engine-try-${engine.id}`}
+              loading={trying === engine.id}
+              onClick={() => void tryEngine(engine.id)}
+            >
+              <Play size={13} aria-hidden="true" />
+              {translate('settings.systemEngineTry')}
             </Button>
             <Button variant="dangerGhost" size="sm" onClick={() => remove.mutate(engine.id)}>
               <Trash2 size={13} aria-hidden="true" />

@@ -203,6 +203,24 @@ async def lifespan(app):
         main.task_runner.start()
     except Exception:  # noqa: BLE001 - 可选功能，永不阻断启动
         main.LOGGER.exception("scheduled task loop failed to start")
+    # Computer-use screen driver. Registering it is *not* enabling the feature: the
+    # routes still answer 403 while `computer_use_enabled` is false. A missing driver
+    # (non-Windows, or the DLLs unavailable) is an expected state — the API reports
+    # it as a 503 that names the reason, so the UI can say "this build cannot" rather
+    # than showing a switch that does nothing.
+    try:
+        from core import computer_use_win32
+
+        from api import computer_use as computer_use_api
+
+        driver = computer_use_win32.build_driver()
+        if driver is None:
+            main.LOGGER.info("computer use: no screen driver on this platform")
+        else:
+            computer_use_api.configure_driver(driver)
+            main.LOGGER.info("computer use: Win32 screen driver registered")
+    except Exception:  # noqa: BLE001 - optional capability, never blocks startup
+        main.LOGGER.exception("computer use: driver registration failed")
     yield
     # 关闭时清理
     try:

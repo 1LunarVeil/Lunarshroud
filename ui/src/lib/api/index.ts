@@ -24,7 +24,7 @@ import {
 } from './client';
 import type {
   ApiServerLogEntry,
-  ApiServerRecipe,
+  ApiServerRecipes,
   ApiServerStatus,
   AppConfig,
   BackupEntry,
@@ -36,6 +36,7 @@ import type {
   Conversation,
   ConversationDetail,
   DiagnoseResult,
+  DiagnosisReport,
   EngineList,
   EngineRecord,
   HistoryRecord,
@@ -46,16 +47,24 @@ import type {
   KnowledgeDocument,
   KnowledgeSearchHit,
   KnowledgeServicesStatus,
+  LayoutLimits,
   ModelEntry,
+  ModelDefaults,
   ModelScanResult,
+  ParamRecipe,
+  VramEstimate,
   ParamSchema,
-  Preset,
-  Prompt,
   RuntimeProfile,
   StorageReport,
   SystemOverview,
   SystemPaths,
+  ToolPackInfo,
+  ToolsCatalog,
   UsageSummary,
+  McpProbeOutcome,
+  McpServerInput,
+  McpServerPublic,
+  McpToolInfo,
 } from './types';
 
 /** Query-string builder; empty values are omitted, matching the 1.0 behaviour. */
@@ -79,6 +88,15 @@ export const systemApi = {
   updateConfig: (body: Partial<AppConfig>) => apiPut<AppConfig>('/api/system/config', body),
   overview: () => apiGet<SystemOverview>('/api/system/overview'),
   paths: () => apiGet<SystemPaths>('/api/system/paths'),
+  /**
+   * The authoritative sidebar/panel width and UI-scale bounds.
+   *
+   * Fetched rather than hardcoded: the same numbers are enforced by
+   * `validate_config`, and the two copies had already drifted far enough that a
+   * 430px sidebar saved as a 400 and was lost on restart. A component that needs
+   * a bound must read it from here.
+   */
+  layoutLimits: () => apiGet<LayoutLimits>('/api/system/layout-limits'),
   storage: () => apiGet<StorageReport>('/api/system/storage'),
   /**
    * URL for the zip of everything under `logs/`.
@@ -121,8 +139,14 @@ export const paramsApi = {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
   defaults: () => apiGet<Record<string, unknown>>('/api/params/defaults'),
+  /**
+   * Use-case recipes. The route answers `{recipes: [...]}` and each entry is
+   * keyed by `id` with its intent values under `values` — not `key`/`params`,
+   * which is what this used to declare. Nothing called it, so the lie never
+   * surfaced; `test_the_param_recipes_call_matches_the_route` now pins it.
+   */
   recipes: (runtimeId?: string) =>
-    apiGet<Array<{ key: string; label: string; label_en?: string; params: Record<string, unknown>; unsupported?: string[] }>>(
+    apiGet<{ recipes: ParamRecipe[] }>(
       `/api/params/recipes${qs({ runtime_id: runtimeId })}`,
     ),
   buildCommand: (params: Record<string, unknown>, runtimeId?: string) =>
@@ -146,10 +170,28 @@ export const modelsApi = {
       })}`,
       { timeoutMs: LONG_TIMEOUT_MS },
     ),
+  /**
+   * Directory listing for a path picker.
+   *
+   * The route answers `{directory, items:[{name, path, type, size_bytes?, size_human?}]}`
+   * — `items`, not `entries`, and `type: 'dir' | 'file' | 'link'`, not an
+   * `is_dir` boolean. This was typed the other way round and stayed latent only
+   * because `PathInput` uses the native dialog instead of this route; the freeze
+   * list in `test_frontend_contracts.py` records that it is deliberately unwired.
+   * A wrong type on an unwired method is still a trap for the next caller.
+   */
   browse: (directory?: string) =>
-    apiGet<{ directory: string; entries: Array<{ name: string; path: string; is_dir: boolean }> }>(
-      `/api/models/browse${qs({ directory })}`,
-    ),
+    apiGet<{
+      directory: string;
+      items: Array<{
+        name: string;
+        path: string;
+        /** `link` is a directory-shaped link: shown, never entered. */
+        type: 'dir' | 'file' | 'link';
+        size_bytes?: number;
+        size_human?: string;
+      }>;
+    }>(`/api/models/browse${qs({ directory })}`),
   manifest: (modelPath: string) =>
     apiGet<Record<string, unknown>>(`/api/models/manifest${qs({ model: modelPath })}`),
   manifestRaw: (modelPath: string) =>
@@ -167,15 +209,13 @@ export const modelsApi = {
     apiDelete<Record<string, unknown>>(
       `/api/models/manifest${qs({ model: modelPath, format })}`,
     ),
-  defaults: (modelPath: string) => apiGet<Record<string, unknown>>(
-    `/api/models/defaults${qs({ model: modelPath })}`,
-  ),
+  defaults: (modelPath: string) =>
+    apiGet<ModelDefaults>(`/api/models/defaults${qs({ model: modelPath })}`),
   saveDefaults: (modelPath: string, params: Record<string, unknown>) =>
-    apiPut<Record<string, unknown>>('/api/models/defaults', { model: modelPath, params }),
+    apiPut<ModelDefaults>('/api/models/defaults', { model: modelPath, params }),
   clearDefaults: (modelPath: string) =>
-    apiDelete<Record<string, unknown>>(`/api/models/defaults${qs({ model: modelPath })}`),
-  vramEstimate: (query: {
-    model?: string;
+    apiDelete<ModelDefaults>(`/api/models/defaults${qs({ model: modelPath })}`),
+  vramEstimate: (query: {    model?: string;
     ctx_size?: number | string;
     n_gpu_layers?: number | string;
     cache_type_k?: string;
@@ -183,7 +223,7 @@ export const modelsApi = {
     parallel?: number | string;
     mmproj?: string;
   }) =>
-    apiGet<Record<string, unknown>>(
+    apiGet<VramEstimate>(
       `/api/models/vram-estimate${qs({
         model: query.model,
         ctx_size: query.ctx_size,
@@ -194,6 +234,96 @@ export const modelsApi = {
         mmproj: query.mmproj,
       })}`,
     ),
+  /**
+   * Download one model file from a source **the user typed**.
+   *
+   * There is no catalogue here on purpose: the backend refuses when
+   * `model_download_enabled` is false or no directory is configured, and it refuses
+   * a source it cannot verify. The reply is the finished file's name, path, byte
+   * count and SHA-256 — shown to the user so the digest is a fact they can check,
+   * not a claim the UI makes on the downloader's behalf.
+   *
+   * `sha256` is optional. When supplied it is **compared** against the finished
+   * file and a mismatch removes the partial file rather than renaming it; the reply
+   * then says `sha256_verified: true`. Without it the digest is computed but never
+   * compared, which is why that flag exists — the UI must not print "verified" for
+   * a hash nothing checked.
+   */
+  download: (url: string, sha256?: string) =>
+    apiPost<{
+      name: string;
+      path: string;
+      bytes: number;
+      sha256: string;
+      /** True only when the digest was compared against a supplied value. */
+      sha256_verified: boolean;
+      state: string;
+    }>(
+      '/api/models/download',
+      sha256 ? { url, sha256 } : { url },
+      { timeoutMs: LONG_TIMEOUT_MS * 20 },
+    ),
+  cancelDownload: (name: string) =>
+    apiPost<{ signalled: boolean }>('/api/models/download/cancel', { name }),
+};
+
+// ---------------------------------------------------------------------------
+// Speech
+// ---------------------------------------------------------------------------
+
+export const speechApi = {
+  /**
+   * Transcribe one clip through the user's own OpenAI-compatible speech engine.
+   *
+   * The audio is base64 in a JSON body rather than multipart: the launcher's own API
+   * is JSON everywhere, and a multipart endpoint would be the only exception. The
+   * backend decodes it strictly, so a truncated recording fails loudly instead of
+   * becoming noise.
+   */
+  transcribe: (body: {
+    engine_id: string;
+    audio: string;
+    filename?: string;
+    language?: string;
+  }) =>
+    apiPost<{ text: string; language: string }>('/api/speech/transcribe', body, {
+      timeoutMs: LONG_TIMEOUT_MS * 5,
+    }),
+};
+
+// ---------------------------------------------------------------------------
+// Computer use (screen capture + input injection, behind an approval gate)
+// ---------------------------------------------------------------------------
+
+export const computerUseApi = {
+  /** Read-only: whether the driver exists and what the lists currently say. */
+  status: () =>
+    apiGet<{
+      enabled: boolean;
+      driver: boolean;
+      allowed_apps: string[];
+      blocked_apps: string[];
+      monitor: number;
+    }>('/api/computer/status'),
+  /**
+   * One screenshot. The backend refuses with 403 when the foreground process is on
+   * the never-touch list or off the allow-list — the check happens **before** the
+   * image is returned, because the image is the disclosure.
+   */
+  capture: (monitor?: number) =>
+    apiPost<{ width: number; height: number; png_base64: string; process: string }>(
+      '/api/computer/capture',
+      { monitor },
+      { timeoutMs: LONG_TIMEOUT_MS },
+    ),
+  /**
+   * Inject one action. `approved` is per call on purpose: approving once must not
+   * authorise the next one.
+   */
+  act: (body: { action: Record<string, unknown>; approved: boolean }) =>
+    apiPost<{ ok: boolean; result?: unknown }>('/api/computer/act', body, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
 };
 
 // ---------------------------------------------------------------------------
@@ -233,7 +363,7 @@ export const instancesApi = {
     apiPost<DiagnoseResult>('/api/diagnose', body, { timeoutMs: LONG_TIMEOUT_MS }),
   command: (id: string) =>
     apiGet<{ argv: string[]; command: string }>(`/api/instances/${enc(id)}/command`),
-  diagnosis: (id: string) => apiGet<{ diagnosis: unknown[] }>(`/api/instances/${enc(id)}/diagnosis`),
+  diagnosis: (id: string) => apiGet<DiagnosisReport>(`/api/instances/${enc(id)}/diagnosis`),
   stop: (id: string, force = false) =>
     apiPost<Instance>(`/api/instances/${enc(id)}/stop`, { force }),
   restart: (id: string) => apiPost<Instance>(`/api/instances/${enc(id)}/restart`),
@@ -290,20 +420,42 @@ export const chatsApi = {
     model?: string | null;
     params?: Record<string, unknown>;
     knowledge_base_id?: string | null;
+    /** Multi-base binding; takes precedence over `knowledge_base_id` when present. */
+    knowledge_base_ids?: string[];
     model_key?: string | null;
+    /**
+     * Create the chat **inside** a project. The backend copies that project's
+     * `working_folder` into the chat's `tool_root` in the same transaction, which
+     * is how a project chat gets file access without the user picking a folder
+     * again. Omitting it creates a plain chat with no root.
+     */
+    project_id?: string | null;
   }) => apiPost<Conversation>('/api/chats', body),
   detail: (id: string) => apiGet<ConversationDetail>(`/api/chats/${enc(id)}`),
-  update: (id: string, body: Partial<Pick<Conversation, 'title' | 'pinned' | 'params' | 'instance_id' | 'model' | 'model_key' | 'knowledge_base_id' | 'tool_root' | 'project_id'>>) =>
+  update: (id: string, body: Partial<Pick<Conversation, 'title' | 'pinned' | 'params' | 'instance_id' | 'model' | 'model_key' | 'knowledge_base_id' | 'knowledge_base_ids' | 'tool_root' | 'project_id'>>) =>
     apiPatch<Conversation>(`/api/chats/${enc(id)}`, body),
   remove: (id: string) => apiDelete<Record<string, unknown>>(`/api/chats/${enc(id)}`),
   appendMessage: (id: string, body: AppendMessageBody) =>
     apiPost<ChatMessage>(`/api/chats/${enc(id)}/messages`, body),
+  /**
+   * Edit a message. `truncate_after` drops every message that follows it.
+   *
+   * The reply carries three fields, and the names matter:
+   * - `message` — the edited row
+   * - `deleted` — how many later messages the truncation removed
+   * - `conversation_title` — the title **may have been re-derived** when the
+   *   edited row was the first user message, so the caller must refresh it
+   *
+   * It used to be typed `{deleted, title}`; `title` was never sent and
+   * `conversation_title` was ignored, so an edited first message left a stale
+   * title until the next reload.
+   */
   updateMessage: (
     id: string,
     messageId: string | number,
     body: { content?: string; truncate_after?: boolean; reasoning?: string },
   ) =>
-    apiPatch<{ deleted: number; title: string | null }>(
+    apiPatch<{ message: ChatMessage; deleted: number; conversation_title: string | null }>(
       `/api/chats/${enc(id)}/messages/${enc(String(messageId))}`,
       body,
     ),
@@ -317,14 +469,6 @@ export const chatsApi = {
   export: (id: string) => apiGet<Record<string, unknown>>(`/api/chats/${enc(id)}/export`),
   import: (payload: unknown) =>
     apiPost<{ imported: number; skipped?: number }>('/api/chats/import', payload),
-};
-
-export const promptsApi = {
-  list: () => apiGet<{ prompts: Prompt[] }>('/api/prompts'),
-  create: (body: { title: string; content: string }) => apiPost<Prompt>('/api/prompts', body),
-  update: (id: string, body: { title?: string; content?: string }) =>
-    apiPatch<Prompt>(`/api/prompts/${enc(id)}`, body),
-  remove: (id: string) => apiDelete<Record<string, unknown>>(`/api/prompts/${enc(id)}`),
 };
 
 // ---------------------------------------------------------------------------
@@ -357,6 +501,12 @@ export interface Project {
   name: string;
   description: string;
   knowledge_base_id: string | null;
+  /**
+   * Absolute directory every chat created inside this project inherits as its
+   * `tool_root` — that inheritance *is* the Agent capability in the project
+   * model. `null` means "grouping only, no file access".
+   */
+  working_folder: string | null;
   /** Derived from the id (`project:<id>`), never stored separately. */
   memory_scope: string;
   conversation_count: number | null;
@@ -367,10 +517,21 @@ export interface Project {
 export const projectsApi = {
   list: () => apiGet<{ projects: Project[] }>('/api/projects'),
   detail: (id: string) => apiGet<Project>(`/api/projects/${enc(id)}`),
-  create: (body: { name: string; description?: string; knowledge_base_id?: string | null }) =>
-    apiPost<Project>('/api/projects', body),
-  update: (id: string, body: { name?: string; description?: string; knowledge_base_id?: string | null }) =>
-    apiPatch<Project>(`/api/projects/${enc(id)}`, body),
+  create: (body: {
+    name: string;
+    description?: string;
+    knowledge_base_id?: string | null;
+    working_folder?: string | null;
+  }) => apiPost<Project>('/api/projects', body),
+  update: (
+    id: string,
+    body: {
+      name?: string;
+      description?: string;
+      knowledge_base_id?: string | null;
+      working_folder?: string | null;
+    },
+  ) => apiPatch<Project>(`/api/projects/${enc(id)}`, body),
   /** Deletes the grouping only; its conversations become ungrouped. */
   remove: (id: string) => apiDelete<{ deleted: boolean; conversations_kept: boolean }>(`/api/projects/${enc(id)}`),
 };
@@ -394,6 +555,15 @@ export interface Skill {
 export const skillsApi = {
   list: (enabledOnly = false) =>
     apiGet<{ skills: Skill[] }>(`/api/skills${qs({ enabled_only: enabledOnly ? 'true' : undefined })}`),
+  /**
+   * One skill by id.
+   *
+   * `GET /api/skills/{id}` existed with no client method at all, so it was
+   * invisible to both the caller sweep and its freeze list — the sweep only parsed
+   * `index.ts` and a route with no method is not a method without a caller. Listed
+   * here so the gate can see it and hold it to the same rule as everything else.
+   */
+  detail: (id: string) => apiGet<Skill>(`/api/skills/${enc(id)}`),
   create: (body: {
     name: string;
     instructions?: string;
@@ -497,10 +667,22 @@ export function streamChatCompletion(
 }
 
 export const chatApi = {
-  /** Running instances that can accept chat completions. */
-  instances: () =>
-    apiGet<Array<Instance & { browser_url?: string }>>('/api/chat/instances'),
-  executeTool: (body: { name: string; arguments: Record<string, unknown>; root: string }) =>
+  /**
+   * Execute one **user-approved** call.
+   *
+   * `enabled_mcp_servers` is the conversation's MCP binding and is required
+   * context for `mcp__*` names: the backend enforces its triple gate (global
+   * `mcp_enabled` + registry-enabled + this binding) with it. Absent/empty keeps
+   * the legacy semantics for builtin tools, which is why it is optional.
+   */
+  executeTool: (body: {
+    name: string;
+    arguments: Record<string, unknown>;
+    root: string;
+    enabled_mcp_servers?: string[];
+    /** Consent level for this run; `full` also lifts the root requirement. */
+    permission_level?: string;
+  }) =>
     apiPost<{ ok: boolean; result?: unknown; error?: string }>('/api/chat/tools/execute', body, {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
@@ -508,7 +690,12 @@ export const chatApi = {
    * Describe what an approved call would touch — resolved path, full argv, risk.
    * Pure: no execution. Called when the approval card renders.
    */
-  previewTool: (body: { name: string; arguments: Record<string, unknown>; root: string }) =>
+  previewTool: (body: {
+    name: string;
+    arguments: Record<string, unknown>;
+    root: string;
+    permission_level?: string;
+  }) =>
     apiPost<{
       ok: boolean;
       risk?: string;
@@ -565,21 +752,6 @@ export const knowledgeApi = {
 // Presets / history / backups
 // ---------------------------------------------------------------------------
 
-export const presetsApi = {
-  list: () => apiGet<Preset[]>('/api/presets'),
-  detail: (id: string) => apiGet<Preset>(`/api/presets/${enc(id)}`),
-  create: (body: Record<string, unknown>) => apiPost<Preset>('/api/presets', body),
-  update: (id: string, body: Record<string, unknown>) =>
-    apiPut<Preset>(`/api/presets/${enc(id)}`, body),
-  remove: (id: string) => apiDelete<Record<string, unknown>>(`/api/presets/${enc(id)}`),
-  clone: (id: string, name: string) =>
-    apiPost<Preset>(`/api/presets/${enc(id)}/clone`, { name }),
-  import: (body: unknown) => apiPost<Preset>('/api/presets/import', body),
-  export: (id: string) => apiGet<Record<string, unknown>>(`/api/presets/${enc(id)}/export`),
-  diff: (id1: string, id2: string) =>
-    apiPost<Record<string, unknown>>('/api/presets/diff', { id1, id2 }),
-};
-
 /**
  * History.
  *
@@ -591,13 +763,31 @@ export const presetsApi = {
  * compiler cannot catch.
  */
 export const historyApi = {
+  /**
+   * A **bare array**, not an envelope. `GET /api/history` forwards
+   * `history_store.list_history()`'s list directly.
+   *
+   * This was typed `{records: HistoryRecord[]}` and the History tab read
+   * `data.records`, which is `undefined` — the tab reported "no records" for
+   * every user no matter how many launches were stored. A 200 with a valid JSON
+   * body, no error, no console message: exactly the silent shape §2.46 warns
+   * about. `test_the_history_list_call_matches_the_bare_array_route` pins it.
+   *
+   * There is no total to page on: the route is LIMIT/OFFSET only, so "is there
+   * another page" is answered by a full page coming back.
+   */
   list: (limit = 50, offset = 0) =>
-    apiGet<{ records: HistoryRecord[]; total?: number }>(
-      `/api/history${qs({ limit, offset })}`,
-    ),
+    apiGet<HistoryRecord[]>(`/api/history${qs({ limit, offset })}`),
   detail: (id: number) => apiGet<HistoryRecord>(`/api/history/${enc(String(id))}`),
   remove: (id: number) => apiDelete<Record<string, unknown>>(`/api/history/${enc(String(id))}`),
-  clear: () => apiPost<{ deleted: number }>('/api/history/clear'),
+  /**
+   * Clear the whole launch history.
+   *
+   * The route answers `{deleted_count}`, not `{deleted}`. No caller reads the
+   * number today, which is exactly why the wrong name survived: a response field
+   * nobody consumes cannot fail loudly.
+   */
+  clear: () => apiPost<{ deleted_count: number }>('/api/history/clear'),
   relaunch: (id: number) => apiPost<Instance>(`/api/history/${enc(String(id))}/relaunch`),
 };
 
@@ -626,7 +816,8 @@ export const apiServerApi = {
     ),
   clearLogs: () => apiDelete<Record<string, unknown>>('/api/api-server/logs'),
   restart: () => apiPost<ApiServerStatus>('/api/api-server/restart', {}),
-  recipes: () => apiGet<{ recipes: ApiServerRecipe[] }>('/api/api-server/recipes'),
+  /** Flat dictionary (see `ApiServerRecipes`), not `{recipes: [...]}`. */
+  recipes: () => apiGet<ApiServerRecipes>('/api/api-server/recipes'),
   /** Remove the gateway key. Its own route: an empty key in a config PUT means "keep". */
   clearKey: () => apiDelete<{ cleared: boolean }>('/api/api-server/key'),
 };
@@ -660,6 +851,16 @@ export const enginesApi = {
       capabilities: string[];
       exact_token_count: boolean;
     }>(`/api/engines/${enc(id)}/capabilities`),
+  /**
+   * Stream a chat completion from a registered external engine.
+   *
+   * The engine's own `model` wins over whatever is in `body` — the configured model
+   * is the one that was probed, and letting the caller override it produces a 404
+   * the user cannot explain. Token counts on such an engine are estimates: a
+   * generic OpenAI server has no `/tokenize`.
+   */
+  chatStream: (id: string, body: Record<string, unknown>, options: { signal?: AbortSignal } = {}) =>
+    openStream(`/api/engines/${enc(id)}/chat/completions`, body, options),
 };
 
 // ---------------------------------------------------------------------------
@@ -668,6 +869,68 @@ export const enginesApi = {
 
 export const usageApi = {
   summary: (days = 30) => apiGet<UsageSummary>(`/api/usage/summary${qs({ days })}`),
+};
+
+// ---------------------------------------------------------------------------
+// Tools: builtin catalogue, MCP servers, tool packs
+// ---------------------------------------------------------------------------
+
+/**
+ * The Tools page's data layer.
+ *
+ * Every mutating route invalidates `['tools', 'catalog']` in the caller — the
+ * catalog is one aggregate reply, so a partial update anywhere (server toggled,
+ * pack flipped, probe recorded) is expressed as a refetch rather than a
+ * hand-merged cache patch that can drift from the server.
+ *
+ * Probe and refresh spawn an MCP client connection (and, for stdio, a process),
+ * so they carry the long timeout: a slow server must time out with a readable
+ * probe record, not with the default 20 s client timeout mid-handshake.
+ */
+export const toolsApi = {
+  /** One aggregate reply for the whole page; see `ToolsCatalog` for the shape. */
+  catalog: () => apiGet<ToolsCatalog>('/api/tools/catalog'),
+  createMcpServer: (body: McpServerInput) =>
+    apiPost<{ server: McpServerPublic }>('/api/tools/mcp-servers', body, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
+  /**
+   * Update one server. **The body is merged onto the stored record** — every
+   * field the client omits keeps its stored value, which is how the edit dialog
+   * preserves secrets it can only see masked: an untouched `env` is omitted, not
+   * echoed back (the mask is display-only; storing it would break the server's
+   * auth silently). The reply is the merged, masked public record.
+   */
+  updateMcpServer: (id: string, body: Partial<McpServerInput>) =>
+    apiPut<{ server: McpServerPublic }>(`/api/tools/mcp-servers/${enc(id)}`, body, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
+  /** The reply's `deleted` is the removed id (a truthy string), not a boolean. */
+  deleteMcpServer: (id: string) =>
+    apiDelete<{ deleted: string }>(`/api/tools/mcp-servers/${enc(id)}`),
+  /**
+   * Connectivity + tool-list check. The reply is the bare outcome — `at` does not
+   * exist until `record_probe` stores it, after which the catalog's `last_probe`
+   * carries it.
+   */
+  probeMcpServer: (id: string) =>
+    apiPost<{ probe: McpProbeOutcome }>(`/api/tools/mcp-servers/${enc(id)}/probe`, undefined, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
+  /** Re-read the server's tool list without a full probe round trip. */
+  refreshMcpServer: (id: string) =>
+    apiPost<{ tools: McpToolInfo[]; tool_count: number; error?: string }>(
+      `/api/tools/mcp-servers/${enc(id)}/refresh`,
+      undefined,
+      { timeoutMs: LONG_TIMEOUT_MS },
+    ),
+  setToolPackEnabled: (id: string, enabled: boolean) =>
+    apiPut<{ pack: ToolPackInfo }>(`/api/tools/dir-packs/${enc(id)}`, { enabled }),
+  /** Rescan the tool directory; answers the new pack list, not a delta. */
+  scanToolDir: () =>
+    apiPost<{ path: string; packs: ToolPackInfo[] }>('/api/tools/dir-packs/scan', undefined, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
 };
 
 // ---------------------------------------------------------------------------
@@ -682,9 +945,7 @@ export const api = {
   instances: instancesApi,
   chats: chatsApi,
   chat: chatApi,
-  prompts: promptsApi,
   knowledge: knowledgeApi,
-  presets: presetsApi,
   history: historyApi,
   backups: backupsApi,
   apiServer: apiServerApi,
@@ -694,6 +955,7 @@ export const api = {
   projects: projectsApi,
   skills: skillsApi,
   scheduled: scheduledApi,
+  tools: toolsApi,
   streamChatCompletion,
 } as const;
 
@@ -707,6 +969,5 @@ export type {
   Instance,
   ModelEntry,
   ParamSchema,
-  Preset,
   RuntimeProfile,
 };

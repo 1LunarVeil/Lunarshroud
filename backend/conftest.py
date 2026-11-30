@@ -30,7 +30,6 @@ import config as _config  # noqa: E402
 
 _SESSION_DATA = Path(tempfile.mkdtemp(prefix="lunarshroud-tests-"))
 _config.DATA_DIR = _SESSION_DATA
-_config.PRESETS_DIR = _SESSION_DATA / "presets"
 _config.HISTORY_DB = _SESSION_DATA / "history.db"
 _config.CHATS_DB = _SESSION_DATA / "chats.db"
 _config.KNOWLEDGE_DB = _SESSION_DATA / "knowledge.db"

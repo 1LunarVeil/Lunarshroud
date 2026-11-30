@@ -246,6 +246,41 @@ def test_estimate_for_model_reads_metadata_from_the_file(tmp_path):
     assert result["kv_cache_gib"] == pytest.approx(1.0, abs=0.02)
 
 
+def test_estimate_for_model_reports_the_native_context_ceiling(tmp_path):
+    """The estimate reply must carry `context_length`, the model's real ceiling.
+
+    Why this matters beyond "a field exists": the parameter page's `ctx_size`
+    control warns when the requested context exceeds what the model was trained
+    for. It read `native_context` / `n_ctx_train` off *this* reply, and neither
+    name has ever been sent by any route — so the comparison was always false, the
+    field's `max` never engaged, and the page printed "native context unavailable"
+    forever. The value was already in the GGUF probe the estimate performs, so
+    omitting it cost nothing and bought a permanently dead check.
+
+    The assertion is on the *value read from the file*, not merely on key presence:
+    a hard-coded `None` would satisfy "the key exists" while fixing nothing.
+    """
+    path = write_gguf(
+        tmp_path / "ctx.gguf",
+        kvs=[
+            kv_str("general.architecture", "qwen35"),
+            kv_u32("qwen35.context_length", 131072),
+            kv_u32("qwen35.block_count", 8),
+            kv_u32("qwen35.embedding_length", 1024),
+            kv_u32("qwen35.attention.head_count", 8),
+            kv_u32("qwen35.attention.head_count_kv", 2),
+            kv_u32("qwen35.attention.key_length", 128),
+            kv_u32("qwen35.attention.value_length", 128),
+        ],
+        tensors=[tensor("blk.0.attn_q.weight")],
+    )
+
+    result = estimate_for_model(path, ctx_size=8192, n_gpu_layers="99")
+
+    assert result["probed"] is True
+    assert result["context_length"] == 131072
+
+
 def test_estimate_for_model_degrades_on_a_bad_file(tmp_path):
     bad = tmp_path / "bad.gguf"
     bad.write_bytes(b"not a gguf")
@@ -360,3 +395,127 @@ def test_attention_layer_count_survives_a_missing_block_count():
     assert estimate["kv_layers_source"] == "unavailable"
     assert estimate["kv_cache_gib"] == 0.0
     assert estimate["kv_source"] == "unavailable"
+
+
+# ---------------------------------------------------------------------------
+# Mixture-of-Experts and latent (MLA) attention.
+#
+# Both were measured on real files on 2026-11-29:
+#   Ling-3.0-tiny-Q4_K_M.gguf — bailingmoe3, 4.49 GiB, 24 blocks,
+#     128 experts with 8 used, 1 shared, 1 leading dense block,
+#     kv_lora_rank=512, key_length_mla=192, context 131072.
+# The old formula reported **70.98 GiB** for it: the whole file multiplied by
+# `-ngl`, plus a KV term of 35 GiB computed as heads × key_length.
+# ---------------------------------------------------------------------------
+
+
+def test_a_moe_model_counts_only_the_experts_a_token_actually_reads():
+    """A sparse file is not a dense working set (the 70.98 GiB defect)."""
+    estimate = estimate_vram(
+        model_bytes=int(4.49 * GIB),
+        block_count=24,
+        attn_layer_count=24,
+        ctx_size=131072,
+        n_gpu_layers="99",
+        cache_type_k="q8_0",
+        cache_type_v="q8_0",
+        head_count=16,
+        key_length=576,
+        value_length=128,
+        # 1 dense leading block + 23 sparse blocks; 8 of 128 experts (plus 1 shared).
+        expert_count=128,
+        expert_used_count=8,
+        expert_shared_count=1,
+        leading_dense_block_count=1,
+        kv_lora_rank=512,
+        key_length_mla=192,
+    )
+    assert estimate["is_moe"] is True
+    assert estimate["expert_count"] == 128
+    assert estimate["expert_used_count"] == 8
+    # 1/24 dense + 23/24 × 9/128 active ≈ 0.109
+    assert 0.10 <= estimate["active_weight_fraction"] <= 0.12
+    assert estimate["active_weights_gib"] < 0.6
+    # The whole point: a 4.49 GiB model with a 131k context must not estimate 70 GiB.
+    assert estimate["gpu_gib"] < 8.0, f"MoE over-estimate returned: {estimate['gpu_gib']} GiB"
+
+
+def test_a_dense_model_is_unaffected_by_the_moe_path():
+    estimate = estimate_vram(
+        model_bytes=int(2.33 * GIB),
+        block_count=32,
+        attn_layer_count=32,
+        ctx_size=8192,
+        head_count=8,
+        head_count_kv=8,
+        key_length=128,
+        value_length=128,
+    )
+    assert estimate["is_moe"] is False
+    assert estimate["active_weight_fraction"] == 1.0
+    # Dense means the whole file counts; only the -ngl ratio scales it.
+    assert estimate["active_weights_gib"] == estimate["weights_gib"]
+
+
+def test_mla_attention_stores_one_latent_per_token_not_heads_times_dim():
+    """`kv_lora_rank` + rope is the per-token width; heads do not multiply it."""
+    mla = estimate_vram(
+        model_bytes=int(4.49 * GIB),
+        block_count=24,
+        attn_layer_count=24,
+        ctx_size=131072,
+        cache_type_k="q8_0",
+        cache_type_v="q8_0",
+        head_count=16,
+        key_length=576,
+        value_length=128,
+        kv_lora_rank=512,
+        key_length_mla=192,
+    )
+    assert mla["kv_kind"] == "mla-latent"
+    assert mla["kv_heads"] == 1
+    assert mla["head_dim"] == 704.0  # 512 + 192
+    # The per-head reading of the same model was ~35 GiB; the latent one is ~4.4.
+    assert mla["kv_cache_gib"] < 6.0
+
+    per_head = estimate_vram(
+        model_bytes=int(4.49 * GIB),
+        block_count=24,
+        attn_layer_count=24,
+        ctx_size=131072,
+        cache_type_k="q8_0",
+        cache_type_v="q8_0",
+        head_count=16,
+        head_count_kv=16,
+        key_length=576,
+        value_length=128,
+    )
+    assert per_head["kv_kind"] == "head"
+    # Same file, same context: the wrong model of attention is an order of magnitude off.
+    assert per_head["kv_cache_gib"] > 5 * mla["kv_cache_gib"]
+
+
+def test_a_per_layer_head_count_array_does_not_break_the_kv_estimate():
+    """Some GGUFs store `head_count_kv` as one value per layer (a list)."""
+    scalar = estimate_vram(
+        model_bytes=GIB,
+        block_count=24,
+        attn_layer_count=24,
+        ctx_size=8192,
+        head_count_kv=4,
+        key_length=128,
+        value_length=128,
+    )
+    array = estimate_vram(
+        model_bytes=GIB,
+        block_count=24,
+        attn_layer_count=24,
+        ctx_size=8192,
+        head_count_kv=[4] * 24,
+        key_length=128,
+        value_length=128,
+    )
+    # A list of identical values must estimate the same as the scalar. The old code
+    # multiplied by the list itself, which either raised or produced nonsense.
+    assert array["kv_cache_gib"] == scalar["kv_cache_gib"]
+    assert array["kv_heads"] == 4.0

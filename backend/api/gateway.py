@@ -79,11 +79,26 @@ def create_gateway_app() -> FastAPI:
                 return JSONResponse(
                     status_code=400, content={"error": "invalid Content-Length"}
                 )
-        body = await request.body()
-        if len(body) > GATEWAY_MAX_BODY_BYTES:
-            return JSONResponse(
-                status_code=413, content={"error": "request body is too large"}
-            )
+        # A chunked request has no declared length, and `await request.body()`
+        # buffers all of it *before* the size check — so a local process could make
+        # the gateway allocate without bound. Measured 2026-11-27: a 24 MiB chunked
+        # body was read in full and only then answered 413.
+        #
+        # Stream instead and stop at the limit, **then write the bytes back into
+        # `request._body`**: consuming `request.stream()` drains the receive channel,
+        # so without this the downstream route sees an empty body and every POST
+        # answers 400 (caught immediately by
+        # `test_chat_completions_normalizes_through_the_shared_chat_pipeline`). The
+        # launcher app's middleware does exactly the same for the same reason.
+        received = bytearray()
+        async for chunk in request.stream():
+            received.extend(chunk)
+            if len(received) > GATEWAY_MAX_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"error": "request body is too large"},
+                )
+        request._body = bytes(received)
         return await call_next(request)
 
     app.include_router(_router())

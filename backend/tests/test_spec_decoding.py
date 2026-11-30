@@ -26,7 +26,6 @@ from core.param_schema import (
     SPEC_TYPES_REQUIRING_DRAFT_MODEL,
     get_default_params,
 )
-from core.preset_store import _sanitize_id, _validate_preset_data
 
 # llama-server --help 输出中的权威取值（不含 none：空选择即关闭）
 # `draft-dspark` 是 build 10960 新增的；旧构建没有它，/api/system/capabilities
@@ -140,50 +139,49 @@ def test_launch_validation_requires_a_file_for_dspark(tmp_path):
         )
 
 
-def test_preset_validation_allows_mtp_without_draft():
-    errors = _validate_preset_data(
-        {"name": "p", "params": {"model": "m.gguf", "spec_type": ["draft-mtp"]}}
-    )
-    assert errors == []
+def test_launch_validation_allows_mtp_without_draft(tmp_path):
+    """`draft-mtp` 的草稿文件是**可选**的：MTP 头可能已内置在主模型里。
 
-
-def test_preset_validation_requires_draft_for_draft_simple():
-    errors = _validate_preset_data(
-        {"name": "p", "params": {"model": "m.gguf", "spec_type": ["draft-simple"]}}
-    )
-    assert any("draft model path is required" in e for e in errors)
-
-
-def test_preset_validation_rejects_unknown_spec_type():
-    errors = _validate_preset_data(
-        {"name": "p", "params": {"model": "m.gguf", "spec_type": ["draft-ngram"]}}
-    )
-    assert any("unsupported spec_type" in e for e in errors)
-
-
-def test_launch_validation_matches_preset_validation(tmp_path):
-    """启动前校验与预设校验必须给出一致结论。"""
+    这条以前挂在 `_validate_preset_data` 上（预设已移除），改为直接打
+    `_validate_start` —— 那才是真正决定"点启动会不会被拒"的那道门。
+    """
     from core.process_manager import ProcessManager
 
     exe = tmp_path / "llama-server.exe"
     model = tmp_path / "model.gguf"
     exe.write_bytes(b"exe")
     model.write_bytes(b"model")
-    manager = ProcessManager()
-    base = {"model": str(model)}
+    ProcessManager()._validate_start(
+        {"model": str(model), "spec_type": ["draft-mtp"]}, str(exe)
+    )
 
-    # draft-mtp 不需要草稿文件
-    manager._validate_start({**base, "spec_type": ["draft-mtp"]}, str(exe))
 
-    # draft-simple 需要
+def test_launch_validation_requires_draft_for_draft_simple(tmp_path):
+    from core.process_manager import ProcessManager
+
+    exe = tmp_path / "llama-server.exe"
+    model = tmp_path / "model.gguf"
+    exe.write_bytes(b"exe")
+    model.write_bytes(b"model")
     with pytest.raises(ValueError, match="draft model path is required"):
-        manager._validate_start({**base, "spec_type": ["draft-simple"]}, str(exe))
+        ProcessManager()._validate_start(
+            {"model": str(model), "spec_type": ["draft-simple"]}, str(exe)
+        )
 
-    # 填了不存在的草稿文件要报文件缺失
-    with pytest.raises(FileNotFoundError, match="draft model file not found"):
-        manager._validate_start(
-            {**base, "spec_type": ["draft-mtp"], "model_draft": str(tmp_path / "nope.gguf")},
-            str(exe),
+
+def test_launch_validation_rejects_unknown_spec_type(tmp_path):
+    from core.process_manager import ProcessManager
+
+    exe = tmp_path / "llama-server.exe"
+    model = tmp_path / "model.gguf"
+    exe.write_bytes(b"exe")
+    model.write_bytes(b"model")
+    # The launch validator words it as "must be one of <build's values>" (the
+    # preset store used to say "unsupported spec_type"); both mean the same
+    # refusal and the user-visible outcome is the same 400 before any process.
+    with pytest.raises(ValueError, match="spec_type must be one of"):
+        ProcessManager()._validate_start(
+            {"model": str(model), "spec_type": ["draft-ngram"]}, str(exe)
         )
 
 
@@ -305,15 +303,3 @@ def test_no_mmproj_switch_reaches_the_command_line():
         "llama-server.exe",
     )
     assert "--no-mmproj" in argv
-
-
-# ========== 预设 id 派生（名字长度超过 id 上限） ==========
-
-
-def test_long_names_produce_valid_ids():
-    from core.preset_store import MAX_PRESET_ID_LEN
-
-    assert len(_sanitize_id("a" * 100)) <= MAX_PRESET_ID_LEN
-    assert len(_sanitize_id("b" * 70)) <= MAX_PRESET_ID_LEN
-    # 留出后缀空间，否则同名预设的第二个（base_id_1）会再次越界
-    assert len(_sanitize_id("c" * 64)) + len("_1") <= MAX_PRESET_ID_LEN

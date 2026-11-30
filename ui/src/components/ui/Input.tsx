@@ -76,6 +76,7 @@ export function Field({
   htmlFor,
   children,
   className,
+  orientation = 'stacked',
 }: {
   label: ReactNode;
   hint?: ReactNode;
@@ -83,20 +84,93 @@ export function Field({
   htmlFor?: string;
   children: ReactNode;
   className?: string;
+  /**
+   * `row` puts the label on the left and the control on the right, the shape
+   * LM Studio's settings use: one control per line, its name beside it, the
+   * control's own width deciding the column. `stacked` (the default) keeps the
+   * older behaviour for forms that need a full-width control under its label.
+   *
+   * `compact` is `row` at a single control's height with no vertical padding —
+   * the parameter editor's list shape, where 60+ rows must fit in one screen
+   * without either scrolling forever or losing the label. The differences from
+   * `row` are deliberate: no hint line (the help lives behind the `?`), a fixed
+   * `8rem` label column so controls align, and `py-0`.
+   */
+  orientation?: 'stacked' | 'row' | 'compact';
 }) {
-  return (
-    <div className={cn('flex flex-col gap-1.5', className)}>
-      <label htmlFor={htmlFor} className="text-[length:var(--text-xs)] font-medium text-[length:var(--text-sm)] text-[var(--text-secondary)]">
-        {label}
-      </label>
+  const body = (
+    <>
       {children}
       {error ? (
         <p role="alert" className="text-[length:var(--text-xs)] text-[var(--danger)]">
           {error}
         </p>
       ) : hint ? (
-        <p className="text-[length:var(--text-xs)] text-[length:var(--text-xs)] text-[var(--text-tertiary)]">{hint}</p>
+        <p className="text-[length:var(--text-xs)] text-[var(--text-tertiary)]">{hint}</p>
       ) : null}
+    </>
+  );
+
+  if (orientation === 'compact') {
+    return (
+      <div
+        className={cn(
+          'flex min-h-[var(--control-h)] items-center gap-3 px-3',
+          'max-sm:flex-col max-sm:items-stretch max-sm:gap-1 max-sm:py-1.5',
+          className,
+        )}
+      >
+        {/*
+          **12rem, not 9rem, and no `truncate`.** At 9rem the longest Chinese labels
+          ("每次预测的最大并发数", "评估批处理大小") were cut to "Max concurrent predi…",
+          which is worse than wrapping: a parameter the reader cannot identify is a
+          parameter they will not touch. The column is a fraction of the dialog, so
+          the control side stays wide.
+        */}
+        <div className="flex min-w-0 shrink-0 items-center gap-1 sm:w-[12rem]">
+          <label
+            htmlFor={htmlFor}
+            className="min-w-0 text-[length:var(--text-sm)] leading-[var(--leading-snug)] text-[var(--text-secondary)]"
+          >
+            {label}
+          </label>
+        </div>
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-2">{body}</div>
+      </div>
+    );
+  }
+
+  if (orientation === 'row') {
+    return (
+      <div
+        className={cn(
+          // A fixed label column keeps controls aligned down the page; below `sm`
+          // the row stacks, because 9.5rem of label plus a control does not fit a
+          // 360px pane.
+          'flex flex-col gap-1 px-3 py-2.5 sm:flex-row sm:items-center sm:gap-4',
+          className,
+        )}
+      >
+        <label
+          htmlFor={htmlFor}
+          className="shrink-0 text-[length:var(--text-sm)] text-[var(--text-secondary)] sm:w-[9.5rem]"
+        >
+          {label}
+        </label>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">{body}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={cn('flex flex-col gap-1.5', className)}>
+      <label
+        htmlFor={htmlFor}
+        className="text-[length:var(--text-sm)] font-medium text-[var(--text-secondary)]"
+      >
+        {label}
+      </label>
+      {body}
     </div>
   );
 }
@@ -203,6 +277,7 @@ export function Switch({
   label,
   description,
   id,
+  testId,
 }: {
   checked: boolean;
   onCheckedChange: (next: boolean) => void;
@@ -210,6 +285,13 @@ export function Switch({
   label: ReactNode;
   description?: ReactNode;
   id?: string;
+  /**
+   * Stable handle for browser tests. The control renders as `role="switch"` with
+   * the label as its accessible name, so a caller that already passes a unique
+   * label does not need this — but a settings-style row whose label changes with
+   * state (e.g. "Remember settings for <model>") does.
+   */
+  testId?: string;
 }) {
   const generated = useId();
   const inputId = id ?? generated;
@@ -236,6 +318,7 @@ export function Switch({
         id={inputId}
         type="checkbox"
         role="switch"
+        data-testid={testId}
         checked={checked}
         disabled={disabled}
         aria-describedby={descriptionId}

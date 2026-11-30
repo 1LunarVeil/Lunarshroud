@@ -252,8 +252,7 @@ export interface ExportMessage {
  */
 export function buildConversationExport(
   conversation: Partial<Pick<Conversation, 'title' | 'model' | 'params'>> | null | undefined,
-  messages: ExportMessage[] | null | undefined,
-  { exportedAt }: { exportedAt?: number } = {},
+  messages: ExportMessage[] | null | undefined,  { exportedAt }: { exportedAt?: number } = {},
 ) {
   const source = conversation && typeof conversation === 'object' ? conversation : {};
   const rows = Array.isArray(messages) ? messages : [];
@@ -289,4 +288,151 @@ export function buildConversationExport(
         })),
     },
   };
+}
+
+/**
+ * Render a conversation as Markdown — the human-readable archive.
+ *
+ * Two formats, two jobs, and the module already said so in the docstring above
+ * while only one of them existed: JSON is what this program reads back, Markdown
+ * is what a person opens. 1.0 had both; 2.0 kept JSON and the copy for the
+ * Markdown button went with it.
+ *
+ * Decisions worth stating:
+ *
+ * - **Reasoning is included**, in a collapsed-looking `<details>` block. It is
+ *   part of what the model produced, and dropping it makes an exported answer
+ *   that used a long thought process look inexplicably good.
+ * - **Citations are kept** as a numbered list under the answer. They are a
+ *   response contract (`X-LunarShroud-Sources`), and an archive without them
+ *   cannot be checked against the knowledge base that produced it.
+ * - **Tool rows are rendered as their own block**, not as prose. A `role: "tool"`
+ *   message is evidence for a claim, and flattening it into the transcript makes
+ *   the answer look unsourced.
+ * - **Images are referenced by name, not inlined.** A data URL in a `.md` file is
+ *   megabytes of base64 that no Markdown viewer renders usefully.
+ */
+export function buildConversationMarkdown(
+  conversation: Partial<Pick<Conversation, 'title' | 'model'>> | null | undefined,
+  messages: ExportMessage[] | null | undefined,
+  { exportedAt }: { exportedAt?: number } = {},
+): string {
+  const source = conversation && typeof conversation === 'object' ? conversation : {};
+  const rows = Array.isArray(messages) ? messages : [];
+  const title = String(source.title || 'Conversation').trim() || 'Conversation';
+  const when = new Date(
+    (Number.isFinite(Number(exportedAt)) ? Number(exportedAt) : Date.now() / 1000) * 1000,
+  );
+
+  const lines: string[] = [`# ${title}`, ''];
+  const model = String(source.model || '').trim();
+  lines.push(`_Exported ${when.toISOString()}${model ? ` · ${model}` : ''}_`, '');
+
+  for (const message of rows) {
+    const role = String(message?.role || '');
+    const content = String(message?.content || '').trim();
+    const reasoning = String(message?.reasoning || '').trim();
+    if (!content && !reasoning) continue;
+
+    if (role === 'user') {
+      lines.push('## User', '', content, '');
+    } else if (role === 'assistant') {
+      lines.push('## Assistant', '');
+      if (reasoning) {
+        lines.push('<details><summary>Reasoning</summary>', '', reasoning, '', '</details>', '');
+      }
+      if (content) lines.push(content, '');
+      // `stats` is `unknown` on the wire shape; citations live at `stats.sources`
+      // and are only present on assistant rows that retrieved anything.
+      const stats =
+        message?.stats && typeof message.stats === 'object'
+          ? (message.stats as Record<string, unknown>)
+          : {};
+      const sources = Array.isArray(stats.sources) ? stats.sources : [];
+      if (sources.length) {
+        /*
+          Multi-base attribution in the archive.
+
+          When the backend stamped `base_name`, the export groups citations under a
+          `### <base>` heading per base — the same shape the in-app citation list
+          uses. Without the grouping, an exported answer with two bases bound is
+          unverifiable: the reader cannot tell which base a passage came from, and
+          two same-named documents collapse into one indistinguishable list.
+
+          Entries without `base_name` (persisted before the field existed) are
+          emitted exactly as before: numbered under `**Sources**`, no empty heading.
+        */
+        const withBase = sources.filter(
+          (citation) =>
+            citation &&
+            typeof citation === 'object' &&
+            String((citation as Record<string, unknown>).base_name ?? '').trim().length > 0,
+        ) as Array<Record<string, unknown>>;
+        if (withBase.length === sources.length) {
+          const groups: Array<{ key: string; name: string; entries: Array<Record<string, unknown>> }> = [];
+          for (const entry of withBase) {
+            const key = String(entry.base_id ?? entry.base_name ?? '').trim();
+            const name = String(entry.base_name ?? '').trim();
+            const existing = groups.find((group) => group.key === key);
+            if (existing) existing.entries.push(entry);
+            else groups.push({ key, name, entries: [entry] });
+          }
+          lines.push('**Sources**', '');
+          for (const group of groups) {
+            lines.push(`### ${group.name}`, '');
+            group.entries.forEach((entry, index) => {
+              const label = String(entry.title ?? '').trim();
+              const where = String(entry.source ?? '').trim();
+              lines.push(`${index + 1}. ${label || 'source'}${where ? ` — ${where}` : ''}`);
+            });
+            lines.push('');
+          }
+        } else {
+          lines.push('**Sources**', '');
+          sources.forEach((citation, index) => {
+            const entry =
+              citation && typeof citation === 'object'
+                ? (citation as Record<string, unknown>)
+                : {};
+            const label = String(entry.title ?? '').trim();
+            const where = String(entry.source ?? '').trim();
+            lines.push(`${index + 1}. ${label || 'source'}${where ? ` — ${where}` : ''}`);
+          });
+          lines.push('');
+        }
+      }
+
+      /*
+        Skipped-base notes are part of the record too: an archive that shows the
+        answer but drops "base X was skipped" claims a completeness the turn did not
+        have. Rendered verbatim (backend prose), under a labelled block.
+      */
+      const notes = Array.isArray(stats.knowledge_notes)
+        ? (stats.knowledge_notes as unknown[]).filter(
+            (note): note is string => typeof note === 'string' && note.trim().length > 0,
+          )
+        : [];
+      if (notes.length) {
+        lines.push('**Knowledge notes**', '');
+        for (const note of notes) lines.push(`- ${note.trim()}`);
+        lines.push('');
+      }
+    } else if (role === 'tool') {
+      lines.push(
+        '> **Tool result**',
+        ...content.split('\n').map((line) => `> ${line}`),
+        '',
+      );
+    } else if (role === 'system') {
+      lines.push('<details><summary>System prompt</summary>', '', content, '', '</details>', '');
+    }
+
+    const attachments = Array.isArray(message?.attachments) ? message.attachments : [];
+    const names = attachments
+      .map((attachment: Partial<ChatAttachment>) => String(attachment?.name || ''))
+      .filter(Boolean);
+    if (names.length) lines.push(`_Attachments: ${names.join(', ')}_`, '');
+  }
+
+  return `${lines.join('\n').trimEnd()}\n`;
 }

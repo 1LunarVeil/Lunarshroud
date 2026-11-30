@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from core import agent_commands, agent_writes, chat_tools
+from core import agent_commands, agent_writes, chat_tools, tool_permissions
 
 # Bounds an edit preview so a large file does not bloat the approval payload that
 # travels over the event stream and is stored with the message.
@@ -36,8 +36,21 @@ def _preview_text(value: Any) -> str:
     return text[:PREVIEW_CHARS] + " … (" + str(len(text) - PREVIEW_CHARS) + " more characters)"
 
 
-def _path_plan(name: str, args: dict[str, Any], base: Path) -> dict[str, Any]:
-    verdict = chat_tools.path_verdict(base, args.get("path"))
+def _path_plan(
+    name: str, args: dict[str, Any], base: Path, *, confined: bool = True
+) -> dict[str, Any]:
+    """
+    ``confined=False`` (the `full` permission level) resolves the path but does not
+    require it to sit inside `base`. Absolute paths become legal here and nowhere
+    else.
+
+    Note what is *still* enforced: the value is resolved through
+    `path_verdict`, so a symlink/junction is followed to its real target and the
+    risk classification (`target_risk`) still considers whether the target is
+    executable. Lifting the root does not lift "tell the truth about where this
+    lands".
+    """
+    verdict = chat_tools.path_verdict(base, args.get("path"), confined=confined)
     if not verdict.get("ok"):
         raise PreviewError(str(verdict.get("reason") or "path rejected"))
     resolved = str(verdict.get("path") or "")
@@ -81,7 +94,7 @@ def _search_plan(name: str, args: dict[str, Any], base: Path) -> dict[str, Any]:
     }
 
 
-def _command_plan(args: dict[str, Any], base: Path) -> dict[str, Any]:
+def _command_plan(args: dict[str, Any], base: Path, *, confined: bool = True) -> dict[str, Any]:
     argv = args.get("argv")
     if not isinstance(argv, list) or not argv:
         raise PreviewError("argv must be a non-empty list of strings")
@@ -91,6 +104,25 @@ def _command_plan(args: dict[str, Any], base: Path) -> dict[str, Any]:
     cwd = args.get("cwd")
     if cwd in (None, ""):
         workdir = str(base)
+    elif not confined:
+        # `full` lifts the working-directory confinement together with the path
+        # confinement: "the model may write anywhere but must run from the
+        # authorized folder" is a distinction nobody asked for.
+        #
+        # Resolution must match `agent_commands._workdir(confined=False)` exactly,
+        # or the card and the process disagree. Measured 2026-11-27: a *relative*
+        # cwd resolved here against the backend's own directory while execution
+        # resolved it against the authorized folder.
+        text = str(cwd).strip()
+        is_absolute = Path(text).is_absolute() or (len(text) > 1 and text[1] == ":")
+        try:
+            workdir = str(
+                Path(text).resolve(strict=False)
+                if is_absolute
+                else (base / text).resolve(strict=False)
+            )
+        except (OSError, RuntimeError) as error:
+            raise PreviewError(f"could not resolve cwd: {error}") from error
     else:
         verdict = chat_tools.search_root_verdict(base, cwd)
         if not verdict.get("ok"):
@@ -101,7 +133,7 @@ def _command_plan(args: dict[str, Any], base: Path) -> dict[str, Any]:
         "ok": True,
         "argv": argv,
         "cwd": workdir,
-        "risk": agent_commands.command_risk(argv),
+        "risk": agent_commands.command_risk(argv, base),
         "summary": " ".join(argv),
     }
 
@@ -129,28 +161,246 @@ def _web_search_plan(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def describe(name: str, arguments: dict[str, Any] | None, root: Any) -> dict[str, Any]:
+def _web_fetch_plan(args: dict[str, Any]) -> dict[str, Any]:
+    """Preview a web fetch：批准卡上必须出现**完整 URL**。
+
+    fetch 与 search 同为出站动作，但预览的信息量不同：search 的查询词就是全部
+    内容，fetch 的目标主机才是关键（用户要判断"这是不是我希望它去的地方"），
+    所以 summary 是 URL 本身，而不是截断的正文占位。
+    """
+    from core import web_fetch
+
+    url = str(args.get("url") or "").strip()
+    if not url:
+        raise PreviewError("url must not be empty")
+    try:
+        web_fetch.validate_url(url)
+    except web_fetch.WebFetchError as error:
+        raise PreviewError(str(error)) from error
+    return {
+        "ok": True,
+        "summary": url,
+        "risk": "command",
+        "url": url,
+    }
+
+
+def _directory_plan(name: str, args: dict[str, Any], base: Path) -> dict[str, Any]:
+    """`list_directory` / `get_file_info` 的路径预解析。
+
+    两个工具的根语义不同，**必须走不同的 verdict**：`list_directory` 的空串
+    表示授权根目录本身（声明显式写明），`get_file_info` 的根没有意义（与
+    执行路径 `resolve_inside` 的拒绝一致）。预览与执行在这里不一致的话，
+    批准卡会为一个跑不通的调用亮绿灯。
+    """
+    if name == "list_directory":
+        verdict = chat_tools.search_root_verdict(base, args.get("path"))
+    else:
+        verdict = chat_tools.path_verdict(base, args.get("path"))
+    if not verdict.get("ok"):
+        raise PreviewError(str(verdict.get("reason") or "path rejected"))
+    resolved = str(verdict.get("path") or "")
+    return {
+        "ok": True,
+        "path": resolved,
+        "summary": resolved,
+        "risk": "normal",
+    }
+
+
+def _create_directory_plan(args: dict[str, Any], base: Path) -> dict[str, Any]:
+    verdict = chat_tools.path_verdict(base, args.get("path"))
+    if not verdict.get("ok"):
+        raise PreviewError(str(verdict.get("reason") or "path rejected"))
+    resolved = str(verdict.get("path") or "")
+    return {
+        "ok": True,
+        "path": resolved,
+        "summary": resolved,
+        "risk": "write",
+    }
+
+
+def _move_path_plan(args: dict[str, Any], base: Path) -> dict[str, Any]:
+    source = chat_tools.path_verdict(base, args.get("source"))
+    if not source.get("ok"):
+        raise PreviewError("source: " + str(source.get("reason") or "path rejected"))
+    destination = chat_tools.path_verdict(base, args.get("destination"))
+    if not destination.get("ok"):
+        raise PreviewError(
+            "destination: " + str(destination.get("reason") or "path rejected")
+        )
+    source_path = str(source.get("path") or "")
+    destination_path = str(destination.get("path") or "")
+    # The **destination** decides the risk, for the same reason `write_file` grades
+    # its target: `a.txt -> run.bat` creates a double-clickable batch file, and a
+    # constant `write` made it indistinguishable from renaming a note. At the
+    # `delegate` level that meant zero prompts for staging an executable — the exact
+    # bypass the suffix table exists to close (audit M13, 2026-11-29).
+    #
+    # `target_risk` on the destination, not the source: the file that will exist
+    # afterwards is what the human is being asked about.
+    return {
+        "ok": True,
+        "source": source_path,
+        "destination": destination_path,
+        "summary": f"{source_path} -> {destination_path}",
+        "risk": agent_writes.target_risk(destination_path),
+    }
+
+
+def _sequential_thinking_plan(args: dict[str, Any]) -> dict[str, Any]:
+    thought = str(args.get("thought") or "").strip()
+    if not thought:
+        raise PreviewError("thought must not be empty")
+    return {
+        "ok": True,
+        "summary": thought[:PREVIEW_CHARS],
+        "risk": "normal",
+        "thought_number": args.get("thought_number"),
+        "total_thoughts": args.get("total_thoughts"),
+    }
+
+
+def _memory_plan(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """记忆工具的预览：用户批准的是"模型写进我记忆里的那句话"。
+
+    记忆与 UI 的记忆面板是**同一份存储**，所以卡上的文本就是将来注入到每次
+    请求、并在面板里可见的内容。删除动作显示作用域与序号——序号的含义只能
+    结合 memory_read_notes 的输出理解，卡上把作用域写清楚。
+    """
+    scope = str(args.get("scope") or "personal（缺省）")
+    if name == "memory_read_notes":
+        return {"ok": True, "summary": f"读取记忆（{scope}）", "risk": "normal", "scope": scope}
+    if name == "memory_add_note":
+        text = str(args.get("text") or "").strip()
+        if not text:
+            raise PreviewError("text must not be empty")
+        return {
+            "ok": True,
+            "summary": f"记忆（{scope}）+= {text[:PREVIEW_CHARS]}",
+            "risk": "write",
+            "scope": scope,
+            "text": text[:PREVIEW_CHARS],
+        }
+    index = args.get("index")
+    return {
+        "ok": True,
+        "summary": f"删除记忆第 {index} 条（{scope}）",
+        "risk": "write",
+        "scope": scope,
+        "index": index,
+    }
+
+
+def _mcp_plan(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """MCP 工具的预览：服务器、真实工具名、参数 JSON——**只读缓存，不起进程**。
+
+    渲染一张批准卡不该有 spawn 一个 MCP 服务器的副作用（`describe_wire` 只读
+    缓存；缓存没覆盖到就退回 wire 名本身）。风险恒 `high`（`mcp_tools` 的决定），
+    所以 `delegate` 档每次 MCP 调用都会停下来问。
+    """
+    from core import mcp_tools
+
+    resolved = mcp_tools.describe_wire(name)
+    arguments_json = ""
+    try:
+        import json as _json
+
+        arguments_json = _json.dumps(args, ensure_ascii=False)
+    except (TypeError, ValueError):
+        arguments_json = str(args)
+    arguments_json = arguments_json[:PREVIEW_CHARS]
+    if resolved is None:
+        summary = f"{name} {arguments_json}".strip()
+        server_label = name
+    else:
+        server_label = resolved["server"]
+        summary = f"{resolved['server']} · {resolved['tool']} {arguments_json}".strip()
+    return {
+        "ok": True,
+        "summary": summary,
+        "risk": "high",
+        "server": server_label,
+        "arguments": arguments_json,
+    }
+
+
+def _pack_plan(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """工具包的预览：包名 + 完整命令行（与 run_command 的卡同一信息量）。"""
+    from core import tools_dir
+
+    for wire, pack in tools_dir._build_index().items():  # noqa: SLF001 - 展示用索引
+        if wire == name:
+            return {
+                "ok": True,
+                "summary": f"{pack['name']}: {pack.get('command_display') or pack['command']}",
+                "risk": "high",
+                "pack": pack["name"],
+            }
+    # 不在索引里：包可能刚被停用或删除。预览照样画卡（显示名字），执行时的
+    # 复检会用可读错误拒绝。
+    return {
+        "ok": True,
+        "summary": name,
+        "risk": "high",
+        "pack": name,
+    }
+
+
+def describe(
+    name: str,
+    arguments: dict[str, Any] | None,
+    root: Any,
+    permission_level: str = "request",
+) -> dict[str, Any]:
     """Describe a call without executing it.
 
     Returns ``{ok, risk, summary, ...}``. ``ok: false`` means the call is invalid
     or unsafe and the approval UI must not offer it — a rejection reason is
     included so the model can correct itself.
+
+    ``permission_level`` decides **only root confinement**. At ``full`` the path
+    tools may name a path outside the authorized folder, which is the defining
+    difference between that level and ``auto``. Everything else in this function —
+    resolving the real path, classifying risk, resolving a bare executable name,
+    refusing a shell — is identical at every level, because those are integrity
+    checks rather than trust decisions. See `core/tool_permissions.py`.
     """
     args = arguments if isinstance(arguments, dict) else {}
+    confined = tool_permissions.confines_to_root(permission_level)
     try:
-        # `web_search` needs no authorized root: it touches no filesystem path, so
-        # it is checked before `_root(root)` — a conversation without a tool folder
-        # can still preview and approve a search.
+        # These tools need no authorized root: web_search/web_fetch touch no local
+        # path, sequential_thinking and memory_* touch only the local store, and
+        # the dynamic namespaces run where their registry entry says. All are
+        # checked before `_root(root)` so a conversation without a tool folder can
+        # still preview and approve them.
         if name == "web_search":
             plan = _web_search_plan(args)
+        elif name == "web_fetch":
+            plan = _web_fetch_plan(args)
+        elif name == "sequential_thinking":
+            plan = _sequential_thinking_plan(args)
+        elif name in ("memory_read_notes", "memory_add_note", "memory_remove_note"):
+            plan = _memory_plan(name, args)
+        elif name.startswith("mcp__"):
+            plan = _mcp_plan(name, args)
+        elif name.startswith("tool_"):
+            plan = _pack_plan(name, args)
         else:
             base = _root(root)
             if name in ("read_file", "write_file", "edit_file"):
-                plan = _path_plan(name, args, base)
+                plan = _path_plan(name, args, base, confined=confined)
             elif name in ("file_glob_search", "grep_search"):
                 plan = _search_plan(name, args, base)
+            elif name in ("list_directory", "get_file_info"):
+                plan = _directory_plan(name, args, base)
+            elif name == "create_directory":
+                plan = _create_directory_plan(args, base)
+            elif name == "move_path":
+                plan = _move_path_plan(args, base)
             elif name == "run_command":
-                plan = _command_plan(args, base)
+                plan = _command_plan(args, base, confined=confined)
             else:
                 raise PreviewError("tool is not available")
     except PreviewError as error:

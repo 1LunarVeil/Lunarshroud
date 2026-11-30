@@ -7,6 +7,18 @@
 
 消息内容属于用户本机数据；这里不做密钥清洗（用户可能有意把代码贴进对话），
 但所有写入都经过长度/类型校验，避免异常请求撑爆数据库。
+
+**一个会话可以绑定多个知识库**，所以有两条存储字段：
+
+- ``knowledge_base_ids``：权威值，JSON 字符串数组（新 UI 写这个）；
+- ``knowledge_base_id``：**主绑定/旧客户端字段**，保留给 1.0 时代的调用方。
+
+镜像规则（写方向）：``knowledge_base_ids`` 存在时以它为准，``[0]`` 同时写进
+``knowledge_base_id``；只写 ``knowledge_base_id`` 时生成只含该项的列表；空串 /
+``None`` / ``[]`` 表示解绑并清空两列。读方向对称：列表为空就回落到
+``knowledge_base_id``，因此旧库里的单库会话读出来仍是 ``[该库]``。
+这条规则是旧客户端与新 UI 不会对同一个会话各说各话的唯一原因——两条通道
+都只认这两列，任何一边被单独写偏都会让下一次保存把对方的绑定抹掉。
 """
 from __future__ import annotations
 
@@ -30,6 +42,19 @@ LOGGER = logging.getLogger(__name__)
 
 MAX_TITLE_CHARS = 120
 MAX_CONTENT_CHARS = 200_000
+# 一个会话最多绑定 8 个知识库。
+#
+# 每条绑定都不是免费的：它要一次独立检索（查询嵌入 + 向量扫描 + FTS + 可能的
+# rerank），并在系统提示里占一份上下文。按每库 2k token 的保守预算，8 条就是
+# 16k token —— 已经是典型本地模型上下文窗口（8k~32k）的一半以上。再往上放，
+# 挤掉的不是"没用的东西"，而是聊天历史本身。所以上限在这里，且合并后的上下文
+# 仍按单库预算裁剪（见 knowledge_retrieval.search_many）。
+MAX_KNOWLEDGE_BASES = 8
+MAX_KNOWLEDGE_BASE_ID_CHARS = 64
+# 知识库 id 由 `knowledge_store.create_base` 生成为 `kb_<hex>`；项目引用的也是
+# 同一族 id。只认这个字符集是**边界校验**：id 会进检索调用与日志，一个带空格/
+# 引号/换行的"库 id"没有任何合法来源，只可能是畸形请求（AGENTS §2.39）。
+_KNOWLEDGE_BASE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # 思考过程独立于正文，也独立于 stats 的 16 KiB 预算。给它和正文同量级的额度：
 # 推理模型几千 token 的思路很常见，塞在 stats 里必然被截。
 MAX_REASONING_CHARS = 200_000
@@ -37,9 +62,6 @@ MAX_MESSAGES_PER_CONVERSATION = 500
 MAX_CONVERSATIONS = 500
 MAX_PARAMS_BYTES = 16 * 1024
 MAX_STATS_BYTES = 16 * 1024
-MAX_PROMPTS = 500
-MAX_PROMPT_TITLE = 120
-MAX_PROMPT_CONTENT = 20_000
 # 持久记忆的总字节预算（所有条目之和，UTF-8 计）。参考实现用的是 2048 字节；
 # 这里同样刻意压得很小：记忆是**注入到每一次请求**的文本，它会占用上下文窗口、
 # 也会在每一轮里重复计费。一个几百 KB 的"记忆"其实是一份没人读的日志。
@@ -89,19 +111,37 @@ PARAM_KEYS = {
     # 模型的那一次请求（chat_template_kwargs.enable_thinking）。
     # 它必须能持久化 —— 否则用户选了"关闭思考"，刷新后又变回默认。
     "thinking",
-    # 会话级的工具授权。两者都必须是**布尔**并持久化，否则勾了保存、刷新就没了：
-    #   agent_mode  —— 允许 write_file / edit_file / run_command
-    #   web_search  —— 允许 web_search
-    # 它们只决定"声明哪些工具"，每次执行仍然单独批准，所以持久化一个 true
-    # 不等于预先授权任何一次写或命令。
-    "agent_mode",
+    # 会话级的工具授权，必须是**布尔**并持久化，否则勾了保存、刷新就没了。
+    # 它只决定"是否声明 web_search"，每次执行仍然单独批准，所以持久化一个 true
+    # 不等于预先授权任何一次出站请求。
+    #
+    # **`agent_mode` 已移除**（2026-11-30）：`chatToolDeclarations` 从项目模型
+    # 落地起就不再读它（"有授权目录就是 Agent 能力"），于是那个复选框在界面上
+    # 承诺了写文件/运行命令、实际上什么都没改变。参数键在这里删掉后，旧会话里
+    # 残留的 `agent_mode` 值会被 PARAM_KEYS 过滤掉而不再回写。
     "web_search",
     # 会话级记忆开关：决定这一次对话是否把已保存的笔记注入系统提示。默认关闭
     # （缺键即关闭），与工具授权同一条理由——开了就不该影响其它会话。
     "memory",
     # 会话固定使用的技能 id。空串/null = 不使用技能（改为由 @提及 决定）。
     "skill_id",
+    # 会话级的工具/MCP 服务器白名单（字符串列表）。
+    #
+    # **为什么允许列表存的是"未知名字"而不在这里拒绝**：这两个键是"用户勾选了
+    # 哪些工具"的记录，不是"这些工具存在"的断言。名字集合随版本演化（内置工具
+    # 会增删，MCP 服务器会被卸载），如果在这里对每个名字查注册表，删除一个
+    # MCP 服务器就会让所有引用它的会话**保存参数时报 400**——用户改个标题都
+    # 改不动。所以这里只校验形状（字符串、长度、条数），未知名字留给声明时
+    # 过滤：不存在的名字天然不会出现在 tool_declarations 的合并结果里。
+    "enabled_tools",
+    "enabled_mcp_servers",
 }
+
+# 会话级白名单的形状约束。每项 ≤64 字符（MCP 的 wire 名上限是 63，内置工具名
+# 最长 20 左右；64 留了余量），最多 50 项（内置全集是 16 个，MCP 每服务器上限
+# 200 —— 50 项装得下一次对话真正会勾选的规模，同时把 params_json 的体积钉住）。
+MAX_ENABLED_TOOL_NAME_CHARS = 64
+MAX_ENABLED_TOOL_ENTRIES = 50
 
 _LOCK = threading.RLock()
 _initialized_paths: set[str] = set()
@@ -159,6 +199,11 @@ def _ensure_conversation_columns(conn: sqlite3.Connection) -> None:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(conversations)")}
     if "knowledge_base_id" not in columns:
         conn.execute("ALTER TABLE conversations ADD COLUMN knowledge_base_id TEXT")
+    if "knowledge_base_ids" not in columns:
+        # 多库绑定是后加的：老库只有 `knowledge_base_id` 单列。补列时**不搬数据**
+        # —— 读取路径会回落到单列（见 `_conversation_knowledge_ids`），搬写反而
+        # 会在迁移与回滚之间制造两份不同步的真相。列里只存新写入的列表。
+        conn.execute("ALTER TABLE conversations ADD COLUMN knowledge_base_ids TEXT")
     if "model_key" not in columns:
         # 模型身份（后端 model_identity() 规范化后的值）。会话绑定实例在重启
         # 后换发新 id 时，前端靠它判断"接手的还是不是同一个模型"：同 key 直接
@@ -186,6 +231,46 @@ def _ensure_conversation_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE conversations ADD COLUMN project_id TEXT")
 
 
+def _ensure_project_columns(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+    if "working_folder" not in columns:
+        # A project's working folder is what makes "Agent" a place rather than a
+        # mode (2026-11-28). A chat created inside a project inherits this folder
+        # as its `tool_root`, so the model may read/write there without the user
+        # re-picking a directory in the inspector; a chat created outside any
+        # project inherits nothing and keeps only the lightweight tools.
+        #
+        # NULL = the project grants no filesystem access (still a valid project —
+        # it is a grouping). The value is an absolute directory path; validation
+        # lives in `_validate_working_folder` so a hand-edited DB cannot smuggle
+        # a relative path into an approval prompt.
+        conn.execute("ALTER TABLE projects ADD COLUMN working_folder TEXT")
+
+
+def _validate_working_folder(value: Any) -> str | None:
+    """Accept an absolute existing directory, or None to clear.
+
+    Why validate at all: the value lands in `tool_root`, which is the root the
+    path sandbox compares against (§2.37①). A relative or non-existent path would
+    make every tool call fail at approval time with a message about the wrong
+    thing; refusing it here names the actual problem while the user is still in
+    the dialog.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    path = Path(text)
+    if not path.is_absolute():
+        raise ValueError("working folder must be an absolute path")
+    if not path.exists():
+        raise ValueError("working folder does not exist")
+    if not path.is_dir():
+        raise ValueError("working folder must be a directory")
+    return str(path)
+
+
 def _create_schema() -> None:
     with closing(_connect()) as conn:
         try:
@@ -203,6 +288,7 @@ def _create_schema() -> None:
                     model_key TEXT,
                     params_json TEXT NOT NULL DEFAULT '{}',
                     knowledge_base_id TEXT,
+                    knowledge_base_ids TEXT,
                     pinned INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
@@ -303,6 +389,11 @@ def _create_schema() -> None:
                 )
                 """
             )
+            # Runs *after* the table exists: a lazy migration on a table that has
+            # not been created yet raises "no such table: projects" (measured —
+            # the whole suite failed at import). Fresh databases get the column
+            # from this same call, so there is one definition of the schema.
+            _ensure_project_columns(conn)
             # Skills: named instruction bundles with an optional tool allow-list.
             # `allowed_tools_json` NULL means "no restriction"; '[]' means "no
             # tools". Those are different answers and both are reachable, so the
@@ -390,11 +481,11 @@ def _normalize_params(params: Any) -> dict[str, Any]:
             if not isinstance(value, str) or value not in {"on", "off", "auto"}:
                 raise ValueError("thinking must be 'on', 'off' or 'auto'")
             clean[key] = value
-        elif key in {"agent_mode", "web_search", "memory"}:
+        elif key in {"web_search", "memory"}:
             # 必须是真布尔。`"false"` 在 Python 里为真，一个手改的
-            # `"agent_mode": "false"` 就会静默打开写文件与命令工具 —— 而这两个
-            # 键的语义恰好是"要不要把危险工具交给模型"，用真值判断等于把
-            # 字符串拼写变成一个授权决定。
+            # `"web_search": "false"` 就会静默打开出站搜索 —— 这些键的语义恰好是
+            # "要不要把某个能力交给模型"，用真值判断等于把字符串拼写变成一个
+            # 授权决定。
             if value is None:
                 continue
             if not isinstance(value, bool):
@@ -409,6 +500,28 @@ def _normalize_params(params: Any) -> dict[str, Any]:
             if not isinstance(value, str):
                 raise ValueError("skill_id must be a string")
             clean[key] = value[:64] or None
+        elif key in {"enabled_tools", "enabled_mcp_servers"}:
+            # 工具/MCP 白名单：字符串列表。形状在这里收口，**名字不在这里验真**
+            # （键注释里写了为什么）。空列表是合法语义 = "什么都不勾"。
+            if value is None:
+                continue
+            if not isinstance(value, list):
+                raise ValueError(f"{key} must be a list of strings")
+            names: list[str] = []
+            for item in value:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"{key} entries must be non-empty strings")
+                if len(item) > MAX_ENABLED_TOOL_NAME_CHARS:
+                    raise ValueError(
+                        f"{key} entries must be at most "
+                        f"{MAX_ENABLED_TOOL_NAME_CHARS} characters"
+                    )
+                names.append(item)
+            if len(names) > MAX_ENABLED_TOOL_ENTRIES:
+                raise ValueError(
+                    f"{key} must hold at most {MAX_ENABLED_TOOL_ENTRIES} entries"
+                )
+            clean[key] = names
         elif value is None:
             # `None` = "这一项没设置"，与 system / thinking 同一语义。
             #
@@ -448,6 +561,129 @@ def _normalize_title(title: Any) -> str:
     return title.strip()[:MAX_TITLE_CHARS]
 
 
+def normalize_knowledge_base_ids(value: Any) -> list[str]:
+    """Validate a knowledge-base binding list and collapse duplicates.
+
+    Rules (each has a caller-visible reason):
+
+    - must be a LIST of strings. A bare string is refused rather than treated as a
+      one-element list: the two fields mean different things, and silently
+      accepting `"kb_x"` for `knowledge_base_ids` would let a client that meant
+      the legacy single-binding field write a list-shaped row by accident.
+    - each id matches ``^[A-Za-z0-9_-]{1,64}$``. Ids are generated by
+      ``knowledge_store.create_base`` and feed retrieval calls and logs; anything
+      else is a malformed request, not a missing base.
+    - at most ``MAX_KNOWLEDGE_BASES`` entries **after** de-duplication, because
+      duplicates are the same retrieval work and must not consume the budget.
+    - duplicates collapse in order (first occurrence wins) so the primary binding
+      (``[0]``) is the first one the user picked.
+
+    Returns the clean list (possibly empty). Raises ``ValueError`` with a readable
+    message — the routes translate that into 400.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("knowledge_base_ids must be a list of strings")
+    clean: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("knowledge_base_ids must contain only strings")
+        if len(item) > MAX_KNOWLEDGE_BASE_ID_CHARS or not _KNOWLEDGE_BASE_ID_RE.match(item):
+            raise ValueError(
+                "knowledge base id must be 1-64 characters of letters, digits, "
+                "underscore or hyphen"
+            )
+        if item in clean:
+            continue
+        clean.append(item)
+    if len(clean) > MAX_KNOWLEDGE_BASES:
+        raise ValueError(
+            f"a conversation can bind at most {MAX_KNOWLEDGE_BASES} knowledge bases"
+        )
+    return clean
+
+
+def normalize_knowledge_base_id(value: Any) -> str | None:
+    """Validate the legacy single-binding field on its own.
+
+    Kept separate from the list validator so `create_conversation` and
+    `update_conversation` accept the 1.0 payload unchanged (a plain string), while
+    the mirroring rule in `_conversation_knowledge_columns` still ends up with a
+    canonical list.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("knowledge_base_id must be a string")
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > MAX_KNOWLEDGE_BASE_ID_CHARS or not _KNOWLEDGE_BASE_ID_RE.match(text):
+        raise ValueError(
+            "knowledge base id must be 1-64 characters of letters, digits, "
+            "underscore or hyphen"
+        )
+    return text
+
+
+def _conversation_knowledge_columns(
+    body: dict[str, Any],
+) -> tuple[str | None, str | None] | None:
+    """Resolve what the two binding columns should hold for one write.
+
+    Returns ``(primary, list_json)``, or ``None`` when the body mentions neither
+    field (PATCH semantics: leave the bindings untouched). Both values are
+    ``None`` together when the write means "unbind everything".
+
+    The mirroring rule:
+
+    - ``knowledge_base_ids`` present ⇒ it wins; ``[0]`` is mirrored into
+      ``knowledge_base_id`` so a 1.0-era client reading the single field still
+      sees the primary binding. An empty list clears both columns.
+    - only ``knowledge_base_id`` present ⇒ a one-element list is derived, so the
+      new UI's list view never disagrees with the old field.
+    - neither present ⇒ ``None`` (no write).
+
+    Called from both `create_conversation` and `update_conversation` so the two
+    paths cannot implement the rule differently.
+    """
+    has_list = "knowledge_base_ids" in body
+    has_single = "knowledge_base_id" in body
+    if not has_list and not has_single:
+        return None
+    if has_list:
+        ids = normalize_knowledge_base_ids(body.get("knowledge_base_ids"))
+        primary = ids[0] if ids else None
+    else:
+        primary = normalize_knowledge_base_id(body.get("knowledge_base_id"))
+        ids = [primary] if primary else []
+    return primary, (json.dumps(ids, ensure_ascii=False) if ids else None)
+
+
+def _conversation_knowledge_ids(row: sqlite3.Row) -> list[str]:
+    """Read the canonical binding list off a conversation row.
+
+    ``knowledge_base_ids`` is authoritative when it holds a JSON array. Legacy
+    rows (column NULL, or a database that has not run the lazy migration yet)
+    fall back to ``[knowledge_base_id]`` — that is the "always an array"
+    contract the API promises, and it is what makes an upgraded install show its
+    existing single-base bindings instead of silently losing them.
+    """
+    raw = row["knowledge_base_ids"] if "knowledge_base_ids" in row.keys() else None
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, list):
+            ids = [item for item in parsed if isinstance(item, str) and item]
+            if ids:
+                return ids
+    legacy = row["knowledge_base_id"] if "knowledge_base_id" in row.keys() else None
+    return [legacy] if isinstance(legacy, str) and legacy else []
+
+
 def _row_to_conversation(row: sqlite3.Row) -> dict[str, Any]:
     try:
         params = json.loads(row["params_json"] or "{}")
@@ -464,6 +700,9 @@ def _row_to_conversation(row: sqlite3.Row) -> dict[str, Any]:
         "knowledge_base_id": (
             row["knowledge_base_id"] if "knowledge_base_id" in row.keys() else None
         ),
+        # 永远是数组（多库绑定）。旧库只有单列时回落到 `[knowledge_base_id]`——
+        # 前端据此渲染多选，不需要知道"这一行是哪个年代的库写出来的"。
+        "knowledge_base_ids": _conversation_knowledge_ids(row),
         "pinned": bool(row["pinned"]) if "pinned" in row.keys() else False,
         # 工具授权目录：会话级，刷新后前端靠它恢复授权，不用重选。
         "tool_root": row["tool_root"] if "tool_root" in row.keys() else None,
@@ -774,6 +1013,8 @@ def create_conversation(
     params: dict[str, Any] | None = None,
     knowledge_base_id: str | None = None,
     model_key: str | None = None,
+    knowledge_base_ids: list[str] | None = None,
+    project_id: str | None = None,
 ) -> dict[str, Any]:
     init_db()
     clean_title = _normalize_title(title)
@@ -781,22 +1022,46 @@ def create_conversation(
         raise ValueError("instance_id must be a string")
     if model is not None and not isinstance(model, str):
         raise ValueError("model must be a string")
-    if knowledge_base_id is not None and not isinstance(knowledge_base_id, str):
-        raise ValueError("knowledge_base_id must be a string")
     if model_key is not None and not isinstance(model_key, str):
         raise ValueError("model_key must be a string")
+    # 两个绑定字段走同一个解析器，镜像规则只写一份（见
+    # `_conversation_knowledge_columns`）。显式传 `knowledge_base_ids`（含空列表）
+    # 优先；只给单字段的旧调用方仍然得到 `[该库]`。
+    binding: dict[str, Any] = {}
+    if knowledge_base_ids is not None:
+        binding["knowledge_base_ids"] = knowledge_base_ids
+    elif knowledge_base_id is not None:
+        binding["knowledge_base_id"] = knowledge_base_id
+    resolved = _conversation_knowledge_columns(binding)
+    primary, ids_json = resolved if resolved is not None else (None, None)
+    # A chat created inside a project inherits the project's working folder as its
+    # `tool_root` — that inheritance IS the Agent capability in the project model
+    # (2026-11-28). A chat created outside any project inherits nothing.
+    #
+    # The lookup happens inside the write transaction below, not here: this
+    # function has no connection open yet, and reading before the lock could
+    # inherit a folder from a project deleted a moment later.
+    project_key = str(project_id).strip() if project_id else None
     clean_params = _normalize_params(params)
     conversation_id = f"chat_{uuid.uuid4().hex[:20]}"
     now = time.time()
     with _LOCK, closing(_connect()) as conn:
         with conn:
+            inherited_root: str | None = None
+            if project_key:
+                project_row = conn.execute(
+                    "SELECT working_folder FROM projects WHERE id = ?", (project_key,)
+                ).fetchone()
+                if project_row is not None:
+                    inherited_root = project_row["working_folder"]
             _make_room_for_one(conn)
             conn.execute(
                 """
                 INSERT INTO conversations
                     (id, title, instance_id, model, model_key, params_json,
-                     knowledge_base_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     knowledge_base_id, knowledge_base_ids, created_at, updated_at,
+                     project_id, tool_root)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -805,9 +1070,12 @@ def create_conversation(
                     (model or "")[:4096] or None,
                     (model_key or "")[:512] or None,
                     _json_text(clean_params, MAX_PARAMS_BYTES, "params"),
-                    (knowledge_base_id or "")[:64] or None,
+                    primary,
+                    ids_json,
                     now,
                     now,
+                    project_key,
+                    (inherited_root or "")[:4096] or None,
                 ),
             )
         row = conn.execute(
@@ -878,12 +1146,16 @@ def update_conversation(conversation_id: str, body: dict[str, Any]) -> dict[str,
     if "params" in body:
         updates.append("params_json = ?")
         values.append(_json_text(_normalize_params(body.get("params")), MAX_PARAMS_BYTES, "params"))
-    if "knowledge_base_id" in body:
-        value = body.get("knowledge_base_id")
-        if value is not None and not isinstance(value, str):
-            raise ValueError("knowledge_base_id must be a string")
+    if "knowledge_base_id" in body or "knowledge_base_ids" in body:
+        # 两列必须**同时**写：镜像规则要求 `knowledge_base_ids[0]` 与
+        # `knowledge_base_id` 一致（见模块文档与 `_conversation_knowledge_columns`）。
+        # 只写其中一列会让另一条通道读到过期的绑定，下一次保存再把对方的改动
+        # 抹掉——"旧客户端和新 UI 各说各话"就是这么产生的。
+        primary, ids_json = _conversation_knowledge_columns(body) or (None, None)
         updates.append("knowledge_base_id = ?")
-        values.append((value or "")[:64] or None)
+        values.append(primary)
+        updates.append("knowledge_base_ids = ?")
+        values.append(ids_json)
     if "pinned" in body:
         # 严格布尔：``"false"``/0/1 这类"看起来像真假"的值会让客户端与服务端
         # 对同一份请求理解不一致（"1" 在 Python 里是真，在 JSON 语义里不明）。
@@ -906,8 +1178,10 @@ def update_conversation(conversation_id: str, body: dict[str, Any]) -> dict[str,
         value = body.get("project_id")
         if value is not None and not isinstance(value, str):
             raise ValueError("project_id must be a string")
+        project_changed = True
         updates.append("project_id = ?")
         values.append((value or "")[:64] or None)
+    project_changed = locals().get("project_changed", False)
     if not updates:
         return get_conversation(conversation_id)
     # 只改置顶不刷新 updated_at：``updated_at`` 是"最后一条消息的时间"，也是
@@ -919,6 +1193,52 @@ def update_conversation(conversation_id: str, body: dict[str, Any]) -> dict[str,
     values.append(conversation_id)
     with _LOCK, closing(_connect()) as conn:
         with conn:
+            if project_changed:
+                # **Moving a chat into a project grants that project's folder.**
+                #
+                # Creating a chat *inside* a project has inherited `working_folder`
+                # as `tool_root` since the project model landed, but assignment did
+                # not — so the only way to give an existing chat file access was to
+                # recreate it, and "move into project" silently left the Agent
+                # capability behind. That is the difference between a grouping and
+                # an authorization, and it has to be the same rule on both paths.
+                #
+                # Leaving a project removes the folder **only if it was inherited**:
+                # a user who explicitly pointed this chat at some other directory
+                # keeps it. Comparing against the old project's folder is the only
+                # way to tell the two apart without storing a second column.
+                previous = conn.execute(
+                    "SELECT project_id, tool_root FROM conversations WHERE id = ?",
+                    (conversation_id,),
+                ).fetchone()
+                old_project = previous["project_id"] if previous is not None else None
+                old_root = previous["tool_root"] if previous is not None else None
+                new_project = next(
+                    (values[index] for index, clause in enumerate(updates) if clause.startswith("project_id")),
+                    None,
+                )
+                inherited_from: str | None = None
+                if old_project:
+                    row = conn.execute(
+                        "SELECT working_folder FROM projects WHERE id = ?", (old_project,)
+                    ).fetchone()
+                    inherited_from = row["working_folder"] if row is not None else None
+                new_folder: str | None = None
+                if new_project:
+                    row = conn.execute(
+                        "SELECT working_folder FROM projects WHERE id = ?", (new_project,)
+                    ).fetchone()
+                    new_folder = row["working_folder"] if row is not None else None
+                current_root = next(
+                    (values[index] for index, clause in enumerate(updates) if clause.startswith("tool_root")),
+                    old_root,
+                )
+                if new_folder:
+                    updates.append("tool_root = ?")
+                    values.insert(len(values) - 1, new_folder[:4096] or None)
+                elif inherited_from and (current_root or None) == (inherited_from or None):
+                    updates.append("tool_root = ?")
+                    values.insert(len(values) - 1, None)
             cursor = conn.execute(
                 f"UPDATE conversations SET {', '.join(updates)} WHERE id = ?",
                 values,
@@ -1521,13 +1841,15 @@ def branch_conversation(
             if not branch_title:
                 base = str(source["title"] or "").strip() or "新对话"
                 branch_title = f"{base} · 分支"[:MAX_TITLE_CHARS]
+            # 分支要继承多库绑定：只复制单列会让分支悄悄丢掉第二个库。
+            branch_ids = _conversation_knowledge_ids(source)
             _make_room_for_one(conn)
             conn.execute(
                 """
                 INSERT INTO conversations
                     (id, title, instance_id, model, params_json,
-                     knowledge_base_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     knowledge_base_id, knowledge_base_ids, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id,
@@ -1535,7 +1857,13 @@ def branch_conversation(
                     source["instance_id"],
                     source["model"],
                     source["params_json"],
-                    source["knowledge_base_id"],
+                    # 分支继承绑定（含多库）。两列从**读取结果**复制，不重新校验：
+                    # 旧版本的 `knowledge_base_id` 只做过 64 字符截断、没有字符集
+                    # 约束，重新校验会让一条历史脏行把"创建分支"整条路径变成 400。
+                    # `_conversation_knowledge_ids` 只过滤形状（非空字符串），
+                    # 不改变旧值的语义，所以分支与源行对同一份绑定的解读一致。
+                    (branch_ids[0] if branch_ids else None),
+                    (json.dumps(branch_ids, ensure_ascii=False) if branch_ids else None),
                     now,
                     now,
                 ),
@@ -1580,102 +1908,18 @@ def branch_conversation(
 
 
 # ---------------------------------------------------------------------------
-# Prompt library
+# Prompt library — **removed** (2026-11-30)
+#
+# The whole feature is gone: the routes, the client methods, the dialog and these
+# five functions. It solved a problem the product does not have (a user who wants
+# reusable text has projects, per-conversation system prompts and the model's own
+# memory), and it occupied a permanent strip under every transcript.
+#
+# The `prompts` **table** is deliberately left in the schema: dropping it would
+# destroy rows somebody may still have, and a table nothing reads costs nothing.
+# It is dead weight, not a migration hazard — `CREATE TABLE IF NOT EXISTS` keeps
+# working and no code path queries it.
 # ---------------------------------------------------------------------------
-
-
-def _row_to_prompt(row: sqlite3.Row) -> dict[str, Any]:
-    return {
-        "id": row["id"],
-        "title": row["title"],
-        "content": row["content"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
-
-
-def _clean_prompt_content(content: Any) -> str:
-    if not isinstance(content, str):
-        raise ValueError("content must be a string")
-    if len(content) > MAX_PROMPT_CONTENT:
-        raise ValueError("content is too long")
-    return content
-
-
-def list_prompts() -> list[dict[str, Any]]:
-    init_db()
-    with _LOCK, closing(_connect()) as conn:
-        rows = conn.execute(
-            "SELECT * FROM prompts ORDER BY updated_at DESC, rowid DESC"
-        ).fetchall()
-    return [_row_to_prompt(row) for row in rows]
-
-
-def create_prompt(title: Any = "", content: Any = "") -> dict[str, Any]:
-    init_db()
-    text = _clean_prompt_content(content)
-    if not text.strip():
-        raise ValueError("content must not be empty")
-    clean_title = _normalize_title(title) or _auto_title(text)
-    now = time.time()
-    prompt_id = f"prompt_{uuid.uuid4().hex[:20]}"
-    with _LOCK, closing(_connect()) as conn:
-        with conn:
-            count = conn.execute("SELECT COUNT(*) FROM prompts").fetchone()[0]
-            if count >= MAX_PROMPTS:
-                raise ValueError(
-                    f"prompt limit reached ({MAX_PROMPTS}); delete an old prompt first"
-                )
-            conn.execute(
-                """
-                INSERT INTO prompts (id, title, content, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (prompt_id, clean_title, text, now, now),
-            )
-            row = conn.execute("SELECT * FROM prompts WHERE id = ?", (prompt_id,)).fetchone()
-    return _row_to_prompt(row)
-
-
-def update_prompt(prompt_id: str, title: Any = None, content: Any = None) -> dict[str, Any]:
-    init_db()
-    updates: list[str] = []
-    values: list[Any] = []
-    if title is not None:
-        updates.append("title = ?")
-        values.append(_normalize_title(title) or "未命名提示词")
-    if content is not None:
-        text = _clean_prompt_content(content)
-        if not text.strip():
-            raise ValueError("content must not be empty")
-        updates.append("content = ?")
-        values.append(text)
-    if not updates:
-        with _LOCK, closing(_connect()) as conn:
-            row = conn.execute("SELECT * FROM prompts WHERE id = ?", (prompt_id,)).fetchone()
-        if row is None:
-            raise KeyError(prompt_id)
-        return _row_to_prompt(row)
-    updates.append("updated_at = ?")
-    values.append(time.time())
-    values.append(prompt_id)
-    with _LOCK, closing(_connect()) as conn:
-        with conn:
-            cursor = conn.execute(
-                f"UPDATE prompts SET {', '.join(updates)} WHERE id = ?", values
-            )
-            if cursor.rowcount == 0:
-                raise KeyError(prompt_id)
-            row = conn.execute("SELECT * FROM prompts WHERE id = ?", (prompt_id,)).fetchone()
-    return _row_to_prompt(row)
-
-
-def delete_prompt(prompt_id: str) -> bool:
-    init_db()
-    with _LOCK, closing(_connect()) as conn:
-        with conn:
-            cursor = conn.execute("DELETE FROM prompts WHERE id = ?", (prompt_id,))
-    return cursor.rowcount > 0
 
 
 # ---------------------------------------------------------------------------
@@ -1822,6 +2066,126 @@ def clear_memory(scope: Any) -> bool:
     return cursor.rowcount > 0
 
 
+def append_memory_note(scope: Any, text: Any) -> dict[str, Any]:
+    """追加一条笔记（模型侧 memory_add_note 与将来可能的 UI 追加共用）。
+
+    **为什么是 append 而不是复用 `replace_memory`**：模型的工具调用只携带"要加
+    的那一条"。用 replace 实现追加就得先读后写，两次调用之间另一个写入方
+    （UI 的记忆面板）可能已经改过列表——read-modify-write 必须在**同一个事务**
+    里完成，这里就是这么做的。校验全部发生在写入**之前**（§2.24）：预算已满或
+    文本超长时抛 ValueError，旧数据原样保留。
+
+    笔记条目与 UI 记忆面板（api/memory.py）读写的是**同一份存储**：模型写进去
+    的就是用户在面板里看到、并注入到后续每次请求的东西，没有第二份副本。
+    """
+    key = normalize_memory_scope(scope)
+    if not isinstance(text, str):
+        raise ValueError("a memory note must be a string")
+    note = " ".join(text.split())
+    if not note:
+        raise ValueError("a memory note must not be empty")
+    if len(note) > MAX_MEMORY_ENTRY_CHARS:
+        raise ValueError(
+            f"a memory entry must be at most {MAX_MEMORY_ENTRY_CHARS} characters"
+        )
+    init_db()
+    now = time.time()
+    with _LOCK, closing(_connect()) as conn:
+        with conn:
+            row = conn.execute(
+                "SELECT revision, entries_json FROM memories WHERE scope = ?", (key,)
+            ).fetchone()
+            if row is None:
+                entries: list[str] = []
+                revision = 0
+            else:
+                try:
+                    parsed = json.loads(row["entries_json"] or "[]")
+                except (ValueError, TypeError):
+                    parsed = []
+                entries = (
+                    [str(item) for item in parsed if isinstance(item, str)]
+                    if isinstance(parsed, list)
+                    else []
+                )
+                revision = int(row["revision"] or 0)
+            if len(entries) + 1 > MAX_MEMORY_ENTRIES:
+                raise ValueError(
+                    f"at most {MAX_MEMORY_ENTRIES} memory entries are allowed; "
+                    "remove one before adding another"
+                )
+            # 字节预算按**追加后**的总和算：预算是注入文本的真实成本，不是
+            # 单条的成本。超额拒绝，不给"部分写入"的余地。
+            existing_bytes = sum(len(entry.encode("utf-8")) for entry in entries)
+            new_bytes = len(note.encode("utf-8"))
+            if existing_bytes + new_bytes > MAX_MEMORY_BYTES:
+                raise ValueError(
+                    f"memory would be {existing_bytes + new_bytes} bytes; the limit "
+                    f"is {MAX_MEMORY_BYTES}. Remove some entries first."
+                )
+            entries.append(note)
+            payload = json.dumps(entries, ensure_ascii=False)
+            conn.execute(
+                """
+                INSERT INTO memories (scope, revision, entries_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope) DO UPDATE SET
+                    revision = excluded.revision,
+                    entries_json = excluded.entries_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, revision + 1, payload, now),
+            )
+    return _memory_payload(key, revision + 1, entries, now)
+
+
+def remove_memory_note(scope: Any, index: Any) -> dict[str, Any]:
+    """按 1 起始的序号删除一条笔记；越界是 ValueError，不是静默成功。
+
+    序号来自 `memory_read_notes` 的输出（列表顺序即 entries 的存储顺序），模型
+    没有别的句柄。一个越界的序号必须报错：把"没删成"说成"删成了"会让模型
+    相信笔记已经不在记忆里，而下一次注入它还在。
+    """
+    key = normalize_memory_scope(scope)
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise ValueError("index must be an integer (1-based)")
+    init_db()
+    now = time.time()
+    with _LOCK, closing(_connect()) as conn:
+        with conn:
+            row = conn.execute(
+                "SELECT revision, entries_json FROM memories WHERE scope = ?", (key,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("there are no memory notes to remove in this scope")
+            try:
+                parsed = json.loads(row["entries_json"] or "[]")
+            except (ValueError, TypeError):
+                parsed = []
+            entries = (
+                [str(item) for item in parsed if isinstance(item, str)]
+                if isinstance(parsed, list)
+                else []
+            )
+            if not 1 <= index <= len(entries):
+                raise ValueError(
+                    f"index {index} is out of range; this scope holds "
+                    f"{len(entries)} note(s)"
+                )
+            entries.pop(index - 1)
+            payload = json.dumps(entries, ensure_ascii=False)
+            conn.execute(
+                """
+                UPDATE memories
+                SET revision = revision + 1, entries_json = ?, updated_at = ?
+                WHERE scope = ?
+                """,
+                (payload, now, key),
+            )
+            revision = int(row["revision"] or 0) + 1
+    return _memory_payload(key, revision, entries, now)
+
+
 def memory_context(scope: str | None = None) -> str:
     """Render a scope's notes as the text block injected into a request.
 
@@ -1867,6 +2231,12 @@ def _row_to_project(row: sqlite3.Row) -> dict[str, Any]:
         "name": row["name"],
         "description": row["description"],
         "knowledge_base_id": row["knowledge_base_id"],
+        # Absolute directory the project grants file access to, or None. A chat
+        # created inside the project inherits it as its `tool_root`, which is how
+        # "Agent" becomes a place instead of a mode.
+        "working_folder": (
+            row["working_folder"] if "working_folder" in row.keys() else None
+        ),
         "memory_scope": f"project:{row['id']}",
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -1918,12 +2288,14 @@ def create_project(
     name: Any,
     description: Any = "",
     knowledge_base_id: Any = None,
+    working_folder: Any = None,
 ) -> dict[str, Any]:
     clean_name = " ".join(str(name or "").split())[:MAX_PROJECT_NAME]
     if not clean_name:
         raise ValueError("project name is required")
     clean_description = str(description or "").strip()[:2000]
     kb_id = str(knowledge_base_id).strip() if knowledge_base_id else None
+    folder = _validate_working_folder(working_folder)
     now = time.time()
     project_id = f"proj_{uuid.uuid4().hex[:20]}"
     init_db()
@@ -1937,10 +2309,11 @@ def create_project(
             conn.execute(
                 """
                 INSERT INTO projects
-                    (id, name, description, knowledge_base_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (id, name, description, knowledge_base_id, working_folder,
+                     created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (project_id, clean_name, clean_description, kb_id, now, now),
+                (project_id, clean_name, clean_description, kb_id, folder, now, now),
             )
     return get_project(project_id)  # type: ignore[return-value]
 
@@ -1948,7 +2321,7 @@ def create_project(
 def update_project(project_id: Any, updates: Any) -> dict[str, Any]:
     if not isinstance(updates, dict):
         raise ValueError("updates must be an object")
-    allowed = {"name", "description", "knowledge_base_id"}
+    allowed = {"name", "description", "knowledge_base_id", "working_folder"}
     unknown = set(updates) - allowed
     if unknown:
         raise ValueError(
@@ -1969,6 +2342,11 @@ def update_project(project_id: Any, updates: Any) -> dict[str, Any]:
         assignments.append("knowledge_base_id = ?")
         raw = updates["knowledge_base_id"]
         values.append(str(raw).strip() if raw else None)
+    if "working_folder" in updates:
+        # Validated on the way in (absolute + exists + directory), same rule as
+        # creation; clearing is `null`/empty, not "leave it alone".
+        assignments.append("working_folder = ?")
+        values.append(_validate_working_folder(updates["working_folder"]))
     assignments.append("updated_at = ?")
     values.append(time.time())
     values.append(str(project_id))
@@ -1997,12 +2375,31 @@ def delete_project(project_id: Any) -> bool:
     init_db()
     with _LOCK, closing(_connect()) as conn:
         with conn:
+            # Read the folder **before** deleting the row: the update below needs
+            # to know which tool_roots were inherited from *this* project, and the
+            # project record is the only place that answer lives.
+            row = conn.execute(
+                "SELECT working_folder FROM projects WHERE id = ?", (key,)
+            ).fetchone()
+            if row is None:
+                return False
+            folder = row["working_folder"]
             cursor = conn.execute("DELETE FROM projects WHERE id = ?", (key,))
             if cursor.rowcount == 0:
                 return False
+            # `tool_root` is cleared **only where it equals this project's folder**,
+            # i.e. where it was inherited. A chat the user pointed at another
+            # directory keeps that access; deleting a grouping must not revoke an
+            # authorization it never granted.
             conn.execute(
                 "UPDATE conversations SET project_id = NULL WHERE project_id = ?", (key,)
             )
+            if folder:
+                conn.execute(
+                    "UPDATE conversations SET tool_root = NULL "
+                    "WHERE project_id IS NULL AND tool_root = ?",
+                    (folder,),
+                )
             conn.execute("DELETE FROM memories WHERE scope = ?", (f"project:{key}",))
     return True
 

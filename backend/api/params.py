@@ -1,6 +1,6 @@
 """参数 schema / 默认值 / 用途配方 / 命令预览的路由。
 
-自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/presets.py`` 的模板。
+自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/history.py`` 的模板。
 
 ``_runtime_for_launch`` 经 ``main`` 延迟取得：``test_manifest_runtime.py`` 用
 ``monkeypatch.setattr(main, "_runtime_for_launch", …)`` 替换它，本模块若持有独立

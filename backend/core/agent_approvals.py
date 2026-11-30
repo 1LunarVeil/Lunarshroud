@@ -26,6 +26,7 @@ defaulting to yes.
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -47,14 +48,59 @@ def approval_scope(preview: dict[str, Any]) -> str:
     `notes.txt` and `./notes.txt` are the same target, and `NOTES.TXT` is the same
     file on Windows. Using the sandbox's own resolution means the scope key cannot
     be made to look different (or the same) by spelling.
+
+    **A tool with no `path` must not degrade to an empty scope** (audit M15,
+    2026-11-29). `memory_add_note`, `move_path` and every `mcp__*` call have no
+    `path` key, so this returned `""` — and `""` is the same key for every call.
+    One "always allow this session" click then granted the whole *tool*, for any
+    arguments: unlimited persistent memory writes (which the model then receives on
+    every later request) and unlimited moves. `api/tools.py` advertises those very
+    tools as "approve every call", so the code contradicted its own catalogue.
+
+    The fix derives identity from **everything the preview resolved**: the path, the
+    argv, the source/destination pair, the MCP server + tool, and finally the raw
+    arguments when nothing more specific exists. A scope that differs per call is
+    the honest outcome — a tool whose target cannot be named has no stable identity
+    to grant.
     """
-    path = str(preview.get("path") or "").strip().lower()
+    parts: list[str] = []
+    for key in ("path", "source", "destination"):
+        value = str(preview.get(key) or "").strip().lower()
+        if value:
+            parts.append(f"{key}={value}")
     argv = preview.get("argv")
     if isinstance(argv, list) and argv:
         # A command's identity includes its arguments: `npm test` and
         # `npm publish` are different commands.
-        return path + "\u0000" + "\u0001".join(str(item) for item in argv).lower()
-    return path
+        parts.append("argv=" + "\u0001".join(str(item) for item in argv).lower())
+    server = str(preview.get("server") or "").strip().lower()
+    mcp_tool = str(preview.get("mcp_tool") or "").strip().lower()
+    if server or mcp_tool:
+        parts.append(f"mcp={server}/{mcp_tool}")
+    scope = str(preview.get("scope") or "").strip().lower()
+    if scope:
+        parts.append(f"scope={scope}")
+    # Free-text payloads that the preview already resolved. `memory_add_note`
+    # carries the note body here, so two different notes must be two scopes —
+    # otherwise one "always allow" grants unlimited persistent memory writes, and
+    # every later request receives them (`audit M15`).
+    body = str(preview.get("text") or "").strip().lower()
+    if body:
+        parts.append("text=" + body)
+    arguments = preview.get("arguments")
+    if isinstance(arguments, dict) and arguments:
+        # Last resort, and deliberately **included** rather than omitted: without it
+        # every argument-free identity collapses into the same key again.
+        try:
+            rendered = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            rendered = repr(arguments)
+        parts.append("args=" + rendered.lower())
+    if not parts:
+        # Nothing resolved: refuse to produce a shared, empty identity. Callers treat
+        # an empty scope as "always ask" (see `register`), which is the safe default.
+        return ""
+    return "\u0000".join(parts)
 
 
 @dataclass
@@ -102,6 +148,18 @@ class ApprovalRegistry:
     def _scope_key(tool: str, preview: dict[str, Any]) -> str:
         return tool + "\u0000" + approval_scope(preview)
 
+    @staticmethod
+    def _rememberable(preview: dict[str, Any]) -> bool:
+        """Whether a session-wide grant can describe this call at all.
+
+        An empty scope means the preview resolved **nothing** — no path, no argv, no
+        server, no arguments. Granting it would key the allowance on the tool name
+        alone, which is exactly the behaviour `allow_session` exists to avoid. Such a
+        call falls back to "this call only" instead of silently widening to "this
+        tool, any target" (audit M15, 2026-11-29).
+        """
+        return bool(approval_scope(preview).strip())
+
     # -- registration ------------------------------------------------------
 
     def register(
@@ -140,9 +198,13 @@ class ApprovalRegistry:
             request.decision = decision  # type: ignore[assignment]
             request.decided_at = time.time()
             if decision == "allow_session":
-                self._session_allow.setdefault(request.run_id, set()).add(
-                    self._scope_key(request.tool, request.preview)
-                )
+                if self._rememberable(request.preview):
+                    self._session_allow.setdefault(request.run_id, set()).add(
+                        self._scope_key(request.tool, request.preview)
+                    )
+                else:
+                    # Degrade to this call only rather than granting a name-wide pass.
+                    request.decision = "allow_once"
         request._event.set()
         return True
 

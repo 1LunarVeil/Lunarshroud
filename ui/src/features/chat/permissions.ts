@@ -1,0 +1,53 @@
+/**
+ * The consent dial, in the client's terms.
+ *
+ * Mirrors `backend/core/tool_permissions.py`, which remains the authority: the
+ * backend refuses an unknown level and does the path confinement. This module
+ * exists so **the chat page can decide whether to render an approval card**, and
+ * so the composer can show the current level without a round trip.
+ *
+ * The important asymmetry, repeated here because it is easy to erase:
+ * `auto` and `full` both stop asking, but only `full` lifts the authorized-folder
+ * boundary. Treating them as one is how someone picks "full" expecting "stop
+ * asking about my folder" and grants the model the whole disk instead.
+ */
+
+export const PERMISSION_LEVELS = ['request', 'delegate', 'auto', 'full'] as const;
+export type PermissionLevel = (typeof PERMISSION_LEVELS)[number];
+export const DEFAULT_PERMISSION_LEVEL: PermissionLevel = 'request';
+
+/** Risk levels `delegate` still asks about; mirrors `DELEGATE_PROMPT_RISK`. */
+const DELEGATE_PROMPT_RISK = new Set(['high']);
+
+export function normalizePermissionLevel(value: unknown): PermissionLevel {
+  const text = String(value ?? '').trim().toLowerCase();
+  return (PERMISSION_LEVELS as readonly string[]).includes(text)
+    ? (text as PermissionLevel)
+    : DEFAULT_PERMISSION_LEVEL;
+}
+
+/** Whether paths must stay inside the authorized folder. Only `full` lifts it. */
+export function confinesToRoot(level: PermissionLevel): boolean {
+  return level !== 'full';
+}
+
+/**
+ * Whether one call must stop and wait for a human.
+ *
+ * `risk` is `agent_preview.describe`'s level (`normal` / `write` / `command` /
+ * `high`); `isWrite` comes from the tool's risk class. Reads never ask at any
+ * level — they change nothing and are still validated and reported.
+ */
+export function requiresApproval(
+  level: PermissionLevel,
+  options: { isWrite: boolean; risk: string; tool: string },
+): boolean {
+  // **The network pair always asks, at every level** (AGENTS §2.48). Search and
+  // fetch are the product's only outbound channel; a standing grant would make
+  // "where did my query go" unexplainable. This is not a dial setting.
+  if (options.tool === 'web_search' || options.tool === 'web_fetch') return true;
+  if (!options.isWrite) return false;
+  if (level === 'request') return true;
+  if (level === 'delegate') return DELEGATE_PROMPT_RISK.has(options.risk);
+  return false;
+}

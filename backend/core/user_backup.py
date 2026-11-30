@@ -54,7 +54,7 @@ RESTORE_TOP_FILES = {
     "knowledge.db-wal",
     "knowledge.db-shm",
 }
-RESTORE_PREFIX = "presets/"
+RESTORE_PREFIX = "model-defaults/"
 
 
 def _data_dir(data_dir: Path | str | None = None) -> Path:
@@ -189,9 +189,12 @@ def create_backup(
                 shutil.copy2(source, target / filename)
         for filename in DATABASES:
             _snapshot_db(data / filename, target / filename)
-        presets = data / "presets"
-        if presets.is_dir():
-            _copy_tree(presets, target / "presets")
+        # Per-model launch settings (`model-defaults/`) are user data: they are
+        # what "Remember settings for <model>" writes, and losing them on a
+        # machine move would mean retuning every model by hand.
+        model_defaults = data / "model-defaults"
+        if model_defaults.is_dir():
+            _copy_tree(model_defaults, target / "model-defaults")
         if include_logs:
             logs = data / "logs"
             if logs.is_dir():
@@ -329,11 +332,48 @@ def _restore_file(source: Path, target: Path) -> None:
     os.replace(temp, target)
 
 
+def _restore_from_backup(data: Path, name: str, *, allowed_paths: list[str] | None = None) -> int:
+    """Copy one backup's user-data files over `data`, verifying each hash.
+
+    Split out of `apply_pending_restore` so the **rollback path** can reuse it: a
+    restore that fails half-way must put the files it already replaced back, and
+    doing that with a second, hand-written copier would be a second chance to get the
+    path checks and the hash checks wrong.
+
+    Returns the number of files written.
+    """
+    summary = inspect_backup(name, data)
+    entries = summary["entries"]
+    allowed = [
+        entry
+        for entry in entries
+        if entry["path"] in RESTORE_TOP_FILES
+        or entry["path"].replace("\\", "/").startswith(RESTORE_PREFIX)
+    ]
+    if allowed_paths is not None:
+        allowed = [entry for entry in allowed if entry["path"] in set(allowed_paths)]
+    if not allowed:
+        return 0
+    backup_root = _backups_dir(data) / name
+    for entry in allowed:
+        source = _safe_child(backup_root, entry["path"])
+        target = _safe_child(data, entry["path"])
+        _restore_file(source, target)
+        if _hash_file(target) != entry["sha256"]:
+            raise ValueError(f"restored file checksum mismatch: {entry['path']}")
+    return len(allowed)
+
+
 def apply_pending_restore(data_dir: Path | str | None = None) -> dict[str, Any] | None:
     """Apply a staged restore before SQLite stores are opened.
 
-    A pre-restore backup is always created first. On failure a ``.failed``
-    marker and a result file are left for diagnosis.
+    A pre-restore backup is always created first, and it is **used**: if anything
+    fails after files have started to be replaced, the files already written are put
+    back from that snapshot. Before 2026-11-30 the snapshot was created and then
+    never read again — a failure left the databases from the backup next to the
+    settings from the old machine, and the application started normally on that
+    mixture (audit M18). A `pre-restore` backup nobody restores is not a safety net;
+    it is a record of what was lost.
     """
     data = _data_dir(data_dir)
     marker_path = _marker_path(data)
@@ -342,6 +382,7 @@ def apply_pending_restore(data_dir: Path | str | None = None) -> dict[str, Any] 
         return None
     name = pending.get("name")
     pre: dict[str, Any] | None = None
+    replaced: list[str] = []
     try:
         summary = inspect_backup(name, data)
         pre = create_backup(
@@ -372,20 +413,23 @@ def apply_pending_restore(data_dir: Path | str | None = None) -> dict[str, Any] 
                         sidecar.unlink()
                     except FileNotFoundError:
                         pass
-        # Replace presets instead of merging old files into restored data.
-        presets_target = data / "presets"
+        # Replace per-model settings instead of merging old files into restored
+        # data: a merge would leave the previous machine's entries for models the
+        # backup does not mention, which is the opposite of "restore this backup".
+        model_defaults_target = data / "model-defaults"
         if any(
             entry["path"].replace("\\", "/").startswith(RESTORE_PREFIX)
             for entry in allowed
         ):
-            if presets_target.is_dir():
-                shutil.rmtree(presets_target)
-            presets_target.mkdir(parents=True, exist_ok=True)
+            if model_defaults_target.is_dir():
+                shutil.rmtree(model_defaults_target)
+            model_defaults_target.mkdir(parents=True, exist_ok=True)
         for entry in allowed:
             relative = entry["path"]
             source = _safe_child(backup_root, relative)
             target = _safe_child(data, relative)
             _restore_file(source, target)
+            replaced.append(relative)
             if _hash_file(target) != entry["sha256"]:
                 raise ValueError(f"restored file checksum mismatch: {relative}")
         marker_path.unlink(missing_ok=True)
@@ -394,13 +438,32 @@ def apply_pending_restore(data_dir: Path | str | None = None) -> dict[str, Any] 
         return result
     except Exception as error:
         LOGGER.exception("user backup restore failed")
+        # **Put back what was already replaced.** Only the paths this attempt had
+        # written are restored, so a pre-existing difference elsewhere is untouched.
+        rollback_error: str | None = None
+        if pre and replaced:
+            try:
+                restored = _restore_from_backup(
+                    data, pre["name"], allowed_paths=replaced
+                )
+                LOGGER.warning(
+                    "restore failed; rolled back %d file(s) from %s",
+                    restored,
+                    pre["name"],
+                )
+            except Exception as rollback:  # noqa: BLE001 - reported, never raised
+                rollback_error = str(rollback)
+                LOGGER.exception("rollback from %s failed", pre["name"])
         failed = marker_path.with_suffix(".failed.json")
         try:
             marker_path.replace(failed)
         except OSError:
             pass
-        result = {"status": "failed", "name": name, "error": str(error)}
+        result: dict[str, Any] = {"status": "failed", "name": name, "error": str(error)}
         if pre:
             result["pre_restore"] = pre["name"]
+            result["rolled_back"] = bool(replaced) and rollback_error is None
+            if rollback_error:
+                result["rollback_error"] = rollback_error
         atomic_write_json(data / "restore-result.json", result)
         return result

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+from core import tool_permissions
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
@@ -92,6 +93,31 @@ async def api_start_agent_run(body: dict):
     system_prompt = body.get("system_prompt")
     system_prompt = system_prompt if isinstance(system_prompt, str) else ""
 
+    # Per-run override of the configured consent level. `normalize` inside
+    # `start_run` raises on an unknown value rather than coercing it — a typo must
+    # never silently grant a more permissive level than the user asked for.
+    requested_level = body.get("permission_level")
+    if requested_level is not None and not isinstance(requested_level, str):
+        raise HTTPException(400, "permission_level must be a string")
+
+    # 本次运行绑定的动态工具集。缺省 = 与此前完全相同的行为（仅内置工具）。
+    # MCP 服务器 id 在这里只验形状；"注册表里真的有且已启用"由
+    # `mcp_tools.mcp_tool_declarations` 在声明时过滤——勾了一个已删除的服务器
+    # 不该让整次运行 400，只是那个服务器不出现。
+    mcp_server_ids = body.get("mcp_server_ids")
+    if mcp_server_ids is not None:
+        if not isinstance(mcp_server_ids, list) or not all(
+            isinstance(item, str) and item.strip() for item in mcp_server_ids
+        ):
+            raise HTTPException(400, "mcp_server_ids must be a list of non-empty strings")
+        if len(mcp_server_ids) > 50:
+            raise HTTPException(400, "mcp_server_ids must hold at most 50 entries")
+    include_tool_packs = body.get("include_tool_packs", False)
+    if include_tool_packs is None:
+        include_tool_packs = False
+    if not isinstance(include_tool_packs, bool):
+        raise HTTPException(400, "include_tool_packs must be a boolean")
+
     try:
         run = agent_registry.start_run(
             conversation_id=conversation_id,
@@ -101,7 +127,12 @@ async def api_start_agent_run(body: dict):
             transcript=turns,
             params=params,
             system_prompt=system_prompt,
+            permission_level=requested_level,
+            mcp_server_ids=mcp_server_ids,
+            include_tool_packs=include_tool_packs,
         )
+    except tool_permissions.UnknownLevel as error:
+        raise HTTPException(400, str(error)) from error
     except agent_registry.AgentLoopError as error:
         raise HTTPException(400, str(error)) from error
 

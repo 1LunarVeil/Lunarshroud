@@ -36,7 +36,7 @@ LOGGER = logging.getLogger("lunarshroud.backend.data_migration")
 # migration is responsible for.
 SQLITE_FILES = ("chats.db", "history.db", "knowledge.db")
 COPY_FILES = ("config.json", "engines.json", "runtime-preferences.json")
-COPY_DIRS = ("presets", "runtimes", "model-defaults", "manifest-backups")
+COPY_DIRS = ("runtimes", "model-defaults", "manifest-backups")
 
 _LOCK = threading.Lock()
 
@@ -67,7 +67,25 @@ def _copy_sqlite(source: Path, target: Path) -> dict[str, Any]:
         with closing(sqlite3.connect(str(source))) as src:
             with closing(sqlite3.connect(str(target))) as dst:
                 src.backup(dst)
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as error:
+        # **Only genuine corruption falls back to a byte copy** (audit M19,
+        # 2026-11-29). `OperationalError` ("database is locked") is a
+        # `DatabaseError` subclass, so a locked source used to take this branch
+        # too: `shutil.copy2` copies the main file **without `-wal`**, and the most
+        # recent messages — which still live in the WAL — were silently dropped
+        # from the migrated copy. Worse, the half-migrated target then refused a
+        # retry ("already contains a chats.db").
+        #
+        # Locked/read-only are recoverable: report them so the user can close the
+        # other process and try again, instead of producing a quietly incomplete
+        # database.
+        from core import sqlite_recovery
+
+        if not sqlite_recovery.is_database_corruption(error):
+            raise MigrationError(
+                f"{source.name} could not be read ({error}); close any running "
+                "instance and try again — no files were copied"
+            ) from error
         LOGGER.warning("%s is not a readable database; copying bytes", source.name)
         shutil.copy2(source, target)
     size = target.stat().st_size

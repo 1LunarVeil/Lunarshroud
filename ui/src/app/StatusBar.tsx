@@ -28,10 +28,24 @@ export function StatusBar() {
   const memoryTotalGb = overview.data?.memory_total_gb;
   const gpu = overview.data?.gpus?.[0];
 
+  /*
+    Colour comes from the `.meta-text` class, not an inline style.
+
+    The first fix for the high-contrast defect wrote
+    `style={{ color: 'var(--text-tertiary)' }}`. That rendered correctly, but it
+    bypassed the token layer `test_ui_tokens` enforces — and the gate rejected it,
+    correctly: an inline colour cannot be audited against the theme. `.meta-text` is
+    the project's existing tertiary-text class (font-size + `color: var(--text-
+    tertiary)`), so the value still flows from the token and still follows
+    `data-contrast`. The original bug was two competing `text-*` arbitrary values on
+    one element (the font-size one took the colour slot); a class carries both
+    declarations without that collision.
+  */
   return (
     <footer
       aria-label={translate('app.statusLabel')}
-      className="flex h-[var(--statusbar-h)] shrink-0 items-center gap-3 border-t border-[var(--border)] bg-[var(--panel)] px-3 text-[length:var(--text-2xs)] text-[length:var(--text-xs)] text-[var(--text-tertiary)]"
+      data-testid="status-bar"
+      className="meta-text flex h-[var(--statusbar-h)] shrink-0 items-center gap-3 border-t border-[var(--border)] bg-[var(--panel)] px-3"
     >
       <span className="flex items-center gap-1.5 tnum">
         <Cpu size={12} aria-hidden="true" />

@@ -6,7 +6,7 @@ import { knowledgeApi } from '@/lib/api';
 import { pickPath } from '@/lib/api/client';
 import type { KnowledgeBase, KnowledgeDetail, KnowledgeDocument } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
-import { cn, formatBytes } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import { Badge, EmptyState, ErrorState, LoadingState, SectionHeader } from '@/components/ui/Feedback';
 import { Button } from '@/components/ui/Button';
 import { Field, Input, PathInput } from '@/components/ui/Input';
@@ -212,7 +212,27 @@ export function KnowledgePage() {
                       {translate('knowledge.reindex')}
                     </Button>
                   )}
-                  <Button variant="dangerGhost" size="sm" onClick={() => remove.mutate(selected.id)} loading={remove.isPending}>
+                  <Button
+                    variant="dangerGhost"
+                    size="sm"
+                    onClick={() => {
+                      /*
+                        Deleting a knowledge base discards its documents, chunks and
+                        embeddings — the index can be rebuilt, but only from files
+                        that still exist on disk. Per-document delete already asked;
+                        deleting the whole base did not, which made the smaller
+                        action more guarded than the larger one.
+                      */
+                      if (
+                        window.confirm(
+                          translate('knowledge.deleteBaseConfirm', { name: selected.name }),
+                        )
+                      ) {
+                        remove.mutate(selected.id);
+                      }
+                    }}
+                    loading={remove.isPending}
+                  >
                     <Trash2 size={13} aria-hidden="true" />
                   </Button>
                 </div>
@@ -515,4 +535,3 @@ function ChunksDialog({
     </div>
   );
 }
-export { formatBytes };

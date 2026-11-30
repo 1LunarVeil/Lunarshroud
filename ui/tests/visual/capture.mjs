@@ -85,9 +85,67 @@ await step('models-page', async () => {
   await page.evaluate(() => document.documentElement.classList.remove('theme-dark'));
   await page.click('[data-testid="nav-models"]');
 });
-await step('dashboard-page', async () => {
-  await page.click('[data-testid="nav-dashboard"]');
+/*
+  The parameter editor is a **modal** now; capture it as its own step and dismiss it,
+  because the scrim blocks every later click.
+*/
+await step('params-dialog', async () => {
+  await page.keyboard.press('Control+k');
+  await page.waitForTimeout(250);
+  await page.fill('input[role="combobox"]', 'Load model');
+  await page.waitForTimeout(250);
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-testid="params-dialog"]', { timeout: 20000 });
 });
+await step('params-dialog-advanced', async () => {
+  await page.getByTestId('param-show-advanced').click();
+  await page.waitForTimeout(300);
+});
+await step('params-dialog-help', async () => {
+  // Hover the `?` trigger so the tooltip is visible in the shot.
+  const hint = page.locator('button[aria-label^="关于「"], button[aria-label^="About "]').first();
+  await hint.hover();
+  await page.waitForTimeout(400);
+});
+await page.keyboard.press('Escape');
+await page.waitForTimeout(300);
+
+await step('wallpaper-settings', async () => {
+  // The settings sheet may still be up from the previous step; Escape closes it.
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  await page.click('[data-testid="nav-settings"]');
+  await page.getByRole('button', { name: /外观|Appearance/ }).click();
+  await page.waitForTimeout(400);
+});
+await page.keyboard.press('Escape');
+
+await step('wallpaper-panel', async () => {
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  await page.click('[data-testid="nav-settings"]');
+  await page.getByRole('button', { name: /外观|Appearance/ }).click();
+  await page.waitForTimeout(300);
+  // The wallpaper panel is below the fonts; scroll the settings body to it.
+  await page.evaluate(() => {
+    const body = document.querySelector('[data-testid="settings-body"]');
+    const title = [...document.querySelectorAll('h2, h3')].find(
+      (node) => /Wallpaper|壁纸/.test(node.textContent || ''),
+    );
+    if (body && title) body.scrollTop = title.offsetTop - 16;
+  });
+  await page.waitForTimeout(400);
+});
+
+await step('voice-settings', async () => {
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  await page.click('[data-testid="nav-settings"]');
+  await page.getByTestId('settings-tab-voice').click();
+  await page.waitForTimeout(400);
+});
+await page.keyboard.press('Escape');
+await page.waitForTimeout(200);
 
 await step('command-palette', async () => {
   await page.click('[data-testid="nav-chat"]');

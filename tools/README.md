@@ -120,4 +120,4 @@ the scan to notice: it only judges files that already reached the staging tree.
 GUI, window, dialog, iframe and WebView2 debugging scripts stay in the
 maintainer's tree. They need pyautogui, a specific window title, or a running
 WebView2 debug port, so they do not run on another machine. The automated
-equivalents are `backend/tests/` and `frontend/tests/browser/`.
+equivalents are `backend/tests/` and `ui/tests/browser/`.

@@ -17,7 +17,7 @@ page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
 await page.goto(BASE, { waitUntil: 'domcontentloaded' });
 await page.waitForSelector('[data-testid="nav-chat"]', { timeout: 20000 });
 
-const pages = ['chat', 'agent', 'dashboard', 'models', 'params', 'presets', 'knowledge', 'serving', 'observability', 'help'];
+const pages = ['chat', 'agent', 'dashboard', 'models', 'params', , 'knowledge', 'serving', 'observability', 'help'];
 
 const stats = [];
 for (const theme of ['light', 'dark']) {

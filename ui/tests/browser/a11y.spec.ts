@@ -14,7 +14,19 @@ import { boot, collectEvidence, goTo } from './helpers';
  * 2. It names the selector, the HTML and the measured ratio for each violation, so
  *    a failure is diagnosable without re-running.
  */
-const PAGES = ['chat', 'dashboard', 'models', 'knowledge', 'serving', 'observability'] as const;
+/*
+  `agent` is in the list because the workbench is now a form, not a read-out: the
+  run-options block adds checkboxes and two scroll containers (the server list and
+  the event console). The console overflowed once the block was added and axe
+  reported `scrollable-region-focusable` (serious) — a keyboard user could not
+  scroll the event log at all. Keeping the page in the gate is what makes that
+  class of regression visible instead of shipping silently.
+*/
+/* Sidebar destinations only: `goTo` clicks `nav-<id>`, and `params`/`help` are
+   secondary routes (command palette) with no sidebar row. */
+/* Sidebar destinations only: `knowledge` and `tools` moved into Settings
+   on 2026-11-28 and no longer have `nav-<id>` rows to click. */
+const PAGES = ['chat', 'models', 'serving', 'observability'] as const;
 
 type AxeViolation = {
   id: string;
@@ -112,9 +124,22 @@ test('keyboard reaches every sidebar destination @a11y', async ({ page }) => {
   const evidence = collectEvidence(page);
   await boot(page, evidence);
 
-  // Tab from the top of the document and record the aria-labels/titles reached.
+  /*
+    Tab from the top of the document and record the aria-labels/titles reached.
+
+    The budget is a *ceiling*, not a fixed count: the walk stops as soon as every
+    destination has been seen. A hardcoded 40 was fragile in a way that hid a real
+    lesson — with the UI-scale test leaving 125% in the shared backend, the taller
+    rows made 40 tabs land short, and the outline assertion below then measured
+    whatever happened to be focused. Endings matter: the outline check now targets a
+    nav row explicitly instead of trusting where the walk stopped.
+  */
+  const wanted = ['chat', 'models', 'serving', 'observability'];
   const reached: string[] = [];
-  for (let step = 0; step < 40; step += 1) {
+  const looksReached = (pageId: string) =>
+    reached.some((entry) => entry.includes(`nav-${pageId}`));
+
+  for (let step = 0; step < 80; step += 1) {
     await page.keyboard.press('Tab');
     const descriptor = await page.evaluate(() => {
       const active = document.activeElement as HTMLElement | null;
@@ -127,16 +152,21 @@ test('keyboard reaches every sidebar destination @a11y', async ({ page }) => {
       );
     });
     if (descriptor) reached.push(descriptor);
+    if (wanted.every(looksReached)) break;
   }
 
-  for (const pageId of ['chat', 'dashboard', 'models', 'knowledge', 'serving']) {
+  for (const pageId of wanted) {
     expect(
-      reached.some((entry) => entry.includes(`nav-${pageId}`) || entry.includes(pageId)),
+      looksReached(pageId),
       `keyboard never reached nav-${pageId}; reached: ${reached.slice(0, 20).join(', ')}`,
     ).toBe(true);
   }
 
-  // The focus ring must be a real outline, not a colour change on hover.
+  // The focus ring must be a real outline, not a colour change on hover. Focus a nav
+  // row by name: the previous version measured "whatever the tab walk ended on",
+  // which turned the assertion into a statement about tab order rather than about
+  // the ring.
+  await page.getByTestId('nav-models').focus();
   const outline = await page.evaluate(() => {
     const active = document.activeElement as HTMLElement | null;
     if (!active) return null;

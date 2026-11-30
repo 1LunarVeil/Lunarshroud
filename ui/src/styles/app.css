@@ -85,16 +85,37 @@
   }
 
   html {
-    /* rem-based type so Windows display scaling (125%/150%) and the browser's
-       own zoom reach every size. 100% is the user's setting, not a fixed 16px. */
-    font-size: 100%;
+    /* The single lever behind the UI-scale setting. `tokens.css` expresses type,
+       control heights, radii and spacing in rem, so this one declaration moves
+       all of them together — before the token layer was rem, this rule could only
+       have moved type, which is why the interface was half scalable.
+       `100%` (not `16px`) is deliberate: the percentage resolves against the
+       user's own default font size, so Windows display scaling (125%/150%) and
+       the user's accessibility text size compose with `--ui-scale` by
+       multiplication instead of being overridden by it. */
+    font-size: calc(100% * var(--ui-scale, 1));
     -webkit-text-size-adjust: 100%;
   }
 
   body {
     margin: 0;
-    font-family: var(--font-body);
-    font-size: var(--text-base);
+    /*
+      **The UI role, sized in rem — not in the role's px.**
+
+      The UI-scale setting is one number on `html { font-size }`, and everything
+      downstream is rem, so the body must not pin its own px size: doing that made
+      125% scale the control heights and leave the text at 100% (measured
+      `bodyFontPx` ratio exactly 1.0 while every box grew). The role's px size is
+      therefore expressed as a ratio against the `--text-base` step, so changing
+      the "interface font size" still moves the text *and* keeps the scale working:
+      `--font-size-ui` is treated as the value that `--text-base` would be, and the
+      two multiply.
+
+      `--font-body` is kept as an alias of the UI family so older selectors keep
+      working; new code should name the role it means.
+    */
+    font-family: var(--font-ui);
+    font-size: calc(var(--text-base) * var(--font-scale-ui, 1));
     line-height: var(--leading-normal);
     color: var(--text);
     /*
@@ -128,19 +149,68 @@
     content: '';
     position: fixed;
     inset: 0;
-    z-index: -1;
+    /*
+      **`z-index: 0`, not `-1`** (2026-11-29).
+
+      At `-1` the layer painted *behind the root element's own canvas*, which the
+      browser fills before any author background — so the image was present, fully
+      sized, 0.95 opaque, and invisible (measured with a solid magenta test image:
+      `beforeOpacity: 0.95`, screenshot entirely grey). `0` keeps the image above
+      the root canvas and below the app: every pane is a positioned/z-indexed
+      descendant that paints on top, and `pointer-events: none` means it still
+      cannot intercept a click.
+    */
+    z-index: 0;
     pointer-events: none;
     background-image: var(--wallpaper-image, none);
-    background-size: cover;
-    background-position: center;
+    background-size: var(--wallpaper-fit, cover);
+    background-position: var(--wallpaper-position, center);
+    background-repeat: var(--wallpaper-repeat, no-repeat);
+    /*
+      **Opacity is the user's visibility, not its complement** (2026-11-29).
+
+      The slider used to mean "how much theme colour covers the picture", so the
+      image's alpha was `1 - value` and the settings page had to document the
+      inversion. Nobody reads a slider that way; Unsloth's "可见度 70%" is what a
+      user expects, and the stored key now says exactly that.
+
+      `blur` is the only other filter. The `saturate`/`brightness` lift that used to
+      ride here was never wired to a control and only made the light theme look
+      bleached — if it is worth having, it belongs to a setting.
+    */
     filter: blur(var(--wallpaper-blur, 0px));
     /* Blur leaves soft transparent edges; the slight scale keeps them off-screen. */
     transform: scale(1.04);
     opacity: var(--wallpaper-opacity, 0);
+    /*
+      **Fade is a mask, not a grey overlay.**
+
+      The previous veil was a canvas-coloured gradient painted over the picture at
+      46% opacity at both ends — a semi-transparent theme colour over the whole
+      image. That both desaturates it and (measured) reduces it to a flat film at
+      the default slider position. A mask fades the picture's own alpha into the
+      ground, which is what "渐隐至背景" means: the image dissolves, the colours
+      between the fade zones stay untouched.
+
+      `--wallpaper-mask` is `none` when the switch is off, so this one declaration
+      covers both states without a second pseudo-element.
+    */
+    mask-image: var(--wallpaper-mask, none);
+    -webkit-mask-image: var(--wallpaper-mask, none);
     transition:
       opacity 180ms ease,
       filter 180ms ease;
   }
+
+  /*
+     There is deliberately **no `body::after` veil any more**.
+
+     Readability over a wallpaper is carried by three things that already exist and
+     are tested: the panels' translucency (derived from the same visibility number
+     in `App.tsx`), the opaque `--surface` behind message bubbles and the composer,
+     and the transcript's own scrim. A fourth, unconditional gradient was the layer
+     that made the picture look washed out, and it could not be turned off.
+  */
 
   /* Numeric columns, counters and timings line up only with tabular figures. */
   .tnum,
@@ -153,12 +223,6 @@
     outline: 2px solid var(--border-focus);
     outline-offset: 2px;
     border-radius: var(--radius-xs);
-  }
-
-  /* Focus rings sit inside scroll clipping contexts, so interactive rows opt
-     into the inset variant rather than being cut off at the pane edge. */
-  .focus-inset:focus-visible {
-    outline-offset: -2px;
   }
 
   ::selection {
@@ -253,7 +317,9 @@
   kbd,
   samp,
   pre {
-    font-family: var(--font-mono);
+    font-family: var(--font-code);
+    /* Ratio of `--text-sm`, so the UI scale still applies. */
+    font-size: calc(var(--text-sm) * var(--font-scale-code, 1));
     font-variant-ligatures: none;
   }
 
@@ -307,37 +373,10 @@
     background-color: var(--danger-fill-hover);
   }
 
-  .text-on-primary {
-    color: var(--on-primary);
-  }
-
   /* Success chip: its own foreground, not a borrowed one. */
   .fill-success {
     background-color: var(--success);
     color: var(--on-primary);
-  }
-
-  /* ---------- Surfaces ---------- */
-  .surface-panel {
-    background: var(--panel);
-  }
-
-  .surface-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-  }
-
-  /* ---------- Typography ---------- */
-  .prose-body {
-    font-size: var(--text-md);
-    line-height: var(--leading-cjk);
-    color: var(--text);
-  }
-
-  .prose-body > * + *,
-  .prose-chat > * + * {
-    margin-top: 0.85em;
   }
 
   .meta-text {
@@ -348,7 +387,11 @@
 
   /* ---------- Long-form markdown (assistant output) ---------- */
   .markdown {
-    font-size: var(--text-md);
+    /* The **chat** role: prose gets its own family and size so a dense UI face is
+       never reused for long reading. Sized as a ratio of `--text-md` for the same
+       reason as the body above: the UI scale must still move it. */
+    font-family: var(--font-chat);
+    font-size: calc(var(--text-md) * var(--font-scale-chat, 1));
     line-height: var(--leading-cjk);
     color: var(--text);
     overflow-wrap: anywhere;

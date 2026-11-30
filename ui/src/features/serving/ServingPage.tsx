@@ -244,7 +244,14 @@ export function ServingPage() {
           )}
         </div>
 
-        {recipes.data?.recipes?.length ? (
+        {/*
+          Snippets come back as one flat dictionary from the server (see
+          `ApiServerRecipes`), not as a list. The block is keyed on
+          `base_url` — the field that is always present when the server answered
+          — rather than on a `.length` that never existed, which is why this
+          whole section used to be dead.
+        */}
+        {recipes.data?.base_url ? (
           <div className="mt-4 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-4">
             <p className="mb-2 text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
               {translate('apiServer.recipes')}
@@ -252,17 +259,32 @@ export function ServingPage() {
             <p className="mb-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
               {translate('apiServer.recipesHint')}
             </p>
+            <dl className="mb-3 grid gap-1 text-[length:var(--text-2xs)] sm:grid-cols-[auto_1fr] sm:gap-x-3">
+              <dt className="text-[var(--text-tertiary)]">{translate('apiServer.baseUrl')}</dt>
+              <dd className="font-mono break-anywhere">{recipes.data.base_url}</dd>
+              <dt className="text-[var(--text-tertiary)]">{translate('apiServer.keyEnvVar')}</dt>
+              <dd className="font-mono break-anywhere">{recipes.data.key_env_var}</dd>
+            </dl>
+            <p className="mb-3 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+              {recipes.data.note}
+            </p>
             <div className="flex flex-col gap-2">
-              {recipes.data.recipes.map((recipe) => (
-                <div key={recipe.label} className="rounded-[var(--radius-sm)] bg-[var(--code-bg)] p-2">
+              {(
+                [
+                  ['curl', recipes.data.curl],
+                  ['Python', recipes.data.python],
+                  ['PowerShell', recipes.data.powershell],
+                ] as const
+              ).map(([label, code]) => (
+                <div key={label} className="rounded-[var(--radius-sm)] bg-[var(--code-bg)] p-2">
                   <div className="mb-1 flex items-center justify-between">
                     <span className="font-mono text-[length:var(--text-2xs)] text-[var(--code-gutter)]">
-                      {recipe.label}
+                      {label}
                     </span>
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => void copy(recipe.code)}
+                      onClick={() => void copy(code)}
                       aria-label={translate('apiServer.copy')}
                       title={translate('apiServer.copy')}
                     >
@@ -270,7 +292,7 @@ export function ServingPage() {
                     </Button>
                   </div>
                   <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-anywhere font-mono text-[length:var(--text-2xs)] text-[var(--code-fg)]">
-                    {recipe.code}
+                    {code}
                   </pre>
                 </div>
               ))}
@@ -285,7 +307,15 @@ export function ServingPage() {
                 {translate('apiServer.requestLog')}
               </p>
               <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                {translate('apiServer.requestLogHint')}
+                {/*
+                  `requestLogHint` carries a `{count}` placeholder. Passing nothing
+                  rendered the literal `Last {count} entries` in the UI — the
+                  placeholder itself, not a wrong number. The capacity comes from
+                  the route, and the count is the entries it actually returned.
+                */}
+                {translate('apiServer.requestLogHint', {
+                  count: logs.data?.entries?.length ?? 0,
+                })}
               </p>
             </div>
             <div className="flex gap-1">

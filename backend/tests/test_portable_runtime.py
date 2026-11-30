@@ -495,12 +495,12 @@ def test_user_data_backup_and_restore_round_trip(tmp_path):
     restore_script = root / "tools" / "Restore-UserData.ps1"
     data = tmp_path / "LunarShroud"
     backup = tmp_path / "backup"
-    (data / "presets").mkdir(parents=True)
+    (data / "model-defaults").mkdir(parents=True)
     (data / "logs").mkdir()
     original_config = '{"launcher_port":17520,"theme":"dark"}'
     (data / "config.json").write_text(original_config, encoding="utf-8")
     (data / "history.db").write_text("synthetic-history-db", encoding="utf-8")
-    (data / "presets" / "a.json").write_text('{"name":"a"}', encoding="utf-8")
+    (data / "model-defaults" / "a.json").write_text('{"name":"a"}', encoding="utf-8")
     (data / "logs" / "backend.log").write_text("synthetic log", encoding="utf-8")
 
     result = _run_ps1(
@@ -512,11 +512,11 @@ def test_user_data_backup_and_restore_round_trip(tmp_path):
     assert result.returncode == 0, result.stderr
     assert (backup / "SHA256SUMS.txt").exists()
     assert (backup / "config.json").read_text(encoding="utf-8") == original_config
-    assert (backup / "presets" / "a.json").exists()
+    assert (backup / "model-defaults" / "a.json").exists()
     assert not (backup / "logs").exists(), "logs must be excluded by default"
 
     (data / "config.json").write_text('{"launcher_port":9999}', encoding="utf-8")
-    (data / "presets" / "a.json").unlink()
+    (data / "model-defaults" / "a.json").unlink()
 
     result = _run_ps1(
         restore_script,
@@ -526,7 +526,7 @@ def test_user_data_backup_and_restore_round_trip(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert (data / "config.json").read_text(encoding="utf-8") == original_config
-    assert (data / "presets" / "a.json").exists()
+    assert (data / "model-defaults" / "a.json").exists()
     assert list(tmp_path.glob("LunarShroud.pre-restore-*")), "pre-restore snapshot missing"
 
 
@@ -731,11 +731,11 @@ def test_user_data_backup_and_restore_round_trip_with_non_ascii_names(tmp_path):
     restore_script = root / "tools" / "Restore-UserData.ps1"
     data = tmp_path / "LunarShroud"
     backup = tmp_path / "backup"
-    (data / "presets").mkdir(parents=True)
+    (data / "model-defaults").mkdir(parents=True)
     original_config = '{"launcher_port":17520,"theme":"dark"}'
     (data / "config.json").write_text(original_config, encoding="utf-8")
     preset_name = "测试.json"
-    (data / "presets" / preset_name).write_text('{"name":"测试"}', encoding="utf-8")
+    (data / "model-defaults" / preset_name).write_text('{"name":"测试"}', encoding="utf-8")
 
     result = _run_ps1(
         backup_script,
@@ -744,10 +744,10 @@ def test_user_data_backup_and_restore_round_trip_with_non_ascii_names(tmp_path):
         "-Force",
     )
     assert result.returncode == 0, result.stderr
-    assert (backup / "presets" / preset_name).is_file()
+    assert (backup / "model-defaults" / preset_name).is_file()
 
     (data / "config.json").write_text('{"launcher_port":9999}', encoding="utf-8")
-    (data / "presets" / preset_name).unlink()
+    (data / "model-defaults" / preset_name).unlink()
 
     result = _run_ps1(
         restore_script,
@@ -757,7 +757,7 @@ def test_user_data_backup_and_restore_round_trip_with_non_ascii_names(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert (data / "config.json").read_text(encoding="utf-8") == original_config
-    assert (data / "presets" / preset_name).read_text(encoding="utf-8") == '{"name":"测试"}'
+    assert (data / "model-defaults" / preset_name).read_text(encoding="utf-8") == '{"name":"测试"}'
 
 
 def test_user_data_backup_refuses_while_backend_process_is_running(tmp_path):
@@ -803,9 +803,9 @@ def test_cli_restore_reads_an_in_app_utf8_backup_without_bom(tmp_path):
     root = Path(__file__).resolve().parents[2]
     restore_script = root / "tools" / "Restore-UserData.ps1"
     data = tmp_path / "source-data"
-    (data / "presets").mkdir(parents=True)
+    (data / "model-defaults").mkdir(parents=True)
     (data / "config.json").write_text('{"launcher_port":17520}', encoding="utf-8")
-    (data / "presets" / "中文预设.json").write_text('{"name":"中文"}', encoding="utf-8")
+    (data / "model-defaults" / "中文预设.json").write_text('{"name":"中文"}', encoding="utf-8")
     user_backup.create_backup(name="ui-backup", data_dir=data)
     backup = data / "backups" / "ui-backup"
     target = tmp_path / "restored"
@@ -817,7 +817,7 @@ def test_cli_restore_reads_an_in_app_utf8_backup_without_bom(tmp_path):
         "-Force",
     )
     assert result.returncode == 0, result.stderr
-    assert (target / "presets" / "中文预设.json").is_file()
+    assert (target / "model-defaults" / "中文预设.json").is_file()
 
 
 def test_deployer_refuses_while_a_backend_process_is_running(tmp_path):

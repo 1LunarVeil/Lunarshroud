@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -45,7 +46,7 @@ def _dir_is_writable(path: Path) -> bool:
 
 
 def _seed_fallback_data_dir(preferred: Path, chosen: Path) -> None:
-    """受限环境回退时，把用户已有的配置/预设复制一份，别让界面变空白。
+    """受限环境回退时，把用户已有的配置复制一份，别让界面变空白。
 
     只做一次：目标已有 config.json 就以目标为准（用户在回退目录里的修改不能
     每次启动被真实 APPDATA 覆盖）。历史库不复制：可能很大、正被占用，而且
@@ -58,13 +59,6 @@ def _seed_fallback_data_dir(preferred: Path, chosen: Path) -> None:
         if source_config.is_file():
             chosen.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source_config, chosen / "config.json")
-        source_presets = preferred / "presets"
-        if source_presets.is_dir():
-            target_presets = chosen / "presets"
-            target_presets.mkdir(parents=True, exist_ok=True)
-            for item in source_presets.iterdir():
-                if item.is_file() and not (target_presets / item.name).exists():
-                    shutil.copy2(item, target_presets / item.name)
     except OSError as error:
         LOGGER.warning("could not seed fallback data dir from %s: %s", preferred, error)
 
@@ -261,7 +255,6 @@ else:
     DATA_DIR = PROJECT_ROOT / "data"
 
 # 数据子目录（运行时自动创建）
-PRESETS_DIR = DATA_DIR / "presets"
 HISTORY_DB = DATA_DIR / "history.db"
 CHATS_DB = DATA_DIR / "chats.db"
 KNOWLEDGE_DB = DATA_DIR / "knowledge.db"
@@ -271,6 +264,10 @@ CONFIG_FILE = DATA_DIR / "config.json"
 # ========== 默认配置 ==========
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    # 已应用过的"一次性默认值修正"标记（见 `_apply_one_time_default_updates`）。
+    # 存成列表而不是布尔：每次新增一条修正就加一个数字，老文件不会因为跑过旧
+    # 版本而跳过新修正。**不是用户设置**，设置页不渲染它。
+    "_default_migrations": [],
     # llama-server.exe 路径。**默认必须为空**：任何非空默认值都会让一个从未被
     # 用户选定的裸文件名进入解析流程，而解析的第一站是应用目录 —— 打包态下
     # 那就是用户可写的 <安装目录>\backend（NSIS 装在 %LOCALAPPDATA%，便携版更是
@@ -327,20 +324,75 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "chat_show_stats": "always",
     # 是否在消息旁显示时间戳。
     "chat_show_timestamps": False,
+    # ---------- 2.1.1 新增：聊天偏好（对标 Unsloth 的聊天设置分区） ----------
+    #
+    # 全部存在后端而不是 localStorage，理由与侧栏宽度、发送键一致：习惯不该
+    # 因为清 webview 缓存或换机器而丢失。
+    #
+    # 流式生成中按发送键时做什么：
+    #   queue  排队，本轮结束后自动发出（默认 —— 不丢用户刚打的字）
+    #   steer  立刻中断当前生成并改用它（"插话"）
+    # 不提供"丢弃"：用户按下发送却又被丢掉，是最难解释的一种行为。
+    "chat_queue_mode": "queue",
+    # 生成时是否自动滚到底。manual = 用户向上读过内容时不再把他拽回底部。
+    "chat_auto_scroll": "auto",
+    # 统计行何时刷新：live 在流式过程中就跳动，done 只在完成后更新一次。
+    # live 会让每一帧都重排，低端机上明显掉帧，所以默认 done。
+    "chat_stats_mode": "done",
+    # 助手回复是否显示"由哪个模型回答"。多实例/对比场景下这是必需信息。
+    "chat_show_model_name": False,
+    # 回复是否显示完成时间（与 chat_show_timestamps 的"发送时间"不同）。
+    "chat_show_reply_time": False,
+    # 工具调用块与思考过程块默认展开策略：collapse / expand / streaming。
+    "chat_tool_display": "collapse",
+    # 粘贴超过该字符数时自动转成 .txt 附件。0 = 关闭。4000 与主流客户端一致：
+    # 再长的代码块贴在输入框里会让它变成一块无法浏览的墙。
+    "chat_paste_threshold": 4000,
+    # 切换会话时是否共用同一份草稿。关闭时每个会话保留各自的草稿。
+    "chat_share_draft": False,
+    # 对话列宽度档位：narrow / default / wide / full。
+    "chat_width": "default",
+    # 输入框在页面中的位置：bottom（默认）/ top。
+    "chat_composer_position": "bottom",
     # 强调色预设名（`data-accent` 属性的取值）。**闭集而不是取色器**：
     # `--accent` 同时用作填充色（上面压白/黑字）和页面上的文字色，两种用途需要
     # 不同的明度（现有蓝色是填充 #2c5fd6、文字 #1f4fc0），一个自由色值无法同时
     # 满足两者。每个预设是一对手工选过、并由 test_ui_tokens.py 逐个重算对比度的
     # 值；加预设必须同时证明它过 AA。
     "accent_preset": "blue",
-    # 正文族预设：system / serif / mono。同样是闭集而不是"任意字体名"——
-    # 每个预设是一串含中文字体的回退栈，只写一个拉丁字体名会让中文回退到
-    # 不匹配的字形。system 是唯一在任何机器上都存在的选项。
-    "font_preset": "system",
+    # 字体：三个**角色**各自一个族预设 + 一个 px 字号。闭集而不是"任意字体名"
+    # ——每个预设是一串含中文字体的回退栈，只写一个拉丁字体名会让中文回退到
+    # 不匹配的字形；`custom` 是唯一例外，指向用户导入的那一款（见下面两个键）。
+    #
+    # 为什么是三个角色而不是一个 `font_preset`：界面标签、对话正文和代码块
+    # 的可读性需求不同（正文更需要中文字形与行高，代码需要等宽与连字），
+    # 一个值只能让其中一处变好、另两处变差。
+    "font_ui": "inter",
+    "font_chat": "inter",
+    "font_code": "jetbrains",
+    "font_size_ui": 15,
+    "font_size_chat": 15,
+    "font_size_code": 13,
+    # 用户导入的字体：family 名 + data URL。只允许 woff2/ttf/otf 且 ≤2 MiB
+    # （解码后字节），因为它是 config.json 里的一段 base64，体积直接决定每次
+    # 保存/备份/迁移的代价。空 family 表示没有导入字体。
+    "font_custom_family": "",
+    "font_custom_data": "",
     # 高对比模式：把文本色阶与边框加粗一级。与系统的 `forced-colors` 不是一回事
     # （后者只在 Windows 自身开了高对比时生效），这里允许用户在普通系统设置下
     # 主动要更强的文字与边框。
     "high_contrast": False,
+    # 全局 UI 缩放（1.0 = 100%）。存后端而不是只放 localStorage：缩放是
+    # 可访问性设置，换机器/清缓存后不该丢。范围与步长见 UI_SCALE_RANGE / STEP。
+    "ui_scale": 1.0,
+    # 侧栏导航项的自定义顺序（导航 id 列表，如 `["chat", "models"]`）。
+    # 空列表 = 用产品默认顺序。存后端而不是只放 localStorage：顺序是用户
+    # 配置的资产，重装/换机器后应该还在。
+    #
+    # 为什么是**完整 id 列表**而不是"权重"：权重表达不了"这两项换个位置"，
+    # 而 id 列表天然可读、可手工编辑。代价是必须拒绝重复 id —— 重复项会让
+    # 侧栏把同一个入口渲染两次（或跳过某一项），UI 无法自愈。
+    "nav_order": [],
     # 原生 Chat 的显示身份。名字是短文本；头像既可以是短文本（emoji/首字母），
     # 也可以是 `data:image/…;base64,…` 图片 —— **不落盘**，避免 CSP 以外的
     # 路径校验与清理问题。图片尺寸在前端裁剪到 128×128、编码后 ≤ 64 KiB，
@@ -350,7 +402,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "chat_user_name": "",
     "chat_assistant_avatar": "",
     "chat_user_avatar": "",
-    # 两个侧栏的宽度（像素）。0 = 未设置，前端用各自默认值（220 / 252）。
+    # 两个侧栏的宽度（像素）。0 = 未设置，前端用各自默认值（见
+    # CHAT_SIDEBAR_WIDTH_DEFAULT / CHAT_PANEL_WIDTH_DEFAULT，经
+    # `GET /api/system/layout-limits` 下发）。
     # 存后端而不是 localStorage：换机器/清缓存后布局不该丢。
     "chat_sidebar_width": 0,
     "chat_panel_width": 0,
@@ -359,17 +413,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 前端缩放到 ≤1920×1080 再按 JPEG 0.82 编码，上限见
     # CHAT_BACKGROUND_MAX_BYTES；空串 = 无背景（默认）。
     "chat_background_image": "",
-    # 背景图上叠的那层主题色遮罩的不透明度。0 = 完全透出图片，1 = 完全盖住
-    # （等于没有背景）。默认 0.35 是"看得出是图、但白字仍读得清"的折中。
-    "chat_background_opacity": 0.35,
-    # 背景图模糊半径（px）。0 = 不模糊。大图直接铺满会让正文难读，
-    # 轻模糊是常见解法。
+    # ---------- 壁纸（2026-11-29 重做） ----------
+    # **可见度**取代了旧的 `chat_background_opacity`。旧键的语义是"主题色遮罩
+    # 有多不透明"，于是 0.35 意味着图片只有 65% 可见 —— 但它同时在整窗与仅对话
+    # 两条渲染路径上给出两种不同的含义，用户看到的就是"同一张图两种效果"。
+    # 新键直接就是"图片有多可见"，与 Unsloth 的 70% 同义。
+    "wallpaper_visibility": 70,
+    # 对话中的可见度：进入一段有消息的对话后壁纸淡到多少。0 = 对话里不显示
+    # （阅读优先），100 = 与首页一样。这是"渐隐至背景"之外的第二层控制。
+    "wallpaper_conversation_visibility": 0,
+    # 模糊半径（px）。
     "chat_background_blur": 0,
-    # 壁纸铺满整窗（侧栏/工具栏/面板也透出），而不只是对话区。
-    #
-    # 复用同一张 `chat_background_image` 与同一个 opacity/blur：两张独立图片会让
-    # 配置体积翻倍、也让"换壁纸"要选两次。关闭时保持 1.0 的行为（只在对话区）。
-    "background_whole_window": False,
+    # 渐隐至背景：用遮罩把图片顶部与底部淡出，而不是盖一层灰度。
+    "wallpaper_fade": True,
+    # 图片缩放方式与显示位置，与 CSS `background-size` / `background-position`
+    # 一一对应（tile = `background-repeat: repeat`）。
+    "wallpaper_fit": "cover",
+    "wallpaper_position": "center",
+    # 在哪些页面显示：所有页面 / 仅新对话首页 / 仅对话。
+    "wallpaper_scope": "all",
     # ---------- 本地 API 服务（OpenAI 兼容网关） ----------
     # 是否开启对外网关。关闭时网关路由一律 503（不是 404：路由确实存在，
     # 只是服务没开，客户端据此能给出"去设置里打开"的提示）。
@@ -390,18 +452,97 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "api_server_log_requests": True,
     # ---------- 可选联网搜索 ----------
     #
-    # 本产品默认离线（docs/OFFLINE.md 是产品契约）。这是**唯一**一处主动出站，
-    # 所以它必须同时满足"用户显式开启"+"用户填了端点"两个条件，缺一个就什么
-    # 都不做——半个连接好的表单不该悄悄开始把用户的问题发出去。
+    # **联网搜索默认可用，但默认不出站**（2026-11-30 修订）。
     #
-    # 端点由用户提供，代码里没有内置搜索服务：这样"我的查询去了哪里"永远有
-    # 一个看得见的答案。工具本身在对话里逐次批准，批准条会显示查询词。
-    "web_search_enabled": False,
+    # 此前的口径是"用户必须先自建 SearXNG 并填端点"，结果是这个功能开箱即死——
+    # 用户的批评是对的："数据保存在本地，不意味着不能从外界获取信息"。产品提供
+    # 搜索服务商目录（DuckDuckGo 免密钥 / SearXNG / Tavily / 自定义），`enabled`
+    # 这一层只是"应用内是否启用搜索"的开关，不再是"能否联网"的闸门。
+    #
+    # 真正拦住意外出站的仍然是三重条件：这里的 enabled + 选中服务商可用 +
+    # 会话里勾选联网，且每次调用单独批准（批准条显示查询词）。
+    "web_search_enabled": True,
+    # 服务商：wikipedia（免密钥，开箱可用）/ duckduckgo / searxng / tavily / custom。
+    "web_search_provider": "wikipedia",
+    # `searxng` 与 `custom` 用的基础地址；其余服务商忽略此项。
     "web_search_endpoint": "",
+    # Tavily 的 API key。空串 = 未配置，选中该服务商时给出可读拒绝。
+    "web_search_api_key": "",
     # 单次返回条数与超时。条数同时是消息体积的上界（每条 snippet 有上限），
     # 超时短一点：搜索是对话中的一步，卡 30 秒的体验比"这次没搜到"更差。
     "web_search_max_results": 5,
-    "web_search_timeout_seconds": 10,}
+    "web_search_timeout_seconds": 10,
+    # ---------- 可选 MCP 服务器（默认关闭） ----------
+    #
+    # 注册表与客户端核心在 core/mcp_registry.py + core/mcp_client.py；
+    # 声明/执行/聊天路由的接入见 core/mcp_tools.py 与 api/tools.py。
+    # 总开关先占位并沿用 web_search 的同一条纪律：默认离线，接入外部工具这类
+    # 能力必须由用户显式开启，而不是新版本一升级就悄悄出现。
+    "mcp_enabled": False,
+    # ---------- 可选模型下载器（默认关闭） ----------
+    #
+    # 这是离线契约的第二个例外（见 docs/OFFLINE.md）。三条同时成立才可用：
+    # 总开关为真、目标目录已配置、每次下载由用户显式给出源地址。代码里**没有**
+    # 内置镜像或目录 —— "这些字节从哪来"必须永远有一个用户自己填过的答案。
+    #
+    # 默认关闭不是保守，是因为下载器会往磁盘写任意大小的第三方文件：开启必须是
+    # 一次显式动作，和 api_server_enabled 同一条理由。
+    "model_download_enabled": False,
+    # 下载目标目录。空串 = 用 default_model_dir；两者都空则拒绝下载（不给
+    # "随手落到某个默认位置"的余地，用户必须知道文件去了哪）。
+    "model_download_dir": "",
+    # 单次下载的字节上限。32 GiB 比任何个人机能加载的 GGUF 都大，但小到
+    # 误配的源无法在摘要校验之前把磁盘写满。
+    "model_download_max_bytes": 32 * 1024 * 1024 * 1024,
+    # ---------- 语音（可选） ----------
+    #
+    # 语音转写交给一个**用户已经在自己跑**的 OpenAI 兼容服务（whisper.cpp server、
+    # faster-whisper-server 都是这个形态）。启动器不内置 whisper：它是另一个
+    # 二进制、另一套 API，而本地跑它的每个方案都要 torch/CUDA 轮子 —— 那会把
+    # 40 MB 便携包变成数 GB（AGENTS §4）。
+    #
+    # 所以这里是"选哪个已登记引擎"而不是"填模型路径"。空串 = 语音输入不可用，
+    # 按钮不出现（与 web_search 同一条理由：不可用的控件不渲染）。
+    "speech_engine_id": "",
+    # 识别语言。空串 = 交给引擎自动判断；显式填 "zh" 能显著减少短句的中英误判。
+    "speech_language": "",
+    # 朗读（TTS）：走 WebView2 的 system speech，不引入云服务、不下载语音模型。
+    "speech_tts_enabled": False,
+    # 朗读音色与语速。空串 = 系统默认；语速 0.5–2.0，与 Web Speech API 的取值一致。
+    "speech_tts_voice": "",
+    "speech_tts_rate": 1.0,
+    # 新回复完成后自动朗读一次。默认关闭：突然出声是打扰，而"忘了我开过朗读"
+    # 是用户最难归因的一类行为（每来一条回复都说话）。
+    "speech_tts_auto": False,
+    # ---------- 电脑操作（默认关闭；本产品最高危的能力） ----------
+    #
+    # 屏幕捕获 + 鼠标键盘注入。关闭时所有相关路由直接 403，UI 不渲染面板。
+    # 开启也不代表"什么都行"：白名单是必要条件，而且被阻止名单**优先于**白名单
+    # —— 批准了记事本不等于批准了从记事本里点开密码管理器。
+    "computer_use_enabled": False,
+    # 允许被驱动的应用（进程名片段，如 "notepad.exe"）。默认空：开启后也必须
+    # 先添加至少一个，才可能执行任何注入。
+    "computer_use_allowed_apps": [],
+    # 用户额外阻止的应用。与内置阻止名单（cmd/powershell/密码管理器/登录界面）
+    # 合并，且优先级高于白名单。
+    "computer_use_blocked_apps": [],
+    # 每次截图都算一次动作，需要逐次审批；这个键只是允许多显示器选择。
+    "computer_use_monitor": 0,
+    # ---------- Agent 工具授权档位 ----------
+    #
+    # 四档，语义与边界见 core/tool_permissions.py 的模块文档。这里只重复两条
+    # 必须让改配置的人看见的事实：
+    #
+    # 1. `full` 同时解除"逐次批准"与"只能动授权目录"两件事。它不是"更方便的
+    #    auto"，而是把模型的写入范围扩大到本账户能到达的整个磁盘 —— 那是一次
+    #    明确的、有代价的授权。
+    # 2. 无论哪一档，四条边界都不变：裸名 executable 仍要解析成绝对路径、
+    #    子进程环境仍剥离 LUNARSHROUD_*、仍不带 shell、未知档位仍拒绝而不是
+    #    回落到更宽松的一档。
+    #
+    # 默认 `request`：与引入这个键之前的行为完全一致，升级不会静默放宽权限。
+    "agent_tool_permission": "request",
+}
 
 # 这些字段的唯一约束是长度。上限是防御性的 —— 再长的名字在气泡里也放不下。
 CHAT_IDENTITY_LIMITS = {
@@ -416,25 +557,78 @@ CHAT_AVATAR_MAX_BYTES = 64 * 1024
 
 # 背景图额度比头像高两个数量级：它是铺满整页的图，128×128 那套参数会把它糊成
 # 色块。前端按 1920×1080 / JPEG 0.82 编码，实测落在 150–350 KiB；这里给
-# 400 KiB，正好卡住"前端编码失败但仍被提交"的情况。超过这个值后
-# config.json 每次 GET 都要拖着它，而 GET /api/system/config 是每个页面都会
-# 调的热路径。
-CHAT_BACKGROUND_MAX_BYTES = 400 * 1024
-# 不透明度与模糊半径的合法区间。与前端 chat_background.mjs 保持一致；
-# 后端再夹一次是因为配置文件可被手工编辑。
-CHAT_BACKGROUND_OPACITY_RANGE = (0.0, 1.0)
-CHAT_BACKGROUND_BLUR_RANGE = (0, 40)
-
-# 宽度范围。与前端 resizable.mjs 的 SIDEBAR_LIMITS/PANEL_LIMITS 保持一致；
-# 后端再夹一次是因为配置可以被手工编辑，前端不该是唯一的守门人。
+# 上限按**解码后的图片字节数**算，不是按 base64 字符串长度。
 #
-# 1.0 第二轮语义变化：
-#   chat_sidebar_width → 左侧单列导航栏（导航项 + 当前页列表）。列表搬进侧栏后
-#     下限从 160 提到 200：更窄的话列表项标题只剩几个字。
-#   chat_panel_width   → Chat 右侧参数面板（实例/知识库/系统提示/采样/工具）。
-#     键名保留，避免旧配置失效与"每个键都能从 UI 改"的门禁变红。
-CHAT_SIDEBAR_WIDTH_RANGE = (200, 420)
-CHAT_PANEL_WIDTH_RANGE = (260, 420)
+# 这是一个真实缺陷的修正（2026-11-29）：常量原本叫 MAX_BYTES，比较的却是
+# `len(background.encode("utf-8"))` —— 即 base64 文本的长度。base64 膨胀约
+# 4/3，于是"400 KiB 上限"实际只允许 ~300 KiB 的图片，而错误信息报的又是
+# 400 KiB，用户看到的是一张 340 KB 的图被拒绝并被告知"不能超过 409600 字节"
+# （340,190 < 409,600，读数与报错自相矛盾）。现在解码后比较，限制也提到
+# 8 MiB —— 现代壁纸（1920×1080 JPEG）本来就在 1–3 MB，压到 300 KB 会糊。
+#
+# 热路径的顾虑仍成立（config.json 每次 GET 都要拖着它），所以前端仍然先缩放到
+# ≤1920×1080 再编码；这里是**拒绝荒谬输入**的边界，不是画质旋钮。
+# 搜索服务商的闭集。与 `core/web_search_providers.PROVIDERS` 必须一致，
+# 由 `test_web_search.py` 双向对账（多一个/少一个都红）。
+WEB_SEARCH_PROVIDERS = ("wikipedia", "duckduckgo", "searxng", "tavily", "custom")
+
+CHAT_BACKGROUND_MAX_BYTES = 8 * 1024 * 1024
+# 壁纸可见度（百分比）与模糊半径的合法区间。
+WALLPAPER_VISIBILITY_RANGE = (0, 100)
+CHAT_BACKGROUND_BLUR_RANGE = (0, 40)
+WALLPAPER_FITS = frozenset({"cover", "contain", "fill", "tile", "center"})
+WALLPAPER_POSITIONS = frozenset(
+    {"center", "top", "bottom", "left", "right", "top left", "top right", "bottom left", "bottom right"}
+)
+WALLPAPER_SCOPES = frozenset({"all", "new-chat", "conversation"})
+
+# 宽度范围与默认值。**这里是唯一真相**：UI 不再硬编码，而是启动时从
+# `GET /api/system/layout-limits` 取（见 `api/system.py::api_layout_limits`）。
+#
+# 为什么要单列一个端点：同一组约束曾同时写在四处并互相漂移 —— 后端是
+# (200,420)/(260,420)，拖拽手柄是 224–440，外观设置页的 `<input max>` 是 420，
+# `tokens.css` 里的 `--sidebar-w-min/max` 是一份**没人读**的第三份值。
+# 结果是用户把侧栏拖到 430：PUT 被后端 400 拒掉、保存 mutation 没有 onError
+# 所以错误被吞、重启后布局静默丢失。约束只能有一份，且必须由校验它的那一侧
+# （后端）发出。
+#
+# 键名语义（保留旧名，避免旧配置失效与"每个键都能从 UI 改"的门禁变红）：
+#   chat_sidebar_width → 左侧单列导航栏（导航项 + 当前页列表）
+#   chat_panel_width   → Chat 右侧参数面板（实例/知识库/系统提示/采样/工具）
+CHAT_SIDEBAR_WIDTH_RANGE = (224, 440)
+# 侧栏宽度还必须随窗口等比缩放：固定 224–440 在 1024px 窗口上是 43% 宽，
+# 在 2560px 上只有 17%，同一个"用户调好的宽度"在两种屏幕上体验完全不同。
+# 下面这组比例给出设计允许的占比区间；实际生效的边界是它与上面像素区间的
+# **交集**（窗口窄时像素下限起作用，窗口很宽时比例上限起作用）。
+CHAT_SIDEBAR_WIDTH_RATIO = (0.16, 0.38)
+CHAT_PANEL_WIDTH_RANGE = (264, 520)
+# 默认宽度。与前端 store（`ui/src/lib/stores/ui.ts`）的初始值一致，由
+# layout-limits 端点下发，前端不再各自写一份 272/320。
+CHAT_SIDEBAR_WIDTH_DEFAULT = 272
+CHAT_PANEL_WIDTH_DEFAULT = 320
+
+# 字体角色的合法族名。`custom` 指向用户导入的那一款（`font_custom_family`）；
+# 其余每个名字在 `ui/src/styles/tokens.css` 里都有一串**含中文字体**的回退栈，
+# `test_ui_tokens.py` 双向对账（多一个名字没有 CSS、或有一段 CSS 没人能选到，
+# 都会红）。
+FONT_FAMILIES = frozenset(
+    {"inter", "system", "segoe", "source-han", "yahei", "serif", "mono", "jetbrains", "custom"}
+)
+# 三个角色共用的 px 区间：小于 11 就低于可读下限，大于 22 时一行正文放不下
+# 一个句子的开头，滚动变成逐字移动。
+FONT_SIZE_RANGE = (11, 22)
+# 导入字体的**解码后**字节上限。它是 config.json 里的一段 base64，会跟着每次
+# 保存、备份、迁移走一遍；2 MiB 足够一款完整的字重，再大就是拿备份体积换装饰。
+FONT_DATA_MAX_BYTES = 2 * 1024 * 1024
+_FONT_DATA_URL_RE = re.compile(
+    r"^data:font/(woff2|ttf|otf);base64,([A-Za-z0-9+/=\s]+)$"
+)
+
+# 全局 UI 缩放：驱动根字号，所以它同时改变所有 rem 尺寸。上下界是"再小读不清 /
+# 再大布局开始挤爆"的实测边界，step 决定设置页滑杆的粒度（5%）。
+UI_SCALE_RANGE = (0.8, 1.4)
+UI_SCALE_STEP = 0.05
+UI_SCALE_DEFAULT = 1.0
 
 
 def _is_integer(value: Any) -> bool:
@@ -467,6 +661,86 @@ def _is_one_of(value: Any, allowed: frozenset[str] | set[str]) -> bool:
         return False
 
 
+def _is_number_in_range(value: Any, low: float, high: float) -> bool:
+    """A finite JSON number (int or float, never bool) inside ``[low, high]``.
+
+    Bool is excluded for the same reason as ``_is_integer``: ``True == 1``, so a
+    hand-edited ``"ui_scale": true`` would otherwise silently mean 100 %.
+    ``NaN``/``inf`` are excluded because they compare false against both bounds
+    yet would be written back to ``config.json`` as invalid JSON.
+
+    The bounds are compared with a tiny tolerance because a slider computes its
+    value as ``min + step * n`` in binary floats: with ``min=0.8, step=0.05`` the
+    top position is ``1.4000000000000001``, one ULP above the advertised maximum.
+    Rejecting that would mean the endpoint tells the UI "1.4 is allowed" and then
+    the UI's own slider produces a value the backend refuses — the same
+    "unsaveable at max" defect this module's range change set out to fix, just
+    moved into floating point. The tolerance is 1e-9: ~7 orders of magnitude
+    above the ULP at 1.4, and ~7 orders below the 0.05 step, so it cannot admit a
+    genuinely out-of-range value.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(number):
+        return False
+    tolerance = 1e-9
+    return low - tolerance <= number <= high + tolerance
+
+
+# 导航 id：小写 kebab，首字符必须是字母。前端路由 id 就是这个形状
+# （`chat`、`models`、`scheduled-tasks`），收紧到这条正则同时也挡住把
+# `"../x"` 或带空白的字符串塞进顺序表。
+_NAV_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+
+def _is_string_list(value: Any, max_items: int, max_len: int) -> bool:
+    """A JSON array of lowercase-kebab strings, bounded in count and length.
+
+    Rejects non-lists (a bare string is iterable but must not be accepted: the
+    caller would then treat ``"chat"`` as a four-item order), non-strings inside
+    the list, overlong items, and items that are not a nav id at all. ``max_len``
+    is applied first so the message can name the real limit; the regex carries
+    the same ceiling (32) because a nav id longer than that has no route.
+    """
+    if not isinstance(value, list):
+        return False
+    if len(value) > max_items:
+        return False
+    for item in value:
+        if not isinstance(item, str) or not item:
+            return False
+        if len(item) > max_len:
+            return False
+        if not _NAV_ID_PATTERN.match(item):
+            return False
+    return True
+
+
+def _decoded_image_bytes(data_url: str) -> int:
+    """How many bytes the image itself is, not how long its base64 text is.
+
+    The previous check compared the base64 string length against a limit named in
+    *image* bytes. base64 inflates by ~4/3, so the effective ceiling was 75% of the
+    advertised one and the refusal message quoted a number the payload was below
+    (measured: a 340 KB PNG rejected as "must be at most 409600 bytes").
+
+    Returns the payload size without decoding it: 3 bytes per 4 base64 characters,
+    minus padding. Malformed payloads are the caller's problem — the regex above
+    already gated the alphabet — so a bad string just yields a large-ish number and
+    is refused by the size check.
+    """
+    _, _, payload = data_url.partition(",")
+    if not payload:
+        return 0
+    stripped = payload.strip()
+    padding = len(stripped) - len(stripped.rstrip("="))
+    return max(0, (len(stripped) * 3) // 4 - padding)
+
+
 def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, Any]:
     """Validate persisted/runtime settings.
 
@@ -479,10 +753,10 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
     # 缺失的键补成默认值。
     #
     # 这不是"顺手清理"：``DEFAULT_CONFIG`` 会随版本增长（本轮加了
-    # ``chat_background_*``），而用户机器上的 ``config.json`` 是旧版本写的。
+    # 壁纸/字体键），而用户机器上的 ``config.json`` 是旧版本写的。
     # 校验里那些 ``candidate.get(field, default)`` 只对**该键存在但值坏**生效，
     # 键**整个缺失**时流程走到最后会把 None 原样返回 —— 实测旧配置读出来
-    # ``chat_background_opacity is None``，设置页渲染成空输入框，保存时才炸。
+    # ``wallpaper_visibility is None``，设置页渲染成空输入框，保存时才炸。
     # 补默认值让"升级后第一次启动"与"全新安装"拿到同一份形状。
     for key, value in DEFAULT_CONFIG.items():
         candidate.setdefault(key, value)
@@ -502,7 +776,7 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         ``repair=True`` promises "one bad JSON value must not prevent startup"
         (see the docstring). The chat/appearance block used to raise
         unconditionally instead, so a single hand-edited value — a
-        ``chat_background_opacity: 3.0``, a ``chat_assistant_name: null`` —
+        ``wallpaper_visibility: 300``, a ``chat_assistant_name: null`` —
         escaped ``_load_config_from_file`` and killed the packaged backend with
         exit 3 *before* uvicorn and before any log line. That is exactly the
         shape of the 2026-11-02 sidebar-width incident; this helper applies the
@@ -606,6 +880,17 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         _is_one_of(candidate.get("launch_guardrail"), {"off", "warn", "strict"}),
         "launch_guardrail must be 'off', 'warn' or 'strict'",
     )
+    # 闭集，且**不**接受空值以外的回落：`tool_permissions.normalize` 对未知档位
+    # 抛错而不是夹到最近的一档，这里必须与它同一套取值，否则界面能选、启动却
+    # 400（或更糟：静默变成更宽松的一档）。
+    check(
+        "agent_tool_permission",
+        _is_one_of(
+            candidate.get("agent_tool_permission"),
+            {"request", "delegate", "auto", "full"},
+        ),
+        "agent_tool_permission must be 'request', 'delegate', 'auto' or 'full'",
+    )
     check(
         "theme",
         _is_one_of(candidate.get("theme"), {"light", "dark", "system"}),
@@ -675,6 +960,50 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         isinstance(candidate.get("chat_show_timestamps"), bool),
         "chat_show_timestamps must be a boolean",
     )
+    # 2.1.1 新增的聊天偏好。全部是闭集或布尔/数值 —— 不给自由字符串，理由同 accent_preset：
+    # 一个前端不认识的取值会让控件静默回落到默认，用户以为设置生效了。
+    check(
+        "chat_queue_mode",
+        _is_one_of(candidate.get("chat_queue_mode"), {"queue", "steer"}),
+        "chat_queue_mode must be 'queue' or 'steer'",
+    )
+    check(
+        "chat_auto_scroll",
+        _is_one_of(candidate.get("chat_auto_scroll"), {"auto", "manual"}),
+        "chat_auto_scroll must be 'auto' or 'manual'",
+    )
+    check(
+        "chat_stats_mode",
+        _is_one_of(candidate.get("chat_stats_mode"), {"done", "live"}),
+        "chat_stats_mode must be 'done' or 'live'",
+    )
+    for key in ("chat_show_model_name", "chat_show_reply_time", "chat_share_draft"):
+        check(key, isinstance(candidate.get(key), bool), f"{key} must be a boolean")
+    check(
+        "chat_tool_display",
+        _is_one_of(candidate.get("chat_tool_display"), {"collapse", "expand", "streaming"}),
+        "chat_tool_display must be 'collapse', 'expand' or 'streaming'",
+    )
+    # 粘贴阈值：0 表示关闭；上限 200_000 字符。超过上限的值不是"更大方"，
+    # 而是一个让输入框卡死几百毫秒的配置错误。
+    paste_threshold = candidate.get("chat_paste_threshold")
+    check(
+        "chat_paste_threshold",
+        isinstance(paste_threshold, int)
+        and not isinstance(paste_threshold, bool)
+        and 0 <= paste_threshold <= 200_000,
+        "chat_paste_threshold must be an integer in 0..200000 (0 disables)",
+    )
+    check(
+        "chat_width",
+        _is_one_of(candidate.get("chat_width"), {"narrow", "default", "wide", "full"}),
+        "chat_width must be one of narrow/default/wide/full",
+    )
+    check(
+        "chat_composer_position",
+        _is_one_of(candidate.get("chat_composer_position"), {"bottom", "top"}),
+        "chat_composer_position must be 'bottom' or 'top'",
+    )
     check(
         "accent_preset",
         _is_one_of(
@@ -683,16 +1012,108 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         ),
         "accent_preset must be one of the declared presets",
     )
+    for key in ("font_ui", "font_chat", "font_code"):
+        check(
+            key,
+            _is_one_of(candidate.get(key), FONT_FAMILIES),
+            f"{key} must be one of: {', '.join(sorted(FONT_FAMILIES))}",
+        )
+    for key, low, high in (
+        ("font_size_ui", FONT_SIZE_RANGE[0], FONT_SIZE_RANGE[1]),
+        ("font_size_chat", FONT_SIZE_RANGE[0], FONT_SIZE_RANGE[1]),
+        ("font_size_code", FONT_SIZE_RANGE[0], FONT_SIZE_RANGE[1]),
+    ):
+        value = candidate.get(key)
+        check(
+            key,
+            isinstance(value, int) and not isinstance(value, bool) and low <= value <= high,
+            f"{key} must be an integer between {low} and {high}",
+        )
+    family = candidate.get("font_custom_family", "")
     check(
-        "font_preset",
-        _is_one_of(candidate.get("font_preset"), {"system", "serif", "mono"}),
-        "font_preset must be 'system', 'serif' or 'mono'",
+        "font_custom_family",
+        isinstance(family, str) and len(family) <= 128 and not any(
+            ord(ch) < 0x20 for ch in family
+        ),
+        "font_custom_family must be a string of at most 128 characters",
     )
+    font_data = candidate.get("font_custom_data", "")
+    if not isinstance(font_data, str):
+        reject("font_custom_data", "font_custom_data must be a string")
+    elif font_data:
+        # Shape check only; the *decoded* size is enforced here too (not the
+        # base64 length) because 78% more bytes on the wire is a different limit
+        # than the one the user is told about.
+        match = _FONT_DATA_URL_RE.match(font_data)
+        if match is None:
+            reject(
+                "font_custom_data",
+                "font_custom_data must be a data:font/(woff2|ttf|otf) base64 URL",
+            )
+        else:
+            decoded = len(base64.b64decode(match.group(2), validate=False))
+            if decoded > FONT_DATA_MAX_BYTES:
+                reject(
+                    "font_custom_data",
+                    "font_custom_data must be at most "
+                    f"{FONT_DATA_MAX_BYTES // 1024} KiB decoded",
+                )
     check(
         "high_contrast",
         isinstance(candidate.get("high_contrast"), bool),
         "high_contrast must be a boolean",
     )
+    # 全局缩放：有限数字且在区间内。运行期越界报错（用户拖滑杆拖不出界，
+    # 越界说明前端或手工编辑坏了）；**加载旧配置时必须夹取**，理由与下面的
+    # 宽度字段完全相同 —— 2026-11-02 那次事故就是"区间变了，老配置变砖头"。
+    # 夹取而不是回落 1.0：用户的 1.5 被改成 1.4 是"缩放变小了一点"，
+    # 改成 1.0 是"设置丢了"，前者更接近用户意图。
+    ui_scale = candidate.get("ui_scale", UI_SCALE_DEFAULT)
+    scale_low, scale_high = UI_SCALE_RANGE
+    if not _is_number_in_range(ui_scale, scale_low, scale_high):
+        if repair:
+            if isinstance(ui_scale, bool) or not isinstance(ui_scale, (int, float)):
+                candidate["ui_scale"] = UI_SCALE_DEFAULT
+            else:
+                try:
+                    numeric = float(ui_scale)
+                except (TypeError, ValueError, OverflowError):
+                    numeric = UI_SCALE_DEFAULT
+                if not math.isfinite(numeric):
+                    candidate["ui_scale"] = UI_SCALE_DEFAULT
+                else:
+                    candidate["ui_scale"] = min(scale_high, max(scale_low, numeric))
+        else:
+            errors.append(
+                f"ui_scale must be a number within {scale_low}-{scale_high}"
+            )
+    # 导航顺序：数组 + 元素形状 + 无重复。重复必须单独判 —— 形状合法的
+    # `["chat","chat"]` 会让侧栏把同一个入口渲染两次，而界面没有任何办法
+    # 从这个状态恢复（用户只能手工改 config.json）。
+    #
+    # repair 分支写 `[]` 而**不是** `DEFAULT_CONFIG["nav_order"]`：后者是同一个
+    # list 对象，`_config` 会长期持有它，一次意外的 append 就会悄悄改掉
+    # "全新安装"的默认值。其余默认值都是不可变标量，只有这一个有该风险。
+    nav_order = candidate.get("nav_order", [])
+    if not _is_string_list(nav_order, 32, 32):
+        if repair:
+            candidate["nav_order"] = []
+        else:
+            errors.append(
+                "nav_order must be a list of at most 32 lowercase kebab-case ids "
+                "(a-z first, then a-z0-9-, at most 32 characters each)"
+            )
+    elif len(set(nav_order)) != len(nav_order):
+        if repair:
+            candidate["nav_order"] = []
+        else:
+            errors.append("nav_order must not contain duplicate ids")
+    else:
+        # 拷贝一份再放回去：`setdefault` 上面把 `DEFAULT_CONFIG["nav_order"]`
+        # 这个**共享 list** 塞进了 candidate，返回后 `_config` 与
+        # `DEFAULT_CONFIG` 会指向同一个对象。一次 `_config["nav_order"].append()`
+        # 就会污染"全新安装"的默认值。
+        candidate["nav_order"] = list(nav_order)
     # 联网搜索：布尔 + 短字符串 + 两个数值。端点本身在**使用时**由
     # `web_search.validate_endpoint` 再做一次完整校验（httpx 解析、回环策略），
     # 这里只保证形状合法——配置可以手工编辑，形状检查挡住的是"类型撒谎"。
@@ -701,6 +1122,18 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         isinstance(candidate.get("web_search_enabled"), bool),
         "web_search_enabled must be a boolean",
     )
+    check(
+        "web_search_provider",
+        _is_one_of(candidate.get("web_search_provider"), set(WEB_SEARCH_PROVIDERS)),
+        "web_search_provider must be one of: " + ", ".join(sorted(WEB_SEARCH_PROVIDERS)),
+    )
+    search_key = candidate.get("web_search_api_key", "")
+    if not isinstance(search_key, str):
+        reject("web_search_api_key", "web_search_api_key must be a string")
+    elif len(search_key) > 256:
+        reject("web_search_api_key", "web_search_api_key must be at most 256 characters")
+    elif any(ord(ch) < 0x20 for ch in search_key):
+        reject("web_search_api_key", "web_search_api_key must not contain control characters")
     endpoint = candidate.get("web_search_endpoint", "")
     if not isinstance(endpoint, str):
         reject("web_search_endpoint", "web_search_endpoint must be a string")
@@ -716,8 +1149,102 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
     timeout = candidate.get("web_search_timeout_seconds", 10)
     if isinstance(timeout, bool) or not _is_integer(timeout):
         reject("web_search_timeout_seconds", "web_search_timeout_seconds must be an integer")
-    elif not (1 <= timeout <= 120):
-        reject("web_search_timeout_seconds", "web_search_timeout_seconds must be within 1-120")
+    elif not (1 <= timeout <= 60):
+        # The upper bound is 60 because that is what `core/web_search.py` enforces
+        # (`MAX_TIMEOUT_SECONDS`). It used to accept 120 here while the module
+        # clamped to 60, so a user entering 90 silently got 60 with no indication.
+        # Two bounds that disagree make one of them a lie; the module's is the one
+        # the tests exercise, so the validator follows it.
+        reject(
+            "web_search_timeout_seconds",
+            "web_search_timeout_seconds must be within 1-60",
+        )
+    # MCP 总开关：api/tools.py 的目录与 mcp_tools.py 的声明合并都读它。
+    # 与其它布尔键同一条规则——配置可手工编辑，形状检查挡住的是"类型撒谎"
+    # （字符串 "false" 落进 bool() 会变成 True）。
+    check(
+        "mcp_enabled",
+        isinstance(candidate.get("mcp_enabled"), bool),
+        "mcp_enabled must be a boolean",
+    )
+    # 可选模型下载器。开关是布尔；目录是字符串且不得含控制字符（它会被拼进
+    # 路径）；上限是整数且必须在 1 MiB 与 32 GiB 之间 —— 允许 0 会让每次下载
+    # 立刻失败，而放开上限就失去了"摘要校验之前不能写满磁盘"这条保护。
+    check(
+        "model_download_enabled",
+        isinstance(candidate.get("model_download_enabled"), bool),
+        "model_download_enabled must be a boolean",
+    )
+    download_dir = candidate.get("model_download_dir", "")
+    if not isinstance(download_dir, str):
+        reject("model_download_dir", "model_download_dir must be a string")
+    elif len(download_dir) > 4096:
+        reject("model_download_dir", "model_download_dir must be at most 4096 characters")
+    elif any(ch in download_dir for ch in ("\x00", "\r", "\n")):
+        reject("model_download_dir", "model_download_dir must not contain control characters")
+    max_bytes = candidate.get("model_download_max_bytes", 32 * 1024 * 1024 * 1024)
+    if isinstance(max_bytes, bool) or not _is_integer(max_bytes):
+        reject("model_download_max_bytes", "model_download_max_bytes must be an integer")
+    elif not (1024 * 1024 <= max_bytes <= 32 * 1024 * 1024 * 1024):
+        reject(
+            "model_download_max_bytes",
+            "model_download_max_bytes must be within 1 MiB and 32 GiB",
+        )
+    # 语音：引擎 id 与音色都是不透明字符串（引擎是否存在、音色是否可用由运行时
+    # 判断，配置层不该假装知道），但必须拒绝控制字符 —— 它们会被写进日志与导出。
+    for key, limit in (("speech_engine_id", 200), ("speech_tts_voice", 200)):
+        value = candidate.get(key, "")
+        if not isinstance(value, str):
+            reject(key, f"{key} must be a string")
+        elif len(value) > limit:
+            reject(key, f"{key} must be at most {limit} characters")
+        elif any(ch in value for ch in ("\x00", "\r", "\n")):
+            reject(key, f"{key} must not contain control characters")
+    language = candidate.get("speech_language", "")
+    if not isinstance(language, str):
+        reject("speech_language", "speech_language must be a string")
+    elif len(language) > 20:
+        reject("speech_language", "speech_language must be at most 20 characters")
+    check(
+        "speech_tts_enabled",
+        isinstance(candidate.get("speech_tts_enabled"), bool),
+        "speech_tts_enabled must be a boolean",
+    )
+    check(
+        "speech_tts_auto",
+        isinstance(candidate.get("speech_tts_auto"), bool),
+        "speech_tts_auto must be a boolean",
+    )
+    tts_rate = candidate.get("speech_tts_rate", 1.0)
+    # 0.1–10.0 is the Web Speech API's own accepted range; outside it the browser
+    # silently ignores the value, which would look like the setting did nothing.
+    check(
+        "speech_tts_rate",
+        isinstance(tts_rate, (int, float))
+        and not isinstance(tts_rate, bool)
+        and 0.1 <= float(tts_rate) <= 10.0,
+        "speech_tts_rate must be a number within 0.1-10.0",
+    )
+    # 电脑操作：开关是布尔；两个名单都是字符串数组，逐项过 normalize 规则。
+    # 名单的合法性在这里校验而不是只在运行时，因为一份坏名单会让"我批准过
+    # 记事本"变成"什么都没批准"，而用户看不到差异。
+    from core.computer_use import ComputerUseError, normalize_allow_list
+
+    check(
+        "computer_use_enabled",
+        isinstance(candidate.get("computer_use_enabled"), bool),
+        "computer_use_enabled must be a boolean",
+    )
+    for key in ("computer_use_allowed_apps", "computer_use_blocked_apps"):
+        try:
+            normalize_allow_list(candidate.get(key, []))
+        except ComputerUseError as error:
+            reject(key, f"{key}: {error}")
+    monitor = candidate.get("computer_use_monitor", 0)
+    if isinstance(monitor, bool) or not _is_integer(monitor):
+        reject("computer_use_monitor", "computer_use_monitor must be an integer")
+    elif not (0 <= monitor <= 15):
+        reject("computer_use_monitor", "computer_use_monitor must be within 0-15")
     # 显示身份：只校验类型与长度。控制字符必须拒绝——它们能把名字渲染成
     # 不可见内容（U+202E 之类还能把整行视觉顺序反转），而这个名字会被写进
     # 聊天记录并随导出外发。
@@ -818,27 +1345,37 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
                 "chat_background_image",
                 "chat_background_image must be a data:image/(jpeg|png|webp) URL",
             )
-        elif len(background.encode("utf-8")) > CHAT_BACKGROUND_MAX_BYTES:
+        elif _decoded_image_bytes(background) > CHAT_BACKGROUND_MAX_BYTES:
             reject(
                 "chat_background_image",
                 "chat_background_image must be at most "
                 f"{CHAT_BACKGROUND_MAX_BYTES} bytes",
             )
 
-    # 不透明度：0–1 的有限浮点。布尔要拒（True 在 Python 里等于 1，
-    # 会让"忘记填"变成"完全不透明"这种看不出来的错）。
-    opacity = candidate.get("chat_background_opacity", 0.35)
-    if isinstance(opacity, bool) or not isinstance(opacity, (int, float)):
-        reject("chat_background_opacity", "chat_background_opacity must be a number")
-    elif not math.isfinite(float(opacity)):
-        reject("chat_background_opacity", "chat_background_opacity must be finite")
-    else:
-        low, high = CHAT_BACKGROUND_OPACITY_RANGE
-        if not (low <= float(opacity) <= high):
-            reject(
-                "chat_background_opacity",
-                f"chat_background_opacity must be within {low}-{high}",
-            )
+    # 可见度：0–100 的整数百分比。布尔要拒（True 在 Python 里等于 1，会让
+    # "忘记填"变成"完全不可见"这种看不出来的错）。
+    for key, default in (
+        ("wallpaper_visibility", 70),
+        ("wallpaper_conversation_visibility", 0),
+    ):
+        value = candidate.get(key, default)
+        low, high = WALLPAPER_VISIBILITY_RANGE
+        if isinstance(value, bool) or not _is_integer(value):
+            reject(key, f"{key} must be an integer percentage")
+        elif not (low <= value <= high):
+            reject(key, f"{key} must be within {low}-{high}")
+    for key, allowed in (
+        ("wallpaper_fit", WALLPAPER_FITS),
+        ("wallpaper_position", WALLPAPER_POSITIONS),
+        ("wallpaper_scope", WALLPAPER_SCOPES),
+    ):
+        check(key, _is_one_of(candidate.get(key), allowed),
+              f"{key} must be one of: {', '.join(sorted(allowed))}")
+    check(
+        "wallpaper_fade",
+        isinstance(candidate.get("wallpaper_fade"), bool),
+        "wallpaper_fade must be a boolean",
+    )
 
     # 模糊半径：整数像素。超过 40 就等于把图糊成一片，没有实际用途。
     blur = candidate.get("chat_background_blur", 0)
@@ -851,12 +1388,6 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
             f"chat_background_blur must be within {blur_low}-{blur_high}",
         )
 
-    whole_window = candidate.get("background_whole_window", False)
-    if not isinstance(whole_window, bool):
-        reject(
-            "background_whole_window",
-            "background_whole_window must be a boolean",
-        )
 
     if errors:
         raise ValueError("; ".join(errors))
@@ -866,9 +1397,73 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
 def ensure_dirs() -> None:
     """确保所有必要目录存在"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    PRESETS_DIR.mkdir(parents=True, exist_ok=True)
     if not is_frozen():
         FRONTEND_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _apply_one_time_default_updates(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Re-apply defaults that were **wrong** in an older release, exactly once.
+
+    Problem this solves, measured on a packaged build 2026-11-30: the user's
+    `config.json` still said `web_search_enabled: false`, because that was the
+    shipped default when the file was created. Changing `DEFAULT_CONFIG` cannot
+    reach it — `_load_config_from_file` merges defaults only for keys that are
+    **absent**, and an old default is present. The user therefore kept seeing "联网
+    搜索是关的" after a release that was supposed to open it, which is the worst
+    possible outcome: the fix shipped and looked broken.
+
+    Rules, so this cannot become a way to silently overwrite a choice:
+
+    - Runs **once per marker value**, recorded in `_default_migrations` inside the
+      file. A user who turns search back off afterwards stays off.
+    - Only touches keys whose old default was a product mistake, never arbitrary
+      preferences.
+    - The wallpaper pair is handled as a **pair**, because the old values are
+      self-contradictory: `wallpaper_scope: "conversation"` with
+      `wallpaper_conversation_visibility: 0` means "show the picture only in
+      conversations, at zero opacity" — i.e. never. Anyone who deliberately wants
+      the picture hidden sets the master visibility to 0, which is still honoured.
+    """
+    applied = cfg.get("_default_migrations")
+    applied_list = applied if isinstance(applied, list) else []
+    marker = 1
+    if marker in applied_list:
+        return cfg
+
+    from copy import deepcopy
+
+    updated = deepcopy(cfg)
+    notes: list[str] = []
+
+    # Search shipped disabled and unusable (it also required a hand-configured
+    # endpoint). It is the in-app switch that now expresses the user's intent.
+    if updated.get("web_search_enabled") is False:
+        updated["web_search_enabled"] = True
+        notes.append("web_search_enabled: false -> true (search now ships usable)")
+
+    # An image with `scope: conversation` but zero conversation visibility shows
+    # nothing anywhere.
+    scope = str(updated.get("wallpaper_scope") or "")
+    conversation_visibility = updated.get("wallpaper_conversation_visibility")
+    if (
+        updated.get("chat_background_image")
+        and scope == "conversation"
+        and conversation_visibility == 0
+    ):
+        updated["wallpaper_conversation_visibility"] = updated.get(
+            "wallpaper_visibility", DEFAULT_CONFIG["wallpaper_visibility"]
+        )
+        notes.append(
+            "wallpaper_conversation_visibility: 0 -> master visibility "
+            "(scope was 'conversation', so the picture could never appear)"
+        )
+
+    updated["_default_migrations"] = [*applied_list, marker]
+    if notes:
+        LOGGER.info(
+            "applied one-time default updates (%s): %s", CONFIG_FILE, "; ".join(notes)
+        )
+    return updated
 
 
 def load_config() -> dict[str, Any]:
@@ -965,7 +1560,6 @@ def _load_config_from_file() -> dict[str, Any]:
     # 启动时清扫中断遗留的 .tmp 写入件：放在这里而不是 lifespan，
     # 因为所有入口（后端进程、工具脚本）都必经这一次配置加载。
     cleanup_orphan_tmp_files(DATA_DIR)
-    cleanup_orphan_tmp_files(PRESETS_DIR)
     if not CONFIG_FILE.exists():
         save_config(DEFAULT_CONFIG)
         return DEFAULT_CONFIG.copy()
@@ -993,6 +1587,11 @@ def _load_config_from_file() -> dict[str, Any]:
         merged = DEFAULT_CONFIG.copy()
         if isinstance(cfg, dict):
             merged.update({k: v for k, v in cfg.items() if k in DEFAULT_CONFIG})
+        # Defaults that were **wrong** in an earlier release cannot be fixed by
+        # editing `DEFAULT_CONFIG`: an existing file carries the old value, so the
+        # merge above keeps it and the user sees no change. This runs once, guarded
+        # by a marker stored in the file (see the docstring).
+        merged = _apply_one_time_default_updates(merged)
         repaired = validate_config(merged, repair=True)
         if repaired != cfg:
             save_config(repaired)

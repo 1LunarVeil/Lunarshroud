@@ -36,16 +36,14 @@ AUTH_HEADERS = {"X-LunarShroud-Token": AUTH_TOKEN}
 def client(monkeypatch, tmp_path):
     import config
     import main
-    from core import chat_store, history_store, preset_store, process_manager
+    from core import chat_store, history_store, process_manager
 
     data_dir = tmp_path / "data"
     monkeypatch.setattr(config, "DATA_DIR", data_dir)
-    monkeypatch.setattr(config, "PRESETS_DIR", data_dir / "presets")
     monkeypatch.setattr(config, "CONFIG_FILE", data_dir / "config.json")
     monkeypatch.setattr(config, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(config, "CHATS_DB", data_dir / "chats.db")
     monkeypatch.setattr(config, "_config", config.DEFAULT_CONFIG.copy())
-    monkeypatch.setattr(preset_store, "PRESETS_DIR", data_dir / "presets")
     monkeypatch.setattr(history_store, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(chat_store, "CHATS_DB", data_dir / "chats.db")
     monkeypatch.setattr(chat_store, "_initialized_paths", set())
@@ -195,3 +193,111 @@ def test_tool_root_can_be_cleared(client):
     cleared = test_client.patch(f"/api/chats/{conversation_id}", json={"tool_root": ""})
     assert cleared.status_code == 200
     assert cleared.json().get("tool_root") in (None, "")
+
+
+def test_the_consent_level_reaches_the_executor(client, tmp_path):
+    """The dial has to arrive at `agent_tools.run`, not stop at the settings page.
+
+    Before 2026-11-29 the four levels were read only by `agent_registry` — a surface
+    the product does not have — and `/api/chat/tools/execute` always called
+    `agent_tools.run` with its default level. Picking `full` in Settings therefore
+    changed nothing a user could observe, and `delegate`/`auto` did not exist for
+    chat at all.
+
+    This test spies on the executor rather than asserting behaviour twice: what
+    matters is that **the body's level is the level the executor receives**, since
+    the executor is the one place that both decides path confinement and runs the
+    command. `request` stays the default for a body that omits the field, so an old
+    client keeps the strict behaviour.
+    """
+    test_client, main = client
+    from core import agent_tools
+
+    seen: list[str] = []
+    original = agent_tools.run
+
+    def spy(name, arguments, root, permission_level="request"):
+        seen.append(permission_level)
+        return {"ok": True, "result": "ok"}
+
+    agent_tools.run = spy  # type: ignore[assignment]
+    try:
+        for level in ("request", "delegate", "auto", "full"):
+            response = test_client.post(
+                "/api/chat/tools/execute",
+                json={
+                    "name": "sequential_thinking",
+                    "arguments": {"thought": "x"},
+                    "root": "",
+                    "permission_level": level,
+                },
+            )
+            assert response.status_code == 200, response.text
+
+        # Omitted → the stricter default, never "whatever was last used".
+        response = test_client.post(
+            "/api/chat/tools/execute",
+            json={"name": "sequential_thinking", "arguments": {"thought": "x"}, "root": ""},
+        )
+        assert response.status_code == 200, response.text
+
+        # An unknown level is refused, not coerced (a typo must not grant `full`).
+        response = test_client.post(
+            "/api/chat/tools/execute",
+            json={
+                "name": "sequential_thinking",
+                "arguments": {"thought": "x"},
+                "root": "",
+                "permission_level": "yolo",
+            },
+        )
+        assert response.status_code == 400, response.text
+    finally:
+        agent_tools.run = original  # type: ignore[assignment]
+
+    assert seen == ["request", "delegate", "auto", "full", "request"], seen
+
+
+def test_full_reaches_outside_the_folder_and_the_other_levels_do_not(client, tmp_path):
+    """`full` is the only level where a path outside the authorized root is legal.
+
+    Two halves, both required: `request` must refuse the escape (the boundary that
+    makes `auto` defensible), and `full` must actually read the file (otherwise
+    "full" is a label on a still-confined executor). Only asserting the refusal
+    would pass on an implementation that rejects everything.
+    """
+    test_client, _ = client
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (outside / "secret.txt").write_text("reachable", encoding="utf-8")
+
+    target = str(outside / "secret.txt")
+
+    confined = test_client.post(
+        "/api/chat/tools/execute",
+        json={
+            "name": "read_file",
+            "arguments": {"path": target},
+            "root": str(root),
+            "permission_level": "request",
+        },
+    )
+    assert confined.status_code == 400, confined.text
+
+    unconfined = test_client.post(
+        "/api/chat/tools/execute",
+        json={
+            "name": "read_file",
+            "arguments": {"path": target},
+            "root": str(root),
+            "permission_level": "full",
+        },
+    )
+    assert unconfined.status_code == 200, unconfined.text
+    # The route's envelope: `{ok, result}`, and the read handler's payload is `result`.
+    envelope = unconfined.json()
+    assert envelope["ok"] is True
+    assert "reachable" in str(envelope["result"].get("content", ""))
+

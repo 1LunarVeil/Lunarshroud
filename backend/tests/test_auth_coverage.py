@@ -61,7 +61,6 @@ WS_PATHS = frozenset({
 # 等价于"一条根本不存在的路由也能过全绿"。
 _SAMPLES = {
     "instance_id": "00000000-0000-0000-0000-000000000000",
-    "preset_id": "sample-preset",
     "record_id": "1",
     "path": "index.html",
     "base_id": "sample-base",
@@ -81,6 +80,10 @@ _SAMPLES = {
     "skill_id": "skill_sample",
     # Scheduled tasks: ids are opaque `task_<hex>` strings generated on creation.
     "task_id": "task_sample",
+    # Tools surfaces: MCP server ids are `mcp_<hex>`, tool-dir pack ids are the
+    # pack directory name (api/tools.py).
+    "server_id": "mcp_sample",
+    "pack_id": "sample-pack",
 }
 
 
@@ -97,7 +100,7 @@ def _http_routes(app) -> list[tuple[str, str]]:
     **必须递归**：``app.include_router(x)`` 在 FastAPI 0.141 / Starlette 1.3 下
     不把子路由摊平进 ``app.routes``，而是插入一个惰性的 ``_IncludedRouter``
     节点，其 ``path`` 是 ``None``。只读 ``route.path`` 的枚举看不见被包含的
-    路由 —— 实测 25 条（presets 9 / models 11 / history 5）就这样从这道门禁里
+    路由 —— 实测 25 条（models 11 / history 5 / knowledge 9）就这样从这道门禁里
     消失，而运行时它们其实受保护：于是"安全门禁全绿"与"门禁根本没看它们"
     同时成立。这正是 AGENTS §2.2 警告的假绿形状。
 
@@ -130,16 +133,13 @@ def _http_routes(app) -> list[tuple[str, str]]:
 def app(monkeypatch, tmp_path):
     import config
     import main
-    from core import history_store, preset_store, process_manager
+    from core import history_store, process_manager
 
     data_dir = tmp_path / "data"
-    preset_dir = data_dir / "presets"
     monkeypatch.setattr(config, "DATA_DIR", data_dir)
-    monkeypatch.setattr(config, "PRESETS_DIR", preset_dir)
     monkeypatch.setattr(config, "CONFIG_FILE", data_dir / "config.json")
     monkeypatch.setattr(config, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(config, "_config", config.DEFAULT_CONFIG.copy())
-    monkeypatch.setattr(preset_store, "PRESETS_DIR", preset_dir)
     monkeypatch.setattr(history_store, "HISTORY_DB", data_dir / "history.db")
     monkeypatch.setattr(main, "DATA_DIR", data_dir)
     monkeypatch.setattr(main, "SESSION_TOKEN", AUTH_TOKEN)
@@ -167,9 +167,8 @@ def test_route_enumeration_is_actually_finding_routes(app):
         ("GET", "/api/system/config"),
         ("POST", "/api/instances"),
         ("GET", "/api/system/ready"),
-        # 这三条来自 `app.include_router(...)`（惰性 _IncludedRouter 节点）。
+        # 这两条来自 `app.include_router(...)`（惰性 _IncludedRouter 节点）。
         # 它们曾经不在枚举里 —— 那条恒真断言正好覆盖了"看起来正常"的部分。
-        ("GET", "/api/presets"),
         ("GET", "/api/models/scan"),
         ("GET", "/api/history"),
     ):
@@ -360,6 +359,9 @@ def test_cross_origin_responses_expose_every_chat_contract_header(app):
         "x-lunarshroud-dropped-turns",
         "x-lunarshroud-sources",
         "x-lunarshroud-knowledge",
+        # 多库知识：被跳过的绑定库（缺失/空库/服务故障）经由这个头说明。
+        # 与 Sources 同一个理由：漏在清单外，安装版里就永远读不到。
+        "x-lunarshroud-knowledge-notes",
     }
     with TestClient(app) as client:
         response = client.get(

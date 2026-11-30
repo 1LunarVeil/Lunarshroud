@@ -176,7 +176,6 @@ def test_the_stored_anchor_is_an_epoch_millisecond(db):
     # An epoch millisecond for "now" is ~1e12; seconds would be ~1e9.
     assert anchor > 1e11
     assert abs(anchor - time.time() * 1000.0) < 60_000
-
     # And the cadence it produces is in the future, one interval out.
     following = schedule_rules.next_run_after(
         schedule_rules.parse_schedule(task["schedule"]),
@@ -185,6 +184,81 @@ def test_the_stored_anchor_is_an_epoch_millisecond(db):
     )
     assert following is not None
     assert following - anchor == pytest.approx(3600 * 1000)
+
+
+def _stub_manager(monkeypatch, instances):
+    """Point `task_runner._pick_instance` at a fixed instance list."""
+    from types import SimpleNamespace
+
+    import main as backend_main
+
+    class _Manager:
+        def __init__(self, items):
+            self._items = items
+
+        def list_instances(self):
+            return list(self._items)
+
+        def get_instance(self, instance_id):
+            return next((i for i in self._items if i.id == instance_id), None)
+
+    monkeypatch.setattr(backend_main, "get_process_manager", lambda: _Manager(instances))
+    return SimpleNamespace(RUNNING=backend_main.InstanceStatus.RUNNING)
+
+
+def test_a_scheduled_task_never_picks_a_knowledge_base_service(db, monkeypatch):
+    """Audit M11: the "most recently started" pick could land on an embedding server.
+
+    Knowledge services are ordinary instances named `[KB] …`. They do not implement
+    `/v1/chat/completions`, so selecting one makes every tick fail with a 400 — and
+    it is the *likely* pick, because an index usually starts one just before a
+    scheduled task fires.
+
+    Two directions are asserted:
+
+    - the picker skips a non-chat-capable instance even when it is the newest;
+    - a **pinned** non-chat-capable instance is refused with a readable code, not
+      silently swapped for a different model (the user named it).
+    """
+    from types import SimpleNamespace
+
+    import main as backend_main
+
+    status = _stub_manager(
+        monkeypatch,
+        [
+            SimpleNamespace(
+                id="kb", name="[KB] embed", status=backend_main.InstanceStatus.RUNNING,
+                started_at=2.0, is_serving_model=False,
+            ),
+            SimpleNamespace(
+                id="chat", name="chat", status=backend_main.InstanceStatus.RUNNING,
+                started_at=1.0, is_serving_model=True,
+            ),
+        ],
+    )
+    assert status is not None
+
+    picked = task_runner._pick_instance({})
+    assert picked.id == "chat", "the picker chose the knowledge-base service"
+
+    with pytest.raises(task_runner.TaskError) as caught:
+        task_runner._pick_instance({"instance_id": "kb"})
+    assert caught.value.code == "instance_not_chat_capable"
+
+    # Only a non-serving instance running: "nothing to talk to", not a wrong model.
+    _stub_manager(
+        monkeypatch,
+        [
+            SimpleNamespace(
+                id="kb", name="[KB] embed", status=backend_main.InstanceStatus.RUNNING,
+                started_at=2.0, is_serving_model=False,
+            )
+        ],
+    )
+    with pytest.raises(task_runner.TaskError) as caught:
+        task_runner._pick_instance({})
+    assert caught.value.code == "no_instance"
 
 
 def test_resaving_a_schedule_resets_the_anchor_to_milliseconds(db):
@@ -477,3 +551,48 @@ def test_a_broken_task_loop_does_not_block_startup(monkeypatch):
 
     with TestClient(backend_main.app) as client:
         assert client.get("/api/instances").status_code in (200, 401)
+
+
+def test_a_task_created_through_the_real_path_actually_fires(db, monkeypatch):
+    """The deadline written by `create_task` must be comparable with `tick(now)`.
+
+    This is the regression for a unit mismatch that made **every** scheduled task
+    permanently idle: `next_run_at` is stored as a millisecond epoch
+    (`time.time() * 1000`), while `tick()` passes `time.time()` — seconds. The
+    comparison `1.79e9 <= 1.79e12` is never true, so the loop ran, found nothing,
+    and slept.
+
+    The existing tests could not see it: they either set the deadline by hand
+    (`set_next_run(task_id, 1.0)`, long overdue in *either* unit) or called
+    `due_task_ids(time.time())` — the same seconds value — so they agreed with the
+    bug. This one goes through `create_task`, moves the stored deadline into the
+    past **in its own unit**, and asserts that `tick()` runs it.
+    """
+    task = task_runner.create_task("digest", "go", {"kind": "hourly", "hours": 1})
+    stored = task_runner.get_task(task["id"])["next_run_at"]
+
+    # Sanity: the stored value is a millisecond epoch, three orders of magnitude
+    # larger than a seconds epoch. If this ever changes, the conversion in
+    # `due_task_ids` must change with it.
+    assert stored is not None
+    assert stored > time.time() * 10, (
+        "next_run_at is not a millisecond epoch any more; due_task_ids conversion "
+        "must be revisited"
+    )
+
+    # Make it due: one millisecond in the past, in the column's own unit.
+    store.set_next_run(task["id"], time.time() * 1000.0 - 1000.0)
+
+    _patch_manager(monkeypatch, [_FakeInstance()])
+
+    async def fake_collect(instance, payload):
+        return {"content": "ran", "reasoning": "", "usage": {"total_tokens": 1}}
+
+    monkeypatch.setattr(task_runner.chat_collect, "collect_reply", fake_collect)
+
+    assert task_runner.tick() is True, (
+        "tick() found no due task: the stored deadline and `now` are in different "
+        "units"
+    )
+    runs = task_runner.list_runs(task["id"])
+    assert runs and runs[0]["status"] in ("ok", "failed")

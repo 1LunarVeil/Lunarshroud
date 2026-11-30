@@ -146,17 +146,72 @@ def scrub_sensitive_params(params: dict[str, Any]) -> dict[str, Any]:
     自由文本（``--api-key=xxx``），而那份文本会原样进入 history.db 的
     params_json 与预设 JSON，并经 ``/api/presets/{id}/export`` 作为附件外发。
     所以对所有字符串值再跑一遍内容级脱敏。
+
+    **MCP 服务器配置是第三条路径。** ``mcp_servers_json`` 是一段 JSON 字符串，
+    里面的 ``env`` 子对象常常就装着真实密钥。实测（2026-11-27）本函数把它原样
+    返回，而 ``redact_argv`` 会遮同一份内容 —— 于是预设文件、``launch_history``
+    与导出附件都带着明文凭据，命令行预览却是干净的。那种不一致最危险：看过预览
+    的人会以为已经处理过。
+
+    处理方式是**按 JSON 递归遮值，不猜字段名**：任何键名含有
+    key/token/secret/password/credential/auth 的值都换成占位符，其余原样保留
+    （服务器名、URL、参数都要还能读懂）。解析失败时整段替换 —— 一份读不懂的
+    配置不能赌它没有密钥。
     """
     scrubbed = dict(params)
     for key in SENSITIVE_PARAM_KEYS:
         if key in scrubbed:
             scrubbed[key] = ""
     for key, value in scrubbed.items():
-        if key in SENSITIVE_PARAM_KEYS:
+        if key in SENSITIVE_PARAM_KEYS or not isinstance(value, str):
             continue
-        if isinstance(value, str) and "--api-key" in value.lower():
+        if key in MCP_JSON_PARAM_KEYS:
+            scrubbed[key] = scrub_mcp_json(value)
+        elif "--api-key" in value.lower():
             scrubbed[key] = redact_command_text(value)
     return scrubbed
+
+
+#: Parameter keys whose value is a JSON document that may carry credentials.
+MCP_JSON_PARAM_KEYS = frozenset({"mcp_servers_json", "mcp_servers"})
+
+#: Substrings that mark a JSON *key* as holding a secret. Deliberately generous:
+#: a false positive costs one opaque value in an exported preset, a false negative
+#: ships a live credential.
+_SECRET_KEY_HINTS = ("key", "token", "secret", "password", "credential", "auth")
+
+
+def scrubs_as_secret(name: str) -> bool:
+    """Whether a JSON key name looks like it holds a credential."""
+    lowered = str(name).lower()
+    return any(hint in lowered for hint in _SECRET_KEY_HINTS)
+
+
+def scrub_mcp_json(text: str) -> str:
+    """Redact every credential-looking value inside an MCP servers document."""
+    import json
+
+    try:
+        document = json.loads(text)
+    except (TypeError, ValueError):
+        # Unparseable: refuse to persist it verbatim. An MCP config we cannot read
+        # is not evidence that it carries no secrets.
+        return REDACTED_VALUE if text.strip() else ""
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {
+                key: (REDACTED_VALUE if scrubs_as_secret(key) else walk(value))
+                for key, value in node.items()
+            }
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        return node
+
+    try:
+        return json.dumps(walk(document), ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):  # pragma: no cover - walk only emits JSON types
+        return REDACTED_VALUE
 
 
 def redact_argv(argv: list[str]) -> list[str]:

@@ -2051,6 +2051,32 @@ fn open_path_verdict(path: &str) -> Result<&str, String> {
     if !candidate.exists() {
         return Err(format!("path does not exist: {trimmed}"));
     }
+    // **An executable is not "a file to open", it is "a program to run".**
+    //
+    // `ShellExecuteW` on `.exe` starts a process; on `.ps1`/`.bat`/`.cmd` it hands
+    // the file to a shell that executes it. Every caller of this command is a
+    // "reveal in folder"-style button, so a path that reached one of those fields
+    // would turn a click into code execution — and that click *is* the user's
+    // consent, which is what makes it dangerous.
+    //
+    // Nothing is lost by refusing: the launcher never offers to run a file it did
+    // not itself spawn, and a user who wants to start a program has the OS for it.
+    if let Some(extension) = candidate
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+    {
+        const EXECUTABLE_SUFFIXES: [&str; 14] = [
+            "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
+            "msi", "scr",
+        ];
+        if EXECUTABLE_SUFFIXES.contains(&extension.as_str()) {
+            return Err(format!(
+                "refusing to open an executable file ({extension}); this command opens \
+                 documents and folders only"
+            ));
+        }
+    }
     Ok(trimmed)
 }
 
@@ -2167,6 +2193,35 @@ mod tests {
         let text = dir.path().to_string_lossy().into_owned();
         let verdict = open_path_verdict(&text);
         assert!(verdict.is_ok(), "existing dir rejected: {verdict:?}");
+    }
+
+    #[test]
+    fn open_path_refuses_to_run_an_executable_file() {
+        // `ShellExecuteW` on a `.exe` *starts a process*. This command backs
+        // "reveal in folder"-style buttons, so accepting one would let a click become
+        // code execution — and the click is the user's consent, which is precisely
+        // why it must not be the only thing standing between a path and a process.
+        //
+        // The files are created so the *only* reason left to refuse is the suffix:
+        // `exists()` passes, `is_absolute()` passes, and the extension check alone
+        // decides. That matters — asserting against a non-existent `x.exe` would pass
+        // through the `exists()` branch and prove nothing about this guard.
+        let dir = TestDir::new("open-path-exe");
+        for name in ["payload.exe", "run.bat", "run.CMD", "evil.ps1", "macro.vbs"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, b"stub").expect("create test file");
+            let text = file.to_string_lossy().into_owned();
+            let verdict = open_path_verdict(&text);
+            assert!(
+                verdict.is_err(),
+                "an executable ({name}) was accepted for opening: {verdict:?}"
+            );
+        }
+        // A plain document next to them is still fine: the point is the suffix, not
+        // "nothing may be opened".
+        let doc = dir.path().join("notes.txt");
+        std::fs::write(&doc, b"hello").expect("create test doc");
+        assert!(open_path_verdict(&doc.to_string_lossy()).is_ok());
     }
 
     #[test]

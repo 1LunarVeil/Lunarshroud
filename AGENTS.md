@@ -3,6 +3,11 @@
 本文件是给协作者（人或编码代理）的工程规约，只写**从代码里看不出来**的东西：
 某个写法为什么是错的、哪条不变量一旦被破坏就会把已修过的缺陷重新引入。
 
+本项目（LunarShroud）是一个 **AI 全能工作台兼本地模型启动器**：本地 Chat、
+Agent 工具（16 个内置 + MCP 服务器 + 本地工具包）、知识库/RAG 与 llama.cpp
+启动器共用同一套回环、令牌与批准边界。"启动器"只是这个产品的一半，另一半是
+"工作台"——动手前先读 §4 的产品边界。
+
 > 裁判是测试与门禁，不是文档。包括本文件，也包括 `docs/SECURITY_MODEL.md`——
 > 那份文档描述的是**意图**，在它的每条断言被测试钉住之前，请当作未验证。
 > 本项目此前的三个 P1 安全问题，全都属于"文档写了、代码没做"。
@@ -26,7 +31,8 @@ python -m ruff check backend tools         # lint
 python tools/check_release_mirror.py       # 发布镜像门禁（见 §3）
 ```
 
-前端另有 `node --test frontend/tests/*.test.mjs`；Rust 侧 `cargo test`（在 `src-tauri/`）。
+前端另有 `cd ui && npm test`（vitest）与 `npm run test:browser`（Playwright，需要真实后端，
+见 §6）；Rust 侧 `cargo test`（在 `src-tauri/`，`CARGO_TARGET_DIR` 指到仓库外）。
 
 **"CI 绿"不等于"能跑"。** CI 的 PowerShell 步骤用 `shell: pwsh`（PowerShell 7，
 强制 UTF-8），而用户机器上默认是 Windows PowerShell 5.1。已有真实教训：一个
@@ -331,8 +337,8 @@ Tauri 默认的 `%LOCALAPPDATA%\<identifier>`：受限令牌/沙箱下该目录�
 
 *为什么*：旧实现把 Promise 当成成功并立即关闭，保存失败时用户既看不到错误、也丢失
 输入；聊天设置还会在失败后继续提示“已保存”。
-*钉它的测试*：`frontend/tests/runtime.test.mjs` 的 `modal actions await...`、
-`chat settings` 失败的浏览器验收（内部整改记录，不发布）。
+*钉它的测试*：`ui/tests/` 的 vitest 套件与 `ui/tests/browser/` 的对话框验收
+（弹窗动作在失败时必须保持打开，且成功提示只能在 API 成功后出现）。
 
 ### 2.21 日志缓冲同时受行数与字节预算约束
 
@@ -344,14 +350,27 @@ Tauri 默认的 `%LOCALAPPDATA%\<identifier>`：受限令牌/沙箱下该目录�
 
 ### 2.22 异步页面加载必须带请求代次
 
-会话详情、预设详情、历史详情、Dashboard 异步订阅、参数命令预览等“最后响应获胜”
-的路径必须使用 `createRequestGate`（或等价 token）；离开页面/切换目标后不得再用旧
-响应写状态。
+> **2026-11-30 更正：这条规则此前是"文档写了、代码没做"。** 它点名了
+> `createRequestGate`，但那个函数**不存在**——`grep` 全仓零命中。于是会话详情
+> 加载（`ChatPage.loadConversation`）一直没有代次检查：先点 A 再点 B，A 的慢响应
+> 后到就会覆盖 B 的转写（审计 M20）。这是"裁判是测试与门禁，不是文档"那条警告在
+> 新功能上的重演。函数现已实现（`ui/src/lib/requestGate.ts`）并在 ChatPage 接入。
 
-*为什么*：慢响应覆盖新选择会让消息写入错误会话、对错误预设执行删除，或让命令预览
-与实际启动参数不一致。
-*钉它的测试*：`frontend/tests/runtime.test.mjs` 的 `createRequestGate...`；浏览器验收
-覆盖了聊天/预设快速切换和设置保存失败。
+"最后响应获胜"的路径必须使用 `createRequestGate`：`begin()` 取票据 → `await`
+之后用 `isCurrent(ticket)` 判定 → 目标清空/卸载时 `cancel()` 作废全部在途请求。
+适用于会话详情、历史详情、Dashboard 异步订阅、参数命令预览。
+
+*为什么*：慢响应覆盖新选择会让消息写入错误会话，或让命令预览与实际启动参数不一致。
+这类缺陷只在慢后端上出现，快机器上的单元测试与浏览器测试都看不见。
+
+*一个实现细节*：`isCurrent(0)` 必须为假。`0` 是"从未发起过请求"的哨兵；若它与
+`latest` 的初值相等，一个未初始化的票据就会通过——这条断言在写
+`requestGate.test.ts` 第一版时就抓到了。
+
+*钉它的测试*：`ui/tests/requestGate.test.ts`（旧票据被拒、取消后全部作废、
+`0` 永不命中）；`test_frontend_contracts.py` 断言 `ChatPage` 的详情加载在 `await`
+之后**真的调用了** `isCurrent`——只扫描"文件提到 createRequestGate"是不够的，
+导入一个工具而不调用它照样是死代码。
 
 ### 2.23 知识服务必须走 ProcessManager，并按阶段卸载
 
@@ -384,7 +403,8 @@ Markdown 导出同样保留。检索失败不得回退成“无引用正常回�
 *为什么*：前端若自己拼引用，历史重载、导出和不同客户端会各说各话；失败静默
 降级则让用户误以为回答有资料支撑。
 *钉它的测试*：`test_chat_api.py::test_chat_proxy_injects_knowledge_and_returns_citations`、
-`frontend/tests/chat.test.mjs` 的引用导出测试。
+`test_frontend_contracts.py::test_every_custom_response_header_the_frontend_reads_is_cors_exposed`
+（引用头的跨源可读性），以及 `ui/tests/browser/core-paths.spec.ts` 的引用渲染路径。
 
 ### 2.26 浏览器验收不得靠内联脚本绕过 CSP
 
@@ -393,30 +413,42 @@ Playwright 测试注入 axe 必须经同域路由加载脚本，不能 `addScrip
 
 *为什么*：应用 CSP 是 `script-src 'self'`，内联注入会让“测试通过”依赖关掉真实
 安全策略；后台 dev server 泄漏则会让后续端口检查假绿。
-*钉它的测试*：`frontend/tests/browser/core-paths.test.mjs`；CI 的
-“Browser core-path, accessibility and performance gate”步骤。
+*钉它的测试*：`ui/tests/browser/core-paths.spec.ts` 与 `a11y.spec.ts`（axe 经同域
+`/axe.min.js` 加载）；CI 的 “Browser core-path, accessibility and performance gate” 步骤。
 
-### 2.27 被提升到共享工具栏的控件不得依赖 root 委托
+### 2.27 被提升到共享容器的控件不得依赖局部委托
 
-`workspace.js` / `observability.js` 会把子模块的 `.page-actions` **整块搬进**共享
-工具栏。搬走之后这些节点就**不在子模块 `root` 的子树里**，于是：
+> **2026-11-27 重写。** 本条此前用 `workspace.js` / `observability.js` / `.page-actions` /
+> `.segmented-btn` / `data-quick-launch` 举例 —— 全部随 1.0 的 `frontend/` 删除，
+> `grep` 零命中，而且它断言"`core-paths.spec.ts` 只读 `.segmented-btn.active` 文本"
+> 也已经不成立（那份 spec 现在用 `data-testid` + `aria-current`）。原理仍然有效，
+> 所以保留的是原理与当前的落点。
 
-- 挂在 `root` 上的委托监听器永远收不到它们的点击；
-- `root.querySelectorAll(...)` 也再也找不到它们（同步 active 状态会静默失效）。
+**规则。** 一个控件被移到它原先所在组件的子树之外时（React 里的 portal、
+`Dialog` 的 `DialogContent`、设置浮层、共享工具栏），**不能**继续依赖原组件的
+事件委托或 `querySelector`：
 
-控件要活着，必须**握住节点本身**：监听器绑在控件容器上（节点移动时监听器跟着
-走），状态同步用 init 时捕获的节点引用，不要用 `root` 现查。
+- 委托监听器绑在旧容器的 DOM 上，节点搬走后事件不再经过它；
+- 旧组件用 `ref.current.querySelectorAll(...)` 同步状态时，搬走的节点已经查不到。
 
-*为什么*：实测踩过——“卡片/列表”切换开关点下去**完全无反应**，而原有的
-`core-paths` 浏览器测试只断言 `.segmented-btn.active` 的文本是“卡片”，于是它
-**因为开关是死的才一直绿**。同类问题还有 `models.js` 的委托顺序：
-`[data-quick-launch]` 嵌在带 `data-open-model` 的 `<article>` 里，先匹配卡片分支
-就会 `return`，所以“快速启动”按钮其实从未被点到过。更具体的动作必须排在前。
-*钉它的测试*：`frontend/tests/browser/deep-paths.test.mjs` 的
-`every non-destructive control on a tabbed page actually does something`
-（逐个点击，要求 DOM 变更/请求/弹窗/toast 至少发生一个）与
-`model cards: detail, view toggle and quick-launch preflight are real interactions`
-（断言行数与卡片数相等、断言取消预检后没有新建实例）。
+控件要活着，必须**握住节点本身**：监听器绑在控件自己的元素上（React 里就是该元素的
+`onClick`，因为它随节点一起移动），状态用 React state 而不是 DOM 查询。
+
+*为什么*：1.0 实测过"卡片/列表"切换开关点下去完全无反应，而当时的浏览器测试
+只断言激活项的文本 —— 于是它**因为开关是死的才一直绿**。同类还有委托顺序：
+更具体的动作（行内"快速启动"）嵌在更宽的动作（"打开卡片"）里，先匹配宽的那个
+就 `return`，内层按钮从未被点到。**更具体的动作必须排在前。**
+
+*当前落点*：`SettingsSheet` 的 15 个分区、`ChatInspector` 的双视图、`ModelPickerDialog`
+都是渲染在页面子树之外的浮层；它们的交互全部走组件自身的 handler，没有一处
+依赖父级委托。
+
+*钉它的测试*：`ui/tests/browser/`（`core-paths.spec.ts` 用 `data-testid` 逐个交互点，
+`settings-and-params.spec.ts` 断言设置浮层内的控件真的改变状态）。
+**边界诚实披露**：2.0 迁移时 1.0 的 `deep-paths.test.mjs`（"逐个点击每个非破坏性控件，
+要求 DOM 变更/请求/弹窗/toast 至少发生一个"）**没有被移植**，所以"某个控件看起来在
+但点了没反应"这一类缺陷仍然没有穷举门禁覆盖。要恢复它，需要在
+`ui/tests/browser/` 新增逐个控件的点击套件。
 
 ### 2.28 全文检索的查询必须拆成子句，不能整句加引号
 
@@ -443,9 +475,9 @@ test_fts_search_matches_a_paraphrased_question`（改回整句加引号必红）
 已添加，而那份资料其实从未入库，用户不会再去查。这是 §2.24 的同一条不变量在
 “选择”而不是“配额”上的形式。
 *钉它的测试*：`test_knowledge_extract.py::
-test_collect_paths_refuses_a_named_path_that_does_not_exist`、
-`frontend/tests/browser/adversarial.test.mjs` 的第一条（要求 400 + 本地化 toast
-+ 弹窗保持打开且输入不丢）。
+test_collect_paths_refuses_a_named_path_that_does_not_exist`（后端）；
+前端那半（要求 400 + 本地化 toast + 弹窗保持打开且输入不丢）**当前无门禁** ——
+1.0 的 `adversarial.test.mjs` 未随 2.0 迁移。
 
 ### 2.30 知识服务必须用 lease()，且复用不得夺走回收权
 
@@ -638,10 +670,19 @@ await page.evaluate(() => {
 
 **规则。** ①任何工具路径必须先 `Path.resolve()` 再与授权根比较，绝对路径 / UNC /
 盘符相对路径 / `..` 逃逸一律拒绝；②`run_command` **永不**带 shell（`shell=False`
-+ argv 列表），且子进程环境必须经 `sanitized_child_env()`；③写操作与命令**逐次批准**，
-待批准时循环必须**挂起**——既不执行也不丢弃，超时按拒绝处理；④**`argv[0]` 的裸名
-不得交给 `CreateProcess` 直接解析**，必须先用 `which_on_path` 解析成绝对路径，解析
-不出来就拒绝。
++ argv 列表），且子进程环境必须经 `sanitized_child_env()`；③待批准的调用时循环必须
+**挂起**——既不执行也不丢弃，超时按拒绝处理；④**`argv[0]` 的裸名不得交给
+`CreateProcess` 直接解析**，必须先用 `which_on_path` 解析成绝对路径，解析不出来就拒绝。
+
+**③ 的适用范围（2026-11-27 修订）。** "要不要批准"不再是常量：`request` 档每次
+都问、`delegate` 只问高风险调用、`auto`/`full` 不问（见 §4 的四档与
+`backend/core/tool_permissions.py`）。**但这条不变量的实质没有被放宽** —— 它要求的是
+"需要批准时，循环必须挂起而不是跳过、不是超时放行"。`test_tool_permissions.py`
+的 `TestGuardsAreNotPartOfTheDial` 钉住另外三条与档位无关；审批门的挂起语义由
+`test_agent_tools.py` 的批准门用例钉住。
+
+**①的适用范围。** 路径必须落在授权根内这一点，只有 `full` 档解除。UNC 在**任何**
+档位都被拒绝，因为那属于出站连接而不是"本机哪个位置"。
 
 *为什么*：这套能力的边界只能由代码保证，不能靠模型的判断。字符串前缀比较会被一条
 `link -> C:\Users` 绕过；带 shell 的 argv 会让 `&&` 和反引号变成程序；而"跳过未决
@@ -878,23 +919,312 @@ Rust 外壳的 `data_dir_candidates` 必须逐条复刻同一顺序，否则外�
 目标在源内、不可写、WAL 内容、损坏库按字节复制、有实例时 409）、
 `test_regressions.py::test_frozen_data_dir_falls_back_when_appdata_is_unwritable`。
 
-### 2.48 联网搜索是唯一出站功能，必须三重开启且逐次批准
+### 2.48 联网搜索：默认开启、内置服务商、逐次批准；代理只对**回环**禁用
 
-**规则。** `web_search` 只有在**全局开关开 + 端点已配置 + 该会话勾选**三者齐备
-时才被声明；缺任一条连工具声明都不出现。端点由用户提供（代码里不得内置搜索
-服务），默认只接受回环地址；请求 `trust_env=False`、`follow_redirects=False`；
-响应受字节与条数双上限；每一次调用单独批准，批准条显示查询词。
+> **2026-11-30 重写。** 旧规则是"默认关闭 + 端点必须由用户提供 + 只接受回环地址"。
+> 用户否决了它：*"联网搜索后台开关应该始终保持开启状态，在应用内是否启用由用户
+> 决定…那你搞出来干嘛…记住，数据保存在本地，不意味着不能从外界获取信息！"*
+> 旧规则的实际效果是发布了一个只能靠自建 SearXNG 才能打开的headline 能力。
 
-*为什么*：`docs/OFFLINE.md` 的离线契约是产品承诺，而搜索是唯一主动出站的动作。
-三重条件各自能独立漂移（设置开着但没端点、端点配了但会话没勾），任何一条单独
-成立就开始发请求，都会让"我的查询去了哪里"失去可解释性。
+**规则。** 三条：
 
-*钉它的测试*：`test_web_search.py`（关闭态拒绝、远端端点拒绝、不跟随重定向、
-不走环境代理、超大响应拒绝、非 http(s) 结果被丢弃、声明只在开启时出现）、
-`test_offline_contract.py::test_web_search_is_the_only_network_feature_and_it_is_off_by_default`。
+1. **默认可用。** `web_search_enabled` 默认 `True`，`web_search_provider` 默认
+   `wikipedia`（免密钥、无端点）。产品内置服务商目录
+   （`backend/core/web_search_providers.py`：`wikipedia` / `duckduckgo` / `searxng` /
+   `tavily` / `custom`），用户只决定**在应用内是否启用**，不再需要先搭服务。
+   免密钥服务商必须真的能出结果——"开箱可用"是验收项，不是文案。
+2. **每一次调用单独批准。** 批准条显示查询词；`disabled_auto_approve_tools` 对
+   联网工具意味着"连会话内免批准都不给"。四档权限**不改变**这一条
+   （§2.54 的例外名单）。
+3. **代理语义按流量方向分，不按模块分。** 回环流量（用户自填的 SearXNG / custom
+   端点）必须 `trust_env=False`（§2.10）；**远端公网流量必须允许系统代理**——
+   只强制前者会把"浏览器能上网、搜索超时"变成常态。两者都 `follow_redirects=False`。
+
+*为什么*：搜索是产品能力，把它的默认值设成"关闭"等于没做。而 `trust_env=False`
+被当成"所有网络请求的纪律"是 §2.10 的误读——那条讲的是本地健康探测，不是出站。
+2026-11-30 实测：本机只能经 `https_proxy=127.0.0.1:7890` 出网，强制绕过代理后
+Wikipedia 在 TLS 握手超时，而同一台机器的 `curl` 走代理返回 200。
+
+*又一个真实教训*：Wikimedia 对**没有 User-Agent** 的请求直接 403
+（`Please set a user-agent`）。所以远端服务商必须带一个可联系的标识
+（`USER_AGENT`，含项目 URL），不能冒充浏览器——冒充 UA 正是这类策略要惩罚的行为。
+
+*钉它的测试*：`test_web_search.py` 的
+`test_search_is_usable_out_of_the_box_with_a_keyless_provider`（默认 provider 免密钥
+免端点）、`test_remote_providers_honour_the_system_proxy_while_loopback_endpoints_do_not`
+（**双向**：远端不得 `trust_env=False`、用户端点必须 `trust_env=False`，并断言 UA
+存在）、`test_the_provider_user_agent_is_a_contactable_identifier`、
+`test_a_keyless_provider_without_a_user_agent_is_refused_upstream`、关闭态拒绝、
+不跟随重定向、超大响应拒绝、非 http(s) 结果被丢弃、声明只在开启时出现、
+`test_the_frontend_provider_list_matches_the_backend_closed_set`（设置页与服务商闭集
+双向对账）；`test_offline_contract.py` 钉默认值，`test_tools_catalog.py` 钉
+"默认即可用"。代理语义的红-绿已实测：把远端客户端改回 `trust_env=False`，
+该用例报 `assert False is not False`。
+
+### 2.49 客户端方法必须有调用点，或有一条写下来的理由
+
+**规则。** `ui/src/lib/api/index.ts` 里每个 `XxxApi.method` 要么在 `ui/src` 内有
+调用点，要么进 `test_frontend_contracts.py` 的 `INTENTIONALLY_UNWIRED` 冻结名单
+并写明理由。两个方向都断言：未列出且无调用 → 红；已列出但现在有调用 → 也红
+（否则名单会烂成一份借口清单）。
+
+*为什么*：2026-11-26 清查时 **21 个**客户端方法零调用，而对应的后端路由、测试、
+双语文案全都完整——模型默认值、参数配方、失败诊断、复制启动命令、清空全部会话、
+数据目录回滚、提示词编辑、项目改名/删除、定时任务编辑。这些在每个"止步于 API 边界"
+的测试里都不可见，却一直在被维护。这就是一个仓库变成"没人能用的功能博物馆"的
+具体机制。
+
+*同一批里还有四条**两侧同时漂移**的契约*，形态各不相同，但都表现为
+"HTTP 200 + 结构良好的响应 + 空白界面"：
+
+| 形态 | 后端真值 | 前端声明 | 后果 |
+|---|---|---|---|
+| 裸数组 vs 信封 | `GET /api/history` 返回 `list[dict]` | `{records: HistoryRecord[]}` | 历史页永远"无记录" |
+| 帧缺判别字段 | 日志帧无 `type` | 按 `type === 'logs'` 硬门过滤 | 日志页永远空 |
+| 扁平字典 vs 列表 | recipes 返回扁平对象 | `{recipes: ApiServerRecipe[]}` | 接入片段整块不渲染 |
+| 字段名臆造 | `bytes` / `valid` / `include_logs` | `size` / `verified` / `includes_logs` | 备份大小恒为 `—` |
+
+外加一条**能力通路整体断开**：`streamTurn` 从 `message.content` 建历史、硬传
+`attachments: []`，注释写着"图片已经在用户消息里"——图片在数据库里，不在请求里，
+于是视觉对话端到端从未工作过。
+
+*钉它的测试*：`test_every_client_method_has_a_caller_or_a_written_reason`、
+`test_the_history_list_call_matches_the_bare_array_route`、
+`test_every_instance_log_frame_carries_its_type`、
+`test_the_api_server_recipes_call_matches_the_route`、
+`test_the_backup_entry_type_matches_user_backup_rows`、
+`test_the_chat_send_path_carries_message_attachments_to_the_model`、
+`ui/tests/browser/wave1-truth.spec.ts`（真后端 + 真实例，读存储状态与原始帧）。
+
+*一个测试陷阱*：这五条我都做了红-绿（退回错误版本、看它变红、记录红字）。其中
+`test_the_edit_message_call_matches_the_route_reply` 的第一版用
+`"title: string | null" not in` 做否定断言，而 `conversation_title: string | null`
+**包含**该子串——它会在正确代码上误报。改成解析泛型参数、比对字段集合才对。
+
+### 2.50 MCP 与工具目录：新增的执行通道必须复用既有守卫
+
+> 2026-11-28 新增。工具/MCP 落地后，"模型可以动手"的通道从内置工具一条扩成了
+> 三条：**内置 16 个工具**（`backend/core/agent_declarations.py` 声明 + 前端镜像
+> `ui/src/lib/ported/chatTools.ts`，两侧集合由
+> `test_frontend_contracts.py::test_the_frontend_and_backend_agree_on_the_tool_catalogue`
+> 钉住）、**MCP 服务器**（`backend/core/mcp_registry.py` 登记、
+> `backend/core/mcp_client.py` 传输、`backend/core/mcp_tools.py` 接入声明与执行）、
+> **本地工具包**（`backend/core/tools_dir.py`，用户往数据目录的 tools 子目录放
+> `tool.json` manifest）。三条通道的守卫都是复用，不是重新发明。
+
+**规则。** 七条，缺一条就是把已付过学费的缺陷在新文件里重新引入一遍：
+
+(a) **stdio spawn 在每次运行时都重新解析 `argv[0]`。** 注册表保存时的校验
+（`validate_server` 走 `which_on_path`）不算数——注册表是数据目录里一份**手编
+JSON**，PATH 会变、文件会被删。实测在 backend CWD 种一个同名 exe 后，裸名会按
+**父进程**的 cwd 解析（§2.37④ 的同类缺陷在 MCP 路径上原样复现）。所以每次
+spawn 重走 `which_on_path`，解析不出就拒绝；工具包执行同理复检。不信任任何
+"扫描时/保存时验过一次"的缓存。
+
+(b) **子进程环境 = `sanitized_child_env()` 打底 + 用户 env 叠加。** 用户配置的
+值赢，但 `LUNARSHROUD_*`（会话令牌）必须先被剥掉（§2.4）；工具包走
+`minimal_child_env()`（`agent_commands` 里的允许清单收紧版，实测继承环境会把
+`OPENAI_API_KEY` 泄进工具结果）。`mcp_client` 与 `tools_dir` 都不得把原始环境
+直接交给子进程。
+
+(c) **HTTP 传输（sse / streamableHttp）必须 `trust_env=False` +
+`follow_redirects=False`，且回环判定独立于注册表校验。** 一次回环 RPC 不得绕道
+系统代理（§2.10），也不得静默跟到一个审批卡没显示过的主机。注册表是手编的，
+客户端**每次调用**都重新检查 URL 是否回环；远端需要
+`LUNARSHROUD_ALLOW_REMOTE_ENGINES=1`，与引擎注册表同一开关（§2.38）。
+
+(d) **MCP 调用恒按 `high` 分级，与档位无关。** 第三方工具行为不可知，`delegate`
+档因此每次都问（分级出自 `mcp_tools.MCP_TOOL_RISK`，不是逐个标）。已知边界
+（诚实披露）：`auto` / `full` 不询问是四档拨盘的定义本身（§4）。
+`disabled_auto_approve_tools` 的语义是"**连会话内免批准都不许**"：聊天执行端点
+的语义就是每次一张卡，UI 不得为这类工具提供"本会话总是允许"选项——
+`ChatPage.canSessionAllowTool` 只对 16 个静态内置工具放行，`mcp__` / `tool_`
+前缀与 `web_search` / `web_fetch` 一律不提供；工作台循环里的 `allow_session`
+短路由目前仍由 `agent_batch` 的通用逻辑处理，这是披露过的边界，不是"已闭合"。
+
+(e) **工具包默认停用、有错的包拒绝启用、执行时复检。** 启用状态写在数据目录的
+`tools-state.json`，**永不回写**用户的 `tool.json` manifest（覆盖手写内容等于
+毁掉 diff）。`command` 与 `args` 完全由 manifest 固定——本 wave 模型不能提供
+argv（模型提供的 argv 是命令注入的第一个来源）。wire 名 `tool_<pack>` 与 MCP 的
+`mcp__<server>__<tool>` 一样是动态名，**不进**静态目录镜像。
+
+(f) **env 的值在每一条响应路径上都是掩码。** 目录 API（`backend/api/tools.py`）
+与任何回显注册表的地方只出键名或掩码（§2.40 的同一纪律——"只修 GET"在这里
+等价于没修）。
+
+(g) **离线契约覆盖这三条通道。** `mcp_enabled` 默认 `False`（`DEFAULT_CONFIG`）；
+离线门禁的回环字面量扫描必须把 MCP 模块扫进去；工具包是"本地 manifest 里的一条
+固定命令"，构造上不联网。目录 GET 是 cache-only 的：渲染一张工具页不得有
+"顺带起了三个 MCP 服务器"的副作用，探测/刷新必须是显式 POST 动作。
+
+*为什么*：§2.1 / §2.4 / §2.10 / §2.37 / §2.48 的每一条教训都是在**当时的**
+执行通道上付过学费的。加一条新通道时最廉价的写法永远是"在新文件里自己写一套"，
+而那正是把裸名劫持、令牌外泄、代理绕道、静默重定向在新通道上原样复活。
+
+*钉它的测试*：`backend/tests/test_mcp_client.py`（23 条，含 CWD 植入件拒绝、
+环境回显清洗、超时杀整树）、`backend/tests/test_mcp_registry.py`（49 条）、
+`backend/tests/test_mcp_tools.py`（25 条，high 分级 + slug 消歧 +
+`auto_approve_blocked`）、`backend/tests/test_tools_dir.py`（28 条）、
+`backend/tests/test_tools_catalog.py`（14 条，鉴权 + env 掩码）、
+`backend/tests/test_chat_mcp_integration.py`（16 条，代理合并 + 执行门禁）、
+`backend/tests/test_builtin_tool_expansion.py`（49 条，沙箱拒绝 + 记忆往返）、
+`backend/tests/test_offline_contract.py`（MCP 模块的回环扫描与默认值）；前端
+`ui/tests/toolSelection.test.ts`、`ui/tests/toolActivity.test.tsx`、
+`ui/tests/composerPillInspector.test.tsx` 与浏览器验收
+`ui/tests/browser/composer-pills.spec.ts`、`ui/tests/browser/tools-page.spec.ts`。
+
+### 2.51 参数编辑器只放"启动模型"需要的参数，说明在 `?` 里
+
+**规则。** `ParamMeta` 的作用域由 `GROUP_SCOPE` 从 `group` 派生并随 schema 下发
+（`launch` / `runtime` / `service` / `conversation`）；启动编辑器只渲染
+`launch`。采样（`runtime`）在对话检查器逐次调，监听地址与密钥（`service`）
+属于 API 服务页，工具/MCP 开关（`conversation`）属于会话与设置。每一行**只有
+一个控件高**，说明放在标签后的 `?` 里，不再有"展开说明"链接与常驻摘要行。
+
+*为什么*：92 个参数各带一行摘要和一个展开链接，用户的原话是"哪怕拼命滑动鼠标，
+可能也得很长时间才能见底"。LM Studio 能在两下滑动里过完，是因为它一行一个控件、
+散文在 `?` 后面。空间不是审美问题——它决定用户会不会去调参数。
+
+*钉它的测试*：`test_reliability_features.py::test_every_parameter_declares_a_scope_and_only_launch_is_editable`
+（每个 group 必须有作用域；sampling/server/agent 不得是 `launch`；
+`ctx_size`/`n_gpu_layers` 必须是 `launch`）；`ui/tests/browser/settings-and-params.spec.ts`
+（默认只有一组两个控件、采样分组不出现、单行高度 `getBoundingClientRect` ≤ 40px、
+说明在 `?` 里且"展开说明"文本为 0）；`ui/tests/permissions.test.ts` 钉住前端
+按作用域过滤的入口。
+
+### 2.52 "按模型记住设置"存在后端，且勾选框必须双向生效
+
+**规则。** 参数记忆写 `data/model-defaults/md_<hash>.json`（`/api/models/defaults`
+的 user 层），不是 localStorage。勾选：进入模型时恢复 user 层，启动成功后写入；
+不勾选：**两边都不做**。清除只走 `DELETE /api/models/defaults`。
+
+*为什么*：localStorage 版本有三处实测缺陷——换机器/清缓存即丢；勾选框从不被读
+（取消勾选照样保存照样恢复）；用户套用的显式参数会被记忆恢复覆盖。而预设那一层
+（`presets/*.json`）被整体移除，正是因为它要求用户"记得保存、记得命名、记得选"，
+而 everyday case 只是"这个模型上次怎么跑的"。记忆跟数据目录走，才会跟着备份与
+迁移一起移动。
+
+*钉它的测试*：`test_frontend_contracts.py::test_the_preset_feature_is_gone_from_every_layer`
+（预设的路由/页面/客户端/导航全部不得存在，且替代路径的四个调用点必须存在）；
+`test_extra_args.py::test_per_model_defaults_reject_managed_flags`（受管控参数不得
+写进模型设置）；`ui/tests/browser/settings-and-params.spec.ts` 的
+"remembered settings come back, and a launch lands in the conversation"（读回
+`GET /api/models/defaults`，不看表单文本）。
+
+### 2.53 启动成功必须离开编辑器、进入对话，并绑定新实例
+
+**规则。** 参数编辑器与模型库的"启动"路径在 `instancesApi.create` 成功后：
+关闭对话框 → 写 `handoff.requestChatInstance(instance.id)` → `navigate('chat')` →
+toast 带**真实** `{name}`/`{port}`。`ChatPage` 消费该 handoff，优先绑定这个实例。
+
+*为什么*：旧行为是对话框留在原地、右下角弹一个占位符未替换的 toast
+（`dash.launched` 被无参调用，屏幕上显示字面量 `{name}（端口 {port}）`），
+用户还得手动关窗、手动切页，然后聊天页可能绑到"另一个正在跑的实例"。
+
+*钉它的测试*：`ui/tests/browser/settings-and-params.spec.ts` 的同一条用例
+（对话框消失、composer 可见、POST body 带记忆值、toast 含真实端口）。
+
+### 2.54 权限四档必须贯通聊天执行端，联网工具始终逐次批准
+
+**规则。** `POST /api/chat/tools/execute` 与 `/preview` 接收 `permission_level`，
+经 `tool_permissions.normalize` 校验后传给 `agent_tools.run` / `agent_preview.describe`；
+`full` 是唯一**不要求**已授权目录的档位。前端 `requiresApproval()` 决定是否渲染
+批准卡；`web_search` / `web_fetch` 在任何档位都返回 true。没有工作目录时仍声明
+**无需文件系统**的工具（联网、记忆、思考）。
+
+*为什么*：四档只在 `agent_registry`（一个产品里不存在的界面）被读过，聊天执行端
+恒用默认 `request`——设置页改档位对用户可观察的行为零影响。而"无工作目录则零
+声明"让联网搜索的图标看起来可用、点下去什么也不发生。
+
+*钉它的测试*：`test_chat_mcp_integration.py` / `test_chat_tool_loop.py`（执行门禁）、
+`ui/tests/permissions.test.ts`（四档 × 读/写/高风险/联网；无根时的声明集合）。
+
+### 2.55 壁纸只有一层图像 + 一个可选遮罩，且"可见度"就是图像 alpha
+
+**规则。** `wallpaper_visibility`（0–100）直接是图像透明度；`wallpaper_fade` 用
+`mask-image` 做渐隐，**不得**再叠一层主题色渐变。`chat_background_opacity` 与
+`background_whole_window` 已被取代，不得重新出现。
+
+**`wallpaper_conversation_visibility` 是同一个 alpha 的第二个取值，不是一层遮罩。**
+唯一那层图像由 `body::before` 画；会话内按该值重设它的 alpha（`App.tsx` 的
+wallpaper effect），**转写区不得挂载自己的壁纸副本或画布 scrim**。
+
+*为什么*：旧渲染把同一个滑杆在两条渲染路径上解释成两种含义（"遮罩多厚"与
+"scrim 多少"），并叠了四层主题色（图像 `1-o`、恒定 46/16/46 渐变、面板 58%/
+44%、会话 35%），所以同一张图在首页与对话里看起来是两张；用户对照 Unsloth 的
+原话是"同一张壁纸，渲染出来是一种效果，在我们这又是另一种效果"。
+
+**2026-11-30 的第二层根因**：`ChatThread` 里还留着**第二套壁纸实现**
+（`BackgroundLayer`：自己的图像副本 + `--canvas` scrim = `1 - 对话可见度`）。
+默认值 `0` 让它算出 **opacity 1.0**，即整片转写区被实心画布盖住；而"只在参数选择
+时才露出原貌"正是因为那个对话框把 `ChatPage` 卸载了。用户的原话是
+"不透明浮层仍然存在…仅有在参数选择的时候会漏出原貌"。同一个渲染职责一旦有两处
+实现，两处就会各自解释同一组设置——所以要删的是**那一整套**，不是调它的数值。
+
+*钉它的测试*：`test_regressions.py::test_wallpaper_visibility_and_blur_are_ranged`
+（新键区间 + 闭集 + 旧键必须不存在）；`ui/tests/browser/scheduled-and-projects.spec.ts`
+的 `the whole-window wallpaper paints a real layer behind the app`（层是
+`fixed`/`pointer-events:none`/body 透明/`background-size` 跟随 fit/`mask-image` 是渐变）
+与 `the conversation visibility is the picture alpha, not an opaque veil`
+（写真实配置：首页 alpha = 80，进会话后 alpha = 25，且
+`chat-background` / `chat-background-scrim` 必须**不存在**）。
+
+### 2.56 项目的 `working_folder` 在**创建与移动**两条路径上都必须变成 `tool_root`
+
+**规则。** 在项目内新建会话继承 `working_folder`；把已有会话移入项目同样写入；
+移出或删除项目时**只清理等于该项目目录的 `tool_root`**（用户自己选过的目录不动）。
+
+*为什么*：项目模型里"有工作目录"就是 Agent 能力本身，而此前只有创建路径继承，
+移动路径不继承——于是唯一给已有会话授权的办法是删掉重建，"移入项目"是个静默
+无效的操作；而删除项目会把不该撤销的授权一起撤掉。
+
+*钉它的测试*：`test_projects.py` 的三条（指派继承、用户自选目录不被清除、
+删除项目只清继承值）。
+
+**项目创建只有一个入口：项目区.** 2026-11-30 用户再次指出"仍然可以通过对话进行
+项目新建"。对话 `⋯` 菜单里曾有一个"新建项目"，夹在"导入"和两条清理命令之间——
+一个功能藏在三步之外、紧挨着破坏性操作，于是"项目区"看起来只是展示。
+现在 `project-create-open`（项目区标题栏）是唯一创建入口，对话行里只保留
+**把已有会话移入项目**（`chat.projectAssign`），因为那是会话自己的属性。
+
+*钉它的测试*：`test_frontend_contracts.py::test_project_creation_has_exactly_one_entry_point`
+（正向断言项目区入口存在、反向断言菜单块里没有 `chat.projectCreate`、且断言
+`chat.projectAssign` 仍在——只测"删掉了"的套件分不清"入口消失了"和"整个功能没
+了"）。红-绿已实测：把菜单项加回去，该用例立刻在切片断言上变红。
+
+### 2.57 `open_path` 只开文档与文件夹，绝不启动程序
+
+**规则。** `open_path_verdict` 必须拒绝可执行后缀（`exe/com/bat/cmd/ps1/psm1/
+vbs/vbe/js/jse/wsf/wsh/msi/scr`），并保持既有的绝对路径、UNC、URL、存在性检查。
+
+*为什么*：`ShellExecuteW` 对 `.exe` 就是**启动进程**，对 `.ps1`/`.bat`/`.cmd` 是
+交给 shell 执行。这条命令背后全是"在文件夹里显示"之类的按钮，所以一个落到那些
+字段里的路径会让**一次点击变成代码执行**——而那次点击正是用户以为的"同意"。
+外部审计 M6（2026-11-29）指出此前没有任何后缀检查。
+
+*钉它的测试*：`src-tauri/src/lib.rs` 的
+`open_path_refuses_to_run_an_executable_file`。它**真的创建**这些文件再断言被拒，
+否则 `exists()` 分支会让断言通过、什么也没证明（同类陷阱见 §2.37 的裸名劫持）；
+同一用例还断言同目录的 `.txt` 仍可打开，防止把守卫做成"什么都不许开"。
+
+### 2.58 `web_fetch` 拒绝链路本地与云元数据地址
+
+**规则。** `web_fetch.validate_url` 拒绝 `169.254.0.0/16`（含
+`169.254.169.254`）、IPv6 链路本地，以及 `metadata.google.internal` 等已知
+元数据主机名。**回环与私网保留**：用户跑本地文档服务是正常用途，而批准条会显示
+完整 URL。
+
+*为什么*：fetch 的 URL 来自**模型**，控制手段只有批准卡。云元数据端点不是网页，
+它回答的是这台机器的实例凭据——"抓一个 URL"不该等价于"读走云上密钥"。
+这是审计 M4（2026-11-29）的一部分。
+
+*钉它的测试*：`test_web_search.py::test_fetch_refuses_cloud_metadata_and_link_local_addresses`
+（双向：五条拒绝 + 三条放行，放行那半防止守卫退化成"拒绝一切"）、
+`test_fetch_honours_the_system_proxy_but_never_follows_a_redirect`
+（与 §2.48 同一条代理语义，此前 `web_fetch` 也错用了 `trust_env=False`）。
+
 
 ## 3. 发布镜像与门禁
-
 `github/` 是**精选的公开镜像**，不是工作树快照。任何被镜像文件的改动，
 改完必须：
 
@@ -930,8 +1260,74 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
 
 ## 4. 产品边界（不要重新提议）
 
+- **不提供预设（2026-11-29 删除整条通道）。** 预设要求"记得保存、记得命名、记得
+  选"，而 everyday case 只是"这个模型上次怎么跑的"。替代品是参数编辑器底部的
+  **按模型记住设置**，存后端的 `data/model-defaults/md_<hash>.json`（跟着数据目录
+  走，因此跟着备份与迁移走）。不要以"跨机器搬运一套参数"为理由重新引入预设：
+  需要一个可分享的配置时，导出该模型设置文件即可。历史记录里的 `preset_id`
+  列保留只读兼容，写入恒为 NULL。
 - **不打包、不自动下载 `llama-server`。** 每人环境不同，llama.cpp 自己按环境
   发布了预构建版本；默认路径留空 + README 指引获取方式，是刻意的。
+- **模型下载器是"可选、默认关闭"，不是内置能力**（2026-11-26 产品决策）。
+  这条替掉了此前"永不下载"的绝对表述，边界收紧为：
+  `docs/OFFLINE.md` 的"无模型下载器、无远程目录"仍然默认成立；一个下载器只有在
+  用户**显式开启**并**自填源**之后才可用，且必须满足：流式写 `.tmp` 边算 sha256、
+  摘要匹配后才 `os.replace`；记录每个预期文件的**声明大小**（否则"续传是空操作"
+  会被判成成功）；取消用独立 marker、读取 fail-closed；镜像回退失败不得把整体判为
+  终态；取消不是镜像失败。训练/图像/视频/音频生成**不做**——它们要 torch/CUDA 栈，
+  会把 40 MB 便携包变成数 GB，并让离线承诺无法成立。
+- **语音（本地 STT + 系统 TTS）、内置浏览器、电脑操作**：前两项与电脑操作**已实现**
+  （2026-11-26，随 2.1.1 落地；此前这一条写的是"已列入产品范围"，读者会以为
+  还没做）。三者的形态不同，且形态本身就是边界：
+  - **语音（已实现）**：STT 交给**用户自己运行**的 OpenAI 兼容转写服务（whisper.cpp
+    server / faster-whisper-server），启动器不内置 whisper —— 本地跑它需要
+    torch/CUDA，会把 40 MB 便携包变成数 GB。录音走 `MediaRecorder` 而**不是**
+    `SpeechRecognition`（后者在 WebView2 里由微软云提供，会静默违背离线承诺）。
+    TTS 走 WebView2 自带语音，不下载模型、不联网；voice 列表必须监听
+    `voiceschanged`（Chromium 异步填充，挂载时读一次拿到的是空列表）。
+    **不要**改为内置模型。
+  - **不做内置浏览器**（2026-11-26 裁定）。应用内加载任意网站要放开 CSP 的
+    `frame-src`，而承载会话令牌与管理界面的正是同一个 WebView；iframe 也不行
+    ——多数站点 `X-Frame-Options: DENY`。外部链接一律经
+    `open_external_url`（`ShellExecuteW`）交给系统浏览器，`on_new_window`
+    处理器已注册。**不要**为了"内置浏览器"放开 `frame-src`。
+  - **电脑操作（已实现）**：策略层 `backend/core/computer_use.py`，驱动层
+    `backend/core/computer_use_win32.py` **在后端用 ctypes 直连 GDI + `SendInput`**。
+    刻意**不是** Rust 命令：后端是独立进程，走外壳需要新增一条带自己鉴权的 IPC
+    通道，而 `ctypes` 已经够用且能被 46 条边界测试在无显示器环境下覆盖。想"顺手
+    重构成 Rust 命令"之前先读这段。四条边界缺一不可：默认关闭；白名单是必要条件；
+    **内置阻止名单优先于白名单**
+    （shell / 密码管理器 / 登录界面永远不可点）；**每次注入前检查指针是否在
+    屏幕角落**（用户据此收回控制权）。坐标越界必须**拒绝而不是夹取**。
+- **工具权限有四档，但档位只调"谁批准/能触达哪里"，不调四条完整性边界。**
+  （2026-11-27 修订。此前这里是"不提供自动运行/完全访问档位"，理由是 §2.37 的
+  逐次批准是结构性不变量。用户明确要求按 Agent 工作台的通行做法分档放权，且
+  "过于谨慎"本身有代价 —— 一个不能按信任程度分档的工具，用户只会去找更宽松的
+  替代品。）
+
+  四档（`backend/core/tool_permissions.py` 是唯一真相，`agent_tool_permission` 是配置键）：
+  `request` 逐次批准（默认，与引入档位前的行为完全一致）· `delegate` 常规写入
+  自动执行、只对 `preview.risk == "high"` 询问 · `auto` 不再询问但仍只能在授权
+  目录内 · `full` 不再询问**且**解除授权目录限制。
+
+  **四条边界在任何档位下都不变**，因为它们不是"信不信任这次运行"而是"运行模型的
+  这套系统是否还完整"：①`argv[0]` 仍经 `which_on_path` 解析成绝对路径（裸名交给
+  `CreateProcess` 会让**父进程**的 cwd 决定执行什么，§2.37④）；②子进程环境仍经
+  `sanitized_child_env()`；③仍不带 shell（`shell=True` 是另一种执行模型，不是
+  更强的权限）；④UNC/网络共享路径仍被拒绝（那是出站连接，不属于 `full` 放宽的
+  "本机哪个位置"）。未知档位**拒绝**而不是夹到最近一档。
+
+  档位存在 run 上而不是每次读配置：一次运行保持它开始时的档位，中途改配置只影响
+  下一次。钉它的是 `backend/tests/test_tool_permissions.py`（含"四条边界与档位
+  无关"的正向断言，以及 `full` 必须真的能读授权目录外的绝对路径 —— 只测拒绝的
+  套件分不清"`full` 生效"和"所有路径都被拒"）。
+- **Agent 工具 + MCP + 工具包是产品能力，边界是"默认关闭、用户配置、回环默认、
+  逐次批准"**（2026-11-28）。16 个内置工具随产品发布；MCP 服务器与工具包则
+  **永不**捆绑远端目录、**永不**自动安装——MCP 是"用户已经在跑的服务"的登记表
+  （§2.38 的同一条纪律），工具包是用户手写进数据目录的 manifest。MCP 端点默认
+  只接受回环地址；MCP 调用恒按 `high` 分级、`delegate` 档每次都问；工具包默认
+  停用、执行时复检。三条通道的执行守卫必须复用（§2.50），且不提供任何"应用内
+  浏览/安装 MCP 市场"——那会把"用户配置"变成"供应链入口"。
 - **双通道是硬要求**：既能 clone 源码自己编译，也能拿到装好即用的**免安装**
   便携包（`release/*-portable-x64.zip`）。只在一条通道上工作的改动算缺陷。
 - **不提供安装包（NSIS 已移除，2026-11-05 决定）。** 这不是"某次发版不必交"，
@@ -956,18 +1352,36 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
 
 ## 5. 前端约定
 
-- 新页面的空态一律用 `panel_views.emptyStateHtml`（它区分"目录未配置"与
-  "无匹配"两种引导）。
-- **页面列表长在侧栏里，不是独立的一列。** 页面模块导出
-  `renderSidebarList(el, ctx)` 提供列表；异步数据到达后必须调用
-  `appCtx.refreshList()`（旧名 `refreshPanel` 仍作为别名存在，但新代码用新名），
-  否则列表会停在"加载中"。逐字符输入的场景用 `appCtx.refreshListKeepFocus()`，
-  它会保住搜索框焦点与光标。
-- 列表项用 `.panel-list-item` + `data-list-key`，**不能**用 `.sidebar-item`：
-  后者是页面入口的选择器（`navigateTo` 绑定、导航计数、`aria-current` 都按它查）。
+> **2026-11-27 重写。** 本节此前整节描述 1.0 的 vanilla-JS 前端（`panel_views.emptyStateHtml`、
+> `renderSidebarList(el, ctx)`、`appCtx.refreshList()`、`.panel-list-item`、`.sidebar-item`）。
+> 那些符号在 2.0.0 随 `frontend/` 一起删除，`grep` 在 `ui/src` 里**零命中** ——
+> 而本节属于"动手前必读"，等于让人照着已删代码的说明书干活。
+> 这是 §2.34「文档说 A、代码做 B」最严重的一例：错的不是某个路径，是整节。
+
+- **空态用 `EmptyState`**（`ui/src/components/ui/Feedback.tsx`），它区分"未配置"与
+  "无匹配"两种引导。页面不要手写空态。
+- **页面列表长在侧栏里，不是独立的一列。** 列表由页面模块导出、侧栏挂载；异步数据
+  到达后必须 `invalidateQueries` 对应的 query key，否则列表停在"加载中"。
+  逐字符输入的场景要保住搜索框焦点与光标（见 `SettingsSheet` 的搜索、
+  `ChatSidebarList` 的会话搜索）。
+- **列表项用 `.panel-list-item` 这一类语义类名**，不要复用 `.sidebar-item`
+  （后者是页面入口的选择器：`navigateTo` 绑定、导航计数、`aria-current` 都按它查）。
+- **页面是 `React.lazy` 分块**，在 `ui/src/app/PageHost.tsx` 的 `ROUTES` 里注册。
+  新增页必须同步四处：`PageId`（`ui/src/lib/stores/ui.ts`）、`navigation.ts` 的
+  `NAV_GROUPS` 或 `SECONDARY_ITEMS`、`nav.<id>` 译文、以及该页的浏览器验收。
+  `ui/tests/i18n.test.ts` 会逐个路由断言译文存在。
+- **服务端数据进 TanStack Query，不进 zustand。** 一个数据集两份 store 会让面板与
+  页面各说各话（1.0 的老毛病）。
 - 后端错误消息一律经 `i18n.localizeBackendError` 呈现；新增后端错误文案时
   **必须**同时补 `ERROR_PATTERNS` 与中英两份字典（有 key 奇偶性测试兜底）。
+- **`apiGet<T>` 不做运行时校验**（末尾是 `return payload as T`），所以手写的响应类型
+  必须由 `test_frontend_contracts.py` 与路由源码双向对账（§2.41 / §2.46）。
 - 令牌只经 Tauri IPC 获取（`get_backend_session`），不得出现在前端源码或 URL 里。
+- **原生弹窗一律用 `PathInput`**（`ui/src/components/ui/Input.tsx`）；不要手写
+  `window.__TAURI__` cast，也不要为"取消"编造一个清空语义。
+- **`window.prompt` 在 WebView2 里立即返回 `null`**，任何"先 prompt 再判断"的写法在
+  打包态都是静默空操作。要输入就用内联输入行（见 `ChatSidebarList` 的项目创建、
+  `SystemTab` 的运行时重命名）。
 
 ## 6. 验证纪律（本项目按这条验收）
 
@@ -991,7 +1405,8 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
    那条路径**，并读**存储状态与几何数值**（`getBoundingClientRect`、DB 行数），
    不是读界面文本、也不是读"元素是否存在"。替身与 TestClient 只用于单元层回归。
    现有接缝：`tools/dev_backend.py`（隔离数据目录）、
-   `frontend/tests/browser/layout.test.mjs`（真实几何）、
+   `ui/tests/browser/layout-persistence.spec.ts` 与 `ui-scale.spec.ts`（真实几何：
+   `getBoundingClientRect` 与后端存储状态，不是界面文本）、
    `LUNARSHROUD_TEST_SERVER`（可选真实 llama-server 路径，没给就整条 skip）。
 
 5. **错误绝不能因为落库失败而被伪装成网络故障。** 2026-11-03 实测：三个
@@ -1021,10 +1436,12 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
    证据：把 `TEMP`/`TMP` 指向不存在的路径后直接运行 Rust 测试二进制，
    `22/22` 通过。
 9. **本机验收套件不得并行跑，也不得写死机器路径。**
-   `frontend/tests/browser/deep-paths.test.mjs` 与 `adversarial.test.mjs` 会对着
-   **同一个后端的共享状态**建库/索引/删库，两个文件同时跑会互相看到对方的中间态
-   （实测：并行跑时一个守卫误报“库消失了”，其实是另一个套件的时序）。用
-   `--test-concurrency=1`。机器相关的输入只能来自环境变量
+   `ui/tests/browser/` 下的每个 spec 都对着**同一个后端的共享状态**（建库/索引/删库/
+   改 config），所以 `playwright.config.ts` 固定 `workers: 1`、`fullyParallel: false`。
+   本轮实测过两次跨 spec 污染：壁纸测试把 body 底色设成透明，导致 `core-paths` 的
+   深浅主题对比失败；缩放测试留下 125%，导致 `a11y` 的键盘遍历预算不够。
+   **任何写全局 config 的测试必须在 `afterEach` 复原**（见 `ui-scale.spec.ts`）。
+   机器相关的输入只能来自环境变量
    （`LUNARSHROUD_TEST_EMBEDDING` / `LUNARSHROUD_TEST_KB`），没给就整条跳过 ——
    把绝对路径写进测试文件会把私人目录结构发布进 `github/` 镜像，而且让测试
    “只在一台机器上成立”。

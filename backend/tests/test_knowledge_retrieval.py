@@ -286,3 +286,226 @@ def test_dimension_mismatch_explains_reindexing(store, monkeypatch):
         knowledge_retrieval.search(
             base["id"], "问题", embedding_url="http://127.0.0.1:1"
         )
+
+
+# ---------------------------------------------------------------------------
+# Multi-base retrieval
+# ---------------------------------------------------------------------------
+
+
+def _multi_base_store(store):
+    """Two bases with their own documents, both usable for retrieval."""
+    first = store.create_base(name="甲库", embedding_model="D:/embed.gguf")
+    second = store.create_base(name="乙库", embedding_model="D:/embed.gguf")
+    return first, second
+
+
+def _chunk_set(store, base, name, texts, vectors, pages=None):
+    document = store.upsert_document(
+        base["id"], path=f"D:/docs/{name}", display_name=name, kind="text",
+        size_bytes=10, mtime=1.0, sha256=f"{base['id']}-{name}", status="indexing",
+    )
+    store.replace_chunks(
+        base["id"], document["id"],
+        [
+            {
+                "text": text,
+                "page": (pages or list(range(1, len(texts) + 1)))[index],
+                "heading": None,
+                "char_start": 0, "char_end": len(text), "token_estimate": 2,
+            }
+            for index, text in enumerate(texts)
+        ],
+        np.asarray(vectors, dtype=np.float32),
+    )
+    return document
+
+
+def test_search_many_dedupes_and_reranks_by_score(store, monkeypatch):
+    """合并策略：去重 `(base_id, chunk_id)` → 按分数降序 → 附 base 归属。
+
+    两个库各自命中若干片段；合并后的前几名必须严格按 score 降序，不能按
+    "库在请求里出现的顺序"（那是 RRF 名次，跨库不可比）。红-绿：把
+    `_merge_candidates` 的 `merged.sort(...)` 删掉，本测试必红。
+    """
+    first, second = _multi_base_store(store)
+    _chunk_set(store, first, "a.txt", ["甲一", "甲二"], [[1.0, 0.0], [0.5, 0.5]])
+    _chunk_set(store, second, "b.txt", ["乙一", "乙二"], [[0.9, 0.1], [0.2, 0.8]])
+
+    # 让两库的检索结果差距明确可控：patch 掉真正的嵌入调用与向量搜索，
+    # 直接给每个库一组固定候选（chunk_id 取真实值，否则 build_context 与
+    # 去重键都对不上）。
+    candidates_by_base = {
+        first["id"]: [
+            {"chunk_id": 2, "document_id": "doc-a", "text": "甲二", "page": 2,
+             "heading": None, "display_name": "a.txt", "path": "D:/a.txt",
+             "ordinal": 1, "score": 0.4, "ocr": False},
+            {"chunk_id": 1, "document_id": "doc-a", "text": "甲一", "page": 1,
+             "heading": None, "display_name": "a.txt", "path": "D:/a.txt",
+             "ordinal": 0, "score": 0.9, "ocr": False},
+        ],
+        second["id"]: [
+            {"chunk_id": 11, "document_id": "doc-b", "text": "乙一", "page": 1,
+             "heading": None, "display_name": "b.txt", "path": "D:/b.txt",
+             "ordinal": 0, "score": 0.7, "ocr": False},
+        ],
+    }
+    monkeypatch.setattr(
+        knowledge_retrieval, "_rank_with_vector",
+        lambda base_id, base, text, vector, limit=None, rerank_url=None:
+            candidates_by_base[base_id],
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval, "_validated_query_vector",
+        lambda base, matrix: np.asarray([1.0, 0.0], dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval.knowledge_services, "lease",
+        lambda kind, model, mmproj="": _FakeLease(),
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval.llama_services, "embed_texts",
+        lambda url, texts, **kwargs: np.asarray([[1.0, 0.0]], dtype=np.float32),
+    )
+
+    result = knowledge_retrieval.search_many([first["id"], second["id"]], "问题", limit=10)
+
+    assert result.hit is True
+    assert result.warnings == []
+    assert result.failures == []
+    assert result.used == [first["id"], second["id"]]
+    # score 降序：0.9（甲库）> 0.7（乙库）> 0.4（甲库）
+    assert [source["score"] for source in result.sources] == [0.9, 0.7, 0.4]
+    assert [source["base_id"] for source in result.sources] == [
+        first["id"], second["id"], first["id"],
+    ]
+    assert [source["base_name"] for source in result.sources] == ["甲库", "乙库", "甲库"]
+
+
+def test_search_many_caps_at_the_single_base_budget(store, monkeypatch):
+    """合并后的短名单按**单库预算**裁剪，不随绑定数量放大。
+
+    两个库各给 6 条、主库 ``top_k`` = 6 ⇒ 输出恰好 6 条。若把上限改成
+    ``len(bases) * top_k``（12 条），本测试必红 —— 这正是"绑 8 个库把聊天
+    历史挤出上下文"的回归路径。
+    """
+    first, second = _multi_base_store(store)
+    store.update_base(first["id"], {"top_k": 6, "embedding_model": "D:/embed.gguf"})
+    store.update_base(second["id"], {"top_k": 6, "embedding_model": "D:/embed.gguf"})
+    _chunk_set(store, first, "a.txt", ["甲一"], [[1.0, 0.0]])
+    _chunk_set(store, second, "b.txt", ["乙一"], [[1.0, 0.0]])
+
+    def fake_rank(base_id, base, text, vector, limit=None, rerank_url=None):
+        return [
+            {"chunk_id": index, "document_id": f"doc-{base_id}", "text": f"{base_id}-{index}",
+             "page": index, "heading": None, "display_name": f"{base_id}.txt",
+             "path": "", "ordinal": index, "score": 1.0 - index / 100.0, "ocr": False}
+            for index in range(1, 7)
+        ]
+
+    monkeypatch.setattr(knowledge_retrieval, "_rank_with_vector", fake_rank)
+    monkeypatch.setattr(
+        knowledge_retrieval, "_validated_query_vector",
+        lambda base, matrix: np.asarray([1.0, 0.0], dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval.knowledge_services, "lease",
+        lambda kind, model, mmproj="": _FakeLease(),
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval.llama_services, "embed_texts",
+        lambda url, texts, **kwargs: np.asarray([[1.0, 0.0]], dtype=np.float32),
+    )
+
+    result = knowledge_retrieval.search_many([first["id"], second["id"]], "问题")
+
+    assert result.hit is True
+    assert len(result.sources) == 6, (
+        f"merged shortlist must stay at the single-base budget (6), got {len(result.sources)}"
+    )
+
+
+def test_search_many_batches_embeddings_per_model(store, monkeypatch):
+    """共享嵌入模型的两个库只发**一次** embed_texts。
+
+    路线级的 per-base 循环会让 8 个同模型绑定付出 8 次相同的嵌入往返；
+    分组批处理是 `search_many` 存在的理由之一。红-绿：把 `search_many` 改回
+    "对每个库调一次 `search()`"，本测试的调用次数变 2 而红。
+    """
+    first, second = _multi_base_store(store)
+    _chunk_set(store, first, "a.txt", ["甲一"], [[1.0, 0.0]])
+    _chunk_set(store, second, "b.txt", ["乙一"], [[1.0, 0.0]])
+
+    calls: list[list[str]] = []
+
+    def fake_embed(url, texts, **kwargs):
+        calls.append(list(texts))
+        return np.asarray([[1.0, 0.0]], dtype=np.float32)
+
+    monkeypatch.setattr(knowledge_retrieval.llama_services, "embed_texts", fake_embed)
+    monkeypatch.setattr(
+        knowledge_retrieval.knowledge_services, "lease",
+        lambda kind, model, mmproj="": _FakeLease(),
+    )
+
+    result = knowledge_retrieval.search_many([first["id"], second["id"]], "问题")
+
+    assert result.hit is True
+    assert len(calls) == 1, f"embedding must be batched per model, got {len(calls)} calls"
+
+
+def test_search_many_reports_a_missing_base_by_name(store, monkeypatch):
+    """缺失库是硬失败：进入 `failures`，不是被静默跳过。"""
+    present, _ = _multi_base_store(store)
+    _chunk_set(store, present, "a.txt", ["甲一"], [[1.0, 0.0]])
+    monkeypatch.setattr(
+        knowledge_retrieval.llama_services, "embed_texts",
+        lambda url, texts, **kwargs: np.asarray([[1.0, 0.0]], dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        knowledge_retrieval.knowledge_services, "lease",
+        lambda kind, model, mmproj="": _FakeLease(),
+    )
+
+    result = knowledge_retrieval.search_many(
+        [present["id"], "kb_missing"], "问题"
+    )
+
+    assert result.hit is True  # 剩下的库仍然作答
+    assert result.failures == []  # 有片段可注入时，坏库降级成警告
+    assert any("kb_missing" in warning for warning in result.warnings)
+
+
+def test_search_many_with_every_base_unreadable_is_a_stated_failure(store):
+    """全部库都读不了：`failures` 非空、`hit` False，**且给出人话警告**。
+
+    `failures` 让单库请求保留旧 404/409；`warnings` 让多库请求能给出"明示的
+    miss"（说出哪些库被跳过），而不是静默无知识。
+    """
+    result = knowledge_retrieval.search_many(["kb_a", "kb_b"], "问题")
+    assert result.hit is False
+    assert {failure["base_id"] for failure in result.failures} == {"kb_a", "kb_b"}
+    assert all(failure["reason"] == "not_found" for failure in result.failures)
+    assert len(result.warnings) == 2
+    assert all("not found" in warning for warning in result.warnings)
+
+
+def test_search_many_with_an_empty_base_is_classified_as_empty(store):
+    """绑定的库存在但没索引：`reason="empty"`（路由翻译成 409）。"""
+    empty = store.create_base(name="空库", embedding_model="D:/embed.gguf")
+    result = knowledge_retrieval.search_many([empty["id"]], "问题")
+    assert result.hit is False
+    assert result.failures == [{"base_id": empty["id"], "reason": "empty"}]
+
+
+class _FakeLease:
+    """Minimal stand-in for `knowledge_services.lease` in these unit tests."""
+
+    base_url = "http://127.0.0.1:1"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+

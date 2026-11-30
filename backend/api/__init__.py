@@ -19,9 +19,12 @@
 
 本包当前内容
 ------------
-路由域：``presets`` / ``models`` / ``history`` / ``system`` / ``params`` /
-``prompts`` / ``knowledge`` / ``chats`` / ``runtimes`` / ``instances`` /
-``backups`` / ``chat``（SSE 代理）/ ``chat_instances`` / ``streams``（推送 WS）。
+路由域：``system``（health / config / overview / capabilities）/ ``instances``
+（实例管理 + 日志 WS）/ ``runtimes`` / ``models`` / ``params`` /
+``history`` / ``chats``（会话 CRUD）/ ``chat``（SSE 代理）/ ``streams``（推送 WS）/
+``knowledge`` / ``memory`` / ``projects`` / ``agent`` / ``skills`` /
+``scheduled`` / ``computer_use`` / ``engines`` / ``gateway``（OpenAI 兼容网关）/
+``api_server_admin`` / ``usage`` / ``backups`` / ``tools``（工具目录：内置/MCP/工具包）。
 
 装配层：``middleware``（认证/体积/缓存与安全头/CORS，**注册顺序是安全属性**）、
 ``lifecycle``（``lifespan`` 与启动预热线程）、``static_ui``（资产挂载与 SPA 回退）。
@@ -30,21 +33,29 @@
 from __future__ import annotations
 
 __all__ = [
+    "agent",
+    "api_server_admin",
     "backups",
     "chat",
-    "chat_instances",
     "chats",
+    "computer_use",
+    "engines",
+    "gateway",
     "history",
     "instances",
     "knowledge",
     "lifecycle",
+    "memory",
     "middleware",
     "models",
     "params",
-    "presets",
-    "prompts",
+    "projects",
     "runtimes",
+    "scheduled",
+    "skills",
     "static_ui",
     "streams",
     "system",
+    "tools",
+    "usage",
 ]

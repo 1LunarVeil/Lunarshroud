@@ -1,15 +1,10 @@
 import {
-  Bot,
-  BookOpenText,
   Boxes,
   CircleHelp,
-  Columns2,
-  Gauge,
-  MessageSquare,
+  MessageSquarePlus,
   Radio,
   Server,
   SlidersHorizontal,
-  Sparkles,
   type LucideIcon,
 } from 'lucide-react';
 import type { PageId } from '@/lib/stores/ui';
@@ -17,20 +12,27 @@ import type { PageId } from '@/lib/stores/ui';
 /**
  * Navigation model.
  *
- * Groups order the sidebar. The grouping is by *intent*, not by implementation:
- * "converse" is what you do with a model, "serve" is what you expose, "resources"
- * is what you configure, "diagnose" is what you look at when something is wrong.
+ * **The sidebar is not the page list.** Unsloth and Cherry Studio both show the
+ * same shape: one primary action ("new chat"), a short destination list, then the
+ * user's own content (projects, recent conversations). Ours used to be six nav
+ * rows with hairline separators, and the first of them was "Chat" — a row that
+ * navigated to the page the app already opens on, occupying the most valuable band
+ * of the column. That row is now the **new-conversation action** sitting at the
+ * top, the brand moved up into the toolbar, and the separators are gone.
  *
- * `params` and `settings` are deliberately in different places: `params` is how
- * you launch the *next* instance (a destination), `settings` is the application's
- * own configuration (a sheet, opened from the footer).
+ * `chat` keeps `data-testid="nav-chat"` because the browser suite boots on it;
+ * its action is "start a new conversation and show chat", which is what the row
+ * says and what a user expects from the plus.
+ *
+ * Groups still exist in the model because `applyNavOrder` orders *within* a group
+ * and a cross-group id would be silently dropped. With three destinations the
+ * grouping is one flat list, but the shape stays so a later destination does not
+ * need a migration.
  */
 export interface NavItem {
   id: PageId;
   icon: LucideIcon;
   labelKey: string;
-  /** Shortcut hint shown in the row and used by the command palette. */
-  hint?: string;
 }
 
 export interface NavGroup {
@@ -41,33 +43,30 @@ export interface NavGroup {
 
 export const NAV_GROUPS: NavGroup[] = [
   {
-    key: 'converse',
+    /*
+      **One group, not four** (2026-11-29).
+
+      The sidebar used to be four intent groups ("converse / serve / resources /
+      diagnose") with hairline separators. With presets gone the groups held 1 / 1 /
+      1 / 1 destinations — four headings' worth of structure around four rows — and
+      the separators were drawn between things that read as one list anyway. Worse,
+      `applyNavOrder` only reorders *within* a group, so a one-per-group sidebar made
+      the row menu's "move up" permanently disabled in every group.
+
+      Kept as a single-element array rather than flattened away: `applyNavOrder`,
+      the palette and the sidebar all speak `NavGroup[]`, and collapsing the type
+      would touch three call sites to change nothing. A future destination that
+      genuinely belongs in its own section can be appended as a second group.
+    */
+    key: 'main',
     labelKey: 'nav.groupRun',
     items: [
-      { id: 'chat', icon: MessageSquare, labelKey: 'nav.chat' },
-      { id: 'compare', icon: Columns2, labelKey: 'nav.compare' },
-      { id: 'agent', icon: Bot, labelKey: 'nav.agent' },
-      { id: 'dashboard', icon: Gauge, labelKey: 'nav.dashboard' },
-    ],
-  },
-  {
-    key: 'serve',
-    labelKey: 'nav.groupServing',
-    items: [{ id: 'serving', icon: Radio, labelKey: 'nav.api_server' }],
-  },
-  {
-    key: 'resources',
-    labelKey: 'nav.groupResources',
-    items: [
+      // First row doubles as the **new-conversation action** (see `Sidebar`).
+      { id: 'chat', icon: MessageSquarePlus, labelKey: 'nav.newChat' },
+      { id: 'serving', icon: Radio, labelKey: 'nav.api_server' },
       { id: 'models', icon: Boxes, labelKey: 'nav.models' },
-      { id: 'presets', icon: Sparkles, labelKey: 'nav.presets' },
-      { id: 'knowledge', icon: BookOpenText, labelKey: 'nav.knowledge' },
+      { id: 'observability', icon: Server, labelKey: 'nav.observability' },
     ],
-  },
-  {
-    key: 'diagnose',
-    labelKey: 'nav.groupDiagnostics',
-    items: [{ id: 'observability', icon: Server, labelKey: 'nav.observability' }],
   },
 ];
 
@@ -77,11 +76,42 @@ export const SECONDARY_ITEMS: NavItem[] = [
   { id: 'help', icon: CircleHelp, labelKey: 'nav.help' },
 ];
 
-export const ALL_NAV_ITEMS: NavItem[] = [
-  ...NAV_GROUPS.flatMap((group) => group.items),
-  ...SECONDARY_ITEMS,
-];
+/**
+ * Apply a user-saved order to the groups, returning new objects.
+ *
+ * Every rule below exists because the obvious alternative breaks something real:
+ *
+ * - **New arrays and objects, never mutation.** These groups are a module constant
+ *   read by two surfaces; sorting in place would make the "default" order depend on
+ *   whichever surface rendered first, and a reset would then restore an already
+ *   scrambled list.
+ * - **Unknown ids are ignored.** A rename or removal in a later build leaves a
+ *   stale id in `config.json`. Honouring it would mean either hiding a row or
+ *   rendering one that no longer exists; ignoring it costs nothing.
+ * - **Ids missing from `order` keep their default position, after the ordered
+ *   ones.** A destination added in a later release must appear (appended to its
+ *   group), not vanish for everyone who has ever reordered their sidebar.
+ * - **Ordering stays inside a group.** Groups encode intent; moving Chat into
+ *   Diagnostics would make that heading a lie, which is a worse outcome than
+ *   ignoring a cross-group id.
+ * - **`order` is not deduped.** The backend rejects duplicate ids
+ *   (`config.validate_config`), so a duplicate arriving here means the value did
+ *   not come through that validator. Silently coalescing it would hide the
+ *   corruption. Each item is still emitted exactly once because we iterate the
+ *   group's own items rather than `order`.
+ */
+export function applyNavOrder(groups: NavGroup[], order: string[]): NavGroup[] {
+  const rank = new Map<string, number>();
+  order.forEach((id, index) => {
+    if (!rank.has(id)) rank.set(id, index);
+  });
 
-export function navItemFor(id: PageId): NavItem | undefined {
-  return ALL_NAV_ITEMS.find((item) => item.id === id);
+  return groups.map((group) => {
+    if (rank.size === 0) return { ...group, items: [...group.items] };
+    const ordered = group.items
+      .filter((item) => rank.has(item.id))
+      .sort((a, b) => (rank.get(a.id) as number) - (rank.get(b.id) as number));
+    const remaining = group.items.filter((item) => !rank.has(item.id));
+    return { ...group, items: [...ordered, ...remaining] };
+  });
 }

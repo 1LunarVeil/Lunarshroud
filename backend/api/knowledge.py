@@ -1,6 +1,6 @@
 """本地知识库 / RAG 的路由（库 CRUD + 文档 + 索引 + 检索 + 服务卸载）。
 
-自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/presets.py`` 的模板。
+自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/history.py`` 的模板。
 
 ``_knowledge_sources_header`` 留在 ``main.py``：它属于 Chat 代理的响应契约
 （§2.25 的 base64url 引用头），不随知识库 CRUD 一起走。

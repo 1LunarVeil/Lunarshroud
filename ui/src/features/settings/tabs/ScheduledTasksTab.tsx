@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { CalendarClock, Play, Plus, Trash2 } from 'lucide-react';
+import { CalendarClock, Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import { instancesApi, scheduledApi, type Schedule, type ScheduledTask } from '@/lib/api';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
@@ -53,6 +53,15 @@ export function ScheduledTasksTab() {
     refetchInterval: 5000,
   });
   const [creating, setCreating] = useState(false);
+  /**
+   * The task being edited, if any. `scheduledApi.detail` had no caller and the
+   * only mutation the sheet ever sent was `{enabled}` — so a wrong prompt or a
+   * mistyped schedule meant delete and recreate, which loses the run history.
+   *
+   * Editing reuses the **same form** as creation: two forms for the same fields
+   * drift, and the create form already encodes the schedule-shape rules.
+   */
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [form, setForm] = useState({
     name: '',
@@ -90,6 +99,51 @@ export function ScheduledTasksTab() {
     onError: (error) =>
       toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
   });
+
+  const saveEdit = useMutation({
+    mutationFn: (id: string) =>
+      scheduledApi.update(id, {
+        name: form.name.trim(),
+        prompt: form.prompt.trim(),
+        schedule: buildSchedule(form),
+        instance_id: form.instanceId || null,
+      }),
+    onSuccess: () => {
+      setEditingId(null);
+      setForm({ ...form, name: '', prompt: '' });
+      invalidate();
+      toast.success(translate('settings.scheduleUpdated'));
+    },
+    onError: (error) =>
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
+  });
+
+  /**
+   * Load one task into the form.
+   *
+   * `detail` is read (rather than reusing the list row) so the schedule comes from
+   * the canonical record: a list row is shaped for display and its
+   * `schedule_label` is prose, not the fields the form needs to round-trip.
+   */
+  const startEdit = async (taskId: string) => {
+    try {
+      const detail = await scheduledApi.detail(taskId);
+      const schedule = detail.schedule;
+      setForm({
+        name: detail.name,
+        prompt: detail.prompt,
+        kind: schedule?.kind ?? 'daily',
+        hours: schedule?.kind === 'hourly' ? schedule.hours : 2,
+        at: schedule && 'at' in schedule ? schedule.at : '09:00',
+        weekday: schedule?.kind === 'weekly' ? schedule.weekday : 0,
+        instanceId: detail.instance_id ?? '',
+      });
+      setCreating(true);
+      setEditingId(taskId);
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    }
+  };
 
   const remove = useMutation({
     mutationFn: (id: string) => scheduledApi.remove(id),
@@ -182,6 +236,16 @@ export function ScheduledTasksTab() {
                       className="grid size-5 place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
                     >
                       <Play size={11} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={translate('settings.scheduleEdit')}
+                      title={translate('settings.scheduleEdit')}
+                      data-testid={`schedule-edit-${task.id}`}
+                      onClick={() => void startEdit(task.id)}
+                      className="grid size-5 place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
+                    >
+                      <Pencil size={11} aria-hidden="true" />
                     </button>
                     <button
                       type="button"
@@ -337,15 +401,23 @@ export function ScheduledTasksTab() {
           </p>
 
           <div className="flex justify-end gap-2">
-            <Button variant="ghost" size="sm" onClick={() => setCreating(false)}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setCreating(false);
+                setEditingId(null);
+                setForm({ ...form, name: '', prompt: '' });
+              }}
+            >
               {translate('common.cancel')}
             </Button>
             <Button
               variant="primary"
               size="sm"
               disabled={!form.name.trim() || !form.prompt.trim()}
-              loading={create.isPending}
-              onClick={() => create.mutate()}
+              loading={create.isPending || saveEdit.isPending}
+              onClick={() => (editingId ? saveEdit.mutate(editingId) : create.mutate())}
             >
               {translate('common.save')}
             </Button>

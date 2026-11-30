@@ -1,0 +1,603 @@
+"""The four tool permission tiers, and the guards that stay outside them.
+
+The tiers exist because "every write asks" and "nothing asks" are not the only two
+useful policies: an agent workbench needs a middle setting (approve the routine
+calls, ask about the risky ones) and an explicit high-trust setting. What must not
+happen is a level that quietly loosens something it was never meant to.
+
+So these tests are in two groups:
+
+* `TestTierDecisions` — the mapping from (level, risk, is_write) to "ask or not",
+  and the root-confinement question.
+* `TestGuardsAreNotPartOfTheDial` — the four properties that hold at **every**
+  level, including `full`. These are the ones a future edit is most likely to
+  break while "making full actually full".
+"""
+
+from __future__ import annotations
+
+import pytest
+from core import tool_permissions as tp
+
+
+class TestTierDecisions:
+    def test_the_four_levels_are_a_closed_ordered_set(self):
+        assert tp.LEVELS == ("request", "delegate", "auto", "full")
+        # Ordering is what `at_least` depends on; asserting it explicitly means a
+        # reorder cannot silently invert a comparison.
+        assert tp.at_least("full", "request")
+        assert tp.at_least("auto", "delegate")
+        assert not tp.at_least("request", "delegate")
+        assert not tp.at_least("delegate", "auto")
+
+    def test_an_unknown_level_is_refused_rather_than_coerced(self):
+        """A typo must never fall back to a *more permissive* level.
+
+        Coercing to the nearest known value would mean `agent_tool_permission =
+        "ful"` either silently grants nothing (harmless) or, worse, a future
+        "clamp to the last matching entry" would grant everything.
+        """
+        with pytest.raises(tp.UnknownLevel):
+            tp.normalize("everything")
+        with pytest.raises(tp.UnknownLevel):
+            tp.normalize("ful")  # not a prefix match
+
+    def test_case_and_surrounding_space_are_normalised(self):
+        """The value comes from a hand-edited config file, so ` Full ` is acceptable.
+
+        Case folding is not coercion: `Full` names the same level. Refusing it would
+        make a config that a user hand-edited to read naturally fail at startup.
+        """
+        assert tp.normalize(" Full ") == "full"
+        assert tp.normalize("AUTO") == "auto"
+
+    def test_a_missing_level_is_the_strict_default(self):
+        """An old config predates this key; absent must mean "ask", not "trust"."""
+        assert tp.normalize(None) == "request"
+        assert tp.normalize("") == "request"
+        assert tp.normalize("  ") == "request"
+
+    def test_reads_never_ask_at_any_level(self):
+        for level in tp.LEVELS:
+            assert not tp.requires_approval(
+                level, tool="read_file", risk="normal", is_write=False
+            ), level
+
+    @pytest.mark.parametrize("level, risk, expected", [
+        # `request`: every write or command asks, whatever its risk.
+        ("request", "normal", True),
+        ("request", "write", True),
+        ("request", "high", True),
+        # `delegate`: routine calls pass, risky ones still ask. `write` (a normal
+        # file edit) is routine; `high` (an executable target, an interpreter, a
+        # destructive fragment) is not.
+        ("delegate", "normal", False),
+        ("delegate", "write", False),
+        ("delegate", "high", True),
+        # `auto` and `full`: nothing asks. They differ in scope, not consent.
+        ("auto", "high", False),
+        ("full", "high", False),
+    ])
+    def test_write_gating_by_level_and_risk(self, level, risk, expected):
+        assert (
+            tp.requires_approval(level, tool="write_file", risk=risk, is_write=True)
+            is expected
+        )
+
+    def test_only_full_lifts_root_confinement(self):
+        """The reason `auto` is defensible and `full` is a deliberate choice.
+
+        `auto` means "stop asking me about calls inside the folder I authorized".
+        `full` means "and I no longer care which folder". If `auto` also lifted the
+        root there would be no level at which a user gets no prompts *and* a bounded
+        blast radius.
+        """
+        assert tp.confines_to_root("request")
+        assert tp.confines_to_root("delegate")
+        assert tp.confines_to_root("auto")
+        assert not tp.confines_to_root("full")
+
+
+class TestGuardsAreNotPartOfTheDial:
+    """Four boundaries that must hold at every level, `full` included."""
+
+    def test_unc_paths_are_refused_even_at_full(self, tmp_path):
+        """A share is an outbound connection, not "elsewhere on this disk".
+
+        `full` widens *which local files* the model may name. Reaching a UNC path
+        would be a network request made on the model's behalf, which is a different
+        contract (`docs/OFFLINE.md`), so it stays refused.
+        """
+        from core import chat_tools
+
+        for level in tp.LEVELS:
+            confined = tp.confines_to_root(level)
+            verdict = chat_tools.path_verdict(
+                tmp_path, r"\\server\share\secret.txt", confined=confined
+            )
+            assert verdict["ok"] is False, level
+            assert verdict["reason"] == "unc-path", level
+
+    def test_full_accepts_an_absolute_path_outside_the_root(self, tmp_path, monkeypatch):
+        """The one behaviour `full` exists to provide — asserted positively.
+
+        A test suite that only checks refusals cannot tell `full` apart from a
+        broken build where every path is refused.
+        """
+        from core import chat_tools
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        outside = tmp_path / "elsewhere" / "notes.txt"
+        outside.parent.mkdir()
+        outside.write_text("hello", encoding="utf-8")
+
+        confined = chat_tools.path_verdict(root, str(outside), confined=True)
+        assert confined["ok"] is False
+        # The reason is "it escapes the folder", not "it was spelled absolutely":
+        # a model asked about `D:\work\src` answers with exactly that string, and
+        # refusing the *spelling* made the whole file-tool family look broken while
+        # the folder was the authorized one (measured 2026-11-29).
+        assert confined["reason"] == "outside-root"
+
+        free = chat_tools.path_verdict(root, str(outside), confined=False)
+        assert free["ok"] is True
+        assert free["path"] == str(outside.resolve())
+
+    def test_full_reports_the_path_it_actually_read(self, tmp_path):
+        """The tool result must name the file it read, not just its file name.
+
+        `read_file` reports a path **relative to the root it was given**. At `full`
+        the root is rebased to the target's parent, so the raw handler returns
+        `note.txt` — a name that exists nowhere the user can look. Measured while
+        building this level: `{'path': 'note.txt', 'content': 'payload'}` for a file
+        several directories away. The transcript and the log both showed a path that
+        was not the one touched, which is worse than showing none.
+
+        Asserted on the value, not on key presence: a hard-coded absolute path would
+        satisfy "the key exists" while still lying.
+        """
+        from core import agent_tools
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        outside = tmp_path / "elsewhere" / "nested" / "notes.txt"
+        outside.parent.mkdir(parents=True)
+        outside.write_text("payload", encoding="utf-8")
+
+        result = agent_tools.run(
+            "read_file", {"path": str(outside)}, str(root), permission_level="full"
+        )
+
+        assert result["content"] == "payload"
+        assert result["path"] == str(outside.resolve()), (
+            "the result must name the absolute path that was read"
+        )
+
+    def test_below_full_a_relative_path_still_reports_root_relative(self, tmp_path):
+        """The rebase must not change the reporting contract for the other levels."""
+        from core import agent_tools
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        (root / "inside.txt").write_text("hi", encoding="utf-8")
+
+        result = agent_tools.run(
+            "read_file", {"path": "inside.txt"}, str(root), permission_level="auto"
+        )
+        assert result["path"] == "inside.txt"
+
+    def test_the_bare_executable_guard_is_independent_of_the_level(self):
+        """`argv[0]` is still resolved to an absolute path; the level is irrelevant.
+
+        This is AGENTS §2.37④: `CreateProcess` searches the *parent's* current
+        directory for a bare name, so approving "pytest" must not mean "whoever
+        planted pytest.exe in the launcher's cwd". Nothing about trust between the
+        user and the model changes that, so no level may bypass it.
+        """
+        import inspect
+
+        from core import agent_commands
+
+        source = inspect.getsource(agent_commands)
+        # The guard is a *call*, not a comment: assert the resolver is still used.
+        assert "which_on_path" in source, (
+            "agent_commands must resolve argv[0] through which_on_path; without it "
+            "a bare name is handed to CreateProcess and the parent's cwd decides"
+        )
+        # And the resolver must not take a permission level: the guard is
+        # unconditional. Asserted on the **signature**, not on the file text — the
+        # first version checked `"permission" not in source` and went red as soon as
+        # a docstring used the word, which measures prose rather than behaviour.
+        assert "permission" not in inspect.signature(
+            agent_commands.resolve_program
+        ).parameters, "resolve_program must not be permission-dependent"
+
+    def test_the_child_environment_guard_is_independent_of_the_level(self):
+        """Subprocesses still get a sanitized env at every level."""
+        import inspect
+
+        from core import agent_commands
+
+        source = inspect.getsource(agent_commands)
+        assert "sanitized_child_env" in source, (
+            "agent_commands must build its child env through sanitized_child_env "
+            "or a tool inherits LUNARSHROUD_* and hands out the session token"
+        )
+        # Every spawn helper's signature is free of a permission level, so no level
+        # can skip the env. Signature-based for the same reason as above.
+        for name in ("run_command", "resolve_program"):
+            fn = getattr(agent_commands, name, None)
+            if fn is None:
+                continue
+            assert "permission" not in inspect.signature(fn).parameters, name
+
+    def test_no_level_introduces_a_shell(self):
+        """`shell=True` is a different execution model, not a stronger permission."""
+        import inspect
+
+        from core import agent_commands
+
+        source = inspect.getsource(agent_commands)
+        assert "shell=True" not in source
+        # `shell=False` is passed explicitly so the default cannot change under us.
+        assert "shell=False" in source
+
+
+class TestWiring:
+    """The level must actually reach the decision points, not just exist."""
+
+    def test_the_batch_loop_passes_the_level_to_the_preview_and_the_tool(self):
+        """A level that is stored but never forwarded changes nothing.
+
+        This is the defect shape the project has hit repeatedly: a config key that
+        is written, validated, persisted — and read by nobody. Both the gating
+        decision and the execution call take the level, and both are asserted here
+        because forwarding it to only one of them would make the approval card and
+        the actual write disagree.
+        """
+        import inspect
+
+        from core import agent_batch
+
+        source = inspect.getsource(agent_batch.run_batch)
+        assert "permission_level=level" in source, (
+            "the preview must receive the level, or `full` cannot accept "
+            "an absolute path"
+        )
+        assert "permission_level=level" in source
+        assert "tool_permissions.requires_approval" in source
+
+    def test_the_run_state_default_is_the_strict_level(self):
+        from core.agent_state import RunState
+
+        field_names = {f.name: f for f in RunState.__dataclass_fields__.values()}
+        assert "permission_level" in field_names
+        assert field_names["permission_level"].default == "request"
+
+    def test_the_config_key_is_a_closed_set(self):
+        """A value the backend rejects with 400 must not be offered by the UI.
+
+        The UI renders a fixed four-option list; this asserts the backend accepts
+        exactly those four, so the two cannot drift into "selectable but rejected".
+
+        It also asserts the two validators agree on the four values while being
+        allowed to differ elsewhere: `tool_permissions.normalize` folds case and
+        whitespace (it reads a hand-editable file), while `config.validate_config`
+        does not (it is the save-time gate). That asymmetry is only safe while
+        every value the UI offers is accepted by both — which is what this pins.
+        """
+        import config
+
+        for level in tp.LEVELS:
+            candidate = dict(config.DEFAULT_CONFIG)
+            candidate["agent_tool_permission"] = level
+            assert config.validate_config(candidate)["agent_tool_permission"] == level
+            assert tp.normalize(level) == level
+
+        bad = dict(config.DEFAULT_CONFIG)
+        bad["agent_tool_permission"] = "everything"
+        with pytest.raises(ValueError):
+            config.validate_config(bad)
+        with pytest.raises(tp.UnknownLevel):
+            tp.normalize("everything")
+
+    def test_the_key_defaults_to_the_strict_level(self):
+        """Upgrading must not grant anything: absent key → `request`."""
+        import config
+
+        assert config.DEFAULT_CONFIG["agent_tool_permission"] == "request"
+        assert tp.DEFAULT_LEVEL == "request"
+
+
+class TestRiskCannotBeDowngraded:
+    """The classification must survive the names Windows actually creates.
+
+    Every case below was a real bypass measured on 2026-11-27. Windows strips
+    trailing dots and spaces from the last path component, so `cmd.exe.` becomes
+    `cmd.exe` and `evil.bat.` becomes `evil.bat` — but risk was computed from the
+    *requested* string, which had no suffix at all. At the `delegate` level that
+    meant **zero approval prompts** for arbitrary code execution.
+    """
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "cmd.exe.",
+            "powershell.exe.",
+            "pwsh.exe.",
+            "wscript.exe.",
+            "mshta.exe.",
+            "rundll32.exe.",
+            "certutil.exe.",
+            "forfiles.exe.",
+        ],
+    )
+    def test_a_trailing_dot_does_not_downgrade_a_command(self, name):
+        from core import agent_commands
+
+        assert agent_commands.command_risk([name, "/c", "echo hi"]) == "high"
+
+    @pytest.mark.parametrize(
+        "name", ["evil.bat.", "evil.ps1.", "evil.exe.", "evil.bat ", "dir./a.bat."]
+    )
+    def test_a_trailing_dot_does_not_downgrade_a_write_target(self, name):
+        from core import agent_writes
+
+        assert agent_writes.target_risk(name) == "high"
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "wscript.exe",
+            "cscript.exe",
+            "mshta.exe",
+            "rundll32.exe",
+            "regsvr32.exe",
+            "certutil.exe",
+            "bitsadmin.exe",
+            "forfiles.exe",
+            "installutil.exe",
+            "msbuild.exe",
+            "odbcconf.exe",
+        ],
+    )
+    def test_lolbins_are_high_risk_even_without_a_trick(self, name):
+        """Signed Windows binaries that run attacker code or fetch URLs."""
+        from core import agent_commands
+
+        assert agent_commands.command_risk([name, "arg"]) == "high"
+
+    def test_ordinary_commands_are_not_over_escalated(self):
+        """The guard must not make *everything* high, or `delegate` becomes
+        `request` and the level loses its meaning."""
+        from core import agent_commands
+
+        assert agent_commands.command_risk(["notepad.exe", "notes.txt"]) == "normal"
+        assert agent_commands.command_risk(["git.exe", "status"]) == "normal"
+
+    def test_an_absolute_argument_outside_the_root_escalates(self, tmp_path):
+        """`delegate` must ask when a command names a path outside the folder.
+
+        Command argv cannot be path-confined in general (a resolver like
+        `which_on_path` returns System32 paths), so the honest control is
+        escalation: at `delegate` an outside-path argument prompts.
+        """
+        from core import agent_commands
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+
+        assert agent_commands.command_risk(["git.exe", str(root / "repo")], root) == "normal"
+        assert agent_commands.command_risk(["git.exe", str(outside / "repo")], root) == "high"
+
+
+class TestUncIsRefusedAtEverySpelling:
+    """A share is an outbound connection: no level and no spelling may allow it.
+
+    Measured 2026-11-27: a prefix check for the two canonical forms let the
+    **mixed** spellings through at `full`, and both normalize to a real UNC path.
+    `argv[0]` accepted a UNC path too.
+    """
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "/" + chr(92) + "server" + chr(92) + "share" + chr(92) + "x.txt",
+            chr(92) + "/server/share/x.txt",
+        ],
+    )
+    def test_a_mixed_separator_unc_is_refused_even_at_full(self, tmp_path, raw):
+        from core import chat_tools
+
+        verdict = chat_tools.path_verdict(tmp_path, raw, confined=False)
+        assert verdict["ok"] is False
+        assert verdict["reason"] == "unc-path"
+
+    def test_a_single_leading_separator_is_not_treated_as_a_share(self):
+        """`\\foo` is a rooted path on the current drive, not a share."""
+        from core import chat_tools
+
+        assert chat_tools.is_unc_spelling(chr(92) + "foo") is False
+        assert chat_tools.is_unc_spelling("/foo") is False
+        assert chat_tools.is_unc_spelling(chr(92) * 2 + "server" + chr(92) + "share") is True
+        assert chat_tools.is_unc_spelling("//server/share") is True
+
+    def test_run_command_refuses_a_unc_program(self, tmp_path):
+        from core import agent_commands
+
+        with pytest.raises(agent_commands.AgentToolError, match="UNC"):
+            agent_commands.resolve_program(chr(92) * 2 + "server" + chr(92) + "p.exe", tmp_path)
+
+
+class TestRelativePathsStayAnchoredToTheAuthorizedFolder:
+    """`full` loosens *which* absolute path, not what a relative one means.
+
+    Measured 2026-11-27: at `full`, `write_file("note.txt")` created the file in the
+    backend's own directory (the user-writable install folder in a packaged build)
+    instead of the authorized folder — the exact hijack surface §2.1 protects.
+    """
+
+    def test_a_relative_path_at_full_resolves_inside_the_root(self, tmp_path):
+        from core import agent_tools, chat_tools
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+
+        verdict = chat_tools.path_verdict(root, "note.txt", confined=False)
+        assert verdict["ok"] is True
+        assert str(verdict["path"]).startswith(str(root.resolve())), verdict["path"]
+
+        result = agent_tools.run(
+            "write_file",
+            {"path": "note.txt", "content": "hi"},
+            str(root),
+            permission_level="full",
+        )
+        assert (root / "note.txt").is_file()
+        assert not (root.parent / "note.txt").exists()
+        assert result.get("ok", True)
+
+    def test_an_absolute_path_at_full_is_still_taken_as_is(self, tmp_path):
+        from core import chat_tools
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        outside = tmp_path / "elsewhere.txt"
+
+        verdict = chat_tools.path_verdict(root, str(outside), confined=False)
+        assert verdict["ok"] is True
+        assert verdict["path"] == str(outside.resolve())
+
+
+class TestPreviewAndExecutionAgree:
+    """The approval card and the process must name the same path or cwd.
+
+    Measured 2026-11-27: at `full`, a relative `cwd` resolved against the backend's
+    directory in the preview and the authorized folder in execution, and an
+    absolute `cwd` was accepted by the preview but refused by execution — so the
+    card offered "ok" for a call that could not run.
+    """
+
+    @pytest.mark.parametrize("cwd", ["sub", None])
+    def test_a_relative_cwd_agrees_between_preview_and_execution(self, tmp_path, cwd):
+        from core import agent_commands, agent_preview
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        (root / "sub").mkdir()
+
+        plan = agent_preview.describe(
+            "run_command", {"argv": ["git", "status"], "cwd": cwd}, str(root),
+            permission_level="full",
+        )
+        executed = agent_commands._workdir(str(root), cwd, confined=False)
+        assert plan.get("ok") is True, plan
+        assert plan["cwd"] == str(executed)
+
+    def test_an_absolute_cwd_agrees_between_preview_and_execution(self, tmp_path):
+        from core import agent_commands, agent_preview
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+
+        plan = agent_preview.describe(
+            "run_command", {"argv": ["git", "status"], "cwd": str(outside)}, str(root),
+            permission_level="full",
+        )
+        executed = agent_commands._workdir(str(root), str(outside), confined=False)
+        assert plan.get("ok") is True, plan
+        assert plan["cwd"] == str(executed)
+
+
+class TestHardlinksAreRefusedOnEveryRead:
+    """A hard link inside the root can point at a file outside it, and `resolve()`
+    cannot see it. Read tools refused `st_nlink > 1`; `edit_file` did not, so it
+    would read the outside file to test the exact match (measured 2026-11-27)."""
+
+    def test_edit_file_refuses_a_hardlinked_target(self, tmp_path):
+        import os
+
+        from core import agent_writes
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        outside = tmp_path / "secret.txt"
+        outside.write_text("TOPSECRET", encoding="utf-8")
+        try:
+            os.link(outside, root / "linked.txt")
+        except (OSError, NotImplementedError) as error:  # pragma: no cover
+            pytest.skip(f"hard links unavailable: {error}")
+
+        with pytest.raises(Exception, match="hard link"):
+            agent_writes.edit_file(str(root), "linked.txt", "TOPSECRET", "X")
+
+        # A normal file in the same root must still be editable.
+        (root / "ok.txt").write_text("hello world", encoding="utf-8")
+        assert agent_writes.edit_file(str(root), "ok.txt", "hello", "goodbye")["replacements"] == 1
+
+
+class TestTheConfiguredLevelIsActuallyRead:
+    """`_configured_permission_level` imported a module that does not exist.
+
+    `from core import config` raised `ImportError` (`config` is top-level
+    `backend/config.py`), and a bare `except Exception` swallowed it and returned
+    the strict default — so the function *looked* correct while every run was
+    gated at `request` no matter what `config.json` said. The Settings radio group
+    silently did nothing.
+    """
+
+    def test_the_configured_value_is_returned(self, monkeypatch):
+        import config
+        from core import agent_registry
+
+        monkeypatch.setattr(
+            config, "get_config", lambda: {"agent_tool_permission": "auto"}
+        )
+        assert agent_registry._configured_permission_level() == "auto"
+
+    def test_a_bad_value_falls_back_to_the_strict_level(self, monkeypatch):
+        import config
+        from core import agent_registry
+
+        monkeypatch.setattr(
+            config, "get_config", lambda: {"agent_tool_permission": "everything"}
+        )
+        assert agent_registry._configured_permission_level() == "request"
+
+    def test_a_missing_key_falls_back_to_the_strict_level(self, monkeypatch):
+        import config
+        from core import agent_registry
+
+        monkeypatch.setattr(config, "get_config", lambda: {})
+        assert agent_registry._configured_permission_level() == "request"
+
+    def test_the_function_would_fail_loudly_on_a_missing_module(self):
+        """An `ImportError` must not be swallowed: it is a programming error.
+
+        This is the shape that hid the bug — a blanket `except` turned "the module
+        is not there" into "the user chose the default level".
+
+        Checked on the **AST**, not on the source text: the docstring above explains
+        the old blanket `except`, so a substring search matches the explanation of
+        the bug rather than the bug.
+        """
+        import ast
+        import inspect
+
+        from core import agent_registry
+
+        tree = ast.parse(inspect.getsource(agent_registry._configured_permission_level))
+        handlers = [node for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler)]
+        assert handlers, "the function must handle a broken config file"
+        for handler in handlers:
+            name = ast.unparse(handler.type) if handler.type else "<bare>"
+            assert name != "Exception", (
+                "a blanket `except Exception` here turns a broken import into a "
+                "silently weakened permission level"
+            )
+

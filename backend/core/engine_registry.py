@@ -57,7 +57,12 @@ CAPABILITIES: dict[str, frozenset[str]] = {
     KIND_LLAMA_CPP: frozenset({"chat", "tokenize", "health", "props", "embeddings", "devices"}),
     # A generic OpenAI server: chat and model listing, no llama.cpp extras. Token counts
     # are **estimated**, and the UI must say so rather than print a precise-looking number.
-    KIND_OPENAI_COMPAT: frozenset({"chat", "models"}),
+    #
+    # `audio` is listed because the transcription route exists and an
+    # OpenAI-compatible host may serve `/v1/audio/transcriptions`. Not every one does;
+    # the call reports the engine's own 404 instead of the UI greying the button out
+    # for an engine that would in fact work.
+    KIND_OPENAI_COMPAT: frozenset({"chat", "models", "audio"}),
 }
 
 MAX_LABEL = 80

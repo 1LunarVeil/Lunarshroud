@@ -197,9 +197,22 @@ def list_runs(task_id: Any, limit: int = store.RUN_HISTORY_LIMIT) -> list[dict[s
 def _pick_instance(task: dict[str, Any]) -> Any:
     """The instance this run talks to.
 
-    A pinned id must be running; without a pin, any running instance will do. Both
-    failures are reported rather than silently skipped: a task that never ran is
-    something the user has to be able to see.
+    A pinned id must be running; without a pin, any **chat-capable** running
+    instance will do. Both failures are reported rather than silently skipped: a
+    task that never ran is something the user has to be able to see.
+
+    **Knowledge-base services are excluded** (audit M11, 2026-11-29). They are
+    ordinary `ProcessManager` instances named `[KB] …`, and an embedding/rerank
+    server does not implement `/v1/chat/completions` — so the "most recently
+    started" pick would select it and the task would fail with a 400 every tick.
+    Worse, it is the *likely* pick: a knowledge index usually starts one right
+    before a scheduled task fires.
+
+    The filter is `is_serving_model`, not a name prefix check of our own, so the
+    rule lives in one place: that property is also what the gateway's model list and
+    the chat page's instance dropdown use. A pinned but non-serving instance is
+    refused with a readable reason rather than silently swapped, because the user
+    named it.
     """
     import main
 
@@ -208,6 +221,9 @@ def _pick_instance(task: dict[str, Any]) -> Any:
     def running(instance: Any) -> bool:
         return instance is not None and instance.status == main.InstanceStatus.RUNNING
 
+    def chat_capable(instance: Any) -> bool:
+        return running(instance) and bool(getattr(instance, "is_serving_model", True))
+
     pinned = task.get("instance_id")
     if pinned:
         instance = manager.get_instance(str(pinned))
@@ -215,11 +231,20 @@ def _pick_instance(task: dict[str, Any]) -> Any:
             raise TaskError("instance_missing", "the chosen instance no longer exists")
         if not running(instance):
             raise TaskError("instance_stopped", "the chosen instance is not running")
+        if not getattr(instance, "is_serving_model", True):
+            raise TaskError(
+                "instance_not_chat_capable",
+                "the chosen instance is an embedding/rerank or knowledge service and "
+                "cannot answer chat completions",
+            )
         return instance
 
-    candidates = [item for item in manager.list_instances() if running(item)]
+    candidates = [item for item in manager.list_instances() if chat_capable(item)]
     if not candidates:
-        raise TaskError("no_instance", "no running instance is available")
+        raise TaskError(
+            "no_instance",
+            "no running chat-capable instance is available",
+        )
     # Deterministic pick: the most recently started one.
     candidates.sort(key=lambda item: item.started_at or 0.0, reverse=True)
     return candidates[0]

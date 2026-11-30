@@ -1052,3 +1052,171 @@ def test_an_undecodable_filename_does_not_abort_a_search(project: Path):
     result = chat_tools.grep_search(project, "needle")
     # The binary file is skipped by the NUL check; the text file still matches.
     assert [hit["path"] for hit in result["matches"]] == ["ok.txt"]
+
+
+def test_an_absolute_path_inside_the_authorized_folder_works(project: Path):
+    """A model names paths absolutely; refusing the *spelling* broke every file tool.
+
+    Measured 2026-11-29, on the packaged build: a conversation whose authorized
+    folder was `D:\\aimisi`, asked to look at `D:\\aimisi`, answered
+    `list_directory` and got "absolute paths are not allowed" — the same folder the
+    user had just authorized, refused because it was spelled with a drive letter.
+    The model then apologised and asked the user to move the files, which is what a
+    broken capability looks like from the outside.
+
+    The boundary is "inside the authorized folder or not", decided on **resolved**
+    paths. An absolute spelling inside the root must be accepted, because otherwise
+    every tool is unusable against any path the user names in their own prompt.
+    """
+    inside = project / "nested"
+    inside.mkdir()
+    (inside / "note.txt").write_text("inside the folder", encoding="utf-8")
+
+    verdict = chat_tools.path_verdict(project, str(inside / "note.txt"))
+    assert verdict["ok"] is True, verdict
+    assert verdict["path"] == str((inside / "note.txt").resolve())
+
+    # …and the read actually returns the content.
+    result = chat_tools.read_file(project, str(inside / "note.txt"))
+    assert result["content"] == "inside the folder"
+
+    # The directory itself (an absolute spelling of the root) is still "is-root".
+    assert chat_tools.path_verdict(project, str(project))["reason"] == "is-root"
+
+    # An absolute path **outside** stays refused, and the reason says why: it
+    # escapes, it is not merely absolute.
+    outside = project.parent / "elsewhere.txt"
+    outside.write_text("outside", encoding="utf-8")
+    escaped = chat_tools.path_verdict(project, str(outside))
+    assert escaped["ok"] is False
+    assert escaped["reason"] == "outside-root"
+
+
+def test_a_rename_to_an_executable_is_graded_like_writing_one(project: Path):
+    """`move_path` must grade its **destination**, not a constant `write`.
+
+    Audit M13 (2026-11-29): the preview returned `risk: "write"` for every move, so
+    at the `delegate` level `write a.txt` (no prompt) + `move_path a.txt run.bat` (no
+    prompt) staged a double-clickable batch file with zero approvals — the exact
+    bypass `agent_writes.RISKY_WRITE_SUFFIXES` exists to close for `write_file`.
+    The same route plants `.git/hooks/pre-commit`.
+    """
+    from core import agent_preview
+
+    (project / "a.txt").write_text("harmless", encoding="utf-8")
+    plan = agent_preview.describe(
+        "move_path", {"source": "a.txt", "destination": "run.bat"}, project
+    )
+    assert plan["ok"] is True
+    assert plan["risk"] == "high", (
+        "renaming a text file to .bat must be graded as staging an executable"
+    )
+
+    # A plain rename stays ordinary: the grade follows the target's nature.
+    plan = agent_preview.describe(
+        "move_path", {"source": "a.txt", "destination": "notes.txt"}, project
+    )
+    assert plan["risk"] == "write"
+
+
+def test_a_session_grant_without_a_resolved_target_stays_one_call_only(project: Path):
+    """A tool whose preview names nothing must not become a name-wide pass.
+
+    Audit M15 (2026-11-29): `approval_scope` was built from `preview["path"]` only,
+    so `memory_add_note`, `move_path` and every `mcp__*` call produced `""` — the
+    same key for every set of arguments. One "always allow this session" click then
+    granted the whole tool: unlimited persistent memory writes (injected into every
+    later request) and unlimited moves, while `api/tools.py` advertises those tools
+    as approve-every-call.
+    """
+    from core import agent_approvals, agent_preview
+
+    approvals = agent_approvals.ApprovalRegistry()
+
+    # A memory write resolves no path: the scope must still be non-empty (it falls
+    # back to the arguments) so two different notes are two different scopes.
+    first = agent_preview.describe(
+        "memory_add_note", {"text": "the first note", "scope": "personal"}, project
+    )
+    second = agent_preview.describe(
+        "memory_add_note", {"text": "a completely different note", "scope": "personal"}, project
+    )
+    first_scope = agent_approvals.approval_scope(first)
+    second_scope = agent_approvals.approval_scope(second)
+    assert first_scope, "a memory write produced an empty scope"
+    assert first_scope != second_scope, (
+        "two different memory writes share a scope; one grant would cover both"
+    )
+
+    # A preview that resolved nothing at all must NOT be rememberable, and a
+    # `allow_session` decision on it degrades to this-call-only.
+    request = approvals.register("run_x", "mystery_tool", {}, {})
+    assert approvals._rememberable({}) is False
+    assert approvals.resolve(request.id, "allow_session") is True
+    assert request.decision == "allow_once", (
+        "an unresolvable call was granted a session-wide pass"
+    )
+
+
+def test_cancelling_a_run_reaches_the_running_command(project: Path):
+    """Stop must kill the process, not merely stop waiting for it.
+
+    Audit M14 (2026-11-29): `run_command` polls a `cancel` flag and kills the tree
+    when it trips, but the only production caller never passed one. Pressing Stop
+    marked the run cancelled while the command kept running (up to its 300 s
+    timeout), still writing files. The existing tests call `run_command` directly
+    with the flag, so they stayed green through it.
+
+    This asserts the **wiring**: the flag handed to `agent_tools.run` is the same
+    object the command handler polls. Spying on the handler is the only way to see
+    the difference — a real kill test would take seconds and be flaky under load.
+    """
+    from core import agent_commands
+
+    seen: dict[str, object] = {}
+    original = agent_commands.run_command
+
+    def spy(root, argv, timeout_seconds=None, cwd=None, cancel=None, *, confined=True):
+        seen["cancel"] = cancel
+        return {"exit_code": 0, "stdout": "", "stderr": "", "cancelled": False}
+
+    agent_commands.run_command = spy  # type: ignore[assignment]
+    try:
+        flag = object()
+        agent_tools.run(
+            "run_command",
+            {"argv": [sys.executable, "-c", "print(1)"]},
+            project,
+            "request",
+            cancel=flag,
+        )
+    finally:
+        agent_commands.run_command = original  # type: ignore[assignment]
+
+    assert seen["cancel"] is flag, (
+        "the cancel flag never reached run_command; Stop would leave the process "
+        "running until its own timeout"
+    )
+
+def test_mixed_separator_unc_is_refused_before_touching_the_filesystem(project: Path):
+    r"""A mixed-separator share spelling must be rejected by the **string** check.
+
+    Audit M7 (2026-11-29): `resolve_inside` only tested the two canonical prefixes
+    (`\\host\share` and `//host/share`), so a mixed spelling such as
+    `/\host\share\x` reached `Path.resolve()`. On Windows that call normalises the
+    value into a real UNC path, which means the OS may already have been asked to
+    interpret a network location — refusing afterwards is too late, because
+    resolving an SMB path can itself trigger an outbound connection. The read tools
+    need no approval, so the boundary has to hold at the string level.
+    """
+    for spelling in (
+        "/" + chr(92) + "server" + chr(92) + "share" + chr(92) + "x",
+        chr(92) + "/server/share/x",
+        "//server/share/x",
+        chr(92) * 2 + "server" + chr(92) + "share" + chr(92) + "x",
+    ):
+        with pytest.raises(chat_tools.ToolError, match="UNC"):
+            chat_tools.resolve_inside(project, spelling)
+        verdict = chat_tools.path_verdict(project, spelling)
+        assert verdict["ok"] is False
+        assert verdict["reason"] == "unc-path", (spelling, verdict)

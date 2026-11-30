@@ -131,6 +131,44 @@ def test_chunk_sections_preserves_page_and_avoids_empty_chunks():
     assert all(len(chunk.text) <= 1000 for chunk in chunks)
 
 
+def test_chunking_cannot_degenerate_into_one_character_per_chunk():
+    """Audit M17: an overlap value at or above the chunk size used to stall the indexer.
+
+    The old advance was `max(start + 1, end - step)` with `step = min(overlap,
+    size - 1)`. Once `overlap >= chunk_chars`, `step` is one less than the window and
+    the newline-alignment branch can shrink `end` below `start + size`, so
+    `end - step <= start` and the loop advanced **one character** per chunk. A 1 MiB
+    document then produced ~1,000,000 chunks, each re-scanning the whole text for its
+    article label — the single index thread was pinned, and cancellation is only
+    checked at document boundaries.
+
+    The assertion is on the **count**, because that is what makes the defect fatal:
+    a wrong `step` that still terminates is survivable, a step of 1 is not. A pure
+    "does it finish" test would pass on the broken version for a small input, which
+    is exactly how this survived its first test round.
+    """
+    from core.knowledge_extract import ExtractedSection, chunk_sections
+
+    # One long line: no whitespace for the alignment branch to split on, so the
+    # window is full and the only thing that decides the step is the advance rule.
+    text = "x" * 200_000
+    section = [ExtractedSection(text=text, page=None, heading=None)]
+
+    for overlap in (0, 100, 499, 500, 5_000):
+        chunks = chunk_sections(section, chunk_chars=500, overlap=overlap)
+        # A 200k-char text in 500-char windows is at most 400 windows with no
+        # overlap; even 100% overlap doubles it. Anything near 200,000 means the
+        # loop advanced one character at a time.
+        assert len(chunks) < 1_000, (
+            f"overlap={overlap} produced {len(chunks)} chunks for {len(text)} chars; "
+            "the step collapsed to one character (audit M17)"
+        )
+        assert all(chunk.char_end > chunk.char_start for chunk in chunks)
+        # Every character is covered: the fix must not skip content to make progress.
+        assert chunks[0].char_start == 0
+        assert chunks[-1].char_end == len(text)
+
+
 def test_chunk_sections_label_the_statute_article_in_force():
     """Chunks carry the article they belong to, but are not split on it.
 

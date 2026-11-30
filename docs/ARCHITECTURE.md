@@ -1,5 +1,11 @@
 # Architecture
 
+LunarShroud is an **all-in-one AI workbench and local model launcher**
+(AI 全能工作台兼本地模型启动器): chat, agent tools, knowledge/RAG and the
+llama.cpp launcher live in one process pair (Tauri shell + FastAPI backend) and
+share the same loopback-only, token-authenticated, approval-gated surface. The
+component map below names where each capability lives.
+
 ## Component map
 
 ```text
@@ -18,8 +24,17 @@ FastAPI management backend (backend/)
      identity) so parameters, defaults, and speculative-decoding options
      adapt to the selected build and model instead of a hardcoded snapshot
   -> writes instance lifecycle transitions to the rotating backend file log
-  -> bounded history/log/config/preset/model-scan services persist local state
+  -> bounded history/log/config/model-scan services persist local state
   -> local Chat SQLite store, SSE proxy, text attachments, prompts and search
+  -> agent tool execution: 16 built-in tools inside one authorized folder
+     (core/agent_declarations.py + core/agent_tools.py), MCP servers
+     (core/mcp_registry.py / core/mcp_client.py / core/mcp_tools.py) and local
+     tool packs (core/tools_dir.py) merge into the same declarations and the
+     same approval machinery — no channel gets its own guards
+  -> GET /api/tools/catalog (api/tools.py) serves the unified tool catalogue;
+     the GET is cache-only by contract — zero spawns, zero network
+  -> optional web_search / web_fetch (core/web_search.py, core/web_fetch.py)
+     are the only network egress: one shared gate, approved per call
   -> local user-data backups and delayed restore under DATA_DIR/backups
 
 React frontend (ui/; build output ui/dist)
@@ -27,6 +42,12 @@ React frontend (ui/; build output ui/dist)
   -> reacquires the session after a supervised backend restart
   -> reconnects WebSockets with exponential backoff; bounded polling/rendering
   -> native streaming Chat with Markdown, attachments, prompts and search
+  -> Tools page (features/tools/ToolsPage.tsx) renders the built-in tool grid,
+     MCP server management and the tool directory from one catalog reply
+  -> composer pills (components/chat/ComposerPills.tsx) expose per-conversation
+     capability toggles through the same conversation-params path the inspector
+     uses; the live status strip (components/chat/ToolActivityStrip.tsx)
+     announces in-flight tool calls via aria-live
   -> safe output display; WebUI only as a sandboxed fallback
 
 llama-server.exe (user selected)
@@ -35,7 +56,7 @@ llama-server.exe (user selected)
 
 The Tauri process creates a random session ID and token, launches the bundled FastAPI backend, waits for a matching readiness response, and owns the backend process through a Windows Job Object. A supervisor thread rotates both the session ID and token when it restarts a crashed backend; `get_backend_session` only publishes the new token after the HMAC readiness check succeeds, and the frontend reacquires it before reconnecting. Launcher-side restart events are appended to `%APPDATA%/LunarShroud/logs/launcher.log`.
 
-FastAPI validates requests and delegates llama-server lifecycle work to `ProcessManager`. Each instance stores bounded metadata and logs, uses argv with `shell=False`, reserves its port during startup, and is terminated as a process tree. SQLite stores redacted launch history and the local Chat transcript/attachments/prompts; JSON presets, configuration and backups use atomic replacement or verified snapshots as appropriate.
+FastAPI validates requests and delegates llama-server lifecycle work to `ProcessManager`. Each instance stores bounded metadata and logs, uses argv with `shell=False`, reserves its port during startup, and is terminated as a process tree. SQLite stores redacted launch history and the local Chat transcript/attachments/prompts; JSON configuration and backups use atomic replacement or verified snapshots as appropriate.
 
 Command construction never trusts a snapshot: `core/server_probe.py` parses the selected llama-server's own `--help`/`--version` output (cached by path, mtime and size), `core/gguf_probe.py` reads GGUF headers for model capabilities, and `core/capabilities.py` merges both into per-parameter support flags, upstream value lists, and default-omission decisions. Probing results are served read-only from cache on hot paths; a cold cache is warmed in a background thread and degrades gracefully.
 
@@ -43,7 +64,7 @@ This design is what makes non-official llama.cpp builds work without a per-fork 
 
 What that does **not** cover is the readiness contract: the launcher decides "started" solely from `GET /health == 200`. Any build that serves a different health semantic, or binds differently than the probe assumes, will look like a startup timeout here. Probe attempts are recorded on the instance and included in the timeout message precisely so that class of mismatch is diagnosable rather than guessed at.
 
-The frontend is static HTML/CSS/JavaScript. It uses bounded polling and rendering, validates chat URLs, and treats backend-provided text as untrusted. Native Chat calls `/api/chats*` and the backend SSE proxy; its search scans titles/messages/attachments locally, and attachments are read in the webview via the File API, never uploaded. Tauri exposes only dialog and backend-session commands to the main window.
+The frontend is a React 19 + TypeScript single-page app (`ui/src`, built by Vite into `ui/dist`). It uses bounded polling and rendering, validates chat URLs, and treats backend-provided text as untrusted. Native Chat calls `/api/chats*` and the backend SSE proxy; its search scans titles/messages/attachments locally, and attachments are read in the webview via the File API, never uploaded. Tauri exposes only dialog and backend-session commands to the main window.
 
 ## Ownership boundaries
 
@@ -53,7 +74,7 @@ The frontend is static HTML/CSS/JavaScript. It uses bounded polling and renderin
   construction; it must not expose secrets in stored or displayed values.
 - `ui/` owns presentation only; it must not turn backend-provided text
   into HTML or bypass the session-authentication contract.
-- `data/` (config, history, chats/attachments, presets, backups) belongs to the
+- `data/` (config, history, chats/attachments, model-defaults, backups) belongs to the
   local user/runtime and is not source or a release input. `github/` is a
   separate curated source mirror.
 

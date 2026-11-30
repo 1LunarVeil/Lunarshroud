@@ -34,7 +34,6 @@ def main() -> int:
 
     data_dir = Path(tempfile.mkdtemp(prefix="lunarshroud-dev-"))
     config.DATA_DIR = data_dir
-    config.PRESETS_DIR = data_dir / "presets"
     config.HISTORY_DB = data_dir / "history.db"
     config.CHATS_DB = data_dir / "chats.db"
     config.KNOWLEDGE_DB = data_dir / "knowledge.db"

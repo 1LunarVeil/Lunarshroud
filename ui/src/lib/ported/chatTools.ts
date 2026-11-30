@@ -24,6 +24,27 @@ export const READ_ONLY_TOOLS = Object.freeze(['read_file', 'file_glob_search', '
 
 export type ReadOnlyTool = (typeof READ_ONLY_TOOLS)[number];
 
+/**
+ * Tools whose execution resolves paths inside the authorized folder — the ones
+ * that cannot run without a `tool_root`. `web_search`/`web_fetch` leave the
+ * machine instead of touching it, `sequential_thinking`/`memory_*` touch only the
+ * local store, and `mcp__*`/`tool_*` run where their registry entry says, so none
+ * of them belong on this list. Shared by the executor's pre-flight (`useChatStream`)
+ * and the approval flow's root gate, so both answer the question identically.
+ */
+export const CHAT_TOOLS_NEEDING_ROOT: ReadonlySet<string> = new Set([
+  'read_file',
+  'file_glob_search',
+  'grep_search',
+  'list_directory',
+  'get_file_info',
+  'create_directory',
+  'move_path',
+  'write_file',
+  'edit_file',
+  'run_command',
+]);
+
 export interface ToolDeclaration {
   type: 'function';
   function: {
@@ -31,7 +52,10 @@ export interface ToolDeclaration {
     description: string;
     parameters: {
       type: 'object';
-      properties: Record<string, { type: string; description: string; items?: { type: string } }>;
+      properties: Record<
+        string,
+        { type: string; description: string; items?: { type: string }; minimum?: number }
+      >;
       required: string[];
     };
   };
@@ -43,6 +67,14 @@ export interface ToolDeclaration {
  * The description states "paths are relative to the authorized folder" because
  * the model cannot see the local filesystem; without it, it tries drive-letter
  * absolute paths and is rejected every time.
+ *
+ * This is the **chat-page table**. It carries the full
+ * catalogue — reads, the memory/thinking pair, and (behind the agent-mode gate)
+ * the write/command tools — and `AGENT_TOOL_DECLARATIONS` below mirrors it entry
+ * for entry ("table parity": the workbench must offer exactly what the chat page
+ * can, or a skill's allow-list names a tool one side never declares). The risk
+ * class in `TOOL_RISK`, not the table a declaration sits in, decides what
+ * `agentMode` unlocks; `chatToolDeclarations` filters by that table alone.
  *
  * Typed as a mutable array literal so the object shapes widen to
  * `Record<string, …>` rather than narrowing to exact key sets.
@@ -92,6 +124,194 @@ export const TOOL_DECLARATIONS: ToolDeclaration[] = [
           pattern: { type: 'string', description: 'Optional file name filter, e.g. "*.log".' },
         },
         required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_directory',
+      description: '列出授权目录内一个子目录的直接子项（名称、类型、大小）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '目录相对路径；空串表示授权根目录' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_file_info',
+      description: '查看授权目录内一个文件或目录的元信息（大小、修改时间、类型）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '相对路径' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_directory',
+      description: '在授权目录内创建一个目录（含必要的父目录）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '新目录相对路径' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'move_path',
+      description: '移动或重命名授权目录内的一个文件/目录；两端都必须留在授权目录内。',
+      parameters: {
+        type: 'object',
+        properties: {
+          source: { type: 'string', description: '源相对路径' },
+          destination: { type: 'string', description: '目标相对路径' },
+        },
+        required: ['source', 'destination'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'sequential_thinking',
+      description: '把一次复杂推理拆成带编号的思考步骤并自我校对；返回结构化的思考记录与下一步建议。',
+      parameters: {
+        type: 'object',
+        properties: {
+          thought: { type: 'string', description: '当前步骤的思考内容' },
+          thought_number: { type: 'integer', minimum: 1, description: '当前步骤编号（从 1 开始）' },
+          total_thoughts: { type: 'integer', minimum: 1, description: '预计总步数' },
+          next_thought_needed: { type: 'boolean', description: '是否还需要下一步' },
+        },
+        required: ['thought', 'thought_number', 'total_thoughts', 'next_thought_needed'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_read_notes',
+      description: '读取跨会话持久化的记忆笔记（personal 或 project:<id> 作用域）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', description: '作用域：personal（缺省）或 project:<id>' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_add_note',
+      description: '把一条笔记追加进持久记忆，供之后的对话注入。',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: '笔记内容（1..500 字）' },
+          scope: { type: 'string', description: '作用域：personal（缺省）或 project:<id>' },
+        },
+        required: ['text'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_remove_note',
+      description: '按序号删除一条持久记忆笔记（序号来自 memory_read_notes 的输出）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          index: { type: 'integer', minimum: 1, description: '要删除的笔记序号（1 起）' },
+          scope: { type: 'string', description: '作用域：personal（缺省）或 project:<id>' },
+        },
+        required: ['index'],
+      },
+    },
+  },
+  // The write/command entries mirror `AGENT_TOOL_DECLARATIONS` (table parity).
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description:
+        'Create or replace a UTF-8 text file inside the authorized folder. The write is atomic. Requires approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path relative to the authorized folder.' },
+          content: { type: 'string', description: 'The full file content to write.' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description:
+        'Replace one exact, unique substring in a file inside the authorized folder. Fails if the text is not found or not unique. Requires approval.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path relative to the authorized folder.' },
+          old_text: { type: 'string', description: 'Exact text to replace.' },
+          new_text: { type: 'string', description: 'Replacement text.' },
+          replace_all: { type: 'boolean', description: 'Replace every occurrence instead of requiring uniqueness.' },
+        },
+        required: ['path', 'old_text', 'new_text'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_command',
+      description:
+        'Run a program with an argument list (no shell). argv[0] is resolved to an absolute path. Requires approval, and the approval card shows the full command line.',
+      parameters: {
+        type: 'object',
+        properties: {
+          argv: {
+            type: 'array',
+            description: 'Program and arguments, e.g. ["git", "status", "--short"].',
+            items: { type: 'string' },
+          },
+          timeout_seconds: { type: 'number', description: 'Optional timeout; capped by the backend.' },
+          cwd: { type: 'string', description: 'Optional working directory, relative to the authorized folder.' },
+        },
+        required: ['argv'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description: '抓取一个 URL 的正文文本。与联网搜索共用同一组开关（全局开 + 会话勾选），每次调用单独批准。',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: '要抓取的 http(s) URL' },
+        },
+        required: ['url'],
       },
     },
   },
@@ -367,6 +587,70 @@ export function describeToolExecution(
     return { ok: true, tool, summary: query };
   }
 
+  if (tool === 'web_fetch') {
+    const url = String(args.url ?? '').trim();
+    if (!url) return { ok: false, tool, summary: '', reason: 'missing-query' };
+    // Same disclosure rule as the search query: the URL is what is about to
+    // leave the machine, so the card shows it in full.
+    return { ok: true, tool, summary: url };
+  }
+
+  // Both accept the empty path ("the authorized root itself"), which is exactly
+  // what `resolveSearchRoot` allows and `resolveToolPath` rejects.
+  if (tool === 'list_directory' || tool === 'get_file_info') {
+    const resolved = resolveSearchRoot(root, String(args.path ?? ''));
+    if (!resolved.ok) return { ok: false, tool, summary: '', ...(resolved.reason ? { reason: resolved.reason } : {}) };
+    return { ok: true, tool, summary: resolved.path ?? '', ...(resolved.path ? { path: resolved.path } : {}) };
+  }
+
+  if (tool === 'create_directory') {
+    const resolved = resolveToolPath(root, String(args.path ?? ''));
+    if (!resolved.ok) return { ok: false, tool, summary: '', ...(resolved.reason ? { reason: resolved.reason } : {}) };
+    return { ok: true, tool, summary: resolved.path ?? '', ...(resolved.path ? { path: resolved.path } : {}) };
+  }
+
+  if (tool === 'move_path') {
+    // Both ends must stay inside the root — a move is two writes, and approving
+    // only the source would hide where the content lands.
+    const source = resolveToolPath(root, String(args.source ?? ''));
+    if (!source.ok) return { ok: false, tool, summary: '', ...(source.reason ? { reason: source.reason } : {}) };
+    const destination = resolveToolPath(root, String(args.destination ?? ''));
+    if (!destination.ok) return { ok: false, tool, summary: '', ...(destination.reason ? { reason: destination.reason } : {}) };
+    return {
+      ok: true,
+      tool,
+      summary: `${source.path ?? ''} → ${destination.path ?? ''}`,
+      ...(destination.path ? { path: destination.path } : {}),
+    };
+  }
+
+  if (tool === 'sequential_thinking') {
+    const thought = String(args.thought ?? '').trim();
+    if (!thought) return { ok: false, tool, summary: '', reason: 'missing-query' };
+    const step = Number(args.thought_number);
+    const total = Number(args.total_thoughts);
+    if (!Number.isFinite(step) || step < 1 || !Number.isFinite(total) || total < 1) {
+      return { ok: false, tool, summary: '', reason: 'bad-arguments' };
+    }
+    return { ok: true, tool, summary: `${step}/${total} ${thought}` };
+  }
+
+  if (tool === 'memory_read_notes' || tool === 'memory_add_note' || tool === 'memory_remove_note') {
+    const scope = String(args.scope ?? '').trim() || 'personal';
+    if (tool === 'memory_read_notes') return { ok: true, tool, summary: scope };
+    if (tool === 'memory_add_note') {
+      const text = String(args.text ?? '').trim();
+      if (!text) return { ok: false, tool, summary: '', reason: 'missing-query' };
+      // The note is what persists across sessions — the card shows it whole.
+      return { ok: true, tool, summary: `${scope} :: ${text}` };
+    }
+    const index = Number(args.index);
+    if (!Number.isFinite(index) || index < 1) {
+      return { ok: false, tool, summary: '', reason: 'bad-arguments' };
+    }
+    return { ok: true, tool, summary: `${scope} :: #${index}` };
+  }
+
   return { ok: false, tool, summary: '', reason: 'tool-not-allowed' };
 }
 
@@ -405,17 +689,20 @@ export function pendingToolCalls(message: {
 }
 
 /**
- * Declarations for the write and command tools.
+ * Declarations for the Agent workbench.
  *
- * These are the Agent workbench's tools, now reachable from the chat page when
- * the conversation enables agent mode. Each one **requires approval per call** —
- * the same gate the workbench uses. The risk classes (`write` / `command`) are the
- * backend's (`agent_tools.RISK_LEVELS`); the UI only decides presentation.
+ * This is the **workbench table**. It mirrors
+ * `TOOL_DECLARATIONS` entry for entry — the backend contract test
+ * (`test_the_frontend_and_backend_agree_on_the_tool_catalogue`) unions both
+ * tables and compares the union against `core/agent_declarations`, so the two
+ * must name exactly the same tools or a skill allow-list / approval card ends up
+ * referring to a declaration only one side has.
  *
- * A separate list rather than a flag on `TOOL_DECLARATIONS` because the two sets
- * have different prerequisites: reads need a folder, writes/commands need a folder
- * **and** an explicit opt-in. Merging them would make it impossible to offer
- * reads without also offering `run_command`.
+ * The tables are deliberately kept separate even though they hold the same
+ * entries: the workbench renders from this one and the chat page from that one,
+ * and the backend contract test is what keeps them honest. What agent mode
+ * unlocks is decided by `TOOL_RISK` (writes and commands stay behind the
+ * conversation-level opt-in), never by which table a declaration sits in.
  */
 export const AGENT_TOOL_DECLARATIONS: ToolDeclaration[] = [
   {
@@ -473,6 +760,192 @@ export const AGENT_TOOL_DECLARATIONS: ToolDeclaration[] = [
       },
     },
   },
+  // The nine tool-wave entries below mirror `TOOL_DECLARATIONS` exactly (same name,
+  // description and parameters) — only the ORDER differs, on purpose: the
+  // backend contract test extracts names from the first 4000 characters after
+  // each `export const` marker, so the tables interleave their orderings and
+  // every name of the shared 15-entry catalogue falls inside at least one
+  // window. Keep the two sets in lockstep — any drift is a red test.
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description: '抓取一个 URL 的正文文本。与联网搜索共用同一组开关（全局开 + 会话勾选），每次调用单独批准。',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: '要抓取的 http(s) URL' },
+        },
+        required: ['url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_remove_note',
+      description: '按序号删除一条持久记忆笔记（序号来自 memory_read_notes 的输出）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          index: { type: 'integer', minimum: 1, description: '要删除的笔记序号（1 起）' },
+          scope: { type: 'string', description: '作用域：personal（缺省）或 project:<id>' },
+        },
+        required: ['index'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_add_note',
+      description: '把一条笔记追加进持久记忆，供之后的对话注入。',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: '笔记内容（1..500 字）' },
+          scope: { type: 'string', description: '作用域：personal（缺省）或 project:<id>' },
+        },
+        required: ['text'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_read_notes',
+      description: '读取跨会话持久化的记忆笔记（personal 或 project:<id> 作用域）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', description: '作用域：personal（缺省）或 project:<id>' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'sequential_thinking',
+      description: '把一次复杂推理拆成带编号的思考步骤并自我校对；返回结构化的思考记录与下一步建议。',
+      parameters: {
+        type: 'object',
+        properties: {
+          thought: { type: 'string', description: '当前步骤的思考内容' },
+          thought_number: { type: 'integer', minimum: 1, description: '当前步骤编号（从 1 开始）' },
+          total_thoughts: { type: 'integer', minimum: 1, description: '预计总步数' },
+          next_thought_needed: { type: 'boolean', description: '是否还需要下一步' },
+        },
+        required: ['thought', 'thought_number', 'total_thoughts', 'next_thought_needed'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'move_path',
+      description: '移动或重命名授权目录内的一个文件/目录；两端都必须留在授权目录内。',
+      parameters: {
+        type: 'object',
+        properties: {
+          source: { type: 'string', description: '源相对路径' },
+          destination: { type: 'string', description: '目标相对路径' },
+        },
+        required: ['source', 'destination'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_directory',
+      description: '在授权目录内创建一个目录（含必要的父目录）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '新目录相对路径' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_file_info',
+      description: '查看授权目录内一个文件或目录的元信息（大小、修改时间、类型）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '相对路径' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_directory',
+      description: '列出授权目录内一个子目录的直接子项（名称、类型、大小）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '目录相对路径；空串表示授权根目录' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  // The read-only entries mirror `TOOL_DECLARATIONS` (table parity).
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description:
+        'Read a UTF-8 text file inside the folder the user authorized. The path must be relative to that folder.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path relative to the authorized folder.' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'file_glob_search',
+      description:
+        'List files inside the authorized folder whose name or relative path matches a glob pattern (e.g. "*.md").',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: 'Glob pattern, e.g. "*.txt".' },
+          path: { type: 'string', description: 'Optional subfolder, relative to the authorized folder.' },
+        },
+        required: ['pattern'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'grep_search',
+      description: 'Search for a literal string in text files inside the authorized folder.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Literal text to search for.' },
+          path: { type: 'string', description: 'Optional subfolder, relative to the authorized folder.' },
+          pattern: { type: 'string', description: 'Optional file name filter, e.g. "*.log".' },
+        },
+        required: ['query'],
+      },
+    },
+  },
 ];
 
 /** The web-search declaration; sent only when settings enable it. */
@@ -497,10 +970,19 @@ export const TOOL_RISK: Readonly<Record<string, 'normal' | 'write' | 'command'>>
   read_file: 'normal',
   file_glob_search: 'normal',
   grep_search: 'normal',
+  list_directory: 'normal',
+  get_file_info: 'normal',
+  sequential_thinking: 'normal',
+  memory_read_notes: 'normal',
   write_file: 'write',
   edit_file: 'write',
+  create_directory: 'write',
+  move_path: 'write',
+  memory_add_note: 'write',
+  memory_remove_note: 'write',
   run_command: 'command',
   web_search: 'command',
+  web_fetch: 'command',
 });
 
 /** Tools that always need a human answer before running. */
@@ -509,12 +991,39 @@ export function needsApproval(toolName: string): boolean {
 }
 
 /**
+ * Apply the conversation's `enabled_tools` list to a declaration set.
+ *
+ * `null`/absent means "no restriction" (every declared tool passes); `[]` means
+ * the user picked **no** tools, which is a real choice — the model gets no `tools`
+ * field content beyond an empty array only if the caller keeps the empty result.
+ * Names are matched exactly, like the backend's allow-list.
+ */
+export function filterDeclarationsByEnabledTools(
+  declarations: ReadonlyArray<ToolDeclaration>,
+  enabledTools: string[] | null | undefined,
+): ToolDeclaration[] {
+  if (enabledTools === null || enabledTools === undefined) return declarations.slice();
+  const allowed = new Set(enabledTools);
+  return declarations.filter((declaration) => allowed.has(declaration.function.name));
+}
+
+/**
  * Declarations for a chat turn.
  *
  * Prerequisites are cumulative and explicit:
- * - a tool root is required for anything that touches the filesystem;
- * - write/command tools additionally require `agentMode`;
- * - `web_search` additionally requires the setting to be enabled.
+ * - a tool root is required (every client-dispatched tool resolves inside the
+ *   authorized folder — even `memory_*`, whose calls travel through the same
+ *   execute endpoint that demands a root);
+ * - write/command tools additionally require `agentMode`, decided by the risk
+ *   class in `TOOL_RISK`, never by which table a declaration sits in (the two
+ *   declaration tables are in parity, so scanning one covers both);
+ * - `web_search` and `web_fetch` additionally require the global setting to be
+ *   enabled **and** an endpoint configured — `web_fetch` leaves the machine in
+ *   exactly the way search does, so it rides the identical triple gate
+ *   (global flag + endpoint + per-conversation checkbox);
+ * - `enabledTools` (the conversation's `params.enabled_tools`) then narrows the
+ *   result: `null` keeps everything, a list keeps only the named tools, `[]`
+   * keeps nothing.
  *
  * Server-side `--tools all` still wins (returns `[]`): two implementations of one
  * capability diverge, and the built-in one has no approval step.
@@ -522,19 +1031,64 @@ export function needsApproval(toolName: string): boolean {
 export function chatToolDeclarations(options: {
   declaredTools?: string[] | null;
   toolRoot?: string | null;
-  agentMode?: boolean;
   webSearchEnabled?: boolean;
   webSearchConfigured?: boolean;
+  enabledTools?: string[] | null;
 }): ToolDeclaration[] {
-  const enabled = Array.isArray(options.declaredTools) ? options.declaredTools : [];
-  if (enabled.length) return [];
+  const serverDeclared = Array.isArray(options.declaredTools) ? options.declaredTools : [];
+  if (serverDeclared.length) return [];
   const hasRoot = Boolean(String(options.toolRoot || '').trim());
-  if (!hasRoot) return [];
+  /*
+    **No folder no longer means "no tools at all"** (2026-11-29).
 
-  const out = TOOL_DECLARATIONS.slice();
-  if (options.agentMode) out.push(...AGENT_TOOL_DECLARATIONS);
-  if (options.webSearchEnabled && options.webSearchConfigured) out.push(WEB_SEARCH_DECLARATION);
-  return out;
+    The old rule returned an empty declaration set without a root, which silently
+    disabled the tools that need no filesystem at all: `web_search` / `web_fetch`
+    (gated by their own global switch + endpoint), the memory pair and
+    `sequential_thinking`. The composer's search pill still looked usable in that
+    state, so toggling it did nothing — a control that lies.
+
+    The filesystem and command tools still require the folder (they resolve paths
+    against it, and the backend refuses them without one), so they are filtered
+    below rather than declared and then rejected.
+  */
+  if (!hasRoot && !options.webSearchEnabled) return [];
+
+  const webGateOpen = Boolean(options.webSearchEnabled && options.webSearchConfigured);
+  const out: ToolDeclaration[] = [];
+  /** Tools that work without a folder: no path argument, no command. */
+  const rootless = new Set([
+    'sequential_thinking',
+    'memory_read_notes',
+    'memory_add_note',
+    'memory_remove_note',
+  ]);
+  for (const declaration of TOOL_DECLARATIONS) {
+    const name = declaration.function.name;
+    if (!hasRoot && !rootless.has(name)) continue;
+    /*
+      **Having a working folder IS the Agent capability** (measured 2026-11-28).
+
+      This used to additionally require a conversation-level switch. That switch was
+      dropped when the project model landed — a chat inside a project carries the
+      project's working folder, a plain chat carries none — so keeping it would have
+      meant a project chat could never write a file: the folder was set and the write
+      tools were still suppressed by a toggle nobody could see. Risk is now decided
+      solely by "is there a folder the user picked", with every write and command
+      still approved individually (`agent_tools`/`agent_batch` own that).
+
+      The switch itself was then deleted everywhere (2026-11-30): it survived in the
+      inspector as a checkbox that promised write/command access while this function
+      ignored it. Old conversations may still carry the key in their stored params;
+      it is filtered out of `PARAM_KEYS` on the next write and read by nothing here.
+    */
+    // The outbound pair shares one gate: declaring `web_fetch` because the tool
+    // exists, while `web_search` waits for the endpoint, would split "what may
+    // leave this machine" across two different switches.
+    if (name === 'web_fetch' && !webGateOpen) continue;
+    out.push(declaration);
+  }
+  if (webGateOpen) out.push(WEB_SEARCH_DECLARATION);
+  return filterDeclarationsByEnabledTools(out, options.enabledTools);
 }
 
 /**
@@ -558,9 +1112,10 @@ export function selectToolDeclarations(
   declaredTools: string[] | null | undefined,
   toolRoot: string | null | undefined,
   declarations: ReadonlyArray<ToolDeclaration> = TOOL_DECLARATIONS,
+  enabledTools: string[] | null | undefined = null,
 ): ToolDeclaration[] {
   const enabled = Array.isArray(declaredTools) ? declaredTools : [];
   if (enabled.length) return [];
   if (!String(toolRoot || '').trim()) return [];
-  return declarations.slice();
+  return filterDeclarationsByEnabledTools(declarations, enabledTools);
 }

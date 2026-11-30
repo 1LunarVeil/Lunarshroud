@@ -9,11 +9,12 @@ import {
   parseToolArguments,
   type NormalizedChunk,
 } from '@/lib/ported/chatStream';
-import { buildMessagePayloadContent } from '@/lib/ported/attachments';
-import { chatToolDeclarations } from '@/lib/ported/chatTools';
+import { buildMessagePayloadContent, type AttachmentKind } from '@/lib/ported/attachments';
+import { CHAT_TOOLS_NEEDING_ROOT, chatToolDeclarations } from '@/lib/ported/chatTools';
 import { thinkingTemplateArgs } from '@/features/chat/settings';
+import { decodeKnowledgeNotes, decodeSources } from '@/features/chat/streamHeaders';
+import { knowledgeRequestFields } from '@/features/chat/knowledgeSelection';
 import { chatApi } from '@/lib/api';
-import type { PendingAttachment } from '@/components/chat/Composer';
 
 /**
  * Streaming orchestration for one conversation.
@@ -44,6 +45,11 @@ export interface StreamOutcome {
   toolCalls: ChatToolCall[];
   stats: Record<string, unknown>;
   citations: Citation[];
+  /**
+   * Bases the backend skipped for this turn (`X-LunarShroud-Knowledge-Notes`).
+   * Empty when every bound base answered — the caller renders nothing then.
+   */
+  knowledgeNotes: string[];
   knowledge: 'hit' | 'miss' | null;
   droppedTurns: number;
   stopped: boolean;
@@ -62,20 +68,42 @@ export interface StreamRequest {
     tool_call_id?: string;
     stats?: Record<string, unknown>;
   }>;
-  attachments: PendingAttachment[];
+  /**
+   * What the request needs from an attachment — **not** `PendingAttachment`.
+   *
+   * The composer's type carries `id` and `size`, which exist only in the UI: the
+   * database stores name + content and nothing else, and the backend recomputes
+   * `size` from the UTF-8 bytes precisely so a client-declared value cannot lie.
+   * Requiring `PendingAttachment[]` here forced every caller to fabricate those two
+   * fields, and the caller that would not fabricate them passed `[]` — which is how
+   * vision chat came to send no images at all.
+   */
+  attachments: Array<{ name: string; content: string; kind: AttachmentKind }>;
   params: Record<string, unknown>;
   systemPrompt?: string;
-  knowledgeBaseId?: string | null;
+  /**
+   * Every knowledge base this conversation may retrieve from, in selection order.
+   *
+   * The scalar `knowledgeBaseId` is gone: sending it would make the backend
+   * retrieve from one base while the UI showed several checked. An empty list
+   * sends **nothing** (see `knowledgeRequestFields`), matching how
+   * `enabled_tools` treats "untouched".
+   */
+  knowledgeBaseIds?: string[];
   toolRoot?: string | null;
   declaredTools: string[];
   supportsVision: boolean;
   thinking: 'on' | 'off' | 'auto';
   locale: string;
   /** Offer write/command tools for this turn (conversation-level opt-in). */
-  agentMode?: boolean;
-  /** Offer `web_search`. Requires the backend setting as well. */
+  /** Offer `web_search` / `web_fetch`. Requires the backend setting as well. */
   webSearchEnabled?: boolean;
   webSearchConfigured?: boolean;
+  /**
+   * The conversation's tool allow-list (`params.enabled_tools`).
+   * `null`/absent = no restriction; `[]` = declare no tools at all.
+   */
+  enabledTools?: string[] | null;
   /** Inject this conversation's saved memory into the system prompt. */
   memory?: boolean;
   /** Which memory scope to read (`personal` or `project:<id>`). */
@@ -91,33 +119,6 @@ interface LiveStream {
   usage: Record<string, number> | null;
   timings: Record<string, number> | null;
   finishReason: string | null;
-}
-
-function decodeSources(header: string | null): Citation[] {
-  if (!header) return [];
-  try {
-    // base64url → JSON. `atob` needs standard base64 and padding restored.
-    const normalized = header.replace(/-/g, '+').replace(/_/g, '/');
-    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
-    const binary = atob(padded);
-    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    const json = new TextDecoder('utf-8').decode(bytes);
-    const parsed: unknown = JSON.parse(json);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
-      .map((item, index) => ({
-        index: typeof item.index === 'number' ? item.index : index + 1,
-        title: String(item.title ?? item.document_name ?? ''),
-        page: typeof item.page === 'number' ? item.page : null,
-        heading: typeof item.heading === 'string' ? item.heading : null,
-        snippet: String(item.snippet ?? item.text ?? ''),
-        ocr: Boolean(item.ocr),
-      }));
-  } catch {
-    // A malformed header must not break the turn: the answer is still valid.
-    return [];
-  }
 }
 
 export function useChatStream() {
@@ -177,9 +178,9 @@ export function useChatStream() {
       const declarations = chatToolDeclarations({
         declaredTools: request.declaredTools,
         toolRoot: request.toolRoot,
-        agentMode: request.agentMode,
         webSearchEnabled: request.webSearchEnabled,
         webSearchConfigured: request.webSearchConfigured,
+        enabledTools: request.enabledTools ?? null,
       });
       const body: Record<string, unknown> = {
         ...request.params,
@@ -207,15 +208,14 @@ export function useChatStream() {
         body.tools = declarations;
         body.tool_choice = 'auto';
       }
-      if (request.knowledgeBaseId) {
-        body.knowledge_base_id = request.knowledgeBaseId;
+      if (request.knowledgeBaseIds?.length) {
         const lastUser = [...messages].reverse().find((message) => message.role === 'user');
-        if (lastUser && typeof lastUser.content === 'string') {
-          body.knowledge_query = lastUser.content.slice(0, 2000);
-        }
-        // The backend reads `locale` (not `knowledge_locale`) to pick the
-        // retrieval prompt's language.
-        body.locale = request.locale;
+        const query = lastUser && typeof lastUser.content === 'string' ? lastUser.content : '';
+        // `knowledge_base_ids` is the array the backend merges; the scalar is
+        // deliberately NOT sent alongside it. Two fields meaning the same binding
+        // would let a future refactor read the stale one and retrieve from one base
+        // while the UI shows several checked.
+        Object.assign(body, knowledgeRequestFields(request.knowledgeBaseIds, query, request.locale));
       }
       if (request.memory) {
         // Opt-in per conversation. The backend merges the notes into the single
@@ -239,6 +239,7 @@ export function useChatStream() {
       let finishReason: string | null = null;
       let errorMessage: string | null = null;
       let citations: Citation[] = [];
+      let knowledgeNotes: string[] = [];
       let knowledge: 'hit' | 'miss' | null = null;
       let droppedTurns = 0;
 
@@ -266,6 +267,16 @@ export function useChatStream() {
         });
 
         citations = decodeSources(response.headers.get('x-lunarshroud-sources'));
+        /*
+          `X-LunarShroud-Knowledge-Notes` names the bound bases the backend skipped
+          (not found / empty / retrieval failed). It is a notice attached to a turn
+          that still ran, so it is carried on the outcome rather than thrown: the
+          caller renders the answer plus the caveat. Absent header ⇒ `[]` ⇒ nothing
+          rendered, which is the state of every turn where all bases answered.
+        */
+        knowledgeNotes = decodeKnowledgeNotes(
+          response.headers.get('x-lunarshroud-knowledge-notes'),
+        );
         const knowledgeHeader = response.headers.get('x-lunarshroud-knowledge');
         knowledge = knowledgeHeader === 'hit' || knowledgeHeader === 'miss' ? knowledgeHeader : null;
         const dropped = Number(response.headers.get('x-lunarshroud-dropped-turns') ?? 0);
@@ -333,8 +344,20 @@ export function useChatStream() {
         content,
         reasoning,
         toolCalls,
-        stats: { ...stats, ...(toolCalls.length ? { tool_calls: toolCalls } : {}), ...(citations.length ? { sources: citations } : {}) },
+        stats: {
+          ...stats,
+          ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+          ...(citations.length ? { sources: citations } : {}),
+          /*
+            Persisted so the caveat survives a reload: a turn whose answer came from
+            3 of 5 bound bases must keep saying so in the history, not only in the
+            toast that happened to be on screen at the time. Bounded by the decoder
+            (16 × 300 chars), which is well inside `stats_json`'s 16 KiB budget.
+          */
+          ...(knowledgeNotes.length ? { knowledge_notes: knowledgeNotes } : {}),
+        },
         citations,
+        knowledgeNotes,
         knowledge,
         droppedTurns,
         stopped: stopRequested.current,
@@ -346,14 +369,30 @@ export function useChatStream() {
   );
 
   const executeTool = useCallback(
-    async (call: ChatToolCall, root: string) => {
+    async (
+      call: ChatToolCall,
+      root: string,
+      /**
+       * `permissionLevel` is the consent dial this run started with (see
+       * `tool_permissions.py`). It travels to the backend because the executor is
+       * what enforces path confinement — a client that only *displayed* the level
+       * would leave `full` unable to reach outside the folder.
+       */
+      options: { enabledMcpServers?: string[] | null; permissionLevel?: string } = {},
+    ) => {
       // Client-side pre-flight. It is *not* the security boundary (the backend
       // resolves paths again), but it turns an obvious escape into an immediate
       // readable sentence instead of a round trip that ends in a 400.
       const args = parseToolArguments(call.function.arguments) ?? {};
       const name = call.function.name;
-      const needsRoot = ['read_file', 'file_glob_search', 'grep_search', 'write_file', 'edit_file', 'run_command'].includes(name);
-      if (needsRoot && !root.trim()) {
+      // The filesystem tools need a root; web/memory/thinking tools do not touch
+      // it and are dispatched with whatever root is set (the backend scopes them
+      // by the conversation, not the folder). `CHAT_TOOLS_NEEDING_ROOT` is the
+      // shared table — the approval flow's gate answers the same question.
+      // `full` is the one level that does not need the folder: it is "anywhere the
+      // account can reach", and the backend accepts a call without a root there.
+      const level = options.permissionLevel ?? 'request';
+      if (CHAT_TOOLS_NEEDING_ROOT.has(name) && !root.trim() && level !== 'full') {
         return { ok: false as const, content: 'no authorized folder is set for this conversation' };
       }
       try {
@@ -361,6 +400,13 @@ export function useChatStream() {
           name,
           arguments: args,
           root,
+          permission_level: level,
+          // MCP calls must carry the conversation's binding so the backend can
+          // enforce its triple gate (global + registry + binding). Sent as-is
+          // when set; absent/empty keeps the legacy semantics for builtins.
+          ...(options.enabledMcpServers?.length
+            ? { enabled_mcp_servers: options.enabledMcpServers }
+            : {}),
         });
         return { ok: result.ok, content: String(result.result ?? result.error ?? '') };
       } catch (error) {

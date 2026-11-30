@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Archive, Copy, Download, FolderOpen, Info, Pause, Play, RotateCcw, Trash2 } from 'lucide-react';
+import { Archive, Copy, Download, FolderOpen, Info, Pause, Play, RotateCcw, Stethoscope, Terminal, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useInstanceStore } from '@/lib/stores/instances';
+import { useHandoffStore } from '@/lib/stores/handoff';
 import { instancesApi, historyApi, systemApi } from '@/lib/api';
 import { openPath } from '@/lib/api/client';
 import { downloadFile } from '@/lib/api/client';
-import type { HistoryRecord, LogLine } from '@/lib/api/types';
+import type { HistoryRecord, InstanceSocketMessage, LogLine } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { cn, formatDuration, formatTime } from '@/lib/utils';
 import { Badge, EmptyState, LoadingState, SectionHeader } from '@/components/ui/Feedback';
@@ -14,27 +15,34 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 
 /**
- * Observability: live logs, resource monitor, launch history.
+ * Observability: instances, live logs, resource monitor, launch history.
  *
  * Logs stream over a WebSocket that reconnects with backoff (the shared socket helper
  * refreshes the session token before each attempt, because a restarted backend issues a
  * new one). The buffer is bounded on **both** line count and bytes: a chatty model can
  * emit megabytes in seconds, and 1.0 learned that a line cap alone is not a memory cap.
+ *
+ * **The `instances` tab (2026-11-28).** The dashboard page was deleted — its model
+ * table duplicated the toolbar capsule — but four lifecycle actions lived *only*
+ * there: restart, remove, run a command in an instance, and fetch its diagnosis.
+ * Deleting the page without them would have been a capability regression, so they
+ * moved here next to the logs that make their effects observable.
  */
-type Tab = 'logs' | 'monitor' | 'history';
+type Tab = 'instances' | 'logs' | 'monitor' | 'history';
 
 const MAX_LINES = 5000;
 const MAX_BYTES = 4 * 1024 * 1024;
 
 export function ObservabilityPage() {
-  const [tab, setTab] = useState<Tab>('logs');
+  const [tab, setTab] = useState<Tab>('instances');
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="border-b border-[var(--border)] px-5 pt-4">
-        <SectionHeader title={translate('nav.observability')} description={translate('observability.subtitle')} />
+        <SectionHeader title={translate('observability.title')} description={translate('observability.subtitle')} />
         <div role="tablist" aria-label={translate('nav.observability')} className="mt-3 flex gap-1">
           {(
             [
+              ['instances', 'obs.tabInstances'],
               ['logs', 'nav.logs'],
               ['monitor', 'nav.monitor'],
               ['history', 'nav.history'],
@@ -61,8 +69,169 @@ export function ObservabilityPage() {
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-hidden">
-        {tab === 'logs' ? <LogsPanel /> : tab === 'monitor' ? <MonitorPanel /> : <HistoryPanel />}
+        {tab === 'instances' ? (
+          <InstancesPanel />
+        ) : tab === 'logs' ? (
+          <LogsPanel />
+        ) : tab === 'monitor' ? (
+          <MonitorPanel />
+        ) : (
+          <HistoryPanel />
+        )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * Instance lifecycle, moved from the deleted dashboard page.
+ *
+ * Four actions are here because nothing else offers them: restart, remove, run a
+ * command inside a running instance, and fetch the instance's diagnosis. Start is
+ * deliberately absent — launching goes through the parameter editor / model picker,
+ * where the preflight gate and the parameter schema live.
+ *
+ * Remove confirms first and names the instance: the backend refuses while the process
+ * is alive (§2.14), so the button is also how a user discovers that an instance is
+ * still running.
+ */
+function InstancesPanel() {
+  const instances = useInstanceStore((state) => state.instances);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [diagnosis, setDiagnosis] = useState<{
+    id: string;
+    entries: Array<{ code: string; detail: string; severity: string }>;
+  } | null>(null);
+
+  const run = async (id: string, action: () => Promise<unknown>) => {
+    setBusyId(id);
+    try {
+      await action();
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="flex h-full flex-col gap-3 overflow-auto p-5">
+      {instances.length === 0 ? (
+        <EmptyState
+          title={translate('obs.instancesEmptyTitle')}
+          description={translate('obs.instancesEmptyHint')}
+        />
+      ) : (
+        <ul className="flex flex-col gap-2" data-testid="obs-instances">
+          {instances.map((instance) => (
+            <li
+              key={instance.id}
+              className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-3"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="min-w-0 flex-1 truncate text-[length:var(--text-sm)] font-medium">
+                  {instance.name}
+                </span>
+                <Badge tone={instance.status === 'running' ? 'success' : 'neutral'} dot>
+                  {translate(`status.${instance.status}`)}
+                </Badge>
+                <span className="tnum text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                  {instance.host}:{instance.port}
+                </span>
+              </div>
+              <p className="mt-1 break-anywhere font-mono text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                {instance.model_path}
+              </p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={busyId === instance.id}
+                  onClick={() => void run(instance.id, () => instancesApi.restart(instance.id))}
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                  {translate('obs.instanceRestart')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    void run(instance.id, async () => {
+                      const result = await instancesApi.diagnosis(instance.id);
+                      setDiagnosis({ id: instance.id, entries: result.diagnosis ?? [] });
+                    })
+                  }
+                >
+                  <Stethoscope size={13} aria-hidden="true" />
+                  {translate('obs.instanceDiagnose')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    void run(instance.id, async () => {
+                      const { argv } = await instancesApi.command(instance.id);
+                      await navigator.clipboard.writeText(argv.join(' '));
+                      toast.success(translate('obs.instanceCommandCopied'));
+                    })
+                  }
+                >
+                  <Terminal size={13} aria-hidden="true" />
+                  {translate('obs.instanceCommand')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onClick={() => {
+                    if (!window.confirm(translate('obs.instanceRemoveConfirm', { name: instance.name }))) return;
+                    void run(instance.id, () => instancesApi.remove(instance.id));
+                  }}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                  {translate('obs.instanceRemove')}
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {diagnosis ? (
+        <div
+          data-testid="obs-diagnosis"
+          className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[length:var(--text-xs)] font-medium">
+              {translate('obs.instanceDiagnoseTitle')}
+            </p>
+            <Button size="sm" variant="ghost" onClick={() => setDiagnosis(null)}>
+              {translate('app.close')}
+            </Button>
+          </div>
+          {diagnosis.entries.length === 0 ? (
+            <p className="mt-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+              {translate('obs.instanceDiagnoseClean')}
+            </p>
+          ) : (
+            <ul className="mt-2 flex flex-col gap-1.5">
+              {diagnosis.entries.map((entry) => (
+                <li key={`${entry.code}-${entry.detail.slice(0, 16)}`} className="flex gap-2">
+                  <Badge
+                    tone={entry.severity === 'error' ? 'danger' : entry.severity === 'warning' ? 'warning' : 'info'}
+                    dot
+                  >
+                    {translate(`diag.severity.${entry.severity}`)}
+                  </Badge>
+                  <span className="min-w-0 flex-1 break-anywhere font-mono text-[length:var(--text-2xs)] text-[var(--text-secondary)]">
+                    {entry.detail}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -75,11 +244,41 @@ function LogsPanel() {
   const [level, setLevel] = useState<'all' | 'stdout' | 'stderr' | 'system'>('all');
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
+  /**
+   * Rows the server admitted it dropped. Surfaced in the footer, because a log
+   * panel that silently loses "the line where it died" reads as normal output —
+   * that is the whole reason the backend sends `logs_dropped` at all.
+   */
+  const [dropped, setDropped] = useState(0);
   const bytes = useRef(0);
   const scroller = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
 
+  /*
+    Consume the "open the logs for *this* instance" handoff.
+
+    The dashboard's diagnosis dialog sets it after a failed launch. Without this
+    read the panel defaults to `running[0]` — and a failed instance is by
+    definition not running, so the user landed on some unrelated instance's log
+    and had to hunt. `takeLogs` clears the slot on read, so a later visit does not
+    silently reselect a stale instance.
+  */
+  const takeLogs = useHandoffStore((state) => state.takeLogs);
+  useEffect(() => {
+    const requested = takeLogs();
+    if (requested) setInstanceId(requested);
+  }, [takeLogs]);
+
   const running = instances.filter((i) => i.status === 'running' || i.status === 'starting');
+  /*
+    A handed-off instance may no longer be running (it failed and was cleaned up),
+    so it has to be selectable in the picker too — otherwise the request selects a
+    value the `<select>` has no option for and the browser silently falls back to
+    the first entry.
+  */
+  const selectable = instanceId && !running.some((i) => i.id === instanceId)
+    ? [...running, ...instances.filter((i) => i.id === instanceId && !running.some((r) => r.id === i.id))]
+    : running;
   const active = instanceId || running[0]?.id || '';
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
@@ -87,16 +286,35 @@ function LogsPanel() {
   useEffect(() => {
     if (!active) {
       setLines([]);
+      setDropped(0);
       return;
     }
     setLines([]);
+    setDropped(0);
     bytes.current = 0;
     const watcher = instancesApi.watchLogs(active, {
       onMessage: (message) => {
         if (pausedRef.current) return;
-        const payload = message as { type?: string; line?: LogLine };
-        if (payload.type !== 'logs' || !payload.line) return;
-        const incoming = payload.line;
+        /*
+          Frames are discriminated by `type` and the row fields are **flat**
+          (`{type, timestamp, source, line}`). This used to read
+          `payload.line` as a nested `LogLine` object, so the gate
+          `!payload.line` was false for every real frame — the panel stayed
+          empty while the socket was healthy. `logs_dropped` and `ping` are the
+          other two frame types and are handled explicitly rather than by
+          falling through.
+        */
+        const frame = message as Partial<InstanceSocketMessage>;        if (frame.type === 'logs_dropped') {
+          setDropped((current) => current + Number(frame.count ?? 0));
+          return;
+        }
+        if (frame.type !== 'logs') return;
+        const incoming: LogLine = {
+          timestamp: String(frame.timestamp ?? ''),
+          source: String(frame.source ?? 'system'),
+          line: String(frame.line ?? ''),
+        };
+        if (!incoming.line) return;
         bytes.current += incoming.line.length;
         setLines((current) => {
           let next = [...current, incoming];
@@ -198,10 +416,10 @@ function LogsPanel() {
           aria-label={translate('nav.logs')}
           className="h-[var(--control-h-sm)] rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-xs)] outline-none"
         >
-          {running.length === 0 ? (
+          {selectable.length === 0 ? (
             <option value="">{translate('logs.noInstances')}</option>
           ) : (
-            running.map((instance) => (
+            selectable.map((instance) => (
               <option key={instance.id} value={instance.id}>
                 {instance.name}
               </option>
@@ -232,6 +450,16 @@ function LogsPanel() {
         <span className="text-[length:var(--text-2xs)] tnum text-[var(--text-tertiary)]">
           {filtered.length} / {lines.length}
         </span>
+        {/*
+          Only rendered once the server has actually dropped something: an
+          always-present "0 dropped" chip is noise, and a user who never loses a
+          line should not be made to wonder what it means.
+        */}
+        {dropped > 0 ? (
+          <Badge tone="warning" dot>
+            {translate('logs.dropped', { count: dropped })}
+          </Badge>
+        ) : null}
         <Badge tone={status === 'connected' ? 'success' : 'warning'} dot>
           {status}
         </Badge>
@@ -344,6 +572,17 @@ function MonitorPanel() {
   const overview = useQuery({ queryKey: ['system', 'overview'], queryFn: systemApi.overview, refetchInterval: 3000 });
   const data = overview.data;
 
+  /*
+    1.0's rule: when the launcher owns any GPU process, show only those — otherwise
+    show every process on the card, because "something else is using my VRAM" is
+    still the question the user is asking.
+  */
+  const shownProcesses = useMemo(() => {
+    const all = data?.gpu_processes ?? [];
+    const managed = all.filter((proc) => proc.managed);
+    return managed.length ? managed : all;
+  }, [data?.gpu_processes]);
+
   if (overview.isPending) return <LoadingState />;
 
   return (
@@ -402,6 +641,67 @@ function MonitorPanel() {
           </table>
         </div>
       ) : null}
+
+      {/*
+        GPU processes. The backend has computed `gpu_processes` on every
+        `/api/system/overview` call since the monitor was written — `main.py` passes
+        the launcher's own instance PIDs so each row can say whether it is ours —
+        and `GpuProcess` has been in `types.ts` the whole time. Nothing rendered it,
+        so "which process is holding my VRAM" had no answer in the UI even though
+        the launcher already knew.
+
+        1.0 showed only the launcher's own rows when there were any, falling back to
+        every row otherwise; that is the distinction a user can act on, and it is
+        kept here. `memory_used_mb` can be absent (a driver that reports the process
+        but not its footprint), so the cell says "N/A" rather than `NaN GB`.
+      */}
+      <div
+        data-testid="gpu-processes"
+        className="mx-auto mt-4 max-w-[56rem] rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)]"
+      >
+        <div className="border-b border-[var(--border)] px-3 py-2">
+          <h3 className="text-[length:var(--text-xs)] font-medium">
+            {translate('monitor.procTitle')}
+          </h3>
+        </div>
+        {shownProcesses.length ? (
+          <table className="w-full text-[length:var(--text-xs)]">
+            <thead>
+              <tr className="border-b border-[var(--border)] text-[var(--text-tertiary)]">
+                <th className="px-3 py-1.5 text-start font-medium">PID</th>
+                <th className="px-3 py-1.5 text-start font-medium">{translate('monitor.procName')}</th>
+                <th className="px-3 py-1.5 text-end font-medium">{translate('monitor.vramUsage')}</th>
+                <th className="px-3 py-1.5 text-end font-medium">{translate('monitor.type')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shownProcesses.map((proc) => (
+                <tr
+                  key={`${proc.pid}-${proc.name}`}
+                  className="border-b border-[var(--border-faint,var(--border))] last:border-0"
+                >
+                  <td className="px-3 py-1.5 tnum">{proc.pid}</td>
+                  <td className="max-w-[20rem] truncate px-3 py-1.5">{proc.name}</td>
+                  <td className="px-3 py-1.5 text-end tnum">
+                    {typeof proc.memory_used_mb === 'number'
+                      ? `${(proc.memory_used_mb / 1024).toFixed(2)} GiB`
+                      : 'N/A'}
+                  </td>
+                  <td className="px-3 py-1.5 text-end">
+                    <Badge tone={proc.managed ? 'success' : 'neutral'}>
+                      {proc.managed ? translate('monitor.managed') : translate('monitor.other')}
+                    </Badge>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p className="px-3 py-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+            {translate('monitor.noGpuProcs')}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
@@ -431,7 +731,7 @@ function HistoryPanel() {
     queryFn: () => historyApi.list(limit, offset),
   });
 
-  const records: HistoryRecord[] = history.data?.records ?? [];
+  const records: HistoryRecord[] = history.data ?? [];
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -452,11 +752,17 @@ function HistoryPanel() {
           size="sm"
           variant="dangerGhost"
           onClick={async () => {
+            /*
+              Single-row delete already confirms; "clear all" is the larger version
+              of the same action and had none. The history is not recoverable — it
+              is the only record of which launch produced which failure.
+            */
+            if (!window.confirm(translate('history.confirmClear'))) return;
             try {
               await historyApi.clear();
               void history.refetch();
-            } catch {
-              // Clearing is best-effort from the UI; the list refresh is the evidence.
+            } catch (error) {
+              toast.error(localizeBackendError(error instanceof Error ? error.message : error));
             }
           }}
         >

@@ -1,17 +1,13 @@
 {
-  "name": "lunarshroud-frontend-checks",
+  "name": "lunarshroud",
   "private": true,
-  "version": "0.0.0",
+  "version": "2.1.1",
   "type": "module",
+  "description": "Repository-root manifest. The UI has its own manifest in ui/; this one exists so the root tree states the same version the release manifests do.",
+  "license": "MIT",
   "scripts": {
-    "test": "node --test frontend/tests/*.test.mjs",
-    "test:browser": "node --test frontend/tests/browser/core-paths.test.mjs",
-    "test:browser:deep": "node --test --test-concurrency=1 frontend/tests/browser/deep-paths.test.mjs",
-    "test:browser:adversarial": "node --test --test-concurrency=1 frontend/tests/browser/adversarial.test.mjs",
-    "test:browser:diagnose": "node --test frontend/tests/browser/diagnose.test.mjs"
-  },
-  "devDependencies": {
-    "axe-core": "^4.11.0",
-    "playwright-core": "^1.57.0"
+    "test": "node -e \"console.error('There are no root-level JS tests. The 1.0 frontend/ tree was deleted in 2.0.0; run npm test inside ui/.'); process.exit(1)\"",
+    "typecheck": "npm --prefix ui run typecheck",
+    "build": "npm --prefix ui run build"
   }
 }

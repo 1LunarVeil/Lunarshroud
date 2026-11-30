@@ -1,6 +1,6 @@
 """模型扫描 / 浏览 / 清单 / 默认值 / 显存估算的路由。
 
-自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/presets.py`` 的模板。
+自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/history.py`` 的模板。
 
 一处刻意的例外：``get_monitor`` 经 ``main`` 延迟取得，不在本模块 import 一份
 快照。``test_api_integration.py`` 用 ``monkeypatch.setattr(main, "get_monitor", …)``
@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 
 from config import get_config
+from core import model_download
 from core.capabilities import model_summary
 from core.config_resolver import (
     clear_user_defaults,
@@ -293,3 +295,137 @@ async def api_browse_directory(directory: str | None = None):
         directory = get_config().get("default_model_dir", "")
     items = await asyncio.to_thread(list_directory, directory)
     return {"directory": directory, "items": items}
+
+
+# ---------------------------------------------------------------------------
+# Optional model downloader (off by default; see docs/OFFLINE.md)
+# ---------------------------------------------------------------------------
+
+
+def _download_target(source: str, cfg: dict) -> Path:
+    """Where a downloaded file lands.
+
+    The name comes from the URL's last path segment and is sanitised: a server can
+    put `..` or a drive letter there, and this value becomes a filesystem path.
+    """
+    directory = str(
+        cfg.get("model_download_dir") or cfg.get("default_model_dir") or ""
+    ).strip()
+    if not directory:
+        raise model_download.DownloadError(
+            "no download directory is configured; set one in Settings, or configure "
+            "a default model directory first"
+        )
+    raw = source.rsplit("/", 1)[-1].split("?", 1)[0]
+    name = Path(raw).name
+    if not name or name in {".", ".."} or not name.lower().endswith(".gguf"):
+        raise model_download.DownloadError(
+            "the source URL must end in a .gguf file name"
+        )
+    return Path(directory) / name
+
+
+@router.post("/api/models/download")
+async def api_download_model(body: dict):
+    """Download one model file from a user-supplied source.
+
+    Three conditions, all enforced **here** rather than only in the UI: the feature
+    is enabled, a directory is configured, and this request carries a URL. Any one
+    missing means nothing is fetched — a half-filled settings form must not start a
+    multi-gigabyte transfer.
+    """
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be an object")
+    cfg = get_config()
+    if not cfg.get("model_download_enabled"):
+        raise HTTPException(
+            403,
+            "the model downloader is disabled; enable it in Settings first "
+            "(model_download_enabled)",
+        )
+    source = body.get("url")
+    if not isinstance(source, str) or not source.strip():
+        raise HTTPException(400, "a source URL is required")
+
+    # Optional: the digest the user was given out-of-band. Supplying it upgrades the
+    # transfer from "we computed a hash" to "we confirmed the content", and a
+    # mismatch removes the `.part` instead of renaming it.
+    expected = body.get("sha256")
+    if expected is not None:
+        if not isinstance(expected, str):
+            raise HTTPException(400, "sha256 must be a string")
+        cleaned = expected.strip().lower()
+        if cleaned and (
+            len(cleaned) != 64 or any(char not in "0123456789abcdef" for char in cleaned)
+        ):
+            raise HTTPException(400, "sha256 must be 64 hexadecimal characters")
+
+    try:
+        normalised = model_download.validate_source(source)
+        target = _download_target(normalised, cfg)
+    except model_download.DownloadError as error:
+        raise HTTPException(400, str(error)) from error
+
+    free = model_download.free_bytes(target.parent)
+    if free and free < 512 * 1024 * 1024:
+        raise HTTPException(
+            409,
+            f"only {free // (1024 * 1024)} MiB is free in the download directory",
+        )
+
+    def run() -> dict:
+        # The per-download ceiling the user configured, not the module constant this
+        # used to fall back to. `download` clamps it to the designed maximum, so a
+        # hand-edited config cannot raise it past what was tested.
+        job = model_download.download(
+            normalised,
+            target,
+            max_bytes=cfg.get("model_download_max_bytes"),
+            expected_sha256=expected,
+        )
+        return {
+            "name": job.name,
+            "path": job.target,
+            "bytes": job.received_bytes,
+            "sha256": job.sha256,
+            # False means "we computed a digest, we did not compare it to anything
+            # you gave us". The UI must keep saying "check this" rather than
+            # "verified" in that case.
+            "sha256_verified": job.sha256_verified,
+            "state": job.state,
+        }
+
+    try:
+        result = await asyncio.to_thread(run)
+    except model_download.DownloadError as error:
+        raise HTTPException(502, str(error)) from error
+    return result
+
+
+@router.post("/api/models/download/cancel")
+async def api_cancel_download(body: dict):
+    """Ask an in-flight download to stop.
+
+    Cancellation is a **marker file** checked between chunks, not a flag held in this
+    process: the transfer runs in a worker thread with no shared cancel token, and
+    the marker is also what makes "cancelled" outlive a restart.
+    """
+    source = body.get("name") if isinstance(body, dict) else None
+    cfg = get_config()
+    directory = str(
+        cfg.get("model_download_dir") or cfg.get("default_model_dir") or ""
+    ).strip()
+    if not directory or not isinstance(source, str) or not source:
+        raise HTTPException(400, "a download name and a configured directory are required")
+    # `Path(".").name` is `""`, so an earlier version built
+    # `<directory> / ""` — the directory itself — and wrote the marker *beside* the
+    # download folder (`<directory>.cancel`) instead of inside it (measured
+    # 2026-11-27). Validate the name the same way the download route validates a
+    # target, so a crafted name cannot address anything but a `.gguf` in the folder.
+    name = Path(source).name
+    if not name or name in {".", ".."} or not name.lower().endswith(".gguf"):
+        raise HTTPException(400, "the download name must be a .gguf file name")
+    target = Path(directory) / name
+    if not target.parent.is_dir():
+        raise HTTPException(404, "the download directory does not exist")
+    return {"signalled": model_download.request_cancel(target)}

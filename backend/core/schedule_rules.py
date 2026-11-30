@@ -20,7 +20,6 @@ scratch.
 """
 from __future__ import annotations
 
-import calendar
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -143,28 +142,6 @@ def next_run_after(
     return candidate.timestamp() * 1000
 
 
-def missed_occurrences(
-    schedule: Schedule, *, last_ms: float, now_ms: float, anchor_ms: float | None = None
-) -> int:
-    """How many deadlines fell between `last_ms` and `now_ms`.
-
-    Used only for reporting ("3 runs were skipped while the app was closed"). The
-    scheduler itself fires **once** and reschedules, which is why this is not a loop
-    of runs: catching up on a week of hourly jobs would spend a week of GPU time.
-    """
-    if schedule.kind == "once":
-        return 0
-    count = 0
-    cursor = last_ms
-    for _ in range(10_000):
-        following = next_run_after(schedule, after_ms=cursor, anchor_ms=anchor_ms)
-        if following is None or following > now_ms:
-            break
-        count += 1
-        cursor = following
-    return count
-
-
 def describe(schedule: Schedule) -> str:
     """A short human-readable label, for the task list."""
     if schedule.kind == "once":
@@ -175,8 +152,3 @@ def describe(schedule: Schedule) -> str:
         return f"daily {schedule.at}"
     names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
     return f"{names[schedule.weekday]} {schedule.at}"
-
-
-def month_bounds(moment: datetime) -> tuple[int, int]:
-    """Days in the month, exposed for the monthly helper below."""
-    return calendar.monthrange(moment.year, moment.month)

@@ -14,16 +14,13 @@ test('shell boots with no console errors and no failed requests @core', async ({
   const evidence = collectEvidence(page);
   await boot(page, evidence);
 
-  // Every destination renders.
-  for (const pageId of [
-    'chat',
-    'dashboard',
-    'models',
-    'presets',
-    'knowledge',
-    'serving',
-    'observability',
-  ]) {
+  /*
+    Every **sidebar** destination renders. `knowledge` and `tools` left the
+    sidebar on 2026-11-28 (they live in Settings now), so they are no longer
+    reachable by `nav-<id>`; their settings sections are covered by
+    `settings-and-params.spec.ts` instead.
+  */
+  for (const pageId of ['chat', 'models', 'serving', 'observability']) {
     await goTo(page, pageId);
     await expect(page.locator('main')).toBeVisible();
   }
@@ -79,13 +76,24 @@ test('command palette opens, filters and navigates @core', async ({ page }) => {
   const palette = page.getByRole('dialog');
   await expect(palette).toBeVisible();
 
-  // Filter down to one destination.
-  await page.keyboard.type('knowledge');
+  /*
+    Filter down to one destination **by its visible label**, not its id.
+
+    The palette matches the translated label (`translate(item.labelKey)`), so typing
+    `observability` finds nothing in either locale — the row reads "Logs" / "日志".
+    `knowledge` and `presets` are not options at all any more: knowledge moved into
+    Settings on 2026-11-28 and presets were removed on 2026-11-29.
+  */
+  const observabilityLabel = await page.getByTestId('nav-observability').innerText();
+  await page.keyboard.type(observabilityLabel.trim());
   const options = palette.getByRole('option');
   await expect(options.first()).toBeVisible();
   await page.keyboard.press('Enter');
 
-  await expect(page.locator('[data-testid="nav-knowledge"]')).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('[data-testid="nav-observability"]')).toHaveAttribute(
+    'aria-current',
+    'page',
+  );
   expect(evidence.consoleErrors, evidence.consoleErrors.join('\n')).toEqual([]);
 });
 

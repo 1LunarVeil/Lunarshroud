@@ -106,6 +106,106 @@ def fit_verdict(gpu_gib: float, devices: list[dict[str, Any]]) -> dict[str, Any]
     }
 
 
+def _scalar_head_count(value: Any) -> float | None:
+    """Turn `attention.head_count_kv` into a usable number.
+
+    Some architectures store this as a **per-layer array** (BailingMoE / Ling 3.0
+    writes 24 entries). Treating the list as a single number made the KV term
+    meaningless — it multiplied by a Python list, so the caller saw either a
+    TypeError or a wildly wrong figure while the panel stayed confident.
+
+    For an array we use the **mean**, because KV size is linear in head count and
+    summing would multiply by the layer count a second time (the estimator already
+    multiplies by `kv_layers`). The mean keeps `kv_gib` in the right ballpark for
+    uniform arrays (the common case) and stays monotonic for mixed ones.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        numbers = []
+        for item in value:
+            try:
+                number = float(item)
+            except (TypeError, ValueError):
+                continue
+            if number > 0:
+                numbers.append(number)
+        if not numbers:
+            return None
+        return sum(numbers) / len(numbers)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def moe_weight_fraction(
+    *,
+    expert_count: Any = None,
+    expert_used_count: Any = None,
+    expert_shared_count: Any = None,
+    leading_dense_block_count: Any = None,
+    block_count: int | None = None,
+) -> dict[str, Any]:
+    """How much of the *file* participates in one forward pass, for MoE models.
+
+    Why this exists (measured 2026-11-29 on Ling-3.0-tiny, `bailingmoe3`):
+    the GGUF is 4.5 GiB because it stores **128 experts**, but a single token only
+    routes through **8** of them (`expert_used_count=8`) plus the shared expert.
+    Loading the model therefore does *not* need the whole file in VRAM at once at
+    the level the old formula assumed — while the old formula multiplied the full
+    file size by the `-ngl` ratio and reported **70.98 GiB** for a 4.5 GiB model
+    with a 131k context. The number was not "slightly off"; it was unusable.
+
+    What is returned:
+      - `active_fraction`: the share of expert weights read per token
+        (`used / total`, clamped to (0, 1]). Dense models → 1.0.
+      - `dense_blocks` / `moe_blocks`: how the layers split. A model can have a
+        few dense leading layers (`leading_dense_block_count`), whose weights are
+        always resident.
+      - `is_moe`: whether any expert metadata was present.
+
+    The residency model behind the fraction: llama.cpp keeps **all** expert
+    weights resident when `-ngl` covers the layer (they are not demand-paged), but
+    the *working set* is `used/total`. The estimator reports the working set,
+    because that is what competes with the KV cache at inference time — and it is
+    what the UI is asked ("will this run?"). The docstring says so rather than
+    letting the reader assume it models page faults.
+    """
+    def _num(value: Any) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, number)
+
+    total_experts = _num(expert_count)
+    if total_experts <= 0:
+        return {"is_moe": False, "active_fraction": 1.0, "dense_blocks": block_count or 0, "moe_blocks": 0}
+
+    used = _num(expert_used_count)
+    shared = _num(expert_shared_count)
+    # `used` may legitimately exceed `total` in malformed files; clamp instead of
+    # producing a fraction above 1 (which would inflate the estimate).
+    effective = min(total_experts, used + shared) if used > 0 else total_experts
+    fraction = effective / total_experts if total_experts else 1.0
+    fraction = max(0.0, min(1.0, fraction))
+
+    dense = int(_num(leading_dense_block_count))
+    blocks = int(block_count or 0)
+    moe_blocks = max(0, blocks - dense) if blocks else 0
+    return {
+        "is_moe": True,
+        "active_fraction": fraction,
+        "dense_blocks": dense,
+        "moe_blocks": moe_blocks,
+        "expert_count": int(total_experts),
+        "expert_used_count": int(used),
+        "expert_shared_count": int(shared),
+    }
+
+
 def compute_overhead_gib(ctx_size: int | None, block_count: int | None = None) -> float:
     """计算缓冲 + CUDA 上下文的估算（GiB）。
 
@@ -174,6 +274,13 @@ def estimate_vram(
     kv_offload: bool = True,
     extra_weights_bytes: int = 0,
     attn_layer_count: int | None = None,
+    expert_count: Any = None,
+    expert_used_count: Any = None,
+    expert_shared_count: Any = None,
+    leading_dense_block_count: Any = None,
+    kv_lora_rank: Any = None,
+    key_length_mla: Any = None,
+    value_length_mla: Any = None,
 ) -> dict[str, Any]:
     """返回显存估算（单位 GiB）。所有输入都来自 GGUF 元数据与当前参数值。
 
@@ -193,19 +300,62 @@ def estimate_vram(
     slots = max(1, int(parallel or 1))
 
     weights_gib = (max(0, int(model_bytes)) + max(0, int(extra_weights_bytes))) / GIB
-    gpu_weights_gib = weights_gib * ratio
+
+    # ---- MoE weight accounting ----
+    # A sparse model's file holds every expert; one token reads a few. Multiplying
+    # the whole file by the `-ngl` ratio is what produced 70.98 GiB for a 4.5 GiB
+    # model (measured 2026-11-29). The estimator now reports the **working set**:
+    # dense layers keep all their weights, sparse layers keep `used/total`.
+    moe = moe_weight_fraction(
+        expert_count=expert_count,
+        expert_used_count=expert_used_count,
+        expert_shared_count=expert_shared_count,
+        leading_dense_block_count=leading_dense_block_count,
+        block_count=block_count,
+    )
+    if moe["is_moe"] and block_count:
+        dense_share = moe["dense_blocks"] / block_count
+        sparse_share = moe["moe_blocks"] / block_count
+        # Fraction of the file that is actually touched per forward pass.
+        active_share = dense_share + sparse_share * moe["active_fraction"]
+    else:
+        active_share = 1.0
+    active_weights_gib = weights_gib * active_share
+    gpu_weights_gib = active_weights_gib * ratio
 
     # ---- KV cache ----
-    # GQA 模型只有少量 KV 头；没有 KV 头信息时退回 head_count（会偏大，属保守估计）
-    kv_heads = head_count_kv or head_count or 0
+    # **MLA first.** DeepSeek-style latent attention (and BailingMoE copy of it)
+    # does not store K and V per head: it stores one compressed latent vector per
+    # token whose width is `kv_lora_rank` (+ the rope half, `key_length_mla`).
+    # Multiplying `head_count × key_length` there is wrong by an order of
+    # magnitude — measured on Ling-3.0-tiny (bailingmoe3, 131k ctx, q8_0 cache):
+    # the per-head formula said **35 GiB** of KV for a 4.5 GiB model.
+    mla_rank = _scalar_head_count(kv_lora_rank)
+    mla_rope = _scalar_head_count(key_length_mla)
+    kv_heads = 0
+    k_dim = v_dim = None
     head_dim = None
-    if key_length and value_length:
-        k_dim, v_dim = key_length, value_length
-    elif head_count and embedding_length:
-        head_dim = embedding_length / head_count
-        k_dim = v_dim = head_dim
-    else:
-        k_dim = v_dim = None
+    kv_kind = "head"
+    if mla_rank or mla_rope:
+        # One latent of (rank + rope) floats per token, TOTAL — not per head.
+        latent = (mla_rank or 0.0) + (mla_rope or 0.0)
+        if latent > 0:
+            k_dim = v_dim = latent
+            kv_heads = 1
+            kv_kind = "mla-latent"
+    if kv_kind == "head":
+        # GQA 模型只有少量 KV 头；没有 KV 头信息时退回 head_count（会偏大，属保守估计）。
+        # `_scalar_head_count` collapses a per-layer array to its mean — some
+        # architectures (BailingMoE) store one value per layer, and multiplying by
+        # the raw list produced a meaningless KV term.
+        kv_heads = _scalar_head_count(head_count_kv) or _scalar_head_count(head_count) or 0
+        if key_length and value_length:
+            k_dim, v_dim = key_length, value_length
+        elif head_count and embedding_length:
+            head_dim = embedding_length / head_count
+            k_dim = v_dim = head_dim
+        else:
+            k_dim = v_dim = None
 
     # KV 层数：优先用真实 attention 层数，否则回落 block_count（保守）。
     # 两者都拿不到时 kv_layers 保持 None、来由标成 unavailable —— 不能留一个
@@ -236,7 +386,9 @@ def estimate_vram(
     compute_gib = compute_overhead_gib(ctx_size, block_count) if ratio > 0 else 0.0
 
     gpu_total = gpu_weights_gib + gpu_kv_gib + compute_gib
-    cpu_total = weights_gib - gpu_weights_gib
+    # CPU side is the untouched remainder of the *active* weights (MoE experts that
+    # stayed on the host), not of the whole file.
+    cpu_total = active_weights_gib - gpu_weights_gib
 
     return {
         "weights_gib": round(weights_gib, 2),
@@ -254,7 +406,19 @@ def estimate_vram(
         "kv_layers_source": kv_layers_source,
         # 界面据此决定提示哪一档（见前端 params.vramPartial*）
         "kv_source": kv_source,
+        "kv_kind": kv_kind,
         "partial": kv_source != "declared",
+        # MoE facts the panel needs to explain its own number: a 4.5 GiB file that
+        # estimates ~6 GiB is only credible if the reader can see "8 of 128 experts
+        # are active". `is_moe` false means the dense path (active_share == 1).
+        "is_moe": moe["is_moe"],
+        "active_weight_fraction": round(active_share, 4),
+        "active_weights_gib": round(active_weights_gib, 2),
+        "expert_count": moe.get("expert_count"),
+        "expert_used_count": moe.get("expert_used_count"),
+        "expert_shared_count": moe.get("expert_shared_count"),
+        "dense_blocks": moe.get("dense_blocks"),
+        "moe_blocks": moe.get("moe_blocks"),
     }
 
 
@@ -309,6 +473,13 @@ def estimate_for_model(
         embedding_length=info["embedding_length"],
         extra_weights_bytes=extra_bytes,
         attn_layer_count=info.get("attn_layer_count"),
+        expert_count=info.get("expert_count"),
+        expert_used_count=info.get("expert_used_count"),
+        expert_shared_count=info.get("expert_shared_count"),
+        leading_dense_block_count=info.get("leading_dense_block_count"),
+        kv_lora_rank=info.get("kv_lora_rank"),
+        key_length_mla=info.get("key_length_mla"),
+        value_length_mla=info.get("value_length_mla"),
     )
     estimate.update({
         "probed": True,
@@ -319,5 +490,18 @@ def estimate_for_model(
         "ctx_size": int(ctx_size or 0),
         "cache_type_k": str(cache_type_k),
         "cache_type_v": str(cache_type_v),
+        # The model's native context ceiling, from the GGUF the probe above already
+        # opened — so it costs nothing extra.
+        #
+        # It belongs in *this* reply because the VRAM panel is where the user sets
+        # `ctx_size`, and "is this above what the model was trained for" is a
+        # property of the same estimate. Before this field existed the frontend read
+        # `native_context` / `n_ctx_train` off this response; neither name has ever
+        # been sent by any route, so the ceiling check was permanently false and the
+        # context field's `max` never engaged (found 2026-11-26).
+        #
+        # `None` means the probe could not read it (truncated metadata, unusual
+        # architecture). Callers must treat that as "unknown", never as zero.
+        "context_length": info.get("context_length"),
     })
     return estimate

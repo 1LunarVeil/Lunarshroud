@@ -111,6 +111,167 @@ def test_tokens_file_declares_the_required_families():
 
 
 # --------------------------------------------------------------------------
+# 0. The scalable half of the token layer must be relative
+# --------------------------------------------------------------------------
+
+# Tokens whose value is *geometry the UI scale is supposed to move*. They are the
+# interface's whole response to the scale slider: `app.css` puts one multiplier on
+# `html { font-size }`, and only rem values follow it.
+#
+# px here is not a style preference, it is the half-scalable bug: with px type and
+# rem padding (Tailwind's own scale is rem) the text stays put while the box around
+# it grows, and a px control height clips a rem label. That is exactly what shipped:
+# every one of these was px, so the scale slider could only have moved whitespace.
+_SCALABLE_EXCEPTIONS = frozenset(
+    {
+        # No unit to scale.
+        "--space-0",
+        # A hairline is a hairline at every scale — and a 0.0625rem border rounds
+        # to nothing at fractional device pixel ratios.
+        "--space-px",
+        # Absolute by definition: a capsule and a circle have no size of their own.
+        "--radius-pill",
+        "--radius-round",
+    }
+)
+
+_SCALABLE_FAMILIES = (
+    "--text-",
+    "--control-h",
+    "--space-",
+    "--radius-",
+)
+
+_SCALABLE_SINGLES = frozenset(
+    {
+        "--toolbar-h",
+        "--statusbar-h",
+        "--sidebar-rail-w",
+        # Added with the nav row migration; it is the same kind of value as
+        # `--control-h` and must scale for the same reason.
+        "--nav-row-h",
+    }
+)
+
+
+def _is_scalable_token(name: str) -> bool:
+    if name in _SCALABLE_EXCEPTIONS:
+        return False
+    return name.startswith(_SCALABLE_FAMILIES) or name in _SCALABLE_SINGLES
+
+
+def test_no_px_in_scalable_tokens():
+    """Type, control heights, spacing and radii must be rem, never px.
+
+    The UI scale is one number applied to `html { font-size }`. Anything declared
+    in px ignores it, which is why the 2.0 interface could only ever be *half*
+    scaled — Tailwind's spacing utilities are rem, so at 140% the padding grew while
+    the px text inside it did not, and px control boxes clipped their now-larger
+    labels. This gate is what keeps the next new token from quietly reintroducing
+    the split.
+
+    `--text-*` covers both ramps: the *sizes* (`--text-sm`) and the *colours*
+    (`--text-secondary`). Colours are hex and pass; listing the whole family is
+    deliberate, because a colour is also a value nobody may spell in px.
+
+    Absolute exclusions are named, not pattern-matched: `--space-0` has no unit,
+    `--space-px` is a hairline, and the pill/circle radii are defined by their
+    shape rather than their size. A px `--tap-target` used to be exempted here;
+    it was removed instead, because a px minimum hit target cannot follow the UI
+    scale and nothing ever read it.
+    """
+    declarations = re.findall(
+        r"(?m)^[ \t]*(--[A-Za-z0-9-]+)\s*:\s*([^;]*);",
+        _read(TOKENS),
+    )
+    assert declarations, "no token declarations found; the scan is broken"
+
+    checked: list[str] = []
+    offenders: list[str] = []
+    for name, value in declarations:
+        if not _is_scalable_token(name):
+            continue
+        checked.append(name)
+        if re.search(r"(?<![\w.])[\d.]+px\b", value):
+            offenders.append(f"{name}: {value.strip()}")
+
+    # A scan that checked nothing must fail, not pass vacuously.
+    assert len(checked) >= 25, (
+        "only "
+        f"{len(checked)} scalable tokens found ({sorted(checked)}); the families in "
+        "this gate no longer match tokens.css, so it would pass without checking "
+        "the thing it exists for"
+    )
+    assert not offenders, (
+        "these tokens are geometry the UI scale is supposed to move, but they are "
+        "declared in px so they will not scale (use rem — the value at a 16px base "
+        f"is exactly the px it replaces): {offenders}"
+    )
+
+
+def test_ui_scale_is_applied_before_first_paint():
+    """The scale must be on `<html>` before the first paint, not after the fetch.
+
+    `theme-boot.js` runs as a classic script before first paint; anything in the
+    React tree runs later. Without the prepaint step a user at 120% would see the
+    window paint at 100% and then jump — the same one-frame flash the theme
+    handling in that file exists to prevent, and much more visible.
+
+    The stored value is clamped in the script because the file cannot import the
+    backend range, so the two numbers are duplicated by necessity: this test reads
+    the real constants from `config.py` and asserts the copy still agrees.
+    """
+    boot = REPO_ROOT / "ui" / "public" / "theme-boot.js"
+    assert boot.is_file(), "ui/public/theme-boot.js is missing"
+
+    source = boot.read_text(encoding="utf-8")
+    # A real `setProperty('--ui-scale', …)` call, not merely the substring: a
+    # renamed property (`--ui-scale-disabled`) or a mention in a comment would
+    # otherwise satisfy a `in source` check while setting nothing.
+    assert re.search(r"setProperty\(\s*['\"]--ui-scale['\"]", source), (
+        "theme-boot.js must call setProperty('--ui-scale', …) before first paint"
+    )
+    assert re.search(r"getItem\(\s*(?:SCALE_KEY|['\"]lunarshroud_ui_scale['\"])", source), (
+        "theme-boot.js must read the value back from the `lunarshroud_ui_scale` "
+        "storage key"
+    )
+    assert re.search(r"(?:var\s+)?SCALE_KEY\s*=\s*['\"]lunarshroud_ui_scale['\"]", source), (
+        "theme-boot.js must declare `lunarshroud_ui_scale` as its storage key"
+    )
+
+    # Classic, dependency-free: a module is deferred, which runs after paint.
+    assert not re.search(r"(?m)^\s*(?:import|export)\s", source), (
+        "theme-boot.js must stay a classic script; modules are deferred and would "
+        "run after the first paint"
+    )
+
+    # The clamp copy must still match the backend's range.
+    import sys
+
+    backend_dir = REPO_ROOT / "backend"
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+    import config as backend_config  # noqa: E402
+
+    low, high = backend_config.UI_SCALE_RANGE
+    for bound in (low, high):
+        assert re.search(rf"\b{re.escape(str(bound))}\b", source), (
+            f"theme-boot.js does not clamp to {bound}; it is duplicating "
+            f"UI_SCALE_RANGE {backend_config.UI_SCALE_RANGE} by hand and the copy "
+            "has drifted"
+        )
+
+    # The CSS half of the same contract: `%`, not `16px`, so the setting composes
+    # with (multiplies) the user's display scaling instead of replacing it.
+    app_css = _read(APP_CSS)
+    assert re.search(r"font-size:\s*calc\(\s*100%\s*\*\s*var\(--ui-scale,\s*1\)\s*\)", app_css), (
+        "app.css must derive the root font size as "
+        "`calc(100% * var(--ui-scale, 1))` — a fixed 16px would override the "
+        "user's Windows display scaling instead of multiplying with it"
+    )
+
+
+# --------------------------------------------------------------------------
 # 1. No colour literals outside the token file
 # --------------------------------------------------------------------------
 
@@ -426,37 +587,51 @@ def test_every_accent_preset_meets_wcag_aa_in_both_themes():
     assert not failures, "accent presets below WCAG AA:\n" + "\n".join(failures)
 
 
-def test_every_font_preset_has_a_css_block_and_sets_the_body_token():
-    """A preset offered in the UI with no CSS block is a control that does nothing.
+def test_every_font_family_has_blocks_for_all_three_roles():
+    """A family offered in a role's picker with no CSS block is a dead control.
 
-    Same shape as the missing `--z-dropdown`: the button renders, `aria-pressed`
-    flips, and the page never changes. This reconciles the list in `AppearanceTab`
-    against the `[data-font='…']` blocks in tokens.css, in both directions.
+    The selectable families are `backend/config.FONT_FAMILIES` (the backend
+    validates against it, so the UI cannot offer more). `tokens.css` must have a
+    rule for each name **for each of the three roles** — `[data-font-ui=…]`,
+    `[data-font-chat=…]`, `[data-font-code=…]` — and the rule must set that role's
+    token. Otherwise the select flips, the value saves, and the text keeps its old
+    face: the old `data-font`-with-no-block defect, now three times over.
+
+    Grouped selectors are handled on purpose: one declaration block serves all
+    three roles for the same family (they differ only in which token they write),
+    and a parser that only understood single-selector blocks would report every
+    family as missing.
     """
-    appearance = (UI_SRC / "features" / "settings" / "tabs" / "AppearanceTab.tsx").read_text(
-        encoding="utf-8"
-    )
-    match = re.search(r"const FONT_PRESETS = \[([^\]]+)\]", appearance)
-    assert match, "cannot find FONT_PRESETS in AppearanceTab.tsx"
-    offered = set(re.findall(r"'([a-z]+)'", match.group(1)))
-    assert offered, "FONT_PRESETS is empty"
+    import config as backend_config
+
+    offered = set(backend_config.FONT_FAMILIES)
+    assert offered, "FONT_FAMILIES is empty"
 
     tokens = _read(TOKENS)
-    declared: dict[str, str] = {}
-    for block in re.finditer(r"\[data-font='([a-z]+)'\]\s*\{([^}]*)\}", tokens):
-        declared[block.group(1)] = block.group(2)
+    roles = {"ui": "--font-ui", "chat": "--font-chat", "code": "--font-code"}
+    seen: dict[str, set[str]] = {role: set() for role in roles}
 
-    assert not sorted(offered - set(declared)), (
-        "font presets offered by the UI with no CSS block (picking them does "
-        f"nothing): {sorted(offered - set(declared))}"
+    # `selector-list { declarations }` — the selector list may be spread over
+    # several lines with commas, which is how tokens.css writes them.
+    block_re = re.compile(r"([^{}@/]+?)\{([^{}]*)\}", re.S)
+    selector_re = re.compile(r"\[data-font-(ui|chat|code)='([a-z-]+)'\]")
+    for match in block_re.finditer(tokens):
+        selector, body = match.group(1), match.group(2)
+        for role, family in selector_re.findall(selector):
+            seen[role].add(family)
+            token = roles[role]
+            assert token in body, (
+                f"[data-font-{role}='{family}'] does not set {token}; setting some "
+                "other property compiles and has no effect"
+            )
+
+    missing = {role: sorted(offered - families) for role, families in seen.items()}
+    assert not any(missing.values()), (
+        "font families offered by the backend with no CSS block for a role "
+        f"(picking them does nothing): {missing}"
     )
-    assert not sorted(set(declared) - offered), (
-        f"font CSS blocks nothing offers: {sorted(set(declared) - offered)}"
-    )
-    # Each block must actually retarget the body token; setting some other property
-    # would compile and have no effect.
-    for name, body in declared.items():
-        assert "--font-body" in body, f"font preset {name!r} does not set --font-body"
+    extra = {role: sorted(families - offered) for role, families in seen.items()}
+    assert not any(extra.values()), f"font CSS blocks that no family can select: {extra}"
 
 
 def test_high_contrast_actually_increases_contrast_in_both_themes():

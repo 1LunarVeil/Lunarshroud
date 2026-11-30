@@ -126,12 +126,22 @@ export function DataTab() {
               <div className="min-w-0 flex-1">
                 <p className="truncate font-mono text-[length:var(--text-xs)]">{entry.name}</p>
                 <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                  {formatTime(entry.created_at)} · {formatBytes(entry.size)}
+                  {formatTime(entry.created_at)} · {formatBytes(entry.bytes)}
                 </p>
               </div>
-              {entry.verified ? (
+              {/*
+                `valid` is only present on rows that came back through
+                `inspect_backup`; a freshly created row has no verdict yet, and
+                showing a green badge there would claim a verification that did
+                not run.
+              */}
+              {entry.valid === true ? (
                 <Badge tone="success" dot>
                   {translate('settings.dataVerified')}
+                </Badge>
+              ) : entry.valid === false ? (
+                <Badge tone="danger" dot>
+                  {translate('settings.dataInvalid')}
                 </Badge>
               ) : null}
               <Button
@@ -151,7 +161,20 @@ export function DataTab() {
               >
                 {translate('settings.dataRestore')}
               </Button>
-              <Button variant="dangerGhost" size="sm" onClick={() => remove.mutate(entry.name)}>
+              <Button
+                variant="dangerGhost"
+                size="sm"
+                onClick={() => {
+                  /*
+                    A backup is the user's only copy of a state they may need back.
+                    Deleting one silently is unrecoverable, and the restore button
+                    sits right next to it.
+                  */
+                  if (window.confirm(translate('settings.dataDeleteConfirm', { name: entry.name }))) {
+                    remove.mutate(entry.name);
+                  }
+                }}
+              >
                 {translate('common.delete')}
               </Button>
             </li>
@@ -227,6 +250,32 @@ function DataDirMove({ current }: { current: string | undefined }) {
     if (picked) setTarget(picked);
   };
 
+  /**
+   * Roll back a completed migration by removing the pointer file.
+   *
+   * `settings.dataMigrateHelp` has promised "删掉指向文件即可回滚" since the
+   * migration feature landed, and `systemApi.clearDataDirLocation` existed with
+   * no caller: the documented rollback was a manual file deletion. The copy on
+   * the new location is **not** deleted — rolling back means "go back to the old
+   * directory", not "erase the copy".
+   */
+  const rollback = useMutation({
+    mutationFn: () => systemApi.clearDataDirLocation(),
+    onSuccess: (result) => {
+      setNote(
+        result.removed
+          ? translate('settings.dataRollbackDone')
+          : translate('settings.dataRollbackNothing'),
+      );
+      if (result.removed) toast.success(translate('settings.dataRollbackDone'));
+    },
+    onError: (error) => {
+      const message = localizeBackendError(error instanceof Error ? error.message : error);
+      setNote(message);
+      toast.error(message);
+    },
+  });
+
   return (
     <section className="flex flex-col gap-3 border-t border-[var(--border)] pt-5">
       <SectionHeader
@@ -253,6 +302,16 @@ function DataDirMove({ current }: { current: string | undefined }) {
             onClick={() => migrate.mutate(target.trim())}
           >
             {translate('settings.dataMigrateAction')}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            data-testid="settings-data-rollback"
+            loading={rollback.isPending}
+            onClick={() => rollback.mutate()}
+            title={translate('settings.dataRollbackHelp')}
+          >
+            {translate('settings.dataRollback')}
           </Button>
         </div>
       </Field>

@@ -1,4 +1,4 @@
-"""Chat 的 SSE 代理 + 知识注入 + 引用响应头（ROADMAP §P1 的 ``api/chat.py``）。
+"""Chat 的 SSE 代理 + 知识注入 + 引用响应头（``/api/chat/completions`` 路由）。
 
 自 ``main.py`` 原样搬入（函数体未改）。
 
@@ -21,12 +21,7 @@ import base64
 import json
 from typing import Any
 
-from core import (
-    knowledge_retrieval,
-    knowledge_services,
-    knowledge_store,
-    llama_services,
-)
+from core import knowledge_retrieval
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
@@ -85,12 +80,41 @@ async def _inject_knowledge_context(
     prompt wording and citation numbering all happen in one place, and a
     failure is returned instead of silently answering without the base the
     user selected.
+
+    **A conversation may bind several bases.** The request carries them in
+    ``knowledge_base_ids`` (a list); the 1.0-era ``knowledge_base_id`` string is
+    still accepted and means a one-element list. Validation happens **before**
+    any retrieval work, so a bad list is a 400 and never a partial turn that
+    already paid for an embedding call.
+
+    One base failing does not kill the turn: it is skipped and reported through
+    ``X-LunarShroud-Knowledge-Notes``. If **no** passages could be injected
+    *and* a bound base is unreadable, the pre-existing error contract wins
+    (missing 404 / empty 409 / misconfigured 400 / service 502) — the single
+    base path behaved that way, and a bound-but-unreadable base is a
+    configuration error the user must see. A readable base that simply matched
+    nothing is still a plain ``miss``.
     """
-    base_id = body.get("knowledge_base_id")
-    if base_id is None or base_id == "":
+    from core import chat_store
+
+    base_ids: list[str] = []
+    if body.get("knowledge_base_ids") is not None:
+        try:
+            base_ids = chat_store.normalize_knowledge_base_ids(
+                body.get("knowledge_base_ids")
+            )
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+    else:
+        legacy = body.get("knowledge_base_id")
+        if legacy is not None and legacy != "":
+            try:
+                single = chat_store.normalize_knowledge_base_id(legacy)
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from error
+            base_ids = [single] if single else []
+    if not base_ids:
         return {}
-    if not isinstance(base_id, str) or len(base_id) > 64:
-        raise HTTPException(400, "knowledge_base_id must be a short string")
     locale = body.get("locale")
     locale = locale if isinstance(locale, str) and len(locale) <= 16 else "zh"
     query = body.get("knowledge_query")
@@ -99,31 +123,84 @@ async def _inject_knowledge_context(
     query = query.strip()[:2000]
     if not query:
         raise HTTPException(400, "a user message is required to query the knowledge base")
-    base = await asyncio.to_thread(knowledge_store.get_base, base_id)
-    if base is None:
-        raise HTTPException(404, "knowledge base not found")
-    if await asyncio.to_thread(knowledge_store.count_chunks, base_id) == 0:
-        raise HTTPException(
-            409, "the selected knowledge base has no indexed content yet; add and index documents first"
-        )
-    try:
-        result = await asyncio.to_thread(
-            knowledge_retrieval.retrieve_for_chat, base_id, query, locale=locale
-        )
-    except KeyError as error:
-        raise HTTPException(404, "knowledge base not found") from error
-    except knowledge_retrieval.KnowledgeRetrievalError as error:
-        raise HTTPException(400, f"knowledge retrieval failed: {error}") from error
-    except (knowledge_services.KnowledgeServiceError, llama_services.LlamaServiceError) as error:
-        raise HTTPException(502, f"knowledge retrieval failed: {error}") from error
 
+    result = await asyncio.to_thread(
+        knowledge_retrieval.search_many, base_ids, query, locale=locale
+    )
+    headers: dict[str, str] = {}
+    if result.failures and len(base_ids) == 1:
+        # **单库请求保留旧契约。** "今天的行为就是契约"：单库时代一个选错的库
+        # 让这一轮 404、一个空库让这一轮 409，而不是让模型在没有资料的情况下
+        # 自由发挥。旧客户端（和旧前端）只发一个 id，它必须继续看到同一组状态码。
+        failure = result.failures[0]
+        if failure["reason"] == "not_found":
+            raise HTTPException(
+                404, f"knowledge base not found: {failure['base_id']}"
+            )
+        if failure["reason"] == "empty":
+            raise HTTPException(
+                409,
+                "the selected knowledge base has no indexed content yet; add and "
+                "index documents first",
+            )
+        if failure["reason"] == "no_embedding_model":
+            raise HTTPException(
+                400,
+                "no embedding model is configured for the selected knowledge base",
+            )
+        raise HTTPException(
+            502,
+            "knowledge retrieval failed: "
+            f"{failure.get('detail') or failure['reason']}",
+        )
+    if result.failures:
+        # **多库请求不发明新的错误契约。** 只要有一个库产出片段，坏库就是警告
+        # （下面的 warnings 分支）；一条片段都没有时，按"无知识可用"作答 ——
+        # 与今天的未命中路径同形（`miss`）——并把每个没读成的库写进 Notes。
+        # 这条降级是**明示**的：notes 说出库名与原因，不是静默丢资料。
+        headers["X-LunarShroud-Knowledge"] = "miss"
+        headers["X-LunarShroud-Knowledge-Notes"] = _knowledge_notes_header(
+            result.warnings
+        )
+        return headers
+    if result.warnings:
+        headers["X-LunarShroud-Knowledge-Notes"] = _knowledge_notes_header(
+            result.warnings
+        )
     if not result.hit:
-        return {"X-LunarShroud-Knowledge": "miss"}
+        headers["X-LunarShroud-Knowledge"] = "miss"
+        return headers
     _merge_system_context(payload, result.context)
-    return {
-        "X-LunarShroud-Knowledge": "hit",
-        "X-LunarShroud-Sources": _knowledge_sources_header(result.sources),
-    }
+    headers["X-LunarShroud-Knowledge"] = "hit"
+    headers["X-LunarShroud-Sources"] = _knowledge_sources_header(result.sources)
+    return headers
+    if result.warnings:
+        headers["X-LunarShroud-Knowledge-Notes"] = _knowledge_notes_header(
+            result.warnings
+        )
+    if not result.hit:
+        headers["X-LunarShroud-Knowledge"] = "miss"
+        return headers
+    _merge_system_context(payload, result.context)
+    headers["X-LunarShroud-Knowledge"] = "hit"
+    headers["X-LunarShroud-Sources"] = _knowledge_sources_header(result.sources)
+    return headers
+
+
+def _knowledge_notes_header(notes: list[str]) -> str:
+    """Compact, ASCII-safe statement of which bases were skipped and why.
+
+    Same encoding as the sources header (base64url JSON) because the notes can
+    contain base ids and upstream error text. It is a **notice**, not an error:
+    the turn still ran on the remaining bases, and the UI should show the answer
+    plus this caveat rather than replacing it.
+    """
+    payload = json.dumps(
+        {"notes": [str(note)[:300] for note in notes[:16]]},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
 
 def _merge_system_context(payload: dict[str, Any], context: str) -> None:
@@ -232,6 +309,22 @@ async def _inject_skill_context(
     return skill
 
 
+def _permission_level_from(body: dict) -> str:
+    """The consent level for one chat tool call, or a 400 for an unknown value.
+
+    Unknown strings are refused rather than coerced, matching
+    `tool_permissions.normalize`'s contract: falling back to a *stricter* level
+    would hide a broken client, and falling back to a *looser* one is the worst
+    possible default.
+    """
+    from core import tool_permissions
+
+    try:
+        return tool_permissions.normalize(body.get("permission_level"))
+    except tool_permissions.UnknownLevel as error:
+        raise HTTPException(400, str(error)) from error
+
+
 @router.post("/api/chat/tools/preview")
 async def api_preview_chat_tool(body: dict):
     """Describe what an approved call **would** touch, without running it.
@@ -258,7 +351,38 @@ async def api_preview_chat_tool(body: dict):
             raise HTTPException(400, "arguments is not valid JSON") from error
     if arguments is not None and not isinstance(arguments, dict):
         raise HTTPException(400, "arguments must be an object")
-    return await asyncio.to_thread(agent_preview.describe, name, arguments, root)
+    # The consent dial decides **root confinement**, so the preview has to see the
+    # same level the executor will: at `full` a path outside the authorized folder
+    # is legal, and a preview that still reported it as an escape would make the
+    # card say "refused" for a call the executor would happily run.
+    level = _permission_level_from(body)
+    return await asyncio.to_thread(
+        agent_preview.describe, name, arguments, root, level
+    )
+
+
+def _tool_execution_envelope(payload: Any) -> dict[str, Any]:
+    """Wrap one tool result in the shape the client actually reads.
+
+    **The contract is `{ok, result}` / `{ok: false, error}`.** The route used to
+    return whatever the handler produced — `{tool, path, content}` for a read,
+    `{results: [...]}` for a search, `{tool, server, result}` for MCP — and
+    `useChatStream` read `ok` / `result` / `error` off that. Every field was
+    `undefined`, so:
+
+    - the transcript marked every successful call as `error` with empty content;
+    - the model was handed an empty tool result and could not continue;
+    - a write or command that had **actually run** looked failed, which invites the
+      user to approve it again ("do it again, it didn't work").
+
+    Normalising here rather than teaching the client five shapes is deliberate: one
+    place decides, and a new tool added later cannot invent a sixth shape without
+    this function being the thing that changes.
+    """
+    if isinstance(payload, dict) and isinstance(payload.get("ok"), bool):
+        # Already an envelope (e.g. a pack tool that reports its own status).
+        return payload
+    return {"ok": True, "result": payload}
 
 
 @router.post("/api/chat/tools/execute")
@@ -308,20 +432,88 @@ async def api_execute_chat_tool(body: dict):
         # a model can echo a tool name it saw in an earlier turn, and "the config
         # changed since" must not become an unapproved outbound request.
         from config import get_config
-        from core import web_search
+        from core import web_fetch
 
         cfg = get_config()
-        if not cfg.get("web_search_enabled") or not str(cfg.get("web_search_endpoint") or "").strip():
-            raise HTTPException(400, "web search is not enabled in settings")
+        gate = web_fetch.gate_reason(cfg)
+        if gate:
+            # 与 web_fetch 共用同一句可读原因（两把锁一把钥匙）。
+            raise HTTPException(400, gate)
         try:
-            return await asyncio.to_thread(
-                web_search.search,
+            from core import web_search_providers
+
+            found = await asyncio.to_thread(
+                web_search_providers.search,
                 (arguments or {}).get("query"),
-                str(cfg.get("web_search_endpoint")),
+                # The **provider the user selected**, not one hard-wired endpoint:
+                # the feature ships with a catalogue (DuckDuckGo needs no key), which
+                # is what makes it usable out of the box.
+                provider=cfg.get("web_search_provider") or "wikipedia",
+                endpoint=str(cfg.get("web_search_endpoint") or ""),
+                api_key=str(cfg.get("web_search_api_key") or ""),
                 limit=int(cfg.get("web_search_max_results") or 5),
+                timeout=cfg.get("web_search_timeout_seconds"),
             )
-        except web_search.WebSearchError as error:
+            return _tool_execution_envelope(found)
+        except web_search_providers.WebSearchError as error:
             raise HTTPException(400, str(error)) from error
+
+    if tool == "web_fetch":
+        # 与 web_search 同一门禁（config enabled + endpoint）。"会话勾选"那一重
+        # 在声明路径上由前端镜像把关；这里做的是 stale-name 拒绝：模型可以复读
+        # 早前轮次见过的工具名，配置关着时这个名字绝不能变成一次出站请求。
+        from config import get_config
+        from core import web_fetch
+
+        cfg = get_config()
+        gate = web_fetch.gate_reason(cfg)
+        if gate:
+            raise HTTPException(400, gate)
+        try:
+            fetched = await asyncio.to_thread(
+                web_fetch.fetch,
+                (arguments or {}).get("url"),
+                timeout=cfg.get("web_search_timeout_seconds"),
+            )
+            return _tool_execution_envelope(fetched)
+        except web_fetch.WebFetchError as error:
+            raise HTTPException(400, str(error)) from error
+
+    if tool.startswith("mcp__"):
+        # MCP 工具：四道门禁 + 执行时复检。
+        # 1) 全局开关；2) 会话绑定（enabled_mcp_servers —— 可选的请求体键，
+        #    缺省 = 老客户端，退回"注册表启用即可"；给键时服务器必须绑定在
+        #    本次对话上）；3) 服务器仍启用 + 工具未被 disabled_tools 拉黑
+        #    （execute_mcp_tool 复检）；4) 批准——本端点的语义就是"人已批准"，
+        #    每次调用一张卡、一次点击。disabled_auto_approve_tools 的语义是
+        #    "绝不免批准"：UI 不得为这类工具提供会话级放行选项。
+        from config import get_config
+        from core import mcp_tools
+
+        cfg = get_config()
+        if not cfg.get("mcp_enabled"):
+            raise HTTPException(400, "MCP is not enabled in settings")
+        binding = body.get("enabled_mcp_servers")
+        if binding is not None:
+            if not isinstance(binding, list) or not all(isinstance(item, str) for item in binding):
+                raise HTTPException(400, "enabled_mcp_servers must be a list of strings")
+            server_id = mcp_tools.server_id_for_wire(tool)
+            if server_id is None or server_id not in binding:
+                raise HTTPException(
+                    400, f"the MCP server behind {tool!r} is not enabled for this conversation"
+                )
+        try:
+            mcp_payload = await asyncio.to_thread(
+                mcp_tools.execute_mcp_tool, tool, arguments or {}
+            )
+            return _tool_execution_envelope(mcp_payload)
+        except mcp_tools.McpToolError as error:
+            raise HTTPException(400, str(error)) from error
+
+    if tool.startswith("tool_"):
+        # 工具目录包只在 Agent 工作台可用：工作台的 cwd / 环境 / 输出边界都在
+        # run 状态里，聊天执行端点没有这些上下文，拒绝比降级执行诚实。
+        raise HTTPException(400, "tool-pack tools are only available in the agent workbench")
 
     if tool not in agent_tools.ALL_AGENT_TOOLS:
         # 未知工具一律拒绝（不猜、不降级）。这条先于执行，避免把未知名字
@@ -338,20 +530,38 @@ async def api_execute_chat_tool(body: dict):
             raise HTTPException(
                 400, f"tool {tool!r} is not enabled by the active skill"
             )
-    if agent_tools.RISK_LEVELS.get(tool) != "normal" and not str(root or "").strip():
+    from core import tool_permissions
+
+    level = _permission_level_from(body)
+    if (
+        agent_tools.RISK_LEVELS.get(tool) != "normal"
+        and tool not in agent_tools.ROOTLESS_TOOLS
+        and not str(root or "").strip()
+        # `full` is the one level where a folder is not required: it is defined as
+        # "anywhere the account can reach", so demanding a root first would make
+        # the level unusable through chat (the same defect the workbench had).
+        and tool_permissions.confines_to_root(level)
+    ):
         # 写与命令必须带授权根：没有根的路径解析无处可依，而"整个磁盘"不是
-        # 一个可接受的默认值。
+        # 一个可接受的默认值。记忆工具是 write 级但**不碰文件系统**（它们写
+        # 的是 chats.db 的记忆表，受自己的字节预算管），所以在豁免名单里。
         raise HTTPException(400, "this tool needs an authorized root directory")
 
+    # **The consent dial applies to chat too** (2026-11-29). Before this the four
+    # levels only reached `agent_batch` (the workbench loop), so picking
+    # `delegate`/`auto`/`full` in Settings changed nothing about a chat tool call:
+    # it always executed at `request`, with the authorizing folder enforced.
+    # The executor is where the level has to arrive, because it is the only place
+    # that both decides path confinement and runs the command.
     try:
         result = await asyncio.to_thread(
-            agent_tools.run, tool, arguments or {}, root
+            agent_tools.run, tool, arguments or {}, root, level
         )
     except (chat_tools.ToolError, AgentToolError) as error:
         # 越界、不存在、二进制文件、命令被拒……都是**可预期**的拒绝，用 400
         # 而不是 500：它们不是服务器故障，是这次请求不成立。
         raise HTTPException(400, str(error)) from error
-    return result
+    return _tool_execution_envelope(result)
 
 
 @router.post("/api/instances/{instance_id}/chat/completions")
@@ -396,6 +606,34 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
                 # to call one. Removing the keys entirely is the honest request.
                 payload.pop("tools", None)
                 payload.pop("tool_choice", None)
+    else:
+        # MCP 声明的合并点（代理路径），在技能 narrowing 之后：
+        #  * 技能激活时 MCP 工具被**排除**——技能的 allowed_tools 是为内置工具
+        #    策展的白名单，往里混动态 `mcp__*` 名字等于让白名单失去意义；
+        #  * 工具目录包（`tool_*`）不走聊天：工作台的 cwd/环境/输出边界在 run
+        #    状态里，聊天请求没有那些上下文；
+        #  * 只在请求本来就声明了工具时扩展（前端镜像负责按会话勾选拼声明；
+        #    没带 tools 的请求走的是服务端 `--tools all`，往里注入客户端侧
+        #    声明反而会让两边各说各话）。按名字去重，前端已经拼进来的不重复。
+        from config import get_config
+        from core import mcp_tools
+
+        if mcp_tools.mcp_enabled_for(body, get_config()):
+            bound = [str(item) for item in (body.get("enabled_mcp_servers") or [])]
+            mcp_declarations = await asyncio.to_thread(mcp_tools.mcp_tool_declarations, bound)
+            if mcp_declarations and isinstance(payload.get("tools"), list):
+                existing_names = {
+                    declaration.get("function", {}).get("name")
+                    for declaration in payload["tools"]
+                    if isinstance(declaration, dict)
+                }
+                additions = [
+                    declaration
+                    for declaration in mcp_declarations
+                    if declaration["function"]["name"] not in existing_names
+                ]
+                if additions:
+                    payload["tools"] = list(payload["tools"]) + additions
     # 按模型真实上下文窗口（token）准入，必要时丢掉最旧的轮次。裁剪发生在转发
     # 之前，所以请求体自然落回字节上限之内——字节那道墙从此只做传输层护栏，
     # 不再抢先把一条中文长对话用一句 "request body too large" 打发掉。

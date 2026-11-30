@@ -1,6 +1,6 @@
 """用户数据备份的路由（列表 / 创建 / 检查 / 删除 / 取消待恢复 / 恢复）。
 
-自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/presets.py`` 的模板。
+自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/history.py`` 的模板。
 
 ``restore`` 经 ``main`` 延迟取 ``get_process_manager``：``test_backup_api.py`` 用
 ``monkeypatch.setattr(main, "get_process_manager", …)`` 换掉它来伪造"有实例在跑"，

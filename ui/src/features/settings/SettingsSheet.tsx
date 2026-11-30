@@ -1,23 +1,48 @@
-import { Check, Clock, Code2, Cpu, Download, HardDrive, Info, Laptop, MessageSquare, Moon, Server, Settings as SettingsIcon, Sun } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import {
+  BookOpenText,
+  Check,
+  Clock,
+  Code2,
+  Cpu,
+  Download,
+  HardDrive,
+  Info,
+  Keyboard,
+  Laptop,
+  MessageSquare,
+  Mic,
+  Moon,
+  Search,
+  Server,
+  Settings as SettingsIcon,
+  ShieldCheck,
+  Sun,
+  User,
+  Wrench,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { useUiStore } from '@/lib/stores/ui';
 import { translate } from '@/lib/i18n';
-import { apiServerApi } from '@/lib/api';
+import { apiServerApi, computerUseApi } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { Dialog, DialogContent } from '@/components/ui/Dialog';
 import { Button } from '@/components/ui/Button';
-import { LoadingState, SectionHeader } from '@/components/ui/Feedback';
+import { Badge, LoadingState, SectionHeader } from '@/components/ui/Feedback';
 import { Field, Input, PathInput, Switch } from '@/components/ui/Input';
 import { useConfigForm, SaveRow } from '@/features/settings/useConfigForm';
 import { AppearanceTab } from '@/features/settings/tabs/AppearanceTab';
 import { ChatSettingsTab } from '@/features/settings/tabs/ChatSettingsTab';
+import { VoiceTab } from '@/features/settings/tabs/VoiceTab';
 import { SystemTab } from '@/features/settings/tabs/SystemTab';
 import { ScheduledTasksTab } from '@/features/settings/tabs/ScheduledTasksTab';
+import { ToolsPage } from '@/features/tools/ToolsPage';
 import { UsageTab } from '@/features/settings/tabs/UsageTab';
 import { DataTab } from '@/features/settings/tabs/DataTab';
 import { DiagnosticsTab } from '@/features/settings/tabs/DiagnosticsTab';
+import { ComputerUsePanel } from '@/features/settings/tabs/ComputerUsePanel';
 import { AboutTab } from '@/features/settings/tabs/AboutTab';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { localizeBackendError } from '@/lib/i18n';
 
 /**
@@ -31,34 +56,101 @@ import { localizeBackendError } from '@/lib/i18n';
  *
  * The tab set mirrors what the backend actually offers; a tab that had no backend
  * behind it would be a stub, and a stub in a settings page reads as a broken
- * feature. Sections without a backend yet (voice, browser, computer control) are
- * deliberately absent rather than rendered disabled.
+ * feature.
+ *
+ * This comment used to claim that voice, browser and computer control were
+ * "deliberately absent rather than rendered disabled" because the backend had
+ * them. That stopped being true and the comment did not: voice lives in the Chat
+ * section (engine + TTS switches), computer use is the Security tab's live panel
+ * below, and the built-in browser is a product decision recorded in AGENTS §4 —
+ * not a missing backend. A stale comment costs the next reader a wrong belief
+ * about the product, which is the failure mode §2.34 describes.
+ *
+ * **Grouped, searchable.** Eleven flat entries is already more than anyone scans
+ * by eye, and the list was ordered by the order the features happened to be
+ * built. The four groups encode *intent* ("who am I", "what am I connected to",
+ * "what can it do", "where is my data"), and the search box filters both the
+ * entries and their keywords — that is how the reference apps make twenty
+ * sections usable, and it costs one input.
  */
 type SettingsTab =
+  | 'profile'
   | 'general'
   | 'appearance'
   | 'chat'
-  | 'system'
-  | 'ports'
+  | 'voice'
+  | 'shortcuts'
   | 'serving'
-  | 'usage'
+  | 'ports'
+  | 'system'
+  | 'knowledge'
+  | 'tools'
   | 'scheduled'
+  | 'usage'
+  | 'security'
   | 'data'
   | 'diagnostics'
   | 'about';
 
-const TABS: Array<{ id: SettingsTab; labelKey: string; icon: typeof Sun }> = [
-  { id: 'general', labelKey: 'settings.catGeneral', icon: SettingsIcon },
-  { id: 'appearance', labelKey: 'settings.catAppearance', icon: Sun },
-  { id: 'chat', labelKey: 'settings.catChat', icon: MessageSquare },
-  { id: 'system', labelKey: 'settings.catSystem', icon: Cpu },
-  { id: 'ports', labelKey: 'settings.catServer', icon: Server },
-  { id: 'serving', labelKey: 'settings.catApiServer', icon: Code2 },
-  { id: 'scheduled', labelKey: 'settings.catScheduled', icon: Clock },
-  { id: 'usage', labelKey: 'settings.catUsage', icon: Info },
-  { id: 'data', labelKey: 'settings.catData', icon: HardDrive },
-  { id: 'diagnostics', labelKey: 'settings.catDeveloper', icon: Cpu },
-  { id: 'about', labelKey: 'settings.catAbout', icon: Info },
+interface TabEntry {
+  id: SettingsTab;
+  labelKey: string;
+  icon: typeof Sun;
+  /** Extra words the search box matches, beyond the translated label. */
+  keywords?: string[];
+}
+
+interface TabGroup {
+  key: string;
+  labelKey: string;
+  items: TabEntry[];
+}
+
+const TAB_GROUPS: TabGroup[] = [
+  {
+    key: 'personal',
+    labelKey: 'settings.groupPersonal',
+    items: [
+      { id: 'profile', labelKey: 'settings.catProfile', icon: User, keywords: ['name', 'avatar', '昵称', '头像'] },
+      { id: 'general', labelKey: 'settings.catGeneral', icon: SettingsIcon, keywords: ['llama-server', 'model dir', '路径'] },
+      { id: 'appearance', labelKey: 'settings.catAppearance', icon: Sun, keywords: ['theme', 'accent', 'font', 'wallpaper', '主题', '强调色', '壁纸'] },
+      { id: 'chat', labelKey: 'settings.catChat', icon: MessageSquare, keywords: ['reasoning', 'send key', '思考', '发送'] },
+      // Voice has its own section (2026-11-29): it was buried at the bottom of the
+      // Chat tab between startup timeouts and log retention, and it has two halves
+      // with different prerequisites (engine vs. system TTS).
+      { id: 'voice', labelKey: 'settings.catVoice', icon: Mic, keywords: ['speech', 'tts', 'stt', 'voice', '语音', '朗读', '麦克风'] },
+      { id: 'shortcuts', labelKey: 'settings.catShortcuts', icon: Keyboard, keywords: ['keyboard', 'hotkey', '快捷键'] },
+    ],
+  },
+  {
+    key: 'connections',
+    labelKey: 'settings.groupConnections',
+    items: [
+      { id: 'serving', labelKey: 'settings.catApiServer', icon: Code2, keywords: ['openai', 'api', 'gateway', '网关'] },
+      { id: 'ports', labelKey: 'settings.catServer', icon: Server, keywords: ['port', 'listening', '端口'] },
+      { id: 'system', labelKey: 'settings.catSystem', icon: Cpu, keywords: ['runtime', 'engine', 'gpu', '硬件', '引擎'] },
+    ],
+  },
+  {
+    key: 'capabilities',
+    labelKey: 'settings.groupCapabilities',
+    items: [
+      { id: 'knowledge', labelKey: 'settings.catKnowledge', icon: BookOpenText, keywords: ['rag', 'embedding', 'ocr', '知识库'] },
+      { id: 'tools', labelKey: 'settings.catTools', icon: Wrench, keywords: ['mcp', 'tool', 'pack', '工具', '工具包'] },
+      { id: 'scheduled', labelKey: 'settings.catScheduled', icon: Clock, keywords: ['cron', 'task', '定时'] },
+      { id: 'usage', labelKey: 'settings.catUsage', icon: Info, keywords: ['tokens', 'statistics', '用量'] },
+    ],
+  },
+  {
+    key: 'data',
+    labelKey: 'settings.groupData',
+    items: [
+      { id: 'security', labelKey: 'settings.catSecurity', icon: ShieldCheck, keywords: ['approval', 'tool', 'sandbox', '审批', '安全'] },
+      { id: 'data', labelKey: 'settings.catData', icon: HardDrive, keywords: ['backup', 'migrate', '备份', '迁移'] },
+      { id: 'diagnostics', labelKey: 'settings.catDeveloper', icon: Cpu, keywords: ['paths', 'storage', 'debug', '路径'] },
+      { id: 'about', labelKey: 'settings.catAbout', icon: Info, keywords: ['version', '版本'] },
+    ],
+  },
 ];
 
 export function SettingsSheet() {
@@ -66,6 +158,26 @@ export function SettingsSheet() {
   const setOpen = useUiStore((state) => state.setSettingsOpen);
   const tab = useUiStore((state) => state.settingsTab) as SettingsTab;
   const setTab = useUiStore((state) => state.openSettings);
+  const [query, setQuery] = useState('');
+
+  /**
+   * Filter by the translated label **and** the keyword list. Matching the raw
+   * key would make "settings.catKnowledge" findable by typing "cat", which is
+   * noise; matching only the label misses "rag" and "壁纸".
+   */
+  const needle = query.trim().toLowerCase();
+  const groups = useMemo(() => {
+    if (!needle) return TAB_GROUPS;
+    return TAB_GROUPS.map((group) => ({
+      ...group,
+      items: group.items.filter((entry) => {
+        const haystack = [translate(entry.labelKey), ...(entry.keywords ?? [])]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(needle);
+      }),
+    })).filter((group) => group.items.length > 0);
+  }, [needle]);
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -76,43 +188,83 @@ export function SettingsSheet() {
               aria-label={translate('settings.title')}
               className="flex w-[248px] shrink-0 flex-col gap-[2px] overflow-y-auto border-e border-[var(--border)] bg-[var(--panel)] p-2"
             >
-              {TABS.map((entry) => {
-                const Icon = entry.icon;
-                const active = tab === entry.id;
-                return (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    data-testid={`settings-tab-${entry.id}`}
-                    aria-current={active ? 'page' : undefined}
-                    onClick={() => setTab(entry.id)}
-                    className={cn(
-                      'flex h-[30px] items-center gap-2 rounded-[var(--radius-md)] px-2.5 text-start text-[length:var(--text-sm)]',
-                      'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
-                      active
-                        ? 'bg-[var(--selected)] font-medium text-[var(--text)]'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)]',
-                    )}
-                  >
-                    <Icon
-                      size={15}
-                      aria-hidden="true"
-                      className="shrink-0 text-[var(--text-tertiary)]"
-                    />
-                    <span className="truncate">{translate(entry.labelKey)}</span>
-                  </button>
-                );
-              })}
+              <div className="mb-1 px-0.5">
+                <Input
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder={translate('settings.searchPh')}
+                  aria-label={translate('settings.searchPh')}
+                  inputSize="sm"
+                  data-testid="settings-search"
+                  leading={<Search size={13} aria-hidden="true" />}
+                />
+              </div>
+              {groups.map((group) => (
+                <div key={group.key} className="mb-1">
+                  <p className="px-2.5 pb-0.5 pt-1.5 text-[length:var(--text-2xs)] font-medium uppercase tracking-wide text-[var(--text-tertiary)]">
+                    {translate(group.labelKey)}
+                  </p>
+                  {group.items.map((entry) => {
+                    const Icon = entry.icon;
+                    const active = tab === entry.id;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        data-testid={`settings-tab-${entry.id}`}
+                        aria-current={active ? 'page' : undefined}
+                        onClick={() => setTab(entry.id)}
+                        className={cn(
+                          'flex h-[var(--nav-row-h)] w-full items-center gap-2 rounded-[var(--radius-md)] px-2.5 text-start text-[length:var(--text-sm)]',
+                          'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
+                          active
+                            ? 'bg-[var(--selected)] font-medium text-[var(--text)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)]',
+                        )}
+                      >
+                        <Icon
+                          size={15}
+                          aria-hidden="true"
+                          className="shrink-0 text-[var(--text-tertiary)]"
+                        />
+                        <span className="truncate">{translate(entry.labelKey)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+              {/*
+                A search that matches nothing must say so. An empty column reads
+                as "settings failed to load", which is the worst possible
+                interpretation of a typo.
+              */}
+              {groups.length === 0 ? (
+                <p className="px-2.5 py-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                  {translate('settings.searchEmpty')}
+                </p>
+              ) : null}
             </nav>
             <div className="min-h-0 flex-1 overflow-y-auto p-5" data-testid="settings-body">
+              {tab === 'profile' ? <ProfileTab /> : null}
               {tab === 'general' ? <GeneralTab /> : null}
               {tab === 'appearance' ? <AppearanceTab /> : null}
               {tab === 'chat' ? <ChatSettingsTab /> : null}
+              {tab === 'voice' ? <VoiceTab /> : null}
+              {tab === 'shortcuts' ? <ShortcutsTab /> : null}
               {tab === 'system' ? <SystemTab /> : null}
               {tab === 'ports' ? <PortsTab /> : null}
               {tab === 'serving' ? <ServingTab /> : null}
+              {tab === 'knowledge' ? <KnowledgeTab /> : null}
+              {/*
+                Tools moved out of the sidebar (2026-11-28). The page component
+                itself is reused, not copied: a second tool-management surface is
+                exactly the drift §2.34 warns about. `ToolsPage` renders its own
+                section header, so this wrapper adds nothing but the scroll box.
+              */}
+              {tab === 'tools' ? <ToolsTab /> : null}
               {tab === 'scheduled' ? <ScheduledTasksTab /> : null}
               {tab === 'usage' ? <UsageTab /> : null}
+              {tab === 'security' ? <SecurityTab /> : null}
               {tab === 'data' ? <DataTab /> : null}
               {tab === 'diagnostics' ? <DiagnosticsTab /> : null}
               {tab === 'about' ? <AboutTab /> : null}
@@ -170,6 +322,65 @@ function GeneralTab() {
         />
       </Field>
 
+      {/*
+        Optional model downloader. Off by default and hidden behind a switch that has
+        its own description: the offline contract (`docs/OFFLINE.md`) permits exactly
+        one more outbound feature, and only when the user opens it and supplies a
+        source. Nothing here pre-fills a URL — a built-in catalogue would make "where
+        did this file come from" unanswerable.
+      */}
+      <div className="border-t border-[var(--border)] pt-4">
+        <SectionHeader
+          title={translate('settings.downloadTitle')}
+          description={translate('settings.downloadDesc')}
+        />
+        <div className="mt-3 flex flex-col gap-3">
+          <Switch
+            checked={Boolean(draft.model_download_enabled)}
+            onCheckedChange={(next) => patch({ model_download_enabled: next })}
+            label={translate('settings.downloadEnable')}
+            description={translate('settings.downloadEnableHelp')}
+            id="settings-download-enabled"
+          />
+          {draft.model_download_enabled ? (
+            <>
+              <Field
+                label={translate('settings.downloadDir')}
+                hint={translate('settings.downloadDirHelp')}
+                htmlFor="settings-download-dir"
+              >
+                <PathInput
+                  id="settings-download-dir"
+                  kind="dir"
+                  value={String(draft.model_download_dir ?? '')}
+                  onValueChange={(next) => patch({ model_download_dir: next })}
+                />
+              </Field>
+              <Field
+                label={translate('settings.downloadMaxBytes')}
+                hint={translate('settings.downloadMaxBytesHelp')}
+                htmlFor="settings-download-max"
+              >
+                <Input
+                  id="settings-download-max"
+                  type="number"
+                  min={1}
+                  max={32768}
+                  step={256}
+                  value={Math.round(Number(draft.model_download_max_bytes ?? 0) / (1024 * 1024))}
+                  onChange={(event) => {
+                    const mib = Number(event.target.value);
+                    if (Number.isFinite(mib) && mib >= 1 && mib <= 32768) {
+                      patch({ model_download_max_bytes: Math.trunc(mib) * 1024 * 1024 });
+                    }
+                  }}
+                />
+              </Field>
+            </>
+          ) : null}
+        </div>
+      </div>
+
       <Field label={translate('settings.guardrail')} hint={translate('settings.guardrailHelp')}>
         <div className="flex gap-2">
           {(
@@ -213,8 +424,400 @@ function GeneralTab() {
   );
 }
 
-function PortsTab() {
+/**
+ * Display identity.
+ *
+ * These four keys were sitting in the **chat** section, which is the wrong place:
+ * a name and an avatar are who *you* are across the whole app, not a property of
+ * one conversation. The controls moved; the keys did not change, so existing
+ * values keep working.
+ */
+function ProfileTab() {
   const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  if (config.isPending || !draft) return <LoadingState label={translate('settings.loading')} />;
+
+  return (
+    <div className="flex flex-col gap-5">
+      <SectionHeader
+        title={translate('settings.catProfile')}
+        description={translate('settings.profileSubtitle')}
+      />
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label={translate('settings.userName')} htmlFor="settings-user-name">
+          <Input
+            id="settings-user-name"
+            value={draft.chat_user_name ?? ''}
+            maxLength={32}
+            onChange={(event) => patch({ chat_user_name: event.target.value })}
+          />
+        </Field>
+        <Field label={translate('settings.assistantName')} htmlFor="settings-assistant-name">
+          <Input
+            id="settings-assistant-name"
+            value={draft.chat_assistant_name ?? ''}
+            maxLength={32}
+            onChange={(event) => patch({ chat_assistant_name: event.target.value })}
+          />
+        </Field>
+      </div>
+      <SaveRow onSave={() => void save()} saving={saving} dirty={dirty} />
+    </div>
+  );
+}
+
+/**
+ * Shortcut reference.
+ *
+ * **Read-only on purpose.** Only `chat_send_key` is actually configurable today;
+ * listing the rest as toggles would promise an editor that does not exist. The
+ * send-key control is live because it is backed by a real config key.
+ */
+function ShortcutsTab() {
+  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  if (config.isPending || !draft) return <LoadingState label={translate('settings.loading')} />;
+
+  const rows: Array<{ keys: string; labelKey: string }> = [
+    { keys: 'Ctrl / Cmd + K', labelKey: 'settings.shortcutPalette' },
+    { keys: 'Ctrl / Cmd + ,', labelKey: 'settings.shortcutSettings' },
+    { keys: 'Ctrl / Cmd + B', labelKey: 'settings.shortcutSidebar' },
+    { keys: 'Esc', labelKey: 'settings.shortcutClose' },
+  ];
+
+  return (
+    <div className="flex flex-col gap-5">
+      <SectionHeader
+        title={translate('settings.catShortcuts')}
+        description={translate('settings.shortcutsSubtitle')}
+      />
+      <Field
+        label={translate('settings.chatSendKey')}
+        hint={translate('settings.chatSendKeyHelp')}
+        htmlFor="settings-shortcuts-send-key"
+      >
+        <div className="flex gap-2">
+          {(
+            [
+              ['enter', 'settings.chatSendKeyEnter'],
+              ['ctrl-enter', 'settings.chatSendKeyCtrlEnter'],
+            ] as const
+          ).map(([value, key]) => {
+            const active = (draft.chat_send_key ?? 'enter') === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                id={value === 'enter' ? 'settings-shortcuts-send-key' : undefined}
+                aria-pressed={active}
+                onClick={() => patch({ chat_send_key: value })}
+                className={cn(
+                  'min-h-[var(--control-h)] flex-1 rounded-[var(--radius-md)] border px-2 text-[length:var(--text-xs)]',
+                  active
+                    ? 'border-[var(--accent)] bg-[var(--accent-subtle)] font-medium text-[var(--accent-text)]'
+                    : 'border-[var(--border-control)] text-[var(--text-secondary)] hover:bg-[var(--hover)]',
+                )}
+              >
+                {translate(key)}
+              </button>
+            );
+          })}
+        </div>
+      </Field>
+      <div>
+        <p className="mb-2 text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
+          {translate('settings.shortcutFixed')}
+        </p>
+        <dl className="grid gap-1.5 text-[length:var(--text-xs)] sm:grid-cols-[auto_1fr] sm:gap-x-4">
+          {rows.map((row) => (
+            <div key={row.keys} className="contents">
+              <dt>
+                <kbd className="rounded-[var(--radius-xs)] border border-[var(--border-control)] bg-[var(--surface-sunken)] px-1.5 py-0.5 font-mono text-[length:var(--text-2xs)]">
+                  {row.keys}
+                </kbd>
+              </dt>
+              <dd className="text-[var(--text-secondary)]">{translate(row.labelKey)}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+      <SaveRow onSave={() => void save()} saving={saving} dirty={dirty} />
+    </div>
+  );
+}
+
+/**
+ * Tool safety, in one place.
+ *
+ * Nothing here is a new switch — the point is that the rules were scattered
+ * across the chat inspector, the settings sheet and the docs, so a user could not
+ * answer "what is allowed to run without asking me?" without reading source. The
+ * answer is fixed by design (AGENTS §2.37), and this page states it rather than
+ * offering a way to weaken it: a single "run everything automatically" toggle
+ * would turn a structural invariant into advice.
+ */
+function SecurityTab() {
+  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  /**
+   * Whether the **shell** can actually capture the screen. The setting can be on in
+   * a build with no driver (the source-run channel has none), and a switch that
+   * appears functional while every capture would answer 503 is a lie about
+   * capability — so the panel states which case it is.
+   */
+  const computer = useQuery({
+    queryKey: ['computer', 'status'],
+    queryFn: computerUseApi.status,
+    staleTime: 30_000,
+    retry: false,
+  });
+  if (config.isPending || !draft) return <LoadingState label={translate('settings.loading')} />;
+
+  return (
+    <div className="flex flex-col gap-5">
+      <SectionHeader
+        title={translate('settings.catSecurity')}
+        description={translate('settings.securitySubtitle')}
+      />
+
+      {/*
+        Tool consent level, four tiers.
+
+        This replaces a block that stated, as a product fact, "there is no way to
+        turn the approval prompt off". That was true of the implementation and false
+        as a policy: an agent workbench needs a middle setting (approve the routine
+        calls, ask about the risky ones) and an explicit high-trust setting, and
+        users were reaching for one that did not exist.
+
+        Each row states its **scope**, not just its name, because the two axes are
+        independent and conflating them is how someone selects "full" expecting
+        "stop asking about my folder". `request`/`delegate`/`auto` all keep the
+        authorized-folder boundary; only `full` lifts it.
+      */}
+      <div className="rounded-[var(--radius-md)] border border-[var(--border)] p-3">
+        <p className="text-[length:var(--text-xs)] font-medium">
+          {translate('settings.toolPermissionTitle')}
+        </p>
+        <p className="mt-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+          {translate('settings.toolPermissionHint')}
+        </p>
+        <div className="mt-2.5 flex flex-col gap-1.5" role="radiogroup"
+             aria-label={translate('settings.toolPermissionTitle')}>
+          {(
+            [
+              ['request', 'settings.toolPermRequest', 'settings.toolPermRequestHelp'],
+              ['delegate', 'settings.toolPermDelegate', 'settings.toolPermDelegateHelp'],
+              ['auto', 'settings.toolPermAuto', 'settings.toolPermAutoHelp'],
+              ['full', 'settings.toolPermFull', 'settings.toolPermFullHelp'],
+            ] as const
+          ).map(([level, labelKey, helpKey]) => {
+            const active = (draft.agent_tool_permission ?? 'request') === level;
+            return (
+              <button
+                key={level}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                data-testid={`tool-permission-${level}`}
+                onClick={() => patch({ agent_tool_permission: level })}
+                className={cn(
+                  'rounded-[var(--radius-sm)] border p-2 text-start transition-colors',
+                  'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
+                  active
+                    ? 'border-[var(--accent)] bg-[var(--accent-subtle)]'
+                    : 'border-[var(--border-control)] hover:bg-[var(--hover)]',
+                )}
+              >
+                <span className="flex items-center gap-1.5">
+                  {/*
+                    The radio dot uses `--accent` (a plain colour token) for both the
+                    ring and the inner dot, not `--on-primary` on `--primary-fill`.
+                    Those two are *theme-scoped role pairs* (AGENTS §2.36): applied
+                    through a utility they compile to the light values and stop
+                    tracking the dark override. This element has no text on it, so it
+                    does not need the pair — one token is both correct and safe.
+                  */}
+                  <span
+                    className={cn(
+                      'grid size-3.5 shrink-0 place-items-center rounded-full border',
+                      active ? 'border-[var(--accent)]' : 'border-[var(--border-strong)]',
+                    )}
+                    aria-hidden="true"
+                  >
+                    {active ? (
+                      <span className="size-1.5 rounded-full bg-[var(--accent)]" />
+                    ) : null}
+                  </span>
+                  <span className="text-[length:var(--text-xs)] font-medium">
+                    {translate(labelKey)}
+                  </span>
+                  {/* `full` is the only level that leaves the authorized folder, so
+                      it carries a visible mark rather than relying on the prose. */}
+                  {level === 'full' ? (
+                    <Badge tone="warning">{translate('settings.toolPermFullTag')}</Badge>
+                  ) : null}
+                </span>
+                <span className="mt-0.5 block ps-5 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                  {translate(helpKey)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        {/* The four guards that no level changes. Stated here because the point of
+            the tiers is that they are a *consent* dial, not a sandbox off-switch. */}
+        <p className="mt-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+          {translate('settings.toolPermInvariants')}
+        </p>
+      </div>
+
+      {/*
+        Computer use. The most dangerous capability in the product, so the switch sits
+        in the Security section rather than beside chat preferences, and the lists are
+        rendered as plain text rather than chips the user can mis-click.
+      */}
+      <div className="border-t border-[var(--border)] pt-4">
+        <SectionHeader
+          title={translate('settings.computerTitle')}
+          description={translate('settings.computerDesc')}
+        />
+        <div className="mt-3 flex flex-col gap-3">
+          <Switch
+            checked={Boolean(draft.computer_use_enabled)}
+            onCheckedChange={(next) => patch({ computer_use_enabled: next })}
+            label={translate('settings.computerEnable')}
+            description={translate('settings.computerEnableHelp')}
+            id="settings-computer-enabled"
+          />
+          {/*
+            The driver's presence is a fact about this build, not a setting. Stating
+            it prevents the worst reading of a silent failure: "I turned it on and
+            nothing happened, so the app is broken".
+          */}
+          {computer.data && !computer.data.driver ? (
+            <p className="rounded-[var(--radius-sm)] bg-[var(--warning-subtle)] px-2.5 py-1.5 text-[length:var(--text-2xs)] text-[var(--warning)]">
+              {translate('settings.computerNoDriver')}
+            </p>
+          ) : null}
+          {draft.computer_use_enabled ? (
+            <>
+              <Field
+                label={translate('settings.computerAllowed')}
+                hint={translate('settings.computerAllowedHelp')}
+                htmlFor="settings-computer-allowed"
+              >
+                <textarea
+                  id="settings-computer-allowed"
+                  rows={3}
+                  value={(draft.computer_use_allowed_apps ?? []).join('\n')}
+                  onChange={(event) =>
+                    patch({
+                      computer_use_allowed_apps: event.target.value
+                        .split('\n')
+                        .map((line) => line.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                  placeholder="notepad.exe"
+                  className="w-full resize-y rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 py-1.5 font-mono text-[length:var(--text-xs)]"
+                />
+              </Field>
+              <Field
+                label={translate('settings.computerBlocked')}
+                hint={translate('settings.computerBlockedHelp')}
+                htmlFor="settings-computer-blocked"
+              >
+                <textarea
+                  id="settings-computer-blocked"
+                  rows={2}
+                  value={(draft.computer_use_blocked_apps ?? []).join('\n')}
+                  onChange={(event) =>
+                    patch({
+                      computer_use_blocked_apps: event.target.value
+                        .split('\n')
+                        .map((line) => line.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                  className="w-full resize-y rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 py-1.5 font-mono text-[length:var(--text-xs)]"
+                />
+              </Field>
+              <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                {translate('settings.computerBuiltinBlocked')}
+              </p>
+              {/*
+                The live panel only mounts when the switch is on: it captures the
+                screen on demand, and mounting it while the feature is off would be a
+                control that always fails.
+              */}
+              <div className="border-t border-[var(--border)] pt-3">
+                <ComputerUsePanel />
+              </div>
+            </>
+          ) : null}
+        </div>
+      </div>
+
+      <Field
+        label={translate('settings.guardrail')}
+        hint={translate('settings.guardrailHelp')}
+        htmlFor="settings-security-guardrail"
+      >
+        <select
+          id="settings-security-guardrail"
+          value={draft.launch_guardrail ?? 'warn'}
+          onChange={(event) =>
+            patch({ launch_guardrail: event.target.value as 'off' | 'warn' | 'strict' })
+          }
+          className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-sm)] outline-none"
+        >
+          <option value="off">{translate('settings.guardrailOff')}</option>
+          <option value="warn">{translate('settings.guardrailWarn')}</option>
+          <option value="strict">{translate('settings.guardrailStrict')}</option>
+        </select>
+      </Field>
+
+      <SaveRow onSave={() => void save()} saving={saving} dirty={dirty} />
+    </div>
+  );
+}
+
+/**
+ * Knowledge-base defaults.
+ *
+ * This is a **pointer, not a duplicate**: the edit surface lives on the knowledge
+ * page, where each base's documents are. Repeating nine fields here would be a
+ * second copy of the same form, which is how the two drift apart.
+ */
+function KnowledgeTab() {
+  const navigate = useUiStore((state) => state.navigate);
+  return (
+    <div className="flex flex-col gap-5">
+      <SectionHeader
+        title={translate('settings.catKnowledge')}
+        description={translate('settings.knowledgeTabSubtitle')}
+      />
+      <Button variant="secondary" onClick={() => navigate('knowledge')}>
+        {translate('settings.knowledgeOpen')}
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * Tools inside Settings.
+ *
+ * The tools page brings its own heading, catalog queries and dialogs; wrapping it
+ * here (instead of re-implementing MCP server management in a settings form) is
+ * what keeps one source of truth for the catalog. `overflow-auto` because the
+ * sheet's content area is a fixed height and the server list can be long.
+ */
+function ToolsTab() {
+  return (
+    <div className="min-h-0 overflow-auto">
+      <ToolsPage />
+    </div>
+  );
+}
+
+function PortsTab() {  const { draft, patch, save, saving, dirty, config } = useConfigForm();
   if (config.isPending || !draft) return <LoadingState label={translate('settings.loading')} />;
 
   return (

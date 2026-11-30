@@ -152,8 +152,6 @@ const ERROR_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/startup timed out/, 'err.startupTimeout'],
   [/instance not found/, 'err.instanceNotFound'],
   [/is still running; stop it before removing/, 'err.stillRunning'],
-  [/preset not found/, 'err.presetNotFound'],
-  [/preset name is required/, 'err.presetNameRequired'],
   [/unsupported config key/, 'err.unknownConfigKey'],
   [/invalid launcher session/, 'err.invalidSession'],
   [/request body too large/, 'err.bodyTooLarge'],

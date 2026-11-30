@@ -23,7 +23,7 @@ def kill_process_tree(pid: int) -> None:
     if not isinstance(pid, int) or pid <= 0:
         return
 
-    from core.server_probe import system_tool
+    from core.server_probe import sanitized_child_env, system_tool
 
     taskkill = system_tool("taskkill.exe")
     if taskkill:
@@ -35,6 +35,12 @@ def kill_process_tree(pid: int) -> None:
                 timeout=10,
                 shell=False,
                 check=False,
+                # AGENTS §2.4: **every** child spawn is sanitized. This was the only
+                # site that inherited the full environment, including
+                # LUNARSHROUD_SESSION_TOKEN. `taskkill.exe` is in System32 and does
+                # not read the variable, so the impact was invariant-level rather
+                # than exploitable — but an invariant with one exception is not one.
+                env=sanitized_child_env(),
             )
             return
         except (OSError, subprocess.SubprocessError):

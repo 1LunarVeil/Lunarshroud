@@ -171,12 +171,6 @@ CURATED_EXCLUDES = {
     "archive/":
         "内部审计/整改/交接材料汇总目录：各轮独立审计报告、整改记录、RAG 实施"
         "验收与旧会话存档均含本机绝对路径与内部测试证据，一律不对外",
-    "docs/EVOLUTION.md":
-        "内部演进总档：逐条列出各轮审计的缺陷编号、P1/P2 结论与整改轮次"
-        "（AGENTS §3 的『内部审计文档刻意不发布』）；公开树无任何文档引用它",
-    "docs/HANDOVER-NEXT.md":
-        "下一个对话的交接说明：含本机工作区绝对路径与内部工具约束"
-        "（维护者本地材料，不对外）；面向公众的接手说明是 docs/HANDOVER.md",
     "LunarShroud-演进规划.md":
         "含本机绝对路径（内部演进记录，不对外）",
     "docs/archive/":
@@ -197,18 +191,9 @@ CURATED_EXCLUDES = {
     "docs/HISTORY.md":
         "按日期的事件时间线，正文明确记录 tmp/ 归档路径与内部轮次编号；"
         "用户可见的变更已按版本收口在 CHANGELOG.md",
-    "docs/ROADMAP.md":
-        "内部工程计划：逐条写明验收标准、风险与回退方案，含规划期的过时基线；"
-        "已完成项已进入 CHANGELOG.md",
-    "docs/CHAT-PARITY-PLAN.md":
-        "某一次迭代（2026-10-30）的执行计划，已全部完成；开头的起点基线"
-        "（773 tests 等）早已过时，留着只会误导读者",
     "docs/RISK_ASSESSMENT.md":
         "风险登记表：含内部审计编号、受限令牌环境探测过程与未公开轮的证据"
         "引用。对外的版本限制已写进 README 的『已知限制』",
-    "docs/HANDOVER.md":
-        "维护者接手与部署/恢复步骤：面向本仓库的作者，不是使用者；"
-        "用户向的安装与构建说明在 GETTING_STARTED.md / BUILDING.md",
     # --- 2026-11-03：作者本机的 GUI/CDP 调试脚本 ---------------------------
     #
     # 这些脚本靠 pyautogui、Windows 窗口标题、WebView2 远程调试端口和
@@ -269,11 +254,10 @@ CURATED_EXCLUDES = {
 # 配置里的 default_model_dir），本机路径消失，因此现在可以正常进镜像。
 
 # 规则 2b：允许**只存在于镜像**的文件（镜像自带内容，工作树里没有）。
-# 目前为空。曾放行过 data/presets/builtin_*.json，2026-09-18 删除 ——
-# 实测 preset_store.list_presets() 会把它们当活预设读出来（PRESETS_DIR 就是
-# data/presets），克隆镜像一跑，P0 已删除的 3 个旧预设就会在 UI 里复活，
-# 这与 STATUS.md "do not publish data\presets\" 的口径一致。机制保留，
-# 以备将来镜像确需自带文件时使用（须写明理由）。
+# 目前为空。曾放行过 data/presets/builtin_*.json，2026-09-18 删除；预设这一层
+# 整体在 2026-11-29 退役（改为按模型记住设置），所以那条先例连同
+# `preset_store.list_presets()` 一起不存在了。机制保留，以备将来镜像确需自带
+# 文件时使用（须写明理由）。
 MIRROR_ONLY_ALLOWED = ()
 
 # 规则 2c：允许**两边内容不同**的文件（两边都该有，但本来就该不一样）。

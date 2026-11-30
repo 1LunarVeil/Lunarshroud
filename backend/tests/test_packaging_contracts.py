@@ -19,6 +19,59 @@ def test_packaged_backend_includes_lazily_imported_pyyaml():
     assert "'yaml', 'PyYAML'" not in source
 
 
+def test_a_built_runtime_is_not_older_than_the_source_it_ships():
+    """A stale onedir runtime must not be deployable as if it were current.
+
+    Measured 2026-11-26: `PyInstaller` was run from the repository root instead of
+    from `backend/`, so it wrote `<repo>/dist/backend/` and left the previous build in
+    `backend/dist/backend/`. The deployer copied the stale one, and the only symptom
+    was that three newly added modules were missing from the shipped exe — `build.rs`
+    and every unit test still passed, because both directories are a valid onedir
+    runtime.
+
+    The check compares `backend.exe`'s mtime against the newest source file under
+    `backend/`: a runtime that predates its own source cannot contain it.
+
+    Skipped when nothing has been built: a clean checkout has no runtime to judge,
+    and failing there would block development instead of catching a defect.
+    """
+    import os
+
+    runtime = REPO_ROOT / "backend" / "dist" / "backend" / "backend.exe"
+    if not runtime.is_file():
+        import pytest
+
+        pytest.skip("no built runtime in this tree")
+
+    runtime_mtime = runtime.stat().st_mtime
+
+    newest: tuple[float, str] | None = None
+    for root, dirs, files in os.walk(REPO_ROOT / "backend"):
+        dirs[:] = [
+            item
+            for item in dirs
+            if item not in {"dist", "build", "__pycache__", "tests", "_internal"}
+        ]
+        for name in files:
+            if not name.endswith(".py"):
+                continue
+            path = Path(root) / name
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if newest is None or mtime > newest[0]:
+                newest = (mtime, str(path.relative_to(REPO_ROOT)))
+
+    assert newest is not None, "no backend source files were found"
+    assert runtime_mtime >= newest[0], (
+        f"backend/dist/backend/backend.exe is older than {newest[1]}; the packaged "
+        "runtime predates its own source. Rebuild with "
+        "`cd backend && python -m PyInstaller --noconfirm --clean backend.spec` "
+        "(PyInstaller writes to the *current* directory's dist/)."
+    )
+
+
 def test_every_backend_subpackage_has_an_init_file():
     """A namespace package works from source and can vanish from a frozen build.
 

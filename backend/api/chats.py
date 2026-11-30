@@ -1,6 +1,6 @@
 """会话 CRUD 的路由（列表 / 新建 / 清空 / 搜索 / 详情 / 消息 / 分支）。
 
-自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/presets.py`` 的模板。
+自 ``main.py`` 原样搬入（函数体未改）。结构照 ``api/history.py`` 的模板。
 
 只管持久化的会话数据；Chat 的 SSE 代理与知识注入留在 ``main.py``（那是请求
 转发路径，与这里的存储 CRUD 不是同一件事）。
@@ -33,6 +33,12 @@ async def api_create_chat(body: dict):
             body.get("params"),
             body.get("knowledge_base_id"),
             body.get("model_key"),
+            # 多库绑定。与 PATCH 同一个解析器，镜像规则只写一份：显式传列表
+            # （含空列表）优先，只给单字段的旧调用方仍然得到 `[该库]`。
+            body.get("knowledge_base_ids"),
+            # A chat created inside a project inherits that project's working
+            # folder as its `tool_root`; one created outside inherits nothing.
+            body.get("project_id"),
         )
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
