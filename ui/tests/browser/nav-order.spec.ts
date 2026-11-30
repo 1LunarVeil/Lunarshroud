@@ -339,6 +339,23 @@ test('the stored order comes back after a reload', async ({ page }) => {
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-testid="nav-chat"]', { timeout: 20_000 });
 
-  expect(await sidebarOrder(page)).toEqual(moved);
+  /*
+    **Wait for the hydration effect, not just for the shell.**
+
+    The order is seeded in a `useEffect` that runs once `GET /api/system/config`
+    resolves (`App.tsx` → `hydrateLayoutFromConfig`). `waitForSelector('nav-chat')`
+    only proves the shell mounted — on a fast machine the config arrives first, so
+    the next assertion sees the hydrated order. On CI (measured 2.1 min for the
+    suite vs 1.1 min locally) the gap is wide enough that the read landed on the
+    **default** order, producing
+    `['chat','serving','models','observability']` instead of the stored
+    `['chat','serving','observability','models']`.
+
+    Polling is the right shape rather than a fixed sleep: the property under test is
+    "eventually the stored order is applied", and a sleep just moves the race.
+  */
+  await expect
+    .poll(() => sidebarOrder(page), { timeout: 15_000 })
+    .toEqual(moved);
   expect(evidence.consoleErrors, evidence.consoleErrors.join('\n')).toEqual([]);
 });

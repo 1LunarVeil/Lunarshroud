@@ -34,12 +34,33 @@ export function collectEvidence(page: Page): BootEvidence {
   return { consoleErrors, failedRequests };
 }
 
-/** Wait for the React shell to have mounted. Signals on the sidebar, which is
- *  rendered by the app and not present in index.html. */
+/**
+ * Wait for the React shell to have mounted **and the layout to have hydrated**.
+ *
+ * Signals on the sidebar, which is rendered by the app and not present in
+ * `index.html`.
+ *
+ * **Why the second wait exists** (2026-11-30, after a CI-only failure). The shell
+ * mounts before `GET /api/system/config` resolves, and the layout is applied in a
+ * `useEffect` once that query lands (`App.tsx` → `hydrateLayoutFromConfig`). So
+ * "nav-chat exists" is *not* "the configured width / accent / sidebar order is on
+ * screen yet".
+ *
+ * Locally the gap is ~10 ms and invisible. In CI the suite takes twice as long
+ * (measured 2.1 min vs 1.1 min) and the gap widened enough that a spec reading the
+ * sidebar order straight after mount saw the **default** order and failed. Waiting
+ * here fixes that class of failure at the shared entry point instead of in each of
+ * the seven specs that boot and immediately assert.
+ *
+ * The signal: `data-hydrated` is set on `<html>` by the same effect that applies the
+ * layout. It is a test-facing marker only — it changes nothing the user sees, and
+ * unlike a fixed timeout it cannot be outrun by a slower machine.
+ */
 export async function boot(page: Page, evidence: BootEvidence): Promise<void> {
   const response = await page.goto('/', { waitUntil: 'domcontentloaded' });
   try {
     await page.waitForSelector('[data-testid="nav-chat"]', { timeout: 20_000 });
+    await page.waitForSelector('html[data-hydrated="true"]', { timeout: 20_000 });
   } catch (error) {
     const html = await page.content();
     throw new Error(

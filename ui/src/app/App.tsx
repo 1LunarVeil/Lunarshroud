@@ -68,6 +68,22 @@ export function App() {
       panel: config.data.chat_panel_width,
       navOrder: config.data.nav_order,
     });
+    /*
+      Mark the shell as "layout applied".
+
+      The shell mounts before `GET /api/system/config` resolves, so for a short window
+      the configured sidebar order / width / accent are **not** on screen yet. That
+      window is ~10 ms locally and much wider on a slow CI runner, where a browser
+      test reading the sidebar right after mount saw the default order and failed
+      (2026-11-30: `['chat','serving','models','observability']` instead of the stored
+      `['chat','serving','observability','models']`).
+
+      Set on `<html>` so `tests/browser/helpers.ts::boot()` can wait for it with a
+      selector instead of a timeout. It is inert for the product: no style reads it,
+      it is not shown anywhere, and it is the honest signal for "the layout the user
+      configured is now what they are looking at".
+    */
+    document.documentElement.dataset.hydrated = 'true';
   }, [config.data, hydrateLayout]);
 
   /**
