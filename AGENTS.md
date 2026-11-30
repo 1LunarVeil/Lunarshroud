@@ -1259,6 +1259,33 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
 `__pycache__` 与缓存目录不在镜像清单里，所以它们不会让"缺失/漂移"变红，
 只会从"禁用路径/隐私面"侧面炸出来——这两种红字的原因完全不同，别混淆。
 
+### 3.2 安全扫描的 5 条路径穿越是误报，别再"修"
+
+2026-11-30 完整扫描（`completeness: complete`，655 文件、0 读取失败、
+0 解析失败）报了 5 条 high 的 CWE-22，全部在 **`tools/`** 下的本机调试脚本：
+
+`cdp_screenshot.py:38`、`cdp_tester.py:49`、`chat_helper.py:144`、
+`click_iframe.py:42`、`eval_knowledge_retrieval.py:224`。
+
+**判断依据（两条，都可复核）**：
+
+1. **输入来自开发者自己的命令行**。前四个的路径是 `sys.argv[1]` / `sys.argv[2]`
+   （"截图存到哪"），第五个是 `os.path.join(REPO, "tmp", f"eval-server-{port}.log")`
+   而 `port` 是整数。没有一处接受网络或模型输入。
+2. **这五个文件不属于产品**。它们全部在 `tools/check_release_mirror.py` 的
+   `CURATED_EXCLUDES` 里（本机 WebView2 调试、iframe 点击、检索评测），
+   公开镜像里不存在。
+
+扫描器按"变量名进入 `open()`"匹配，不看变量来源——这类规则在**工具脚本上**
+必然误报。不要为了让数字变绿去给调试脚本加路径校验，那是给不发布的代码
+增加维护面；也不要把规则关掉，它对 `backend/` 是有效的（本轮同样扫了
+`backend/` 与 `ui/`，一条都没报）。
+
+**下次扫描若出现 `inconclusive`**，先看 `errors` 而不是 `findings`。本轮
+两次 `inconclusive` 都出在扫描器自己的环境上：一次是临时调试文件创建后已删除
+（`changed_file_unreadable`），一次是新文件不在基线快照里
+（`baseline_snapshot_unreadable`）——**都不是代码问题**，重跑即可。
+
 ## 4. 产品边界（不要重新提议）
 
 - **不提供预设（2026-11-29 删除整条通道）。** 预设要求"记得保存、记得命名、记得
