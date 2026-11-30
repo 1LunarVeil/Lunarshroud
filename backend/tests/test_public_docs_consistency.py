@@ -54,6 +54,17 @@ def _published_files() -> list[Path]:
 # 那些是说明性文字而不是让人去打开的路径。
 DOC_PATH = re.compile(r"docs/[A-Za-z0-9_\-]+\.md")
 TOOL_PATH = re.compile(r"tools/[A-Za-z0-9_\-]+\.(?:py|js|mjs|ps1|sh)")
+# **Markdown 相对链接**（2026-11-30 补）。
+#
+# `docs/README.md` 用 `[STATUS.md](STATUS.md)` 指向三份**被排除**的文档，而上面
+# 两个模式只认反引号里的路径 —— `[STATUS.md](STATUS.md)` 里没有 `docs/` 前缀，
+# 于是这道门禁一直在读它却什么都没看见。链接比反引号更硬：反引号是"提到"，
+# 链接是"点一下就去那儿"，指错了读者的损失更大。
+#
+# 只取不含路径分隔符的 `.md` 目标（`foo.md`），因为带分隔符的已经由上面的
+# 模式覆盖；`#anchor`、`http(s)://`、`mailto:` 一律跳过。
+MD_LINK = re.compile(r"\]\(([A-Za-z0-9_.\-]+\.md)(?:#[^)]*)?\)")
+
 
 
 def _candidates() -> list[Path]:
@@ -101,6 +112,16 @@ def test_published_docs_and_code_only_reference_paths_that_exist():
                     missing.setdefault(ref, []).append(
                         f"{path.name}:{lineno}"
                     )
+            # Markdown 相对链接：目标是相对**本文件所在目录**的，不是仓库根。
+            # `docs/README.md` 里的 `[STATUS.md](STATUS.md)` 指的就是
+            # `docs/STATUS.md` —— 只看仓库根会把它当成根目录下的文件而误判存在。
+            if path.suffix.lower() == ".md":
+                for match in MD_LINK.finditer(line):
+                    target = match.group(1)
+                    if (path.parent / target).exists():
+                        continue
+                    label = f"{path.name} -> {target}"
+                    missing.setdefault(label, []).append(f"{path.name}:{lineno}")
     assert not missing, (
         "公开树里引用了不存在的路径（读者会照着找）:\n"
         + "\n".join(f"  {ref}  <- {', '.join(where[:3])}"

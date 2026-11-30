@@ -63,13 +63,14 @@ dated incident timeline — is kept in the maintainer's tree and is deliberately
 contributor needs, and the user-visible outcome is consolidated in
 [../CHANGELOG.md](../CHANGELOG.md).
 
-Three documents are present here but excluded from the public mirror:
-[STATUS.md](STATUS.md) (current-version rounds and the live operational rules),
-[HISTORY.md](HISTORY.md) (the dated timeline, which also now holds every status
-round from before 2.1.1), and [RISK_ASSESSMENT.md](RISK_ASSESSMENT.md).
-`docs/archive/` — gitignored — additionally holds a superseded roadmap and
-handover, both of which describe a product shape that no longer exists (an NSIS
-installer, a `frontend/` directory).
+Three documents exist in the maintainer's tree but are **excluded from the public
+mirror**: `STATUS.md` (current-version rounds and the live operational rules),
+`HISTORY.md` (the dated timeline, which also holds every status round from before
+2.1.1), and `RISK_ASSESSMENT.md`. They are named in backticks rather than as links
+on purpose — a link into a file the reader was never given is a dead end, and this
+page itself is published. `docs/archive/` — gitignored — additionally holds a
+superseded roadmap and handover, both of which describe a product shape that no
+longer exists (an NSIS installer, a `frontend/` directory).
 
 ## Documented provenance
 

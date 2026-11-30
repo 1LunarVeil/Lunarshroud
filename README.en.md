@@ -9,8 +9,8 @@ network access, all data stays on the machine. Built with Tauri, FastAPI and
 React 19 + TypeScript. It ships a native streaming Chat, an agent workbench
 with per-call approval (16 built-in tools, MCP servers and local tool packs),
 a composer that doubles as the per-conversation capability control surface
-(tools / web search / knowledge base / Agent pills), parameter editing,
-presets, multi-instance management, live logs, resource monitoring, launch
+(tools / web search / knowledge base pills, plus a tool-permission dial), parameter editing
+(including "remember settings for this model"), multi-instance management, live logs, resource monitoring, launch
 history, a local knowledge base / RAG, a local OpenAI-compatible API server,
 external engines (vLLM / SGLang), local backup and a tray lifecycle.
 
@@ -80,13 +80,15 @@ external engines (vLLM / SGLang), local backup and a tray lifecycle.
   the local tool directory (`DATA_DIR/tools`) are off by default and configured
   entirely by you; MCP calls always grade as highest-risk and ask every time.
   See [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md).
-- **The composer is the control surface.** Four pills above the chat input
-  (tools / web search / knowledge base / Agent) manage what this conversation
-  may reach — the same conversation record the inspector writes. A live status
-  strip reports in-flight tool calls, and approval cards offer "always allow
-  this tool for this session" (static built-ins only).
-- **Local backup / restore** for config, presets, history and chats (including
-  attachments and prompts): SHA-256 manifest, restore applied on next startup.
+- **The composer is the control surface.** Three pills above the chat input
+  (tools / web search / knowledge base) plus a tool-permission dial manage what
+  this conversation may reach — the same conversation record the inspector
+  writes. The tools pill also owns the authorized-folder picker, next to the
+  filesystem tools it unlocks. A live status strip reports in-flight tool calls,
+  and approval cards offer "always allow this tool for this session" (static
+  built-ins only).
+- **Local backup / restore** for config, per-model defaults, history and chats
+  (attachments included): SHA-256 manifest, restore applied on next startup.
 - **Relocatable data directory:** a portable package keeps data beside the
   extracted folder, and the move tool copies to another drive (the old folder is
   kept; deleting the pointer rolls back).
@@ -105,9 +107,9 @@ external engines (vLLM / SGLang), local backup and a tray lifecycle.
 - The released build executes only the bundled backend inside its install
   directory — it never falls back to Python or other programs found in the
   working directory or `PATH`.
-- Preset IDs and static file paths are normalized and checked against directory
-  boundaries; config and presets are written atomically.
-- API keys are never written to presets, history, logs or API responses. Because
+- Model paths and static file paths are normalized and checked against directory
+  boundaries; config and per-model defaults are written atomically.
+- API keys are never written to history, logs or API responses. Because
   `llama-server` takes command-line arguments, a runtime key can still be seen
   by other users with the same privileges via the process command line.
 
@@ -313,8 +315,7 @@ Documentation map: [docs/README.md](docs/README.md).
   fails, this version requires manual recovery from that snapshot — automatic
   rollback is not implemented.
 - Launch history keeps the most recent records per `history_max_records`;
-  exceeding it trims the oldest diagnostic records without touching chats or
-  presets.
+  exceeding it trims the oldest diagnostic records without touching chats.
 - A 4-hour real-model soak passed; the **8-hour soak and the multi-hardware
   matrix are not done**, so `2.1.1` does not claim "production-grade stable".
   Both are disclosed before release.

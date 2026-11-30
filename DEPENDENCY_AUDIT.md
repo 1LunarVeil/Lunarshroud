@@ -39,6 +39,24 @@ lockfile moves, so read them off the audit output at the time of writing rather
 than copying the previous figure forward. `cargo audit --file
 src-tauri/Cargo.lock` is the command; the scheduled workflow runs it weekly.
 
+Revalidated 2026-11-30 for the 2.1.1 release:
+
+- `pip-audit 2.10.1 -r backend/requirements.txt` → **No known vulnerabilities
+  found**.
+- `cargo-audit 0.22.2 audit --file src-tauri/Cargo.lock` → **0 vulnerabilities**,
+  **9 allowed warnings**: `chrono` (RUSTSEC-2026-0543, unmaintained),
+  `proc-macro-error` (RUSTSEC-2024-0370, unmaintained), five `unic-* 0.9.0`
+  crates (unmaintained, via Tauri's `urlpattern`), plus `glib`
+  (RUSTSEC-2024-0429, unsound) and `tokio 1.53.1` (RUSTSEC-2026-0386, unsound).
+  `glib` is Linux-only and `tokio`'s advisory concerns `AsyncFd` (Unix I/O
+  readiness) — neither is reachable from this launcher, which speaks plain HTTP
+  to loopback and does no Unix async I/O. They remain in the cross-platform
+  lockfile, which is what `cargo audit` scans.
+
+The `tokio` entry is new since the 2026-10-17 pass (advisory dated 2026-10-13),
+which is exactly the drift this section warns about: the count went 7 → 9
+without any dependency being added.
+
 These results are time-bound checks of known advisories, not a proof of security. The scheduled GitHub workflow refreshes both databases weekly.
 
 ## Hash-locked installs and Dependabot
