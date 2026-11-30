@@ -2,7 +2,16 @@
 
 Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) structure.
 
-## [Unreleased]
+## [2.1.1] - 2026-11-30
+
+Version consolidation, the dead-path sweep, the restored 1.0 surfaces, and the
+agent tool consent levels. The waves shipped as `[Unreleased] — 2.2 ...` sections,
+which never matched the version any manifest declared: `tauri.conf.json`,
+`Cargo.toml`, `Cargo.lock` and `ui/package.json` all said `2.1.0` while the
+changelog announced 2.2, and the repository root `package.json` said `0.0.0`. One
+number now, everywhere, enforced by a gate that covers every manifest instead of
+five of them.
+
 
 The frontend redesign round (2026-11-29): the parameter editor, the shell, the
 wallpaper renderer, the project/agent boundary, the consent dial and voice.
@@ -211,16 +220,6 @@ without being re-run — now asserts the menu no longer offers it.
   dictation errors are rendered in the composer; audio attachments are transcribed to
   text (no audio bytes in the database); read-aloud strips Markdown; `speech_tts_auto`
   reads each completed reply once.
-
-## [2.1.1] - 2026-11-27
-
-Version consolidation, the dead-path sweep, the restored 1.0 surfaces, and the
-agent tool consent levels. The waves shipped as `[Unreleased] — 2.2 ...` sections,
-which never matched the version any manifest declared: `tauri.conf.json`,
-`Cargo.toml`, `Cargo.lock` and `ui/package.json` all said `2.1.0` while the
-changelog announced 2.2, and the repository root `package.json` said `0.0.0`. One
-number now, everywhere, enforced by a gate that covers every manifest instead of
-five of them.
 
 ### Changed — the agent capability moved into chat; two pages deleted (2026-11-28)
 
