@@ -254,12 +254,13 @@ lifespan 的 `init_db()` 抛 `DatabaseError`，进程以 exit 3 退出，用户�
 ### 2.15 后端是 onedir，部署必须整目录
 
 
-`backend/dist/backend/` 里的 `backend.exe` 与 `_internal/` 是一个不可拆分的
-运行时。`src-tauri/build.rs` 与 `Publish-PortableRuntime.ps1` 都必须整棵复制并
-逐文件校验；只复制 exe 会得到一个启动即失败的 sidecar（找不到 Python 运行时），
-而用户只会看到"后端启动失败"。部署脚本还必须**拒绝**缺少 `_internal/` 的构建，
-并在换入/校验失败时恢复旧的 launcher/backend/runtime 三段（不能留下"新 exe +
-旧运行时"的混合对）。
+PyInstaller 的 onedir 产物（由 `backend.spec` 写进后端的 `dist/` 目录，
+**构建输出，不在仓库里**）中，`backend.exe` 与同目录的 `_internal/` 是一个
+不可拆分的运行时。`src-tauri/build.rs` 与 `Publish-PortableRuntime.ps1` 都必须
+整棵复制并逐文件校验；只复制 exe 会得到一个启动即失败的 sidecar（找不到 Python
+运行时），而用户只会看到"后端启动失败"。部署脚本还必须**拒绝**缺少
+`_internal/` 的构建，并在换入/校验失败时恢复旧的 launcher/backend/runtime 三段
+（不能留下"新 exe + 旧运行时"的混合对）。
 
 **安装包通道已于 2026-11-05 移除**（见 §4），因此 `src-tauri/nsis/hooks.nsh` 与
 `tauri.conf.json` 的 bundle resources 都不再存在，`build.rs` 也不再往
