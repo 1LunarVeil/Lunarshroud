@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -614,6 +615,69 @@ def test_the_mirrored_gitignore_names_no_local_toolchain():
         assert marker not in lowered, (
             f"镜像的 .gitignore 出现了 {marker!r}；"
             "公开文件里不该出现本机工具链或内部材料的名字"
+        )
+
+
+def test_transient_authoring_files_never_reach_the_public_tree():
+    """临时文件不得进公开树：它们没有意义，且可能带本机痕迹。
+
+    2026-11-30 实测：`git commit -F <file>` 的信息文件放在仓库根，紧接着的
+    `git add -A` 把它一起提交了 —— `tmp-msg2.txt` 于是出现在公开仓库里。
+    `git diff --stat v2.1.1..HEAD` 才让它暴露，而那已经是在考虑重发发布的时候。
+
+    两类判据：
+
+    1. **文件名形态**：`tmp-*` / `tmp_*` 在仓库根、`*.orig` / `*.rej`（合并残留）、
+       `*.bak` / `*~`（编辑器备份）。这些都是"我干活时的中间物"，不是产品。
+    2. **`.gitignore` 必须真的覆盖它们**：只加文件规则而忘了忽略规则，下一次
+       `git status` 又会把它们列出来，然后又被 `-A` 带走。
+
+    不看 `tmp/` 目录（已被忽略，且是有意的本地工作区）。
+    """
+    root = Path(__file__).resolve().parents[2]
+    mirror = root / "github"
+    base = mirror if mirror.is_dir() else root
+    try:
+        tracked = subprocess.run(
+            ["git", "-C", str(base), "ls-files"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        ).stdout.split()
+    except (subprocess.CalledProcessError, OSError) as error:  # pragma: no cover
+        pytest.skip(f"git ls-files 不可用: {error}")
+
+    patterns = (
+        re.compile(r"^tmp[-_][^/]*$"),          # tmp-msg2.txt at the repo root
+        re.compile(r".*\.orig$"),
+        re.compile(r".*\.rej$"),
+        re.compile(r".*\.bak$"),
+        re.compile(r".*~$"),
+    )
+    offenders = [name for name in tracked if any(p.match(name) for p in patterns)]
+    assert not offenders, (
+        "这些是编辑过程中的临时文件，不该出现在仓库里（读者不会用，还可能带本机"
+        f"路径）: {offenders}"
+    )
+
+    # 规则本身也要在：否则下一个 tmp-*.txt 又会被 `git add -A` 带走。
+    #
+    # **两份都要查。** 根 `.gitignore` 与镜像 `.gitignore` 在
+    # `check_release_mirror.py::INTENTIONALLY_DIFFERENT` 里是刻意不同的：根的那份
+    # 说明内部规则、镜像那份是给读者的干净版。于是"改了一份"是这类缺陷的默认
+    # 形态——2026-11-30 我最初只给根加了规则，镜像版仍然缺，而公开仓库里的
+    # `git add -A` 发生在**那边**。
+    checked: list[Path] = [root / ".gitignore"]
+    if mirror.is_dir():
+        checked.append(mirror / ".gitignore")
+    for path in checked:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "/tmp-msg*.txt" in text, (
+            f"{path} 缺少提交信息临时文件的规则；这类文件在仓库根生成，"
+            "紧接着的 `git add -A` 会把它带进提交"
         )
 
 

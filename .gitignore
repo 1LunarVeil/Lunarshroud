@@ -128,3 +128,8 @@ docs/archive/
 # published, so naming a specific tool would document a private toolchain.
 .*/hook-state/
 .*/hook-status/
+# Authoring scratch files: a `git commit -F <file>` message is written next to the
+# worktree root, and the `git add -A` that follows will happily stage it. Shaped
+# like a scratch file rather than naming a tool, because this file is published.
+/tmp-msg*.txt
+/tmp-commit*.txt
