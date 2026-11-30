@@ -15,11 +15,25 @@ import { boot, collectEvidence } from './helpers';
   failures). Restoring in afterEach — not at the end of the last test — is what
   makes the suite order-independent even when a test fails (AGENTS §6.9).
 */
-test.afterEach(async () => {
-  await fetch('http://127.0.0.1:17521/api/system/config', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ computer_use_enabled: false }),
+test.afterEach(async ({ page }) => {
+  /*
+    **`page.request`, not a bare `fetch`** (fixed 2026-11-30, after CI went red).
+
+    Two defects, both invisible locally:
+
+    1. The URL was hardcoded to `127.0.0.1:17521` — the port this developer happens
+       to run the dev backend on. CI uses **17520**, so the restore call answered
+       `ECONNREFUSED` there. A spec that writes global config must follow
+       `LUNARSHROUD_TEST_URL` (AGENTS §6.9), never a machine-local port.
+    2. A bare `fetch` from Node carries **no session token**, so even on the right
+       port this PUT would be rejected with 401 and the restore would silently not
+       happen — which is the exact leak this `afterEach` exists to prevent.
+
+    `page.request` inherits `baseURL` from `playwright.config.ts` and the auth the
+    page context uses, so both problems go away.
+  */
+  await page.request.put('/api/system/config', {
+    data: { computer_use_enabled: false },
   });
 });
 

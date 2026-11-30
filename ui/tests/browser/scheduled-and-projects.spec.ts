@@ -391,6 +391,8 @@ test('the conversation visibility is the picture alpha, not an opaque veil', asy
   const original = await page.request.get('/api/system/config');
   expect(original.ok(), await original.text()).toBe(true);
   const saved = (await original.json()) as Record<string, unknown>;
+  // Declared outside `try` so `finally` can delete it when an assertion throws.
+  let probeId = '';
 
   const alpha = () =>
     page.evaluate(() => {
@@ -456,21 +458,37 @@ test('the conversation visibility is the picture alpha, not an opaque veil', asy
 
     // --- Inside a conversation ------------------------------------------
     /*
-      Open a conversation **through the UI**, not with a query-string navigation and
-      not by POSTing behind the app's back.
+      Open a conversation **through a real conversation**, created through the API and
+      then rendered by a fresh boot.
 
-      - There is no `?chat=` router, so `page.goto('/?chat=…')` lands on the new-chat
-        home and the assertion below would read the home alpha (0.8) while claiming
+      Two earlier versions were wrong in opposite ways:
+
+      - `page.goto('/?chat=…')`: there is no query-string router, so it landed on the
+        new-chat home and the assertion below read the home alpha (0.8) while claiming
         to test the conversation (0.25).
-      - A raw `POST /api/chats` does not notify TanStack Query, so the row never
-        renders and the test times out looking for something the app was never told
-        about.
+      - Clicking "new chat" and waiting for the row count to grow: that depends on the
+        conversation list having rendered *and* on how many rows an earlier spec left
+        behind. It passed locally and failed intermittently in a full-suite run — the
+        violation count varied between runs, which is the signal for a race rather
+        than a fixed defect (AGENTS §2.35).
+
+      Creating the row through the API and booting the page once makes the test
+      measure the wallpaper, not the list's refresh timing. The conversation is
+      deleted in `finally` so it leaves no trace for the specs that follow (§6.9).
     */
-    const rows = () => page.locator('[data-testid^="conversation-chat_"]');
-    const before = await rows().count();
-    await page.getByRole('button', { name: /新建对话|New chat/i }).last().click();
-    await expect(rows()).toHaveCount(before + 1, { timeout: 10_000 });
-    const row = rows().first();
+    const created = await page.request.post('/api/chats', {
+      data: { title: 'wallpaper visibility probe' },
+    });
+    expect(created.ok(), await created.text()).toBe(true);
+    const probe = (await created.json()) as { id?: string };
+    probeId = probe.id ?? '';
+    expect(probeId, 'the chat route did not return an id').not.toBe('');
+
+    await boot(page, evidence);
+    const row = page.locator(`[data-testid="conversation-${probeId}"]`);
+    await expect(row, 'the probe conversation never rendered').toHaveCount(1, {
+      timeout: 15_000,
+    });
     await row.click();
 
     /*
@@ -496,5 +514,8 @@ test('the conversation visibility is the picture alpha, not an opaque veil', asy
       },
     });
     expect(restored.ok(), await restored.text()).toBe(true);
+    // Remove only this spec's probe conversation; never `/chats/clear`, which
+    // would delete rows other specs count on (AGENTS §6.9).
+    if (probeId) await page.request.delete(`/api/chats/${probeId}`);
   }
 });

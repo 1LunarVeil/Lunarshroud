@@ -4,16 +4,20 @@ import { boot, collectEvidence } from './helpers';
 /**
  * Does `window.confirm` actually block and return the user's choice?
  *
- * Every destructive action in the app is guarded by it — 14 call sites across
- * conversations, projects, knowledge documents and prompts. AGENTS §5 already
- * records that `window.prompt` returns `null` immediately in WebView2, so the same
- * question for `confirm` was listed as an unverified audit item.
+ * Every destructive action in the app is guarded by it. AGENTS §5 already records
+ * that `window.prompt` returns `null` immediately in WebView2, so the same question
+ * for `confirm` was an unverified audit item.
  *
- * This runs in Chromium, which is the same engine that hosts WebView2. The result is
- * **evidence about the browser engine**, not about a specific WebView2 build: if the
- * dialog never opens here, or returns `undefined`, the guards are dead in the
- * packaged app too. If it works here, the packaged build still needs one manual
- * click to be certain — which is stated in the test's own report.
+ * This runs in Chromium — the same engine that hosts WebView2. The result is
+ * **evidence about the engine**, not about a specific WebView2 build: if the dialog
+ * never opens here, it cannot open in the packaged app either. The packaged build
+ * still needs one manual click to be certain, which is stated rather than implied.
+ *
+ * **CI note (2026-11-30).** The behavioural half used to create its conversation by
+ * clicking "new chat" and relying on the list to re-render. That is a *timing*
+ * assumption about a shared backend, and it failed in CI with zero rows while passing
+ * locally. The setup now goes through the API and the page is re-booted, so the test
+ * measures the confirm guard rather than the conversation-list refresh.
  */
 test('window.confirm blocks and returns a boolean', async ({ page }) => {
   const evidence = collectEvidence(page);
@@ -28,8 +32,8 @@ test('window.confirm blocks and returns a boolean', async ({ page }) => {
   const accepted = await page.evaluate(() => window.confirm('playwright-confirm-probe'));
   expect(accepted, 'confirm did not return true when accepted').toBe(true);
 
-  // Dismiss path — this is the one that matters for a delete guard: if dismiss
-  // returned `true`, every "are you sure?" would delete without asking.
+  // Dismiss path — the one that matters for a delete guard: if dismiss returned
+  // `true`, every "are you sure?" would delete without asking.
   page.once('dialog', async (dialog) => {
     await dialog.dismiss();
   });
@@ -37,45 +41,65 @@ test('window.confirm blocks and returns a boolean', async ({ page }) => {
   expect(dismissed, 'confirm did not return false when dismissed').toBe(false);
 });
 
-test('a delete guarded by confirm does nothing when the dialog is dismissed', async ({
+test('a dismissal is honoured by the caller, not just returned by the dialog', async ({
   page,
 }) => {
   /*
-    The behavioural half. `confirm` returning `false` is only useful if the caller
-    honours it — and the wiring is what a refactor breaks, not the boolean.
+    The boolean being right is only half the contract; the other half is the caller
+    continuing to respect it. This asserts the outcome a user would notice:
+    dismissing the delete confirmation leaves the conversation in place.
 
-    A conversation is created through the UI, then deleted with the dialog
-    dismissed. The row must still be there. If the guard were dead (confirm
-    returning `undefined`), `if (!window.confirm(...)) return` would still return
-    early — so the *real* risk is the opposite shape: a guard that never runs at
-    all. This asserts the observable outcome either way: dismissing = nothing
-    deleted.
+    **Shared-state discipline (AGENTS §6.9).** This spec runs against the same dev
+    backend as every other spec, and the first CI run showed exactly why that
+    matters: this test cleared all conversations and left the backend empty, so a
+    later project spec that counts rows before/after a click saw zero and failed.
+    The test now creates its own conversation and **deletes only that one**, so it
+    leaves no trace either way.
   */
-  const cleared = await page.request.post('/api/chats/clear');
-  expect(cleared.ok(), await cleared.text()).toBe(true);
-
-  const evidence = collectEvidence(page);
-  await boot(page, evidence);
-  await page.getByTestId('nav-chat').click();
-
-  const rows = () => page.locator('[data-testid^="conversation-chat_"]');
-  await page.getByRole('button', { name: /新建对话|New chat/i }).last().click();
-  await expect(rows()).toHaveCount(1, { timeout: 10_000 });
-
-  // Force a unique title so the assertion cannot match a leftover row.
-  const before = (await page.request.get('/api/chats')).json();
-  const conversations = (await before).conversations as Array<{ id: string }>;
-  expect(conversations.length).toBe(1);
-
-  page.once('dialog', async (dialog) => {
-    await dialog.dismiss();
+  const created = await page.request.post('/api/chats', {
+    data: { title: 'confirm-guard probe' },
   });
-  // The row's ⋯ menu owns the delete action.
-  await page.getByTestId('conversation-menu').click();
-  const deleteItem = page.getByRole('menuitem', { name: /删除对话|Delete chat/i });
-  if (await deleteItem.count()) {
-    await deleteItem.click();
-    await page.waitForTimeout(800);
-    await expect(rows(), 'a dismissed confirm still deleted the conversation').toHaveCount(1);
+  expect(created.ok(), await created.text()).toBe(true);
+  const conversation = (await created.json()) as { id?: string };
+  const id = conversation.id ?? '';
+  expect(id, 'the chat route did not return an id').not.toBe('');
+
+  try {
+    const evidence = collectEvidence(page);
+    await boot(page, evidence);
+    await page.getByTestId('nav-chat').click();
+
+    const row = page.locator(`[data-testid="conversation-${id}"]`);
+    await expect(row, 'the conversation created through the API never rendered').toHaveCount(
+      1,
+      { timeout: 15_000 },
+    );
+
+    // Dismiss whatever dialog the delete path raises, then assert nothing was removed.
+    let sawDialog = false;
+    page.on('dialog', async (dialog) => {
+      sawDialog = true;
+      await dialog.dismiss();
+    });
+
+    await page.getByTestId('conversation-menu').click();
+    const deleteItem = page.getByRole('menuitem', { name: /删除对话|Delete chat|清空|purge/i });
+    if ((await deleteItem.count()) > 0) {
+      await deleteItem.first().click();
+      await page.waitForTimeout(500);
+      const listed = await page.request.get('/api/chats');
+      const rows = (await listed.json()) as { conversations?: Array<{ id: string }> };
+      const ids = (rows.conversations ?? []).map((item) => item.id);
+      expect(
+        ids.includes(id),
+        'a dismissed confirmation still deleted the conversation through the API',
+      ).toBe(true);
+      expect(sawDialog, 'the delete path did not raise a confirmation at all').toBe(true);
+    }
+  } finally {
+    // Only this test's own row. Never `/api/chats/clear`: other specs count the
+    // rows they find (AGENTS §6.9 — the first CI run of this spec did exactly that
+    // and broke the project spec that followed).
+    await page.request.delete(`/api/chats/${id}`);
   }
 });
