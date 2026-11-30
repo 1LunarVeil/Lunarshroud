@@ -1881,6 +1881,47 @@ def test_every_client_method_has_a_caller_or_a_written_reason():
     assert not rotted, f"freeze-list bookkeeping is inconsistent: {rotted}"
 
 
+def test_browser_specs_do_not_pick_the_last_match_of_an_accessible_name():
+    """`.last()` on an accessible-name locator guesses which control you meant.
+
+    2026-11-30, CI-only failure: `scheduled-and-projects.spec.ts` created its fixture
+    conversation with
+
+        getByRole('button', { name: /新建对话|New chat/i }).last()
+
+    In the **empty** state that name matches four buttons (measured with real
+    geometry): the sidebar destination, its row menu, the conversation list's "+",
+    and the empty-state call-to-action. `.last()` picked the CTA because of where it
+    sat vertically, and on CI the click landed before layout settled — 24 polls, zero
+    rows. The fix was a `data-testid` on the list's "+" (`conversation-new`).
+
+    **Scope: `.last()` only.** `.first()` is deliberately allowed — it is how the
+    suite already handles genuinely-unique names (`notes.txt`, a timestamped sample,
+    the single resize separator), and banning it would mean rewriting nine call sites
+    that work. `.last()` is the dangerous one here: it selects by *position among
+    matches*, so adding an unrelated control with the same name silently changes what
+    the test clicks, and nothing about the line looks wrong.
+
+    Comments are stripped first: the explanation above quotes the banned pattern.
+    """
+    spec_dir = REPO_ROOT / "ui" / "tests" / "browser"
+    offenders: list[str] = []
+    for path in sorted(spec_dir.glob("*.spec.ts")):
+        text = path.read_text(encoding="utf-8")
+        code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        code = re.sub(r"^\s*//.*$", "", code, flags=re.M)
+        # Flatten so a call split across lines is still seen as one expression.
+        flat = re.sub(r"\s+", " ", code)
+        for match in re.finditer(r"getByRole\(([^()]*)\)\s*\.\s*last\(", flat):
+            if "name:" in match.group(1):
+                offenders.append(path.name)
+    assert not offenders, (
+        "these specs select by accessible name plus `.last()`, which clicks whatever "
+        "happens to be last among the matches; give the control a data-testid instead: "
+        f"{sorted(set(offenders))}"
+    )
+
+
 def test_project_creation_has_exactly_one_entry_point():
     """Projects are their own section; conversations are not where you make them.
 

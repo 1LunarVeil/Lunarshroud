@@ -1,0 +1,38 @@
+fix(test): 项目分组用例用 .last() 点错按钮——CI 上 24 次轮询 0 行
+
+9b9d72c 的浏览器门禁只有一条红：a project groups the conversations assigned to it。
+
+    Expected: 1  Received: 0
+    24 × locator resolved to 0 elements
+
+根因是**测试选择器**，不是产品：
+
+    getByRole('button', { name: /新建对话|New chat/i }).last().click()
+
+空态下这个名字匹配 **4 个**按钮（用真实几何量过）：
+
+    [0] text="New chat" testid=nav-chat        y=56    侧栏目的地
+    [1] text=""         testid=nav-menu-chat   y=59    它的行菜单
+    [2] text=""         testid=null            y=380   会话列表的 "+"   ← 本意
+    [3] text="New chat" testid=null            y=623   空态 CTA
+
+.last() 按**纵向位置**取到空态 CTA。本地它也能建会话，CI 上点击落在布局稳定
+之前，行数一直是 0。
+
+修法：给列表的 "+" 加 data-testid="conversation-new"，测试直接用它。现在唯一匹配，
+本地实测 0 → 1。
+
+**为什么之前没发现**：这条测试自 11-29 就在跑，本地一直绿。空态 CTA 的出现
+取决于会话列表为空时的布局高度，而 CI 的机器慢一倍，点击窗口错过了。
+
+新门禁 test_browser_specs_do_not_pick_the_last_match_of_an_accessible_name
+钉的是"禁用 getByRole(..., {name}).last()"。
+
+**只禁 .last()，不禁 .first()**：这是刻意的。.first() 在套件里用于**确实唯一**
+的名字（一条特定文本、一个带时间戳的样本、页面上唯一的分隔条），9 处都工作正常。
+.last() 的危险在于它按"匹配结果里的位置"选，同名的无关控件一加进来就静默换目标，
+而这一行看上去毫无问题。第一版门禁把两者一起禁，扫出 9 处误报——按行正则还会
+匹配到跨行调用的中间行，那版是我自己写错了。
+
+验证：pytest 2057 passed / 1 skipped；ruff 通过；tsc 通过；
+浏览器套件 64 收集 / 63 通过 / 1 跳过 / 0 失败。

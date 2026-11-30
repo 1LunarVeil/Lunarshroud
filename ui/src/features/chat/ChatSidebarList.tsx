@@ -428,6 +428,7 @@ export function ChatSidebarList({
           </button>
           <button
             type="button"
+            data-testid="conversation-new"
             onClick={onNew}
             aria-label={translate('chat.newChat')}
             title={translate('chat.newChat')}

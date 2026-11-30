@@ -298,13 +298,26 @@ test('a project groups the conversations assigned to it', async ({ page }) => {
   const before = await rows().count();
 
   /*
-    The conversation list's own "+" is the reliable "create one now" control: the
-    sidebar's first row is the new-conversation *action* (`nav.newChat`) but it only
-    signals the chat page, which must already be mounted to consume it. Clicking the
-    list's plus calls `createConversation` directly.
+    **Click the list's own "+" by test id, not by accessible name.**
+
+    This used to be `getByRole('button', { name: /新建对话|New chat/i }).last()`,
+    which matched **four** buttons in the empty state — measured 2026-11-30:
+
+        [0] text="New chat" testid=nav-chat        y=56    (sidebar destination)
+        [1] text=""         testid=nav-menu-chat   y=59    (its row menu)
+        [2] text=""         testid=null            y=380   (the list's "+")  ← wanted
+        [3] text="New chat" testid=null            y=623   (the empty-state CTA)
+
+    `.last()` therefore picked the **empty-state** button, whose position depends on
+    how much vertical space the (now empty) conversation list takes. Locally it
+    created a row anyway; on CI the click landed before the shell finished laying
+    out and the row never appeared — `24 × locator resolved to 0 elements`.
+
+    `conversation-new` is the stable handle: one element, the control the comment
+    above always meant.
   */
-  await page.getByRole('button', { name: /新建对话|New chat/i }).last().click();
-  await expect(rows()).toHaveCount(before + 1, { timeout: 10_000 });
+  await page.getByTestId('conversation-new').click();
+  await expect(rows()).toHaveCount(before + 1, { timeout: 15_000 });
 
   // The newest row is the one at the top of the list.
   const row = rows().first();
