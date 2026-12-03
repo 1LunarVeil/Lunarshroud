@@ -2,6 +2,46 @@
 
 Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) structure.
 
+## [Unreleased]
+
+Fixes reported after the 2.1.1 release. Not yet packaged — the next release will
+carry them.
+
+### Fixed — the instance port could not be changed (2026-12-03)
+
+Reported as *"锁定 8080 端口，实际端口修改无法生效"*: `config.json` said
+`instance_port_start: 8081`, the parameter editor's command preview still read
+`--port 8080`, and there was no field to change it — `port` is `scope: service`,
+so the launch editor never renders it.
+
+The chain:
+
+```
+GET /api/params/defaults  →  {port: 8080, host: '127.0.0.1', …}   (all 92 defaults)
+editor seeds `values` from that dict
+launch() submitted `{...values}`                                   ← the bug
+start_instance(): `port != 0` means "the caller named a port"
+                  → find_available_port() skipped
+                  → instance_port_start never read
+```
+
+So the configured range was dead on every launch, and the user had no way to pick
+a port at all. Measured against a running backend: the same request with no `port`
+allocated **8081** (the configured start), while `port: 8080` gave **8080**.
+
+`LAUNCHER_OWNED_KEYS` (model / model_dir / host / port / api_key / cors_origins /
+path / log_file / extra_args) now lives once in
+`ui/src/features/params/dependencies.ts` and every launch body is built with
+`withoutLauncherOwnedKeys(...)`, so `port` is absent and the backend auto-allocates
+from `instance_port_start`. Two call sites are covered: the parameter editor and
+the model library's "load now" (the latter also scrubs a stored per-model file
+written before this fix, which may still contain `port`).
+
+`test_frontend_contracts.py::test_every_launch_call_site_strips_launcher_owned_params`
+pins it **at the call site**, not on the helper: a unit test of
+`withoutLauncherOwnedKeys` stays green when the call site is reverted — verified by
+reverting it and watching the first version of the test pass.
+
 ## [2.1.1] - 2026-11-30
 
 Version consolidation, the dead-path sweep, the restored 1.0 surfaces, and the

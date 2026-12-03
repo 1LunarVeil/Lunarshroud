@@ -18,6 +18,7 @@ import { usePreflightGate } from '@/components/launch/PreflightGate';
 import {
   isParamActive,
   paramsInScope,
+  withoutLauncherOwnedKeys,
 } from '@/features/params/dependencies';
 
 /**
@@ -333,7 +334,17 @@ export function ParamsPage() {
     }
     setLaunching(true);
     try {
-      const body = { ...values, model: modelPath.trim() };
+      /*
+        **The launch body carries only parameters the launcher does not own.**
+        `values` is seeded from `GET /api/params/defaults`, which includes
+        `port: 8080`; sending that made every launch name a port explicitly and
+        defeated `instance_port_start` (see `LAUNCHER_OWNED_KEYS`). Stripping it
+        lets `start_instance` auto-allocate from the configured range.
+      */
+      const body = {
+        ...withoutLauncherOwnedKeys(values),
+        model: modelPath.trim(),
+      };
       if (!(await preflight.check(body, effectiveRuntime))) return;
       const instance = await instancesApi.create({
         params: body,
@@ -348,28 +359,12 @@ export function ParamsPage() {
       if (rememberForModel) {
         try {
           /*
-            **Managed keys are not part of "the settings you tuned".** `PUT
-            /api/models/defaults` refuses `model` / `model_dir` / host / port /
-            api_key / cors_origins / path / log_file by design: a model-scoped file
-            must not be able to redirect which GGUF loads or widen the listener's
-            security boundary. The editor's `values` legitimately contains `model`,
-            so it is stripped here — before this, every save was a 400 and the
-            feature looked broken.
+            Same list as the launch body: `PUT /api/models/defaults` refuses these
+            keys by design, so a save that included them was a 400 and the feature
+            looked broken. One definition, two call sites — the launch path used to
+            have its own copy and forgot one of them (see `LAUNCHER_OWNED_KEYS`).
           */
-          const MODELS_KEY_SETTINGS = new Set([
-            'model',
-            'model_dir',
-            'host',
-            'port',
-            'api_key',
-            'cors_origins',
-            'path',
-            'log_file',
-            'extra_args',
-          ]);
-          const remembered = Object.fromEntries(
-            Object.entries(values).filter(([key]) => !MODELS_KEY_SETTINGS.has(key)),
-          );
+          const remembered = withoutLauncherOwnedKeys(values);
           await modelsApi.saveDefaults(modelPath.trim(), remembered);
           await modelDefaults.refetch();
         } catch (error) {

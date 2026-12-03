@@ -16,6 +16,7 @@ import { DownloadDialog } from '@/features/models/DownloadDialog';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { usePreflightGate } from '@/components/launch/PreflightGate';
+import { withoutLauncherOwnedKeys } from '@/features/params/dependencies';
 
 /**
  * Model library.
@@ -78,7 +79,16 @@ export function ModelsPage() {
         navigate('params');
         return;
       }
-      const body = { ...(stored?.params ?? {}), model: model.path };
+      /*
+        A stored per-model file written before the launch-path fix may still carry
+        `port` (and the other launcher-owned keys). Passing it through here keeps
+        such a file from pinning the port again — the backend reads an absent
+        `port` as "auto-allocate from `instance_port_start`".
+      */
+      const body = {
+        ...withoutLauncherOwnedKeys(stored?.params ?? {}),
+        model: model.path,
+      };
       if (!(await preflight.check(body))) {
         useHandoffStore.getState().requestModel(model.path);
         navigate('params');

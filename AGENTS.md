@@ -1224,6 +1224,40 @@ vbs/vbe/js/jse/wsf/wsh/msi/scr`），并保持既有的绝对路径、UNC、URL�
 `test_fetch_honours_the_system_proxy_but_never_follows_a_redirect`
 （与 §2.48 同一条代理语义，此前 `web_fetch` 也错用了 `trust_env=False`）。
 
+### 2.59 启动请求体不得携带启动器拥有的参数（否则端口范围是死的）
+
+**规则。** 任何 `POST /api/instances` 的 `params` 都不得包含
+`LAUNCHER_OWNED_KEYS`：`model` / `model_dir` / `host` / `port` / `api_key` /
+`cors_origins` / `path` / `log_file` / `extra_args`。前端两处启动调用点
+（参数编辑器 `ParamsPage`、模型库「立即启动」`ModelsPage`）都必须经
+`withoutLauncherOwnedKeys()`（`ui/src/features/params/dependencies.ts`）。
+
+*为什么*：`GET /api/params/defaults` 返回**全部 92 个参数的默认值**，其中包含
+`port: 8080`。编辑器用这个字典来填表单，然后曾经把整个字典当启动体提交。
+`ProcessManager.start_instance` 把 `port != 0` 读作"调用方指定了端口"，于是
+**完全跳过 `find_available_port()`**，`instance_port_start` 从来没被读取过。
+
+2026-12-03 用户实测报告："锁定 8080 端口，实际端口修改无法生效"——
+`config.json` 里 `instance_port_start` 已改成 8081，命令预览仍是 `--port 8080`。
+而且 `port` 属于 `GROUP_SCOPE[SERVER] = "service"`，编辑器不渲染它，
+所以用户**连一个能改的输入框都找不到**。同一个请求体不带 `port` 时分配到
+**8081**，带 `port: 8080` 时分配到 **8080**（真后端实测）。
+
+同一个概念在两条路径上各写一份，是这个缺陷的形态：受管键清单**早就在**
+「按模型记住设置」路径上用了（`PUT /api/models/defaults` 对这些键回 400），
+但启动路径有自己的一份拷贝，而且漏了。
+
+*一个测试陷阱*：第一版测试只测 `withoutLauncherOwnedKeys` 这个**纯函数**——
+把调用点的过滤退回去，测试**依然全绿**。所以门禁必须钉在**调用点**上：
+`test_frontend_contracts.py::test_every_launch_call_site_strips_launcher_owned_params`
+扫源码里每个 `const body = {…}` 是否经过过滤。红-绿已实测（退回后报
+`ParamsPage builds its launch body without withoutLauncherOwnedKeys`）。
+
+*边界*：`extra_args` 也在这张表里，但**理由与其余键不同**——它本身是一串 CLI
+token，真正的守卫是 `param_builder.find_forbidden_extra_args`（`--port` 已在
+`security_controlled_flags()` 里，实测被拒）。把它一起剥掉是为了让"启动体不含
+启动器拥有的参数"成为一句可以按字面检查的话，而不是"除了 `extra_args` 以外"。
+
 
 ## 3. 发布镜像与门禁
 `github/` 是**精选的公开镜像**，不是工作树快照。任何被镜像文件的改动，

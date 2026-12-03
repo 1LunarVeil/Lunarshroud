@@ -1881,6 +1881,57 @@ def test_every_client_method_has_a_caller_or_a_written_reason():
     assert not rotted, f"freeze-list bookkeeping is inconsistent: {rotted}"
 
 
+def test_every_launch_call_site_strips_launcher_owned_params():
+    """The launch body must not name a port, or `instance_port_start` is dead.
+
+    Bug report 2026-12-03: *"锁定 8080 端口，实际端口修改无法生效"* — the user set
+    `instance_port_start: 8081` in `config.json`, and the editor's command preview
+    still showed `--port 8080`. There was also no field to change it: `port` is
+    `scope: service`, so the launch editor never renders it.
+
+    Mechanism:
+
+        GET /api/params/defaults → {port: 8080, host: '127.0.0.1', …}
+        editor seeds `values` from that dict
+        launch() sent `{...values}` as the body
+        start_instance: `port != 0` means "caller named a port"
+                        → `find_available_port()` skipped → `instance_port_start` unused
+
+    **This is a source-level assertion on purpose.** A unit test on
+    `withoutLauncherOwnedKeys` passes whether or not any call site uses it — the
+    first version of this fix had exactly that hole (the helper was tested, the
+    call site was reverted, and the suite stayed green). The property under test is
+    "the call site applies the filter", so it has to read the call site.
+    """
+    page = (UI_SRC / "features" / "params" / "ParamsPage.tsx").read_text(encoding="utf-8")
+    models = (UI_SRC / "features" / "models" / "ModelsPage.tsx").read_text(encoding="utf-8")
+
+    # Every launch call site feeds a `body` that must have been filtered.
+    # The call is `instancesApi.create({ params: body })`, so checking the
+    # expression there would only ever see the variable name; the property lives
+    # one line up, in the `const body = …` that produces it.
+    for name, source in (("ParamsPage", page), ("ModelsPage", models)):
+        assert "instancesApi.create(" in source, f"{name} no longer launches instances"
+        definitions = re.findall(
+            r"const body\s*=\s*(\{[^;]*?\});", source, re.S
+        )
+        assert definitions, (
+            f"{name}: could not find a `const body = {{…}}` launch payload; if the "
+            "shape changed, update this gate rather than deleting it"
+        )
+        for definition in definitions:
+            assert "withoutLauncherOwnedKeys" in definition, (
+                f"{name} builds its launch body without `withoutLauncherOwnedKeys`, so "
+                "it carries `port: 8080` from the schema defaults and "
+                f"`instance_port_start` is never consulted:\n{definition.strip()[:200]}"
+            )
+
+    # And the helper has to exist with the keys that matter.
+    deps = (UI_SRC / "features" / "params" / "dependencies.ts").read_text(encoding="utf-8")
+    for key in ("'port'", "'host'", "'api_key'", "'cors_origins'", "'log_file'"):
+        assert key in deps, f"LAUNCHER_OWNED_KEYS is missing {key}"
+
+
 def test_browser_specs_do_not_pick_the_last_match_of_an_accessible_name():
     """`.last()` on an accessible-name locator guesses which control you meant.
 

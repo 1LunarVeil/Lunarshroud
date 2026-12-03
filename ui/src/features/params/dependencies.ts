@@ -90,3 +90,55 @@ export function isParamActive(
 export function paramsInScope(params: ParamMeta[], scope: string): ParamMeta[] {
   return params.filter((param) => (param.scope ?? 'launch') === scope);
 }
+
+/**
+ * Parameters the launcher owns, which no launch request may carry.
+ *
+ * `model` comes from the model picker rather than the schema defaults;
+ * `model_dir` is a scan setting. The rest are the listener's identity — host,
+ * port, key, CORS origins, mount path, log destination — and a model-scoped value
+ * must not be able to move the listener or widen its security boundary.
+ *
+ * **Why this exists at all** (bug report 2026-12-03, "锁定 8080 端口，实际端口
+ * 修改无法生效"): `GET /api/params/defaults` returns *every* parameter's default,
+ * including `port: 8080`. The editor seeds its form from that dict and used to
+ * submit the whole thing as the launch body. `ProcessManager.start_instance`
+ * reads `port != 0` as "the caller named a port" and **skips automatic
+ * allocation**, so `instance_port_start` in `config.json` was never consulted —
+ * a user who set it to 8081 still got `--port 8080`. And because `port` is
+ * `scope: service`, the editor never rendered a field for it either: there was no
+ * way to change it from the UI at all.
+ *
+ * Stripping the key makes it absent, which the backend reads as `0` →
+ * auto-allocate from the configured range.
+ *
+ * The same list gates the per-model memory write (`PUT /api/models/defaults`
+ * refuses these with a 400), so it lives here once and both call sites import it.
+ */
+export const LAUNCHER_OWNED_KEYS: ReadonlySet<string> = new Set([
+  'model',
+  'model_dir',
+  'host',
+  'port',
+  'api_key',
+  'cors_origins',
+  'path',
+  'log_file',
+  'extra_args',
+]);
+
+/**
+ * Drop the launcher-owned keys.
+ *
+ * Used for the launch body **and** for what gets remembered per model. A stored
+ * file written before the launch path was fixed may still contain `port`; passing
+ * it back through this function on the way out keeps such a file from pinning the
+ * port again.
+ */
+export function withoutLauncherOwnedKeys(
+  values: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(values).filter(([key]) => !LAUNCHER_OWNED_KEYS.has(key)),
+  );
+}
