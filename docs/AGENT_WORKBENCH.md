@@ -1,6 +1,13 @@
-# Agent workbench
+# Agent tools (Chat surface)
 
-The workbench lets a local model read, write and run commands inside **one folder you
+> **The separate Agent workbench page no longer exists.** Agent mode is a property of
+> a conversation inside **Chat**, driven by the composer's pills and the approval cards
+> in the transcript. This file keeps its old name for link stability;
+> `ui/src/lib/agent/client.ts` remains only as the reference client for the external
+> run API, and `ui/src/lib/agent/runOptions.ts` was deleted with the page. Do not
+> describe or rebuild a dedicated workbench screen.
+
+Agent mode lets a local model read, write and run commands inside **one folder you
 authorize** — and, when you opt in, call tools advertised by MCP servers you already
 run, and fixed commands from tool packs you placed in the data directory.
 
@@ -35,7 +42,11 @@ silently dropped.
 
 ## The tools
 
-The static catalogue is **16 tools**. The backend declares them in
+The static catalogue holds **19 tools**; `web_search` / `web_fetch` join it when
+the egress gate is open, and `mcp_resource_list` / `mcp_resource_read` join it when
+`mcp_enabled` is on with at least one bound server. The catalogue API (not this
+table) is the authority for what ships in a given build.
+The backend declares them in
 `backend/core/agent_declarations.py`; the frontend mirrors the same name set in
 `ui/src/lib/ported/chatTools.ts`, and a test
 (`test_the_frontend_and_backend_agree_on_the_tool_catalogue`) fails the moment the
@@ -104,10 +115,11 @@ The guards are the built-ins' guards, re-applied on the new channel:
   refuses an unresolvable name, so a file planted in the backend's working
   directory is never picked up (this exact hijack was planted and measured, as it
   was for `run_command`).
-- **Children get a sanitized environment.** `sanitized_child_env()` strips every
-  `LUNARSHROUD_*` variable (the launcher's session token among them); the
-  server's configured env is merged **on top** — your value wins, the token never
-  flows through.
+- **Children get a minimal allow-listed environment.** `minimal_child_env()` — the
+  same allow-list `agent_commands` uses — starts the child with only the variables it
+  needs; `LUNARSHROUD_*` (the launcher's session token among them) cannot flow
+  through, and neither can an inherited `OPENAI_API_KEY`. The server's configured env
+  is merged **on top** — your value wins.
 - **No shell, no window.** `Popen(..., shell=False)`; the working directory is the
   data directory, not the backend's (user-writable in packaged mode) CWD.
 - **HTTP transports are loopback-only by default.** A remote host needs the same
@@ -180,21 +192,25 @@ into.
 
 The chat input is the first-class surface for what this conversation may reach.
 Four pills above the composer, each a view of **the conversation's own record**
-(never a parallel store):
+(never a parallel store). There is **no Agent-mode pill**: agent mode is no longer a
+separate toggle, and the old page that hosted it was removed.
 
+- **权限** — the consent dial (see the table above). It is a pill because the level
+  must be visible where a tool call is about to happen; changing it writes the global
+  `agent_tool_permission` setting.
 - **工具** — a checklist over the real catalogue for the built-ins, plus one row
   per MCP server. Writes the conversation's `enabled_tools` allow-list (absent =
   every tool, `[]` = none, a list = exactly those) and the MCP binding, through
   the same conversation-params path the right-hand inspector uses, so a pill and
   the inspector cannot disagree about what this conversation may do. A "manage"
   entry jumps to the Tools page.
-- **联网搜索** — rendered only when the global gate could actually pass; a pill
-  that can never work is worse than no pill. The tooltip names the endpoint host,
-  so "where do my queries go" is visible in place.
+- **联网搜索** — **always rendered**, in every state. It is enabled when the backend
+  says search is usable, and `aria-disabled` (not hidden) when it is not, with the
+  backend's `web_search_unavailable_reason` as the tooltip; clicking an unavailable
+  pill opens the search settings instead of doing nothing. Availability is never
+  inferred from "endpoint is non-empty" on the client.
 - **知识库** — binds the knowledge base for this conversation, the same column
   the inspector writes.
-- **Agent** — toggles agent mode; the tooltip states the global consent level, so
-  "why did this ask me?" has an answer in place.
 
 Above the pills, a slim status strip reports a tool call that is genuinely in
 flight (300 ms debounce so a fast call never flashes, `aria-live="polite"` for
@@ -202,11 +218,80 @@ screen readers). It is purely informative — every decision still lives in the
 transcript's approval cards.
 
 Those cards offer a third decision: **"本会话总是允许此工具"** — in-memory, per
-conversation. It is offered **only for the 16 static built-ins**: MCP and pack
+conversation. It is offered **only for the 19 static built-ins**: MCP and pack
 names are never eligible, and neither are `web_search` / `web_fetch`, whose
 consent contract is per call. The auto-run loop it unlocks is capped at **8**
 executions per send and aborts on Stop — a misbehaving model hits a wall instead
 of spinning on a grant you clicked once.
+
+**Scope of that grant, stated precisely** (third-party audit, 2026-12-08): the
+*workbench* loop's `allow_session` is keyed on the tool **plus the resolved
+scope** — target path, argv, server and arguments (`agent_approvals._scope_key`),
+so approving `write_file a.txt` does not approve `write_file b.exe`. The chat page
+keeps its own per-tool-name set for the auto-run loop described above, which is
+narrower in a different direction (one name, any target) but only ever covers the
+19 static built-ins. The two are not the same mechanism, and this document used
+to describe only the name-based one.
+
+## How a turn is drawn in the transcript
+
+**One turn is a sequence of runs and answers, not a stack of cards.** A *run* is a
+maximal stretch of a turn that is not answer text — its thinking, its tool calls and
+any blank text between them. Only **non-blank answer text** ends a run. So a turn that
+searches four times, reads its notes, reads a file and searches the web, then answers,
+draws as **one** collapsible block followed by the answer.
+
+Why this rule and not "one card per call": measured 2026-12-09 on a single question
+that produced six `kb_search` attempts, the old rendering emitted six full-width cards
+of pretty-printed `JSON.stringify(arguments, null, 2)` between the question and the
+reply. The transcript read as a log file, and the answer — the thing the user asked for
+— was pushed off screen. The rule is implemented once, as a pure function
+(`ui/src/features/chat/turnSegments.ts`), and tested on its own
+(`ui/tests/turnSegments.test.ts`: twelve cases covering blank-text deltas, a second run
+after an answer, a calls-only turn, and key stability).
+
+**The block header is the summary.** `思考了 1s · 6 calls · kb_search × 3 ·
+memory_read_notes · read_file · +1`. While the run is live the label shimmers; once it
+settles it states the elapsed time. `chat_tool_display` sets the default open state
+(`collapse` / `streaming` / `expand`), and a manual toggle always wins — a header that
+re-collapsed itself on every chunk would read as a broken control.
+
+**A run that needs an answer is never collapsed.** If any call inside is awaiting
+Allow/Deny, the block forces itself open and says how many decisions are pending.
+Folding the buttons behind a header would bury the one interaction the turn is blocked
+on.
+
+**Each tool has its own view; JSON is the fallback, not the default.**
+
+| Tool | What the row shows |
+|---|---|
+| `kb_search`, `kb_manage` | one entry per hit: document name, page, heading, snippet |
+| `read_file`, `list_directory`, `search_files` | the resolved path as a header, then the content or listing |
+| `web_search`, `web_fetch` | one entry per result: title, host, snippet |
+| anything else | the arguments as JSON — the honest representation when the shape is unknown |
+
+`run_command` deliberately has **no** command-line view: laying an argv out like a
+shell string invites copying it back into a terminal, where the quoting differs, and
+the executor never uses a shell anyway. Its arguments stay visibly structured.
+
+These views are presentation only. They do not recompute risk, permission or
+confinement — those come from `agent_preview.describe`, the one implementation the
+executor also consults (AGENTS §2.54). A view can only choose how to show something the
+gate already allowed.
+
+**A result settles the call.** Once a result row exists there is no question left, so
+the approval card is not drawn for it — the tool's own view is. Rendering the preview's
+verdict *beside* an existing result produced a card that said "该调用被拒绝" while the
+result sat underneath it, which is a contradiction the reader cannot resolve. The
+outcome is persisted in the result row's `stats.ok`, so a reload cannot turn a denial
+green; rows written before that change carry no flag and render a neutral state rather
+than inventing a verdict.
+
+**A `role: 'tool'` row is not drawn on its own.** Its content is already inside the run
+that owns the call, so drawing the row as well printed every result twice. The one
+exception is a result whose requesting call is absent from the transcript (a deleted
+assistant message, or a project run whose assistant rows carry `stats: {}`) — those
+keep their own disclosure so nothing becomes unreachable.
 
 ## The path sandbox
 
@@ -217,8 +302,14 @@ makes symlinks and Windows junctions ineffective: a link pointing at `C:\Users` 
 
 Rejected outright:
 
-- absolute paths (`C:\Windows\...`, `/etc/passwd`)
-- UNC paths (`\\server\share`) — they initiate a network request
+- absolute paths **outside the root** (`C:\Windows\...`, `/etc/passwd`) — an
+  absolute path *inside* the root is accepted, because the check is on the
+  resolved target, not on the spelling. (This line said "absolute paths" flatly
+  until 2026-12-08; `chat_tools.path_verdict` compares the resolved path against
+  the root, so `root\f.txt` written absolutely is legal. The third-party audit
+  flagged the contradiction.)
+- UNC paths (`\\server\share`) — they initiate a network request, and this is
+  refused at **every** level including `full`
 - drive-relative paths (`D:foo`), whose meaning depends on the process working directory
 - `..` traversal that climbs out of the root
 - a prefix-sharing sibling (`root-evil` is not inside `root`)
@@ -238,9 +329,11 @@ is the common case. Reading a directory is meaningless, so `read_file` rejects i
   the *launcher's own* working directory first for a bare name, so a file planted there
   would run in place of the intended program. Measured: a planted `agentprobe.exe` in the
   launcher directory executed before this rule existed.
-- **Sanitized environment.** `sanitized_child_env()` strips every `LUNARSHROUD_*`
-  variable. Those carry the launcher's session token; a spawned process must not inherit
-  it (AGENTS §2.4).
+- **Minimal environment.** `minimal_child_env()` starts the command with an allow-list
+  (it is built on `sanitized_child_env()`, which strips every `LUNARSHROUD_*`
+  variable). Those carry the launcher's session token; a spawned process must not
+  inherit it (AGENTS §2.4), and an inherited `OPENAI_API_KEY` must not leak into a
+  tool result either.
 - **Bounded.** 300 s wall clock, 64 KB of captured output; exceeding either is reported,
   not silently truncated.
 - **Fixed working directory**, resolved through the same sandbox, so a command cannot be
@@ -301,15 +394,17 @@ resumes with no gap and no duplicates.
   model can *reach* without your consent; they do not make an approved `rm -rf` safe.
 - **The model can read anything in the folder you authorize.** Point it at a project
   directory, not at your home directory.
-- **There is no network tool by default.** The product is offline by contract, and
-  `web_search` / `web_fetch` are the only deliberate exceptions, sharing **one**
-  gate: enable it in Settings → 系统与引擎, point it at an endpoint you host, and
-  tick "allow web search" for a conversation. Every call is approved individually —
-  the search card shows the exact query that will leave your machine, the fetch
-  card the full URL. With the gate off — the default — neither tool is offered to
-  the model at all, and a stale tool name from an earlier turn is refused at the
-  execute endpoint. MCP is a third, separately gated surface (above), and tool
-  packs are local by construction: a fixed command from a manifest on this disk.
+- **Search is on by default, and every call still leaves the machine only with your
+  approval.** The product is local-first, not "never touches the network": the shipped
+  default is `web_search_enabled=true` with the keyless `wikipedia` provider, so a fresh
+  install can search immediately. `web_search` / `web_fetch` share **one** gate and
+  every call is approved individually — the search card shows the exact query that will
+  leave your machine, the fetch card the full URL. A provider that needs a key
+  (`tavily`) or an endpoint (`searxng`, `custom`) reports a readable reason until it is
+  configured. If the user turns the global switch off, neither tool is offered to the
+  model and a stale tool name from an earlier turn is refused at the execute endpoint.
+  MCP is a third, separately gated surface (above), and tool packs are local by
+  construction: a fixed command from a manifest on this disk.
 - **Files are written atomically** (temp file plus `os.replace`). A partial write is worse
   than no write — the next read would see a truncated body and the model would "repair" it
   with invented content.

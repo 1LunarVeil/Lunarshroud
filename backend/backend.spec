@@ -51,7 +51,10 @@ a = Analysis(
         + collect_submodules('pypdfium2')
     ),
     binaries=collect_dynamic_libs('pypdfium2'),
-    datas=collect_data_files('pypdfium2'),
+    # Shipped tool packs (`tool_packs/<id>/tool.json`) are seeded into
+    # DATA_DIR/tools on first tools-page load; without this the packaged build
+    # would ship an empty tools directory.
+    datas=collect_data_files('pypdfium2') + [('tool_packs', 'tool_packs')],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

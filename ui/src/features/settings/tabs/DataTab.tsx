@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Info } from 'lucide-react';
-import { backupsApi, systemApi } from '@/lib/api';
+import { backupsApi, chatsApi, systemApi } from '@/lib/api';
 import { pickPath } from '@/lib/api/client';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { formatBytes, formatTime } from '@/lib/utils';
@@ -22,6 +22,58 @@ export function DataTab() {
   const storage = useQuery({ queryKey: ['system', 'storage'], queryFn: systemApi.storage });
   const backups = useQuery({ queryKey: ['backups'], queryFn: backupsApi.list });
   const [includeLogs, setIncludeLogs] = useState(false);
+  const [transferNote, setTransferNote] = useState<string | null>(null);
+
+  /*
+    Whole-library transfer. Export is a browser download (the bundle never has to
+    live in page memory as a server response), and import is idempotent on the
+    backend: it fingerprints content and skips anything already present, so
+    importing the same file twice reports `created: 0` instead of duplicating
+    every conversation. That is why there is no "merge or replace?" prompt — the
+    only possible outcome is "add what is missing".
+  */
+  const exportAll = useMutation({
+    mutationFn: () => chatsApi.exportAll(),
+    onSuccess: (bundle) => {
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `lunarshroud-chats-${Date.now()}.json`;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTransferNote(translate('settings.chatExportDone', { count: bundle.conversation_count }));
+    },
+    onError: (error) =>
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
+  });
+
+  const importAll = useMutation({
+    mutationFn: (payload: unknown) => chatsApi.importAll(payload),
+    onSuccess: (result) => {
+      void client.invalidateQueries({ queryKey: ['chats'] });
+      setTransferNote(
+        translate('settings.chatImportAllResult', {
+          created: result.created,
+          skipped: result.skipped,
+          invalid: result.invalid,
+        }),
+      );
+      toast.success(translate('settings.chatImportDone'));
+    },
+    onError: (error) =>
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
+  });
+
+  const importAllFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      importAll.mutate(parsed);
+    } catch {
+      toast.error(translate('settings.chatImportBadFile'));
+    }
+  };
 
   const create = useMutation({
     mutationFn: () => backupsApi.create(includeLogs),
@@ -209,6 +261,49 @@ export function DataTab() {
         <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
           {translate('settings.dataRestoreHelp')}
         </p>
+      </section>
+
+      {/*
+        Conversations travel separately from backups: a backup restores a whole
+        database in place, whereas this is a portable, human-readable JSON bundle
+        that can move between two installations (or be inspected).
+      */}
+      <section className="flex flex-col gap-3 border-t border-[var(--border)] pt-5">
+        <SectionHeader
+          title={translate('settings.chatTransferTitle')}
+          description={translate('settings.chatTransferHelp')}
+        />
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid="chats-export-all"
+            loading={exportAll.isPending}
+            onClick={() => exportAll.mutate()}
+          >
+            {translate('settings.chatExportAll')}
+          </Button>
+          <label className="flex h-[var(--control-h-sm)] cursor-pointer items-center rounded-[var(--radius-sm)] border border-[var(--border-control)] px-3 text-[length:var(--text-xs)] text-[var(--text-secondary)] hover:bg-[var(--hover)]">
+            {translate('settings.chatImportAll')}
+            <input
+              type="file"
+              accept="application/json,.json"
+              aria-label={translate('settings.chatImportAll')}
+              data-testid="chats-import-all"
+              className="sr-only"
+              onChange={(event) => void importAllFile(event.target.files?.[0])}
+            />
+          </label>
+        </div>
+        {transferNote ? (
+          <p
+            role="status"
+            data-testid="chats-transfer-note"
+            className="text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
+          >
+            {transferNote}
+          </p>
+        ) : null}
       </section>
 
       <DataDirMove current={storage.data?.data_dir} />

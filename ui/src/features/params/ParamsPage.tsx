@@ -4,12 +4,13 @@ import { toast } from 'sonner';
 import { Play } from 'lucide-react';
 import { useHandoffStore } from '@/lib/stores/handoff';
 import { useUiStore } from '@/lib/stores/ui';
-import { instancesApi, modelsApi, paramsApi, runtimesApi } from '@/lib/api';
+import { instancesApi, modelsApi, paramsApi, runtimesApi, systemApi } from '@/lib/api';
 import type { PathFilter } from '@/lib/api/client';
-import type { ParamMeta } from '@/lib/api/types';
+import type { ParamMeta, RuntimeProfile } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { basename, cn } from '@/lib/utils';
-import { ErrorState, LoadingState } from '@/components/ui/Feedback';
+import { useShortcutBindings } from '@/lib/shortcuts';
+import { LoadingState } from '@/components/ui/Feedback';
 import { Dialog, DialogContent } from '@/components/ui/Dialog';
 import { Button } from '@/components/ui/Button';
 import { Field, Input, PathInput, Switch } from '@/components/ui/Input';
@@ -20,6 +21,7 @@ import {
   paramsInScope,
   withoutLauncherOwnedKeys,
 } from '@/features/params/dependencies';
+import { rememberLaunchedInstance } from '@/features/chat/queries';
 
 /**
  * Parameter editor: the schema-driven launch form.
@@ -29,7 +31,9 @@ import {
  *
  * - sampling (`scope: runtime`) → the chat inspector, per turn;
  * - listen address / port / key (`scope: service`) → the API server page; an
- *   instance gets its port from the launcher itself;
+ *   instance gets its port from the launcher itself. The advanced view may name a
+ *   **one-shot** port override for this launch only; it is never persisted and
+ *   never becomes part of the remembered per-model defaults.
  * - tool and MCP switches (`scope: conversation`) → the conversation / settings.
  *
  * The user's report that drove this rewrite was spatial: 92 rows in one column,
@@ -51,26 +55,98 @@ import {
  *    writes back immediately — a draft-per-group scheme would silently drop edits.
  */
 export function ParamsPage() {
-  const pendingModel = useHandoffStore((state) => state.takeModel());
+  /*
+    Read the pending model **without consuming it during render**.
+
+    This used to be `useHandoffStore((state) => state.takeModel())`, which mutates
+    the store as part of the render. Under React 19 StrictMode the component body
+    runs twice: the first pass took the path and cleared the slot, and the second
+    pass saw `null`, so the editor could open with an empty model field — a user
+    "picked a model" and landed on a blank form. The value seeds the field here and
+    is consumed in the effect below, exactly once.
+  */
+  const pendingModel = useHandoffStore((state) => state.modelPath);
+  const takeModel = useHandoffStore((state) => state.takeModel);
   const locale = useUiStore((state) => state.locale);
   const zh = locale.startsWith('zh');
   const [runtimeId, setRuntimeId] = useState('');
   const [modelPath, setModelPath] = useState(pendingModel ?? '');
+  useEffect(() => {
+    if (!pendingModel) return;
+    setModelPath(pendingModel);
+    takeModel();
+  }, [pendingModel, takeModel]);
   const [values, setValues] = useState<Record<string, unknown>>({});
+  /**
+   * Single-launch port override (advanced).
+   *
+   * Deliberately **not** part of `values`: `values` is what gets remembered per
+   * model, and `PUT /api/models/defaults` refuses launcher-owned keys. Keeping it
+   * in its own state makes "this launch only" the structurally obvious reading.
+   */
+  const [portOverride, setPortOverride] = useState('');
+  const [relocatePath, setRelocatePath] = useState('');
+  const [newRuntimePath, setNewRuntimePath] = useState('');
+  const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [launching, setLaunching] = useState(false);
   const navigate = useUiStore((state) => state.navigate);
+  const openSettings = useUiStore((state) => state.openSettings);
   const client = useQueryClient();
   /** The shared pre-launch gate; see `components/launch/PreflightGate.tsx`. */
   const preflight = usePreflightGate({ onOpenGuide: () => navigate('help') });
 
+  /**
+   * Runtime profiles carry per-item availability from the backend.
+   *
+   * `available` / `executable_exists` / `availability_reason` are added by
+   * `GET /api/runtimes`; the shared `RuntimeProfile` type has not grown them yet,
+   * so the page widens it locally instead of guessing from `status` alone (a stale
+   * `status: "ok"` used to look usable after the exe had been moved).
+   */
+  type RuntimeProfileView = RuntimeProfile & {
+    available?: boolean;
+    executable_exists?: boolean;
+    availability_reason?: string | null;
+  };
   const runtimes = useQuery({ queryKey: ['runtimes'], queryFn: runtimesApi.list, staleTime: 30_000 });
-  const profiles = runtimes.data?.runtimes ?? [];
-  const effectiveRuntime = runtimeId || profiles[0]?.id || '';
+  const profiles = (runtimes.data?.runtimes ?? []) as RuntimeProfileView[];
+  const runtimePreferences: Record<string, string | null> = runtimes.data?.preferences ?? {};
+  const usable = (profile: RuntimeProfileView) =>
+    profile.available ?? profile.status === 'ok';
+  /** The configured default wins, but only while it is usable. */
+  const preferredId = String(runtimePreferences.gguf ?? '').trim();
+  const preferredRuntime = profiles.find((profile) => profile.id === preferredId && usable(profile));
+  /** With no usable candidate, still surface the configured one so it can be repaired. */
+  const brokenPreferred = profiles.some((profile) => profile.id === preferredId) ? preferredId : '';
+  const fallbackRuntime =
+    preferredRuntime?.id ||
+    profiles.find(usable)?.id ||
+    brokenPreferred ||
+    profiles[0]?.id ||
+    '';
+  // A removed profile must not keep pinning the select: derive from what exists.
+  const explicitRuntime = profiles.some((profile) => profile.id === runtimeId) ? runtimeId : '';
+  const effectiveRuntime = explicitRuntime || fallbackRuntime;
+  const selectedRuntime = profiles.find((profile) => profile.id === effectiveRuntime) ?? null;
+  const selectedRuntimeUsable = selectedRuntime ? usable(selectedRuntime) : true;
+
+  const config = useQuery({
+    queryKey: ['system', 'config'],
+    queryFn: systemApi.getConfig,
+    staleTime: 30_000,
+  });
+  const portStart = Number(config.data?.instance_port_start ?? 0) || 0;
+  const portEnd = Number(config.data?.instance_port_end ?? 0) || 0;
+  const portRangeText = portStart > 0 && portEnd > 0 ? ` (${portStart}–${portEnd})` : '';
 
   const schema = useQuery({
     queryKey: ['params', 'schema', effectiveRuntime],
     queryFn: () => paramsApi.schema(effectiveRuntime || undefined),
     staleTime: 60_000,
+    enabled: !runtimes.isPending,
+    // A 400 ("runtime executable is missing") does not heal by asking again; the
+    // notice offers an explicit Retry and repair actions instead.
+    retry: false,
   });
 
   const defaults = useQuery({
@@ -180,8 +256,8 @@ export function ParamsPage() {
     }
   };
 
-  const schemaGroups = schema.data?.groups ?? [];
-  const params = schema.data?.params ?? [];
+  const schemaGroups = useMemo(() => schema.data?.groups ?? [], [schema.data?.groups]);
+  const params = useMemo(() => schema.data?.params ?? [], [schema.data?.params]);
 
   /*
     **Show advanced settings** (LM Studio's contract).
@@ -269,9 +345,27 @@ export function ParamsPage() {
   const totalHits = visibleSections.sections.reduce((sum, section) => sum + section.rows.length, 0);
 
   const command = useQuery({
-    queryKey: ['params', 'command', effectiveRuntime, values, modelPath],
-    queryFn: () =>
-      paramsApi.buildCommand({ ...values, model: modelPath.trim() || undefined }, effectiveRuntime || undefined),
+    queryKey: ['params', 'command', effectiveRuntime, values, modelPath, portOverride],
+    queryFn: () => {
+      /*
+        **The preview applies the same filter as the launch.**
+        `values` is seeded from `GET /api/params/defaults`, which carries
+        `port: 8080` and `host`; posting it verbatim is what made the preview show
+        `--port 8080` while the actual launch body stripped them. With an explicit
+        override, only `port` survives (`keep: ['port']`); `host` and the rest stay
+        out so the preview can never claim a listener the request will not send.
+      */
+      const trimmedPort = portOverride.trim();
+      const params = withoutLauncherOwnedKeys(
+        values,
+        trimmedPort ? { keep: ['port'] } : undefined,
+      );
+      if (trimmedPort) params.port = Number(trimmedPort);
+      return paramsApi.buildCommand(
+        { ...params, model: modelPath.trim() || undefined },
+        effectiveRuntime || undefined,
+      );
+    },
     enabled: Boolean(schema.data),
     staleTime: 5_000,
   });
@@ -324,13 +418,20 @@ export function ParamsPage() {
       return next;
     });
     toast.info(translate('params.memoryRestored', { count: userKeys.length }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by model, not by values
   }, [probedPath, modelDefaults.data, rememberForModel, restoredFor]);
 
   const launch = async () => {
     if (!modelPath.trim()) {
       toast.error(translate('params.modelRequired'));
       return;
+    }
+    const trimmedPort = portOverride.trim();
+    if (trimmedPort) {
+      const parsed = Number(trimmedPort);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        toast.error(translate('err.portRange'));
+        return;
+      }
     }
     setLaunching(true);
     try {
@@ -340,9 +441,14 @@ export function ParamsPage() {
         `port: 8080`; sending that made every launch name a port explicitly and
         defeated `instance_port_start` (see `LAUNCHER_OWNED_KEYS`). Stripping it
         lets `start_instance` auto-allocate from the configured range.
+
+        The advanced field is the one documented exception: when the user typed a
+        port, `keep: ['port']` carries that single value and nothing else — `host`
+        and the rest of the listener identity stay stripped.
       */
       const body = {
-        ...withoutLauncherOwnedKeys(values),
+        ...withoutLauncherOwnedKeys(values, trimmedPort ? { keep: ['port'] } : undefined),
+        ...(trimmedPort ? { port: Number(trimmedPort) } : {}),
         model: modelPath.trim(),
       };
       if (!(await preflight.check(body, effectiveRuntime))) return;
@@ -380,13 +486,16 @@ export function ParamsPage() {
       }
       await client.invalidateQueries({ queryKey: ['chats'] });
       /*
-        **Leave the editor and land in the conversation.** Launching used to leave
-        the modal open with a toast in the corner, so the user had to close the
-        dialog and switch pages by hand to actually use the model that had just
-        started. Navigating with the new instance's id in the handoff slot lets the
-        chat page bind to it immediately instead of falling back to "first running".
+        **Hand over the launch response itself, then leave the editor.**
+        Launching used to leave the modal open with a toast in the corner, so the
+        user had to close the dialog and switch pages by hand to actually use the
+        model that had just started. The handoff carries the whole instance (id,
+        model path, address) because the chat page's instance list can still be the
+        pre-launch cache when it mounts; an id alone would fail to resolve and the
+        page would fall back to an old instance.
       */
-      useHandoffStore.getState().requestChatInstance(instance.id);
+      rememberLaunchedInstance(client, instance);
+      useHandoffStore.getState().requestChatInstance(instance);
       navigate('chat');
       toast.success(
         translate('dash.launched', {
@@ -401,10 +510,77 @@ export function ParamsPage() {
     }
   };
 
-  // Ctrl/Cmd+Enter launches from anywhere in the editor, including the search box.
+  /**
+   * Repair actions for the selected runtime, kept inside the editor.
+   *
+   * The failure this answers: a profile whose `executable_path` had been moved
+   * turned the whole parameter page into an error screen, and the only way to fix
+   * it was to leave for Settings. Re-locating / removing / registering now happen
+   * where the user hit the problem.
+   */
+  const registerRuntime = async () => {
+    const target = newRuntimePath.trim();
+    if (!target) return;
+    setRuntimeBusy(true);
+    try {
+      const created = await runtimesApi.register({ path: target });
+      await client.invalidateQueries({ queryKey: ['runtimes'] });
+      setRuntimeId(created.id);
+      setNewRuntimePath('');
+      toast.success(translate('runtimes.added', { name: created.display_name }));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setRuntimeBusy(false);
+    }
+  };
+
+  const relocateRuntime = async () => {
+    if (!selectedRuntime) return;
+    const target = relocatePath.trim();
+    if (!target) return;
+    setRuntimeBusy(true);
+    try {
+      const updated = await runtimesApi.relocate(selectedRuntime.id, target);
+      await client.invalidateQueries({ queryKey: ['runtimes'] });
+      // Same runtime id, now pointing at a working exe: the schema key did not
+      // change, so refetch it explicitly instead of leaving the old 400 cached.
+      await client.invalidateQueries({ queryKey: ['params', 'schema'] });
+      setRuntimeId(updated.id);
+      setRelocatePath('');
+      toast.success(translate('runtimes.probeSuccess'));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setRuntimeBusy(false);
+    }
+  };
+
+  const removeRuntime = async () => {
+    if (!selectedRuntime) return;
+    if (!window.confirm(translate('runtimes.confirmRemove', { name: selectedRuntime.display_name }))) {
+      return;
+    }
+    setRuntimeBusy(true);
+    try {
+      await runtimesApi.remove(selectedRuntime.id);
+      await client.invalidateQueries({ queryKey: ['runtimes'] });
+      setRuntimeId('');
+      toast.success(translate('runtimes.removed'));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setRuntimeBusy(false);
+    }
+  };
+
+  // The launch chord comes from the backend catalogue (`shortcut_launch_params`),
+  // not a literal: rebinding it in Settings changes this handler too.
+  const { matches: matchesShortcut } = useShortcutBindings();
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
+      if (!matchesShortcut('launch_params', event)) return;
       event.preventDefault();
       if (!launching) void launch();
     };
@@ -412,21 +588,20 @@ export function ParamsPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
     // `launch` reads the latest values from the closure of this render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [launching, values, modelPath, effectiveRuntime, rememberForModel]);
+  }, [matchesShortcut, launching, values, modelPath, effectiveRuntime, rememberForModel, portOverride]);
 
-  if (schema.isPending || defaults.isPending) return <LoadingState />;
-  if (schema.isError) {
-    return (
-      <ErrorState
-        message={localizeBackendError(schema.error instanceof Error ? schema.error.message : schema.error)}
-        action={
-          <Button variant="secondary" onClick={() => void schema.refetch()}>
-            {translate('common.retry')}
-          </Button>
-        }
-      />
-    );
-  }
+  const schemaError = schema.isError
+    ? localizeBackendError(schema.error instanceof Error ? schema.error.message : schema.error)
+    : null;
+  const selectedRuntimeProblem = selectedRuntime
+    ? selectedRuntime.executable_exists === false
+      ? translate('err.serverNotFound')
+      : translate('runtimes.probeFailed')
+    : '';
+
+  // Initial load only. A failing schema/recipes/capabilities query must degrade
+  // in place below, never replace the editor with a full-page error.
+  if (defaults.isPending || runtimes.isPending) return <LoadingState />;
 
   /*
     **A floating window, not a page.** LM Studio's parameter editor is a large
@@ -439,14 +614,14 @@ export function ParamsPage() {
       <Dialog open onOpenChange={(open) => { if (!open) navigate('chat'); }}>
         <DialogContent
           /*
-            **Narrower than `xl`** (2026-11-29). `xl` is 1120px, which on a 1280px
-            window is 87% of the screen — the user's words were "the floating window
-            is barely smaller than the whole product". LM Studio's editor is a
-            comfortable column, not a second window: 760px keeps the label/control
-            row readable and leaves the page visible around it.
+            **A comfortable column, not a second window.** `xl` (1120px) covered 87%
+            of a 1280px screen, which the user called out as "the floating window is
+            barely smaller than the whole product". LM Studio's editor sits near
+            660px; 680px keeps the label/control row readable, matches the reference
+            proportion, and leaves the page visible around it.
           */
           title={translate('params.title')}
-          className="h-[min(780px,calc(100vh-4rem))] w-[min(760px,calc(100vw-4rem))]"
+          className="h-[min(48.75rem,calc(100vh-4rem))] w-[min(42.5rem,calc(100vw-4rem))]"
         >
           <div className="flex h-full min-h-0 flex-col" data-testid="params-dialog">
             {/*
@@ -456,13 +631,13 @@ export function ParamsPage() {
               in a fixed band above the form, so the number that decides whether the
               launch will work is never scrolled away.
             */}
-            <div className="shrink-0 border-b border-[var(--border)] px-5 py-2.5">
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            <div className="shrink-0 border-b border-[var(--border)] bg-[var(--panel)] px-[var(--space-4)] py-[var(--space-2)]">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-[var(--space-4)] gap-y-[var(--space-1)]">
                 <span className="text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
                   {translate('params.vramEstimate')}
                 </span>
                 {estimateReady && vramGpuGib !== null ? (
-                  <span className="flex items-center gap-3 tnum text-[length:var(--text-xs)]">
+                  <span className="flex flex-wrap items-center gap-x-[var(--space-3)] gap-y-[var(--space-1)] tnum text-[length:var(--text-xs)]">
                     <span className="text-[var(--text-tertiary)]">
                       GPU <span className="text-[var(--text)]">{vramGpuGib.toFixed(2)} GiB</span>
                     </span>
@@ -486,37 +661,176 @@ export function ParamsPage() {
                     {estimate?.error || translate('params.vramCaveat')}
                   </span>
                 )}
-                {estimate?.is_moe && estimate.expert_count ? (
-                  <span
-                    data-testid="vram-moe-note"
-                    className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
-                  >
-                    {translate('params.vramMoeNote', {
-                      used: String(estimate.expert_used_count ?? '?'),
-                      total: String(estimate.expert_count),
-                      active: `${Math.round((estimate.active_weight_fraction ?? 1) * 100)}%`,
-                    })}
-                  </span>
-                ) : null}
-                {estimate?.partial ? (
-                  <span className="text-[length:var(--text-2xs)] text-[var(--warning)]">
-                    {translate('params.vramPartialKv')}
-                  </span>
-                ) : null}
               </div>
+              {estimate?.is_moe && estimate.expert_count ? (
+                <p
+                  data-testid="vram-moe-note"
+                  className="mt-[var(--space-1)] text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+                >
+                  {translate('params.vramMoeNote', {
+                    used: String(estimate.expert_used_count ?? '?'),
+                    total: String(estimate.expert_count),
+                    active: `${Math.round((estimate.active_weight_fraction ?? 1) * 100)}%`,
+                  })}
+                </p>
+              ) : null}
+              {estimate?.partial ? (
+                <p className="mt-[var(--space-1)] text-[length:var(--text-2xs)] text-[var(--warning)]">
+                  {translate('params.vramPartialKv')}
+                </p>
+              ) : null}
             </div>
 
-            <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-4 pt-3">
-              <div className="flex flex-wrap items-end gap-3">
-                <Field label={translate('params.runtimeSelect')} className="min-w-[16rem] flex-1">
+            <div className="min-h-0 flex-1 overflow-y-auto px-[var(--space-4)] pb-[var(--space-3)] pt-[var(--space-3)]">
+              {/*
+                **Recoverable notices, in the editor itself.** The page used to
+                return a full-screen `ErrorState` when the schema query failed, so a
+                moved llama-server.exe hid the runtime selector and every parameter
+                row. These banners keep the form mounted and put the fix next to the
+                failure.
+              */}
+              {runtimes.isError ? (
+                <div
+                  data-testid="params-runtimes-notice"
+                  className="mb-[var(--space-2)] flex flex-wrap items-center gap-[var(--space-2)] rounded-[var(--radius-sm)] bg-[var(--danger-subtle)] px-[var(--space-2)] py-[var(--space-1)] text-[length:var(--text-xs)] text-[var(--danger)]"
+                >
+                  <span className="min-w-0 flex-1">
+                    {translate('runtimes.loadFailed')}:{' '}
+                    {localizeBackendError(runtimes.error instanceof Error ? runtimes.error.message : runtimes.error)}
+                  </span>
+                  <Button size="sm" variant="ghost" onClick={() => void runtimes.refetch()}>
+                    {translate('common.retry')}
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => openSettings('system')}>
+                    {translate('help.openRuntimes')}
+                  </Button>
+                </div>
+              ) : null}
+
+              {!runtimes.isPending && !runtimes.isError && profiles.length === 0 ? (
+                <div
+                  data-testid="params-runtime-empty"
+                  className="mb-[var(--space-2)] rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-[var(--space-3)] py-[var(--space-2)]"
+                >
+                  <p className="text-[length:var(--text-xs)] font-medium text-[var(--text)]">
+                    {translate('runtimes.empty')}
+                  </p>
+                  <p className="mt-[var(--space-0-5)] text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                    {translate('runtimes.emptySub')}
+                  </p>
+                  <div className="mt-[var(--space-1-5)] flex flex-wrap items-center gap-[var(--space-2)]">
+                    <PathInput
+                      kind="file"
+                      value={newRuntimePath}
+                      onValueChange={setNewRuntimePath}
+                      placeholder={translate('runtimes.pathPrompt')}
+                      prompt={translate('runtimes.pathPrompt')}
+                      filters={[{ name: 'Executable', extensions: ['exe'] }]}
+                      inputSize="sm"
+                      className="flex-1"
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={runtimeBusy}
+                      disabled={!newRuntimePath.trim()}
+                      onClick={() => void registerRuntime()}
+                    >
+                      {translate('runtimes.add')}
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+
+              {schemaError ? (
+                <div
+                  data-testid="params-schema-notice"
+                  className="mb-[var(--space-2)] flex flex-wrap items-center gap-[var(--space-2)] rounded-[var(--radius-sm)] bg-[var(--warning-subtle)] px-[var(--space-2)] py-[var(--space-1)] text-[length:var(--text-xs)] text-[var(--warning)]"
+                >
+                  <span className="min-w-0 flex-1">
+                    {translate('params.schemaFailed')}: {schemaError}
+                  </span>
+                  <Button size="sm" variant="ghost" onClick={() => void schema.refetch()}>
+                    {translate('common.retry')}
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => openSettings('system')}>
+                    {translate('help.openRuntimes')}
+                  </Button>
+                </div>
+              ) : null}
+
+              {selectedRuntime && !selectedRuntimeUsable ? (
+                <div
+                  data-testid="params-runtime-notice"
+                  className="mb-[var(--space-2)] rounded-[var(--radius-sm)] bg-[var(--warning-subtle)] px-[var(--space-3)] py-[var(--space-2)] text-[length:var(--text-xs)] text-[var(--warning)]"
+                >
+                  <p className="font-medium">
+                    {selectedRuntime.display_name}: {selectedRuntimeProblem}
+                  </p>
+                  {selectedRuntime.availability_reason ? (
+                    <p className="mt-[var(--space-0-5)] break-anywhere text-[length:var(--text-2xs)]">
+                      {selectedRuntime.availability_reason}
+                    </p>
+                  ) : null}
+                  <div className="mt-[var(--space-1-5)] flex flex-wrap items-center gap-[var(--space-2)]">
+                    <PathInput
+                      kind="file"
+                      value={relocatePath}
+                      onValueChange={setRelocatePath}
+                      placeholder={translate('runtimes.pathPrompt')}
+                      prompt={translate('runtimes.pathPrompt')}
+                      filters={[{ name: 'Executable', extensions: ['exe'] }]}
+                      inputSize="sm"
+                      className="flex-1"
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={runtimeBusy}
+                      disabled={!relocatePath.trim()}
+                      onClick={() => void relocateRuntime()}
+                    >
+                      {translate('settings.systemAddRuntime')}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={runtimeBusy}
+                      onClick={() => void removeRuntime()}
+                    >
+                      {translate('runtimes.remove')}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => openSettings('system')}>
+                      {translate('help.openRuntimes')}
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+
+              {/*
+                **Launch target: two dense label-left rows.** LM Studio keeps the
+                model identifier on one line with its name beside it. Stacking a
+                label above each control cost a full text line per field and set
+                the controls on a different left edge than the parameter list.
+              */}
+              <div className="flex flex-col divide-y divide-[var(--border)]">
+                <Field label={translate('params.runtimeSelect')} orientation="compact">
                   <select
                     value={effectiveRuntime}
                     onChange={(event) => setRuntimeId(event.target.value)}
-                    className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-sm)] outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                    data-testid="param-runtime-select"
+                    className="h-[var(--control-h-sm)] w-full rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-[var(--space-2)] text-[length:var(--text-xs)] outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
                   >
                     {profiles.map((profile) => (
                       <option key={profile.id} value={profile.id}>
                         {profile.display_name}
+                        {usable(profile)
+                          ? ''
+                          : ` — ${
+                              profile.executable_exists === false
+                                ? translate('err.serverNotFound')
+                                : translate('runtimes.probeFailed')
+                            }`}
                       </option>
                     ))}
                   </select>
@@ -524,7 +838,7 @@ export function ParamsPage() {
                 <Field
                   label={translate('params.model')}
                   htmlFor="param-model-path"
-                  className="min-w-[20rem] flex-[2]"
+                  orientation="compact"
                 >
                   <PathInput
                     id="param-model-path"
@@ -533,12 +847,14 @@ export function ParamsPage() {
                     onValueChange={setModelPath}
                     placeholder={translate('dash.model')}
                     filters={pathFiltersFor('model')}
+                    inputSize="sm"
+                    className="w-full"
                   />
                 </Field>
               </div>
 
               {ctxTooHigh ? (
-                <p className="mt-2 rounded-[var(--radius-sm)] bg-[var(--warning-subtle)] px-2.5 py-1.5 text-[length:var(--text-xs)] text-[var(--warning)]">
+                <p className="mt-[var(--space-2)] rounded-[var(--radius-sm)] bg-[var(--warning-subtle)] px-[var(--space-2)] py-[var(--space-1)] text-[length:var(--text-xs)] text-[var(--warning)]">
                   {translate('params.ctxAboveNative', { native: nativeContext.toLocaleString() })}
                 </p>
               ) : null}
@@ -549,7 +865,7 @@ export function ParamsPage() {
                 broken.
               */}
               {showAdvanced ? (
-                <div className="mt-3 flex items-center gap-2">
+                <div className="mt-[var(--space-3)] flex items-center gap-[var(--space-2)]">
                   <Input
                     value={query}
                     onChange={(event) => setQuery(event.target.value)}
@@ -573,19 +889,52 @@ export function ParamsPage() {
               ) : null}
 
               {/*
-                **Dense rows, no per-row chrome.** Each group is a card whose rows
-                are separated by a hairline; the row itself is one control high.
-                Rendering every parameter inside its own bordered box was the
-                "too much vertical space" complaint — box padding alone added ~20px
-                per row.
+                **Advanced: single-launch port override.** Empty means the launcher
+                allocates from `instance_port_start–instance_port_end`; a value is
+                sent as this launch's `port` only and is never written to the
+                per-model defaults (`PUT /api/models/defaults` refuses it).
               */}
-              <div className="mt-3 flex flex-col gap-4">
+              {showAdvanced ? (
+                <div className="mt-[var(--space-2)] flex flex-wrap items-end gap-[var(--space-2)]">
+                  <Field label={translate('dash.launchPort')} htmlFor="param-port-override">
+                    <div className="flex flex-wrap items-center gap-[var(--space-2)]">
+                      <Input
+                        id="param-port-override"
+                        type="number"
+                        inputSize="sm"
+                        min={1}
+                        max={65535}
+                        value={portOverride}
+                        onChange={(event) => setPortOverride(event.target.value)}
+                        placeholder={translate('dash.launchPortPh')}
+                        className="max-w-[10rem]"
+                      />
+                      <span className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                        {translate('dash.launchPortHelp')}
+                        {portRangeText}
+                      </span>
+                    </div>
+                  </Field>
+                </div>
+              ) : null}
+
+              {/*
+                **Dense rows, no per-row chrome, no card per group.** The LM Studio
+                editor is one calm column: a quiet section label, then rows divided
+                by hairlines. Wrapping each group in a bordered, tinted card read as
+                decoration and added padding around every row.
+              */}
+              <div className="mt-[var(--space-3)] flex flex-col gap-[var(--space-3)]">
                 {visibleSections.sections.map((section) => (
-                  <section key={section.key} data-testid={`param-group-${section.key}`}>
-                    <h3 className="mb-1 px-1 text-[length:var(--text-2xs)] font-medium uppercase tracking-[var(--tracking-wide)] text-[var(--text-tertiary)]">
+                  <section
+                    key={section.key}
+                    data-testid={`param-group-${section.key}`}
+                    className="flex flex-col"
+                  >
+                    <h3 className="mb-[var(--space-1)] px-[var(--space-3)] text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
                       {groupLabel(section, zh)}
                     </h3>
-                    <div className="divide-y divide-[var(--border)] rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--panel)]">
+                    <div className="divide-y divide-[var(--border)]">
                       {section.rows.map((param) => (
                         <ParamControl
                           key={param.key}
@@ -602,7 +951,7 @@ export function ParamsPage() {
                   </section>
                 ))}
                 {visibleSections.sections.length === 0 ? (
-                  <p className="py-6 text-center text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
+                  <p className="py-[var(--space-6)] text-center text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
                     {translate('common.none')}
                   </p>
                 ) : null}
@@ -614,7 +963,7 @@ export function ParamsPage() {
                 {showAdvanced && !query.trim() && visibleSections.hiddenByDependency > 0 ? (
                   <p
                     data-testid="params-hidden-by-dependency"
-                    className="px-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+                    className="px-[var(--space-3)] text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
                   >
                     {translate('params.hiddenByDependency', {
                       count: visibleSections.hiddenByDependency,
@@ -629,8 +978,8 @@ export function ParamsPage() {
                 same file the remember-toggle writes, with its sources visible.
               */}
               {probedPath && showAdvanced ? (
-                <div className="mt-3 flex flex-wrap items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--surface)] px-2.5 py-1.5">
-                  <span className="flex-1 text-[length:var(--text-2xs)] text-[var(--text-secondary)]">
+                <div className="mt-[var(--space-3)] flex flex-wrap items-center gap-[var(--space-2)] border-t border-[var(--border)] pt-[var(--space-2)]">
+                  <span className="flex-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
                     {modelDefaults.data
                       ? translate('params.modelDefaultsNote', {
                           manifest: countSources('manifest'),
@@ -653,23 +1002,48 @@ export function ParamsPage() {
                 The command preview belongs **here**, folded away: it is evidence for
                 "what will actually run", not a thing to read on every visit.
               */}
-              <details className="mt-3 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--panel)]">
-                <summary className="cursor-pointer px-3 py-2 text-[length:var(--text-xs)] text-[var(--text-secondary)]">
+              <details className="mt-[var(--space-3)] border-t border-[var(--border)] pt-[var(--space-2)]">
+                <summary className="cursor-pointer text-[length:var(--text-xs)] text-[var(--text-secondary)]">
                   {translate('params.cmdTitle')}
                 </summary>
-                <div className="border-t border-[var(--border)] p-2.5">
+                <div className="pt-[var(--space-2)]">
+                  {/*
+                    The preview states the port policy for **this** launch: the
+                    launcher's range when the field is empty, the explicit value
+                    when it is not. Previously the preview just showed `--port 8080`
+                    from the defaults, which was never sent.
+                  */}
+                  <p
+                    data-testid="params-port-policy"
+                    className="mb-[var(--space-1)] text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+                  >
+                    {portOverride.trim()
+                      ? `${translate('dash.launchPort')}: ${portOverride.trim()}`
+                      : `${translate('dash.launchPortHelp')}${portRangeText}`}
+                  </p>
+                  {command.isError ? (
+                    <p
+                      data-testid="params-command-notice"
+                      className="mb-[var(--space-1)] text-[length:var(--text-2xs)] text-[var(--warning)]"
+                    >
+                      {translate('params.cmdBuildFailed')}:{' '}
+                      {localizeBackendError(
+                        command.error instanceof Error ? command.error.message : command.error,
+                      )}
+                    </p>
+                  ) : null}
                   {command.data ? (
                     <>
-                      <pre className="max-h-[14rem] overflow-auto whitespace-pre-wrap break-anywhere rounded-[var(--radius-sm)] bg-[var(--code-bg)] p-2 font-mono text-[length:var(--text-2xs)] text-[var(--code-fg)]">
+                      <pre className="max-h-[14rem] overflow-auto whitespace-pre-wrap break-anywhere rounded-[var(--radius-sm)] bg-[var(--code-bg)] p-[var(--space-2)] font-mono text-[length:var(--text-2xs)] text-[var(--code-fg)]">
                         {command.data.command}
                       </pre>
                       {command.data.suppressed.length ? (
-                        <p className="mt-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                        <p className="mt-[var(--space-1)] text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
                           {translate('params.suppressedTitle')}: {command.data.suppressed.join(', ')}
                         </p>
                       ) : null}
                     </>
-                  ) : (
+                  ) : command.isError ? null : (
                     <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
                       {translate('params.cmdEmpty')}
                     </p>
@@ -686,10 +1060,10 @@ export function ParamsPage() {
               rather than in the scrolling area so it is reachable in both states —
               it is the control that decides how much of the form exists.
             */}
-            <footer className="shrink-0 border-t border-[var(--border)] px-5 py-3">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-4">
-                  <label className="flex items-center gap-2 text-[length:var(--text-xs)] text-[var(--text-secondary)]">
+            <footer className="shrink-0 border-t border-[var(--border)] px-[var(--space-4)] py-[var(--space-2)]">
+              <div className="flex flex-wrap items-center justify-between gap-[var(--space-3)]">
+                <div className="flex flex-wrap items-center gap-[var(--space-4)]">
+                  <label className="flex items-center gap-[var(--space-2)] text-[length:var(--text-xs)] text-[var(--text-secondary)]">
                     <input
                       type="checkbox"
                       checked={rememberForModel}
@@ -710,7 +1084,7 @@ export function ParamsPage() {
                     testId="param-show-advanced"
                   />
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-[var(--space-2)]">
                   <Button variant="secondary" onClick={() => navigate('chat')}>
                     {translate('common.cancel')}
                   </Button>
@@ -768,7 +1142,7 @@ function ParamControl({
   const hint = (
     <Hint
       content={
-        <span className="flex flex-col gap-1">
+        <span className="flex flex-col gap-[var(--space-1)]">
           {summary ? <span className="font-medium">{summary}</span> : null}
           {detail ? <span className="whitespace-pre-wrap">{detail}</span> : null}
         </span>
@@ -779,29 +1153,26 @@ function ParamControl({
 
   if (kind === 'switch' || kind === 'boolean') {
     return (
-      <Field label={label} orientation="compact">
-        {hint}
-        <label className="inline-flex h-[var(--control-h)] items-center">
-          <input
-            type="checkbox"
-            checked={Boolean(value)}
-            disabled={unsupported}
-            onChange={(event) => onChange(event.target.checked)}
-            aria-label={label}
-            className={cn(
-              'relative h-[22px] w-[38px] cursor-pointer appearance-none rounded-[var(--radius-pill)]',
-              'border border-[var(--border-control)] bg-[var(--surface-sunken)]',
-              'transition-colors duration-100',
-              'checked:border-[var(--accent)] checked:bg-[var(--accent)]',
-              'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--border-focus)]',
-              'disabled:cursor-not-allowed disabled:border-[var(--border)]',
-              "before:absolute before:top-1/2 before:start-[2px] before:size-[16px] before:-translate-y-1/2",
-              'before:rounded-full before:bg-[var(--surface)] before:shadow-[var(--shadow-sm)]',
-              'before:transition-[inset-inline-start] before:duration-100',
-              'checked:before:start-[18px]',
-            )}
-          />
-        </label>
+      <Field label={label} orientation="compact" adornment={hint}>
+        <input
+          type="checkbox"
+          checked={Boolean(value)}
+          disabled={unsupported}
+          onChange={(event) => onChange(event.target.checked)}
+          aria-label={label}
+          className={cn(
+            'relative h-[1.375rem] w-[2.375rem] cursor-pointer appearance-none rounded-[var(--radius-pill)]',
+            'border border-[var(--border-control)] bg-[var(--surface-sunken)]',
+            'transition-colors duration-100',
+            'checked:border-[var(--accent)] checked:bg-[var(--accent)]',
+            'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--border-focus)]',
+            'disabled:cursor-not-allowed disabled:border-[var(--border)]',
+            "before:absolute before:top-1/2 before:start-[0.125rem] before:size-[1rem] before:-translate-y-1/2",
+            'before:rounded-full before:bg-[var(--surface)] before:shadow-[var(--shadow-sm)]',
+            'before:transition-[inset-inline-start] before:duration-100',
+            'checked:before:start-[1.125rem]',
+          )}
+        />
         {unsupported ? <Unsupported /> : null}
       </Field>
     );
@@ -812,15 +1183,19 @@ function ParamControl({
     const labels = param.option_labels ?? {};
     const current = Array.isArray(value) ? value.map(String) : [String(value ?? '')];
     return (
-      <Field label={label} htmlFor={`param-${param.key}`} orientation="compact">
-        {hint}
+      <Field
+        label={label}
+        htmlFor={`param-${param.key}`}
+        orientation="compact"
+        adornment={hint}
+      >
         <select
           id={`param-${param.key}`}
           value={current[0] ?? ''}
           onChange={(event) => onChange(event.target.value)}
           disabled={unsupported}
           multiple={kind === 'multi'}
-          className="h-[var(--control-h)] w-full max-w-[16rem] rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-sm)] outline-none focus:ring-2 focus:ring-[var(--focus-ring)] disabled:cursor-not-allowed"
+          className="h-[var(--control-h-sm)] w-full max-w-[16rem] rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-[var(--space-2)] text-[length:var(--text-xs)] outline-none focus:ring-2 focus:ring-[var(--focus-ring)] disabled:cursor-not-allowed"
         >
           <option value="">{translate('common.none')}</option>
           {options.map((option) => (
@@ -839,8 +1214,12 @@ function ParamControl({
   // Path fields get the native picker; everything else is a text/number box.
   if (kind === 'file' || kind === 'dir') {
     return (
-      <Field label={label} htmlFor={`param-${param.key}`} orientation="compact">
-        {hint}
+      <Field
+        label={label}
+        htmlFor={`param-${param.key}`}
+        orientation="compact"
+        adornment={hint}
+      >
         <PathInput
           id={`param-${param.key}`}
           kind={kind}
@@ -859,8 +1238,12 @@ function ParamControl({
 
   const numeric = kind === 'number' || kind === 'float';
   return (
-    <Field label={label} htmlFor={`param-${param.key}`} orientation="compact">
-      {hint}
+    <Field
+      label={label}
+      htmlFor={`param-${param.key}`}
+      orientation="compact"
+      adornment={hint}
+    >
       <Input
         id={`param-${param.key}`}
         // `password` was falling through to `text`, printing the API key on screen.

@@ -97,13 +97,20 @@ export function normalizeLanguage(raw: string | null | undefined): string | null
 }
 
 /**
- * Highlight `code`. Returns `null` when the language is unknown or loading fails,
- * in which case the caller renders the plain `<pre>` — a failed highlight must
- * never blank the block.
+ * Highlight `code` with one explicit Shiki theme.
+ *
+ * A single theme (rather than `themes: {light, dark}, defaultColor: false`) is
+ * what makes `code_theme` observable: the dual-theme form emits `--shiki-light`/
+ * `--shiki-dark` variables and leaves the actual colour to a CSS rule, so the
+ * block inherited one flat colour and no setting could change which theme won.
+ *
+ * Returns `null` when the language is unknown or loading fails, in which case the
+ * caller renders the plain `<pre>` — a failed highlight must never blank the block.
  */
 export async function highlightCode(
   code: string,
   language: string | null | undefined,
+  theme: 'light' | 'dark' = 'dark',
 ): Promise<string | null> {
   const lang = normalizeLanguage(language);
   if (!lang) return null;
@@ -118,8 +125,7 @@ export async function highlightCode(
     }
     return highlighter.codeToHtml(code, {
       lang,
-      themes: { light: 'github-light', dark: 'github-dark' },
-      defaultColor: false,
+      theme: theme === 'light' ? 'github-light' : 'github-dark',
     });
   } catch {
     return null;

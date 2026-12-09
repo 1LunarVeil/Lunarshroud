@@ -54,7 +54,24 @@ export interface ToolDeclaration {
       type: 'object';
       properties: Record<
         string,
-        { type: string; description: string; items?: { type: string }; minimum?: number }
+        {
+          type: string;
+          description: string;
+          items?: { type: string };
+          minimum?: number;
+          /**
+           * Array length bounds.
+           *
+           * Added for `plan_write` (2026-12-06): a plan is bounded because the run's
+           * turn budget cannot honour an unbounded list, and the backend refuses an
+           * over-long one at the tool boundary. Without these two fields the
+           * declaration could not state the same limit, so the model would see a
+           * schema more permissive than the validator.
+           */
+          minItems?: number;
+          maxItems?: number;
+          enum?: string[];
+        }
       >;
       required: string[];
     };
@@ -204,6 +221,28 @@ export const TOOL_DECLARATIONS: ToolDeclaration[] = [
   {
     type: 'function',
     function: {
+      name: 'plan_write',
+      description:
+        '在工作台里提交一份可执行的计划（目标 + 有序步骤），交用户批准后再执行。用于任务需要多个步骤、多轮工具调用时；简单问题不要调用。与 sequential_thinking 不同：那个是模型自己的推理草稿，这个是给用户看的契约。',
+      parameters: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string', description: '这次任务要达成的一句话目标' },
+          steps: {
+            type: 'array',
+            items: { type: 'string' },
+            minItems: 1,
+            maxItems: 40,
+            description: '按执行顺序排列的步骤；每步一句具体的动作',
+          },
+        },
+        required: ['steps'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'memory_read_notes',
       description: '读取跨会话持久化的记忆笔记（personal 或 project:<id> 作用域）。',
       parameters: {
@@ -242,6 +281,96 @@ export const TOOL_DECLARATIONS: ToolDeclaration[] = [
           scope: { type: 'string', description: '作用域：personal（缺省）或 project:<id>' },
         },
         required: ['index'],
+      },
+    },
+  },
+  // Knowledge-base tools mirror `_knowledge_declarations()` in
+  // `core/agent_declarations.py`. They touch DATA_DIR/knowledge.db, never the
+  // authorized folder, so they are rootless and available in every chat.
+  {
+    type: 'function',
+    function: {
+      name: 'kb_list',
+      description: '列出本地知识库；传入 base_id 时改为列出该库的文档清单。',
+      parameters: {
+        type: 'object',
+        properties: {
+          base_id: { type: 'string', description: '可选：只展开这一个知识库的文档清单。' },
+          limit: { type: 'integer', minimum: 1, description: '最多返回多少项。' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'kb_search',
+      description:
+        '在本地知识库中检索。默认关键词检索（不启动模型）；semantic=true 时改用该库的嵌入模型，失败退回关键词。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '检索关键词或问题（最多 500 字符）。' },
+          base_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '要检索的知识库 id；省略表示全部本地知识库。',
+          },
+          semantic: { type: 'boolean', description: '是否使用语义检索（默认 false）。' },
+          limit: { type: 'integer', minimum: 1, description: '最多返回多少条命中（1..20，默认 8）。' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'kb_read',
+      description: '读取知识库中一篇已索引文档的正文，支持按字符分页。',
+      parameters: {
+        type: 'object',
+        properties: {
+          base_id: { type: 'string', description: '知识库 id。' },
+          document_id: { type: 'string', description: '文档 id（来自 kb_list / kb_search）。' },
+          path: { type: 'string', description: '文档原始路径（与 document_id 二选一）。' },
+          char_start: { type: 'integer', minimum: 0, description: '起始字符偏移。' },
+          char_end: { type: 'integer', description: '结束字符偏移（不含）。' },
+        },
+        required: ['base_id'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'kb_manage',
+      description:
+        '管理本地知识库：create / add / delete / refresh。会修改知识库数据，逐次批准。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['add', 'create', 'delete', 'refresh'],
+            description: '要执行的管理动作。',
+          },
+          base_id: { type: 'string', description: '目标知识库 id（create 之外都需要）。' },
+          name: { type: 'string', description: 'action=create：新知识库的名称。' },
+          paths: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'action=add：要导入的绝对文件路径（最多 20 个）。',
+          },
+          document_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'action=delete：要删除的文档 id（最多 50 个）。',
+          },
+          force: { type: 'boolean', description: 'action=refresh：是否强制重建索引。' },
+        },
+        required: ['action'],
       },
     },
   },
@@ -474,6 +603,18 @@ export interface ToolExecutionPlan {
   summary: string;
   path?: string;
   reason?: ToolRejectionReason;
+  /**
+   * Risk as classified by `agent_preview.describe` — **only ever set from a
+   * server reply**.
+   *
+   * The client-side describe cannot produce it (it does not run the backend's
+   * `command_risk` / `target_risk` tables), and guessing was the defect found on
+   * 2026-12-08: call sites passed a literal `'write'`, so `delegate` treated a
+   * `python x.py` command as routine and never asked. Consumers must pass this
+   * through to `requiresApproval`, or use the fail-closed `'high'` when it is
+   * absent.
+   */
+  risk?: string;
 }
 
 /**
@@ -708,6 +849,28 @@ export const AGENT_TOOL_DECLARATIONS: ToolDeclaration[] = [
   {
     type: 'function',
     function: {
+      name: 'plan_write',
+      description:
+        '在工作台里提交一份可执行的计划（目标 + 有序步骤），交用户批准后再执行。用于任务需要多个步骤、多轮工具调用时；简单问题不要调用。与 sequential_thinking 不同：那个是模型自己的推理草稿，这个是给用户看的契约。',
+      parameters: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string', description: '这次任务要达成的一句话目标' },
+          steps: {
+            type: 'array',
+            items: { type: 'string' },
+            minItems: 1,
+            maxItems: 40,
+            description: '按执行顺序排列的步骤；每步一句具体的动作',
+          },
+        },
+        required: ['steps'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'write_file',
       description:
         'Create or replace a UTF-8 text file inside the authorized folder. The write is atomic. Requires approval.',
@@ -821,6 +984,95 @@ export const AGENT_TOOL_DECLARATIONS: ToolDeclaration[] = [
           scope: { type: 'string', description: '作用域：personal（缺省）或 project:<id>' },
         },
         required: [],
+      },
+    },
+  },
+  // Knowledge-base entries mirror `TOOL_DECLARATIONS` (table parity). They need
+  // no authorized folder; `kb_manage` is the one write.
+  {
+    type: 'function',
+    function: {
+      name: 'kb_list',
+      description: '列出本地知识库；传入 base_id 时改为列出该库的文档清单。',
+      parameters: {
+        type: 'object',
+        properties: {
+          base_id: { type: 'string', description: '可选：只展开这一个知识库的文档清单。' },
+          limit: { type: 'integer', minimum: 1, description: '最多返回多少项。' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'kb_search',
+      description:
+        '在本地知识库中检索。默认关键词检索（不启动模型）；semantic=true 时改用该库的嵌入模型，失败退回关键词。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '检索关键词或问题（最多 500 字符）。' },
+          base_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '要检索的知识库 id；省略表示全部本地知识库。',
+          },
+          semantic: { type: 'boolean', description: '是否使用语义检索（默认 false）。' },
+          limit: { type: 'integer', minimum: 1, description: '最多返回多少条命中（1..20，默认 8）。' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'kb_read',
+      description: '读取知识库中一篇已索引文档的正文，支持按字符分页。',
+      parameters: {
+        type: 'object',
+        properties: {
+          base_id: { type: 'string', description: '知识库 id。' },
+          document_id: { type: 'string', description: '文档 id（来自 kb_list / kb_search）。' },
+          path: { type: 'string', description: '文档原始路径（与 document_id 二选一）。' },
+          char_start: { type: 'integer', minimum: 0, description: '起始字符偏移。' },
+          char_end: { type: 'integer', description: '结束字符偏移（不含）。' },
+        },
+        required: ['base_id'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'kb_manage',
+      description:
+        '管理本地知识库：create / add / delete / refresh。会修改知识库数据，逐次批准。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['add', 'create', 'delete', 'refresh'],
+            description: '要执行的管理动作。',
+          },
+          base_id: { type: 'string', description: '目标知识库 id（create 之外都需要）。' },
+          name: { type: 'string', description: 'action=create：新知识库的名称。' },
+          paths: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'action=add：要导入的绝对文件路径（最多 20 个）。',
+          },
+          document_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'action=delete：要删除的文档 id（最多 50 个）。',
+          },
+          force: { type: 'boolean', description: 'action=refresh：是否强制重建索引。' },
+        },
+        required: ['action'],
       },
     },
   },
@@ -973,7 +1225,15 @@ export const TOOL_RISK: Readonly<Record<string, 'normal' | 'write' | 'command'>>
   list_directory: 'normal',
   get_file_info: 'normal',
   sequential_thinking: 'normal',
+  // Touches nothing; the plan is approved as its own step, not per revision.
+  plan_write: 'normal',
   memory_read_notes: 'normal',
+  kb_list: 'normal',
+  kb_search: 'normal',
+  kb_read: 'normal',
+  // Same class as `write_file`: a mutation of the user's own store. The catalog
+  // reports it as every-call approval; the chat page still asks before running it.
+  kb_manage: 'write',
   write_file: 'write',
   edit_file: 'write',
   create_directory: 'write',
@@ -1008,19 +1268,44 @@ export function filterDeclarationsByEnabledTools(
 }
 
 /**
+ * Tools that need no authorized folder: they take no path argument and run no
+ * command. Letting them through without a root is what makes "built-ins are on by
+ * default" true for a plain chat (kb_* only touch DATA_DIR/knowledge.db).
+ */
+export const ROOTLESS_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'sequential_thinking',
+  // Planning needs no folder: a plan is exactly what read-only exploration
+  // produces, and gating it on a root would remove structure precisely when the
+  // run is unstructured.
+  'plan_write',
+  'memory_read_notes',
+  'memory_add_note',
+  'memory_remove_note',
+  'kb_list',
+  'kb_search',
+  'kb_read',
+  // kb_manage writes the knowledge store (not the filesystem), so it needs no
+  // folder; its approval gate is the write class below.
+  'kb_manage',
+]);
+
+/**
  * Declarations for a chat turn.
  *
  * Prerequisites are cumulative and explicit:
- * - a tool root is required (every client-dispatched tool resolves inside the
- *   authorized folder — even `memory_*`, whose calls travel through the same
- *   execute endpoint that demands a root);
+ * - filesystem/command tools require a tool root (they resolve paths against it,
+ *   and the backend refuses them without one); the rootless built-ins
+ *   (`sequential_thinking`, `memory_*`, `kb_*`) do not — see
+ *   `ROOTLESS_TOOL_NAMES`;
  * - write/command tools additionally require `agentMode`, decided by the risk
  *   class in `TOOL_RISK`, never by which table a declaration sits in (the two
  *   declaration tables are in parity, so scanning one covers both);
  * - `web_search` and `web_fetch` additionally require the global setting to be
- *   enabled **and** an endpoint configured — `web_fetch` leaves the machine in
- *   exactly the way search does, so it rides the identical triple gate
- *   (global flag + endpoint + per-conversation checkbox);
+ *   enabled **and** the backend to report search available (`web_search_available`
+ *   from `/api/system/config`, computed by `web_fetch.gate_reason()` — never an
+ *   endpoint check here). `web_fetch` leaves the machine in exactly the way search
+ *   does, so it rides the identical triple gate (global flag + backend availability
+ *   + per-conversation checkbox);
  * - `enabledTools` (the conversation's `params.enabled_tools`) then narrows the
  *   result: `null` keeps everything, a list keeps only the named tools, `[]`
    * keeps nothing.
@@ -1032,7 +1317,7 @@ export function chatToolDeclarations(options: {
   declaredTools?: string[] | null;
   toolRoot?: string | null;
   webSearchEnabled?: boolean;
-  webSearchConfigured?: boolean;
+  webSearchAvailable?: boolean;
   enabledTools?: string[] | null;
 }): ToolDeclaration[] {
   const serverDeclared = Array.isArray(options.declaredTools) ? options.declaredTools : [];
@@ -1043,7 +1328,7 @@ export function chatToolDeclarations(options: {
 
     The old rule returned an empty declaration set without a root, which silently
     disabled the tools that need no filesystem at all: `web_search` / `web_fetch`
-    (gated by their own global switch + endpoint), the memory pair and
+    (gated by their own global switch + backend availability), the memory pair and
     `sequential_thinking`. The composer's search pill still looked usable in that
     state, so toggling it did nothing — a control that lies.
 
@@ -1051,17 +1336,10 @@ export function chatToolDeclarations(options: {
     against it, and the backend refuses them without one), so they are filtered
     below rather than declared and then rejected.
   */
-  if (!hasRoot && !options.webSearchEnabled) return [];
-
-  const webGateOpen = Boolean(options.webSearchEnabled && options.webSearchConfigured);
+  const webGateOpen = Boolean(options.webSearchEnabled && options.webSearchAvailable);
   const out: ToolDeclaration[] = [];
   /** Tools that work without a folder: no path argument, no command. */
-  const rootless = new Set([
-    'sequential_thinking',
-    'memory_read_notes',
-    'memory_add_note',
-    'memory_remove_note',
-  ]);
+  const rootless = ROOTLESS_TOOL_NAMES;
   for (const declaration of TOOL_DECLARATIONS) {
     const name = declaration.function.name;
     if (!hasRoot && !rootless.has(name)) continue;
@@ -1082,8 +1360,8 @@ export function chatToolDeclarations(options: {
       it is filtered out of `PARAM_KEYS` on the next write and read by nothing here.
     */
     // The outbound pair shares one gate: declaring `web_fetch` because the tool
-    // exists, while `web_search` waits for the endpoint, would split "what may
-    // leave this machine" across two different switches.
+    // exists, while `web_search` waits for the backend to report availability,
+    // would split "what may leave this machine" across two different switches.
     if (name === 'web_fetch' && !webGateOpen) continue;
     out.push(declaration);
   }

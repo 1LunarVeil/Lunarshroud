@@ -87,12 +87,18 @@ def _command_confined(
     *,
     confined: bool,
     cancel: Any | None = None,
+    program_confined: bool | None = None,
 ) -> dict[str, Any]:
     """`_command` plus the level's cwd rule.
 
     Separated so the plain handler keeps its two-argument signature: the level must
     not leak into the dispatch table, or a future handler could start consulting it
     by accident. Only `run` decides, and only for this one tool.
+
+    `program_confined` is the **executable** rule, distinct from `confined` (the
+    cwd). `agent_tools.run` passes True only for `auto` — the one level that shows
+    no approval card — so an approved `request`/`delegate` call may still name
+    `python -c …` or a script outside the folder (audit 2.2).
 
     `cancel` is forwarded to `agent_commands.run_command`, which polls it and kills
     the process **tree** when it trips (audit M14).
@@ -104,6 +110,7 @@ def _command_confined(
         args.get("cwd"),
         cancel=cancel,
         confined=confined,
+        program_confined=program_confined,
     )
 
 
@@ -136,6 +143,71 @@ def _sequential_thinking(args: dict[str, Any], _root: Any) -> dict[str, Any]:
         "next_thought_needed": next_needed,
         "next_thought_number": number + 1 if next_needed else None,
         "status": "continue" if next_needed else "complete",
+    }
+
+
+#: The maximum number of steps a plan may carry.
+#:
+#: A plan is a contract the model is about to execute, so an unbounded list is both a
+#: prompt problem (24 turns cannot honour 200 steps) and a UX one (the approval card
+#: would be a wall). 40 is comfortably above a real multi-step task and far below
+#: anything the loop's turn budget could not finish.
+MAX_PLAN_STEPS = 40
+MAX_PLAN_STEP_CHARS = 400
+
+
+def _plan_write(args: dict[str, Any], _root: Any) -> dict[str, Any]:
+    """Validate and normalise a plan the model wants to execute.
+
+    **This is the plan-mode counterpart to `sequential_thinking`, and the difference
+    is the whole point.** `sequential_thinking` is deliberately stateless: it forces
+    the model to publish its progress, and nothing else. A plan is different — it is
+    a *contract*: the user sees it, approves it, and then the loop is held to it.
+
+    Three rules make that contract meaningful:
+
+    - **Steps must be concrete and ordered.** Each is a string the user reads, so an
+      empty or one-word step is refused instead of rendered as a blank row.
+    - **The count is bounded.** The run has a 24-turn budget; a 200-step plan could
+      never be honoured, and approving it would be approving a promise the loop
+      cannot keep.
+    - **No execution here.** This tool only records the plan. Running a step is an
+      ordinary tool call, which goes through the normal approval gate.
+
+    Returning the normalised plan (rather than storing it) keeps this function pure
+    and lets the caller decide where to record it — the loop puts it on the run so
+    the event stream and a reconnecting client can both see the same contract.
+    """
+    raw_steps = args.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise AgentToolError("steps must be a non-empty list")
+    if len(raw_steps) > MAX_PLAN_STEPS:
+        raise AgentToolError(f"a plan may have at most {MAX_PLAN_STEPS} steps")
+
+    steps: list[str] = []
+    for index, item in enumerate(raw_steps):
+        if not isinstance(item, str) or not item.strip():
+            raise AgentToolError(f"step {index + 1} must be a non-empty string")
+        text = item.strip()
+        if len(text) > MAX_PLAN_STEP_CHARS:
+            raise AgentToolError(
+                f"step {index + 1} is longer than {MAX_PLAN_STEP_CHARS} characters"
+            )
+        steps.append(text)
+
+    goal = args.get("goal")
+    if goal is not None and not isinstance(goal, str):
+        raise AgentToolError("goal must be a string when provided")
+
+    return {
+        "tool": "plan_write",
+        "goal": (goal or "").strip()[:MAX_PLAN_STEP_CHARS],
+        "steps": steps,
+        "total_steps": len(steps),
+        # Everything starts pending; the loop flips one to `done` as it goes, so a
+        # resumed run can report how far it actually got rather than claiming the
+        # whole plan was executed.
+        "status": "pending_approval",
     }
 
 
@@ -176,6 +248,31 @@ def _memory_remove_note(args: dict[str, Any], _root: Any) -> dict[str, Any]:
     return {"tool": "memory_remove_note", **payload}
 
 
+def _knowledge(tool: str) -> Handler:
+    """Adapt one knowledge-base tool to the uniform (args, root) signature.
+
+    The module is imported lazily: `kb_tools` pulls in the SQLite knowledge
+    store (and, only when `semantic=true`, the embedding service), and the
+    dispatch table is imported by nearly every backend module.
+    """
+
+    def call(args: dict[str, Any], _root: Any) -> dict[str, Any]:
+        from core import kb_tools
+
+        function = {
+            "kb_list": kb_tools.list_knowledge,
+            "kb_search": kb_tools.search_knowledge,
+            "kb_read": kb_tools.read_knowledge,
+            "kb_manage": kb_tools.manage_knowledge,
+        }[tool]
+        try:
+            return function(args)
+        except kb_tools.KbToolError as error:
+            raise AgentToolError(str(error)) from error
+
+    return call
+
+
 _HANDLERS: dict[str, Handler] = {
     "read_file": _read_only("read_file"),
     "file_glob_search": _read_only("file_glob_search"),
@@ -188,9 +285,14 @@ _HANDLERS: dict[str, Handler] = {
     "move_path": _move_path,
     "run_command": _command,
     "sequential_thinking": _sequential_thinking,
+    "plan_write": _plan_write,
     "memory_read_notes": _memory_read_notes,
     "memory_add_note": _memory_add_note,
     "memory_remove_note": _memory_remove_note,
+    "kb_list": _knowledge("kb_list"),
+    "kb_search": _knowledge("kb_search"),
+    "kb_read": _knowledge("kb_read"),
+    "kb_manage": _knowledge("kb_manage"),
 }
 
 # Risk class per tool, used by the approval card and by the tool list in the UI.
@@ -208,9 +310,22 @@ RISK_LEVELS: dict[str, str] = {
     "move_path": "write",
     "run_command": "command",
     "sequential_thinking": "normal",
+    # A plan touches nothing on disk; it records an intent the user then approves.
+    # Grade it `normal` so `delegate` does not interrupt with a card for every plan
+    # revision — the plan gets its own approval step once, not per edit.
+    "plan_write": "normal",
     "memory_read_notes": "normal",
     "memory_add_note": "write",
     "memory_remove_note": "write",
+    "kb_list": "normal",
+    "kb_search": "normal",
+    "kb_read": "normal",
+    "kb_manage": "write",
+    # MCP **resources** are the protocol's second half. They are read-only for the
+    # local machine but come from third-party servers, so they ride the same
+    # always-approve class as `mcp__*` (the catalog reports them as `command`).
+    "mcp_resource_list": "command",
+    "mcp_resource_read": "command",
 }
 
 WRITE_TOOLS = frozenset({
@@ -220,6 +335,7 @@ WRITE_TOOLS = frozenset({
     "move_path",
     "memory_add_note",
     "memory_remove_note",
+    "kb_manage",
 })
 
 
@@ -241,21 +357,81 @@ class _GatedNamespaces(frozenset):
             return True
         from core import mcp_tools, tools_dir
 
-        return mcp_tools.is_mcp_tool(item) or tools_dir.is_pack_tool(item)
+        return (
+            mcp_tools.is_mcp_tool(item)
+            or mcp_tools.is_resource_tool(item)
+            or tools_dir.is_pack_tool(item)
+        )
 
 
-COMMAND_TOOLS = _GatedNamespaces({"run_command"})
+COMMAND_TOOLS = _GatedNamespaces(
+    {"run_command", "mcp_resource_list", "mcp_resource_read"}
+)
 ALL_AGENT_TOOLS = frozenset(_HANDLERS)
 
 #: Tools whose first argument is a filesystem path that must be resolved against a
 #: root. Only these are rebased by `run` at the `full` permission level; the list is
 #: explicit so adding a tool cannot silently acquire path semantics.
-_PATH_TOOLS = frozenset({"read_file", "write_file", "edit_file"})
+#: Tools whose confinement is lifted at `full`, all of which take a single `path`
+#: argument that the rebase below can rewrite.
+#:
+#: **This used to be only `read_file`/`write_file`/`edit_file`** (security audit,
+#: 2026-12-08), so `full` — documented as "anywhere the account can reach" — still
+#: refused `list_directory`, `get_file_info`, `file_glob_search`, `grep_search` and
+#: `create_directory` outside the authorized folder. A user who picked `full` to
+#: reorganise a directory got a model that could read and write individual files
+#: anywhere but could not list, search or create anything.
+#:
+#: `move_path` is deliberately absent: it takes `source` *and* `destination`, so it
+#: needs two rebases and cannot reuse the single-`path` rewrite below.
+_PATH_TOOLS = frozenset({
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_directory",
+    "get_file_info",
+    "file_glob_search",
+    "grep_search",
+    "create_directory",
+})
 
 #: Tools that need **no** authorized folder at all (no filesystem access). The chat
 #: execute route consults this instead of grading only by risk, because
 #: `memory_add_note` is a `write`-class tool that never touches the disk.
-ROOTLESS_TOOLS = frozenset({"sequential_thinking", "memory_read_notes", "memory_add_note", "memory_remove_note"})
+ROOTLESS_TOOLS = frozenset({
+    "sequential_thinking",
+    # Planning needs no folder: a plan about "what should I do here" is exactly what
+    # a read-only exploration produces, and gating it on a root would mean the one
+    # tool that adds structure is unavailable precisely when the run is unstructured.
+    "plan_write",
+    "memory_read_notes",
+    "memory_add_note",
+    "memory_remove_note",
+    "kb_list",
+    "kb_search",
+    "kb_read",
+    # **`kb_manage` is deliberately NOT rootless** (removed 2026-12-08).
+    #
+    # It read files: `manage_knowledge(action="add", paths=[...])` hands each path
+    # to `knowledge_extract.collect_paths`, whose only requirement is that a path
+    # be *absolute* — there is no `resolve_inside`, no `path_verdict`, no root
+    # comparison anywhere in `kb_tools.py`. Being in this set meant the chat route
+    # skipped its "needs an authorized root" check, so at `delegate`/`auto` the
+    # model could ingest any absolute path with no approval card
+    # (`requires_approval` returns False there because its risk is `write`).
+    #
+    # Measured end-to-end through the real HTTP route before the fix: a path
+    # outside the authorized folder returned 200, and `kb_read` then echoed the
+    # contents — including `api_server_key` from `config.json`. That is a silent
+    # read of the whole data directory, which is exactly what `auto`'s "still
+    # confined to the authorized folder" promise says cannot happen.
+    #
+    # Keeping it out of this set restores the root requirement; the confinement
+    # itself is enforced in `kb_tools.manage_knowledge` via `chat_tools.path_verdict`
+    # so that the `full` level still works.
+    "mcp_resource_list",
+    "mcp_resource_read",
+})
 
 
 def available_tools() -> list[str]:
@@ -299,9 +475,9 @@ def run(
     if handler is None:
         # 静态表没有的名字先试动态命名空间，再拒绝：一个恰好以 `tool_` 开头的
         # 未来静态工具不会被这里抢走（上面已经命中了）。
-        if tool.startswith("mcp__"):
-            from core import mcp_tools
+        from core import mcp_tools
 
+        if tool.startswith("mcp__"):
             # **Re-check the run's binding here, not only at declaration time**
             # (2026-11-29 audit H3). The declaration filter stops "the model calls
             # what it was offered"; it cannot stop a model that was talked into
@@ -310,11 +486,48 @@ def run(
             return mcp_tools.execute_mcp_tool(
                 tool, args, bound_server_ids=bound_mcp_server_ids
             )
+        if mcp_tools.is_resource_tool(tool):
+            # MCP resources share the MCP dispatch (one guarded executor, one
+            # global gate, one binding re-check) but carry static names because
+            # they are protocol-level operations, not per-server tools.
+            return mcp_tools.execute_mcp_tool(
+                tool, args, bound_server_ids=bound_mcp_server_ids
+            )
         if tool.startswith("tool_"):
             from core import tools_dir
 
             return tools_dir.execute_pack_tool(tool)
         raise AgentToolError("unknown tool: " + tool)
+
+    # **`kb_manage` names arbitrary absolute paths, so it is confined here.**
+    #
+    # It used to be in `ROOTLESS_TOOLS`, which meant the chat route skipped its
+    # "needs an authorized root" check entirely, and `kb_tools.manage_knowledge`
+    # forwards `paths` straight to `knowledge_extract.collect_paths` — whose only
+    # requirement is that a path be absolute. Measured end-to-end through the HTTP
+    # route (2026-12-08): `action=add, paths=["<DATA_DIR>/config.json"]` returned
+    # 200 with no approval card at `delegate` or `auto`, and `kb_read` then echoed
+    # `api_server_key`. That is a silent read of the entire data directory.
+    #
+    # The check lives in `run()` rather than in `kb_tools` because this is the one
+    # place that has both the authorized root and the permission level; at `full`
+    # the confinement is intentionally lifted (AGENTS §2.37), and UNC stays refused
+    # at every level because it is an outbound connection.
+    if tool == "kb_manage":
+        raw_paths = args.get("paths")
+        if isinstance(raw_paths, list):
+            confined = tool_permissions.confines_to_root(permission_level)
+            for raw in raw_paths:
+                if not isinstance(raw, str) or not raw.strip():
+                    continue
+                if chat_tools.is_unc_spelling(raw):
+                    raise AgentToolError("UNC paths are not allowed")
+                verdict = chat_tools.path_verdict(root, raw, confined=confined)
+                if not verdict.get("ok"):
+                    raise AgentToolError(
+                        "knowledge source path refused: "
+                        + str(verdict.get("reason") or "outside-root")
+                    )
 
     if tool in _PATH_TOOLS and not tool_permissions.confines_to_root(permission_level):
         raw = args.get("path")
@@ -367,6 +580,10 @@ def run(
             root,
             confined=tool_permissions.confines_to_root(permission_level),
             cancel=cancel,
+            # Only `auto` shows no card at all. `request`/`delegate` display the
+            # full argv, so a program outside the folder is something the user
+            # approved on sight (audit 2.2, 2026-12-08).
+            program_confined=(tool_permissions.normalize(permission_level) == "auto"),
         )
 
     return handler(args, root)

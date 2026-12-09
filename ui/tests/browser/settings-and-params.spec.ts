@@ -76,6 +76,48 @@ test('the model directory field offers a native picker', async ({ page }) => {
 });
 
 /**
+ * Shortcut remapping, through the real settings sheet and the real handlers.
+ *
+ * The point is not the dialog: it is that the **window handler** reads the stored
+ * binding. Before this change the Shortcuts tab was a printed list and the shell
+ * listened for hardcoded keys, so a rebinding UI would have been a lie. The test
+ * records a chord, saves it, and then opens the palette with the new chord.
+ */
+test('a global shortcut can be rebound by pressing the new combination', async ({ page }) => {
+  const evidence = collectEvidence(page);
+  await boot(page, evidence);
+  const sheet = await openSettings(page);
+  await sheet.getByTestId('settings-tab-shortcuts').click();
+
+  try {
+    await page.getByTestId('shortcut-rebind-command_palette').click();
+    await expect(page.getByText(/按下新的组合键|Press the new combination/)).toBeVisible();
+    await page.keyboard.press('Control+Alt+k');
+    await expect(page.getByTestId('shortcut-binding-command_palette')).toHaveText(
+      /Ctrl \+ Alt \+ K/,
+    );
+
+    await sheet.getByRole('button', { name: /保存设置|Save settings/i }).click();
+    await expect(page.getByText(/设置已保存|Settings saved/i)).toBeVisible({ timeout: 10_000 });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+
+    // The new chord must reach the shell's dispatcher, not just the settings row.
+    await page.keyboard.press('Control+Alt+k');
+    await expect(
+      page.getByRole('dialog', { name: /命令面板|Command palette/i }),
+    ).toBeVisible();
+    await page.keyboard.press('Escape');
+  } finally {
+    // Global config: restore the factory binding even if an assertion failed, so
+    // later specs and reruns are not affected (AGENTS §6.9).
+    await page.request.put('/api/system/config', {
+      data: { shortcut_command_palette: 'mod+k' },
+    });
+  }
+});
+
+/**
  * Every settings section renders, and the model-directory save actually works.
  *
  * Two things this pins that nothing else did:
@@ -402,4 +444,175 @@ test('the parameter editor is a centred modal over the page, closed with Escape'
   await expect(page.getByTestId('composer')).toBeVisible({ timeout: 10_000 });
 
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors, null, 2)).toEqual([]);
+});
+
+/** Open the parameter editor the documented way (Ctrl+K → Load model → Enter). */
+async function openParams(page: import('@playwright/test').Page) {
+  await page.keyboard.press('Control+k');
+  await page.getByRole('combobox').fill('Load model');
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('params-dialog')).toBeVisible({ timeout: 20_000 });
+}
+
+/*
+ * A stale runtime profile must not replace the editor with an error screen
+ * (user screenshot 2026-12-04: "runtime executable is missing: rt_a851be9f6a8a"
+ * plus a lone 重试 button).
+ *
+ * The profile below reports `available: false` — that is what the new
+ * `GET /api/runtimes` contract adds — and the schema endpoint rejects the launch
+ * runtime. The assertions are about what the user can still do: see the runtime
+ * list, switch builds, and reach the repair actions.
+ */
+test('a broken runtime degrades into an in-editor notice instead of an error screen', async ({
+  page,
+}) => {
+  const evidence = collectEvidence(page);
+  const broken = {
+    id: 'rt_broken',
+    display_name: 'Moved build',
+    executable_path: 'D:/moved/llama-server.exe',
+    status: 'ok',
+    probe: { probed: true, complete: true, option_count: 0, version: null, build: null, error: null, probed_at: null },
+    available: false,
+    executable_exists: false,
+    availability_reason: 'executable missing: D:/moved/llama-server.exe',
+  };
+
+  await page.route('**/api/runtimes', async (route) => {
+    if (route.request().method() !== 'GET') {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ runtimes: [broken], preferences: { gguf: broken.id } }),
+    });
+  });
+  await page.route('**/api/params/schema*', (route) =>
+    route.fulfill({
+      status: 400,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        detail:
+          'runtime executable is missing: rt_broken (Moved build, D:/moved/llama-server.exe); ' +
+          're-locate this runtime to the moved llama-server.exe or remove it',
+      }),
+    }),
+  );
+
+  await boot(page, evidence);
+  await openParams(page);
+
+  // Never the app-level crash screen, never a bare full-page error.
+  await expect(page.getByTestId('app-crash')).toHaveCount(0);
+  // The editor and its runtime selector are still mounted.
+  await expect(page.getByTestId('param-runtime-select')).toBeVisible();
+  await expect(page.locator('#param-model-path')).toBeVisible();
+  // The failure is explained in place, with retry / repair actions.
+  await expect(page.getByTestId('params-runtime-notice')).toBeVisible();
+  await expect(page.getByTestId('params-schema-notice')).toBeVisible();
+  await expect(page.getByTestId('params-runtime-notice')).toContainText(/Moved build|rt_broken/);
+
+  // Chromium logs a console error for every non-2xx resource load, and this test
+  // deliberately answers `/api/params/schema` with 400 to reach the degraded
+  // notice. Filter exactly that network line; any JS error or other failed
+  // request still fails the assertion.
+  const jsErrors = evidence.consoleErrors.filter(
+    (message) => !/Failed to load resource: the server responded with a status of 400/.test(message),
+  );
+  expect(jsErrors, JSON.stringify(jsErrors, null, 2)).toEqual([]);
+});
+
+/*
+ * Candidate selection must honour `preferences.defaults.gguf` (the user's
+ * configured default), not "whatever profile happens to be first".
+ */
+test('the runtime selector prefers the configured default profile', async ({ page }) => {
+  const evidence = collectEvidence(page);
+  const profile = (id: string, name: string) => ({
+    id,
+    display_name: name,
+    executable_path: `D:/runtimes/${id}/llama-server.exe`,
+    status: 'ok',
+    probe: { probed: true, complete: true, option_count: 0, version: null, build: null, error: null, probed_at: null },
+    available: true,
+    executable_exists: true,
+    availability_reason: null,
+  });
+
+  await page.route('**/api/runtimes', async (route) => {
+    if (route.request().method() !== 'GET') {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        runtimes: [profile('rt_first', 'First build'), profile('rt_default', 'Default build')],
+        preferences: { gguf: 'rt_default' },
+      }),
+    });
+  });
+  await page.route('**/api/params/schema*', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ groups: [], params: [], probed: true, probe_complete: true }),
+    }),
+  );
+  // Capture what the preview actually posts: it must not carry the launcher-owned
+  // `port`/`host` from `GET /api/params/defaults`.
+  let previewBody: Record<string, unknown> | null = null;
+  await page.route('**/api/params/build-command', async (route) => {
+    previewBody = route.request().postDataJSON() as Record<string, unknown>;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ argv: [], command: '', suppressed: [] }),
+    });
+  });
+
+  await boot(page, evidence);
+  await openParams(page);
+
+  await expect(page.getByTestId('param-runtime-select')).toHaveValue('rt_default');
+  await expect.poll(() => previewBody, { timeout: 15_000 }).not.toBeNull();
+  const previewParams = (previewBody as unknown as { params?: Record<string, unknown> }).params ?? {};
+  expect(previewParams, 'the preview must not name a port it will not send').not.toHaveProperty('port');
+  expect(previewParams, 'the preview must not name a host it will not send').not.toHaveProperty('host');
+  expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors, null, 2)).toEqual([]);
+});
+
+/*
+ * The editor's visual contract (2026-12-05), pinned at the source level.
+ *
+ * The user's report was about *tone and density*: "参数编辑器色调僵硬，浮夸，内容
+ * 压缩不充分". A rendered assertion cannot measure mood across fonts, but the
+ * structure that produced the complaint can be pinned: a bordered/tinted card
+ * per group, an uppercase letter-spaced eyebrow for each group title, and card
+ * chrome around the folded command preview.
+ *
+ * This test reads the source instead of booting a browser, so it costs nothing
+ * and still fails the moment the decoration creeps back.
+ */
+test('the parameter editor keeps its calm, token-only LM Studio layout', () => {
+  const source = readFileSync(
+    path.join(process.cwd(), 'src', 'features', 'params', 'ParamsPage.tsx'),
+    'utf-8',
+  );
+
+  // Groups are plain sections with hairline-separated rows, not cards.
+  expect(source).not.toMatch(
+    /rounded-\[var\(--radius-md\)\] border border-\[var\(--border\)\] bg-\[var\(--panel\)\]/,
+  );
+  // The group title is sentence case, not an uppercase tracked eyebrow.
+  expect(source).not.toMatch(/uppercase tracking-/);
+  // No raw-pixel visual values (colour / spacing / radius / font-size / shadow).
+  expect(source).not.toMatch(/\[[0-9.]+px\]/);
+  // Label-left compact rows, with the `?` beside the label rather than floating.
+  expect(source).toContain('orientation="compact"');
+  expect(source).toContain('adornment={hint}');
 });

@@ -57,6 +57,36 @@ DEFAULT_LEVEL = "request"
 #: than a coin flip.
 DELEGATE_PROMPT_RISK = frozenset({"high"})
 
+#: Tools whose every invocation asks, **at every level** — not a dial setting.
+#:
+#: These are the product's outbound network channel (AGENTS §2.48). A standing
+#: grant for them makes "where did my query go" unexplainable: the user approved
+#: one search, and from then on the model can send arbitrary text to a third party
+#: without another word. Every reference workbench treats network egress as its own
+#: consent dimension for this reason.
+#:
+#: The frontend already enforced this (`ui/src/features/chat/permissions.ts`:
+#: "The network pair always asks, at every level"), but this module — which is where
+#: the server-side loop gated calls — had no such concept at all. That asymmetry was
+#: invisible while the loop had no UI caller; moving the chat page onto it would have
+#: silently **loosened** egress approval at `auto`/`full`, which is exactly the kind
+#: of regression that looks like a refactor.
+NETWORK_TOOLS = frozenset({"web_search", "web_fetch"})
+
+#: Tools that do not mutate anything but must stop for the user at `request`.
+#:
+#: `plan_write` is the case this exists for: a plan is a **contract**, and the whole
+#: point of plan mode is that the human sees it before the agent executes against it.
+#: It touches nothing, so `WRITE_TOOLS` is the wrong bucket (that would also make
+#: `delegate` interrupt on every revision); but leaving it as a plain read made the
+#: contract meaningless — the model could publish a plan and start executing in the
+#: same turn, which is exactly the "did seven things I did not ask for" behaviour the
+#: feature was added to prevent.
+#:
+#: Only `request` stops. `delegate`/`auto`/`full` are the user saying "don't ask me
+#: about the how", and a plan is part of the how.
+CONTRACT_TOOLS = frozenset({"plan_write"})
+
 
 class UnknownLevel(ValueError):
     """Raised for a level outside `LEVELS`. Never coerced."""
@@ -107,8 +137,22 @@ def requires_approval(level: str, *, tool: str, risk: str, is_write: bool) -> bo
     Reads never ask at any level: they cannot change anything, and they are still
     fully validated and emitted as events, so the transcript shows every file
     touched.
+
+    **The network pair is the one exception to every level**, including `auto` and
+    `full` — see `NETWORK_TOOLS`. It is checked first, before `is_write`, because
+    `web_search`/`web_fetch` are not write tools and would otherwise fall through
+    to the `not is_write → False` branch.
+
+    **Contract tools stop at `request` only** — see `CONTRACT_TOOLS`. A plan touches
+    nothing, so it is not a write tool, but at `request` the user has asked to see
+    what the agent intends before it acts; returning False there made plan mode a
+    formality the model could satisfy and ignore in the same turn.
     """
     level = normalize(level)
+    if tool in NETWORK_TOOLS:
+        return True
+    if tool in CONTRACT_TOOLS:
+        return level == "request"
     if not is_write:
         return False
     if level == "request":

@@ -153,6 +153,25 @@ def test_shortcut_leak_is_caught_by_content_scan_and_by_rules(tmp_path):
 
 
 @pytest.mark.parametrize("rel", [
+    ".workbuddy/memory/2026-12-08.md",
+    ".workbuddy/anything.txt",
+])
+def test_ai_audit_tool_state_is_excluded_and_forbidden(rel):
+    """An AI audit tool's work log must not reach the public mirror.
+
+    Measured 2026-12-08: a third-party audit wrote `.workbuddy/memory/2026-12-08.md`
+    into the workspace root. The file contains absolute local paths (the audit
+    report location), so `--apply` refused it with a `[workdir]` privacy hit —
+    which is the gate working, but only after the file was already a candidate.
+    It belongs in the same category as `.playwright-mcp/` and `.mimosa/`: tool
+    session residue, not source and not an asset.
+    """
+    assert gate.is_excluded(rel)[0], (
+        f"{rel} would be copied into the public mirror; it is AI-tool state"
+    )
+
+
+@pytest.mark.parametrize("rel", [
     ".zcodeignore", ".cursorignore", ".aiexclude", ".aiderignore", ".codeiumignore",
 ])
 def test_ai_tool_config_files_are_excluded_and_forbidden(rel):
@@ -745,3 +764,42 @@ def test_agents_md_names_only_paths_that_exist():
         "AGENTS.md points at paths that do not exist in this tree; a reader would "
         f"follow them and hit a wall: {missing}"
     )
+
+
+def test_the_root_gitignore_does_not_re_include_reference_or_build_trees():
+    """A negation can silently make gigabytes stageable.
+
+    Third-party audit F7 (2026-12-08): the root `.gitignore` ended with
+    `!study/` + `!study/**` + `!.trae/` + `!.trae/**`, which re-included a 3.8 GB
+    directory containing four real llama.cpp builds and an LMS state store with a
+    `.sqlite`, plus the whole `.trae` tree. `git status` showed `?? study/`, so one
+    `git add -A` would have committed it. The release mirror excluded `study/` all
+    along, so nothing reached the public tree — but "the other gate catches it" is
+    not a reason to leave the root tree stageable.
+
+    Asserted on the pattern list rather than on file sizes: a ruleset is the thing
+    that can be reviewed, and this test must not depend on what happens to be on
+    disk today.
+    """
+    gitignore = (Path(__file__).resolve().parents[2] / ".gitignore").read_text(
+        encoding="utf-8"
+    )
+    lines = [line.strip() for line in gitignore.splitlines()]
+
+    for forbidden in ("!study", "!study/"):
+        assert forbidden not in lines, (
+            f"{forbidden!r} re-includes the reference tree; one `git add -A` would "
+            "stage gigabytes of binaries and local state"
+        )
+    assert "!study/**" not in lines, "!study/** is back in .gitignore"
+
+    # `.trae` may be narrowed to its specs, but not re-included wholesale.
+    if "!.trae/" in lines:
+        assert ".trae/*" in lines or "!.trae/specs/" in lines, (
+            "`!.trae/` re-includes the whole agent-tool directory; narrow it to "
+            "`.trae/specs/` instead"
+        )
+        assert "!.trae/**" not in lines, (
+            "`!.trae/**` re-includes the whole agent-tool directory"
+        )
+

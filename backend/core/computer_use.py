@@ -24,7 +24,12 @@ separate mechanism rather than a flag:
    read the hint.
 
 Everything here is pure logic over injected adapters (`capture`, `inject`) so the
-policy can be tested without a display, and the Win32 calls live in the Rust shell.
+policy can be tested without a display. The Win32 calls live in
+`core/computer_use_win32.py` (ctypes, GDI + `SendInput`) — deliberately in the
+backend process, not the Rust shell: a shell-side implementation would need a new
+authenticated IPC channel, and ctypes already covers the need with tests that run
+without a display. (This paragraph said "the Rust shell" until 2026-12-08; the
+third-party audit flagged the contradiction with `api/computer_use.py`.)
 """
 from __future__ import annotations
 
@@ -39,19 +44,52 @@ LOGGER = logging.getLogger("lunarshroud.backend.computer_use")
 # case-insensitively as a substring of the process name, so `chrome_password` is
 # caught by `password`.
 BLOCKED_PROCESS_PATTERNS: tuple[str, ...] = (
+    # Shells and terminal hosts. Clicking into one is running anything — the whole
+    # reason the blocked list outranks the allow-list.
     "cmd.exe",
     "powershell.exe",
+    "powershell_ise.exe",
     "pwsh.exe",
+    "pwsh-preview.exe",
     "windowsterminal.exe",
+    "wt.exe",
+    "openconsole.exe",
     "conhost.exe",
+    # WSL and third-party shells are the same escape by another name. Measured
+    # 2026-12-08 (security audit): every one of these returned `blocked=False`
+    # against the shipped list, so a permissive allow-list (the settings textarea
+    # accepts `*`) left them clickable.
+    "wsl.exe",
+    "wslhost.exe",
+    "bash.exe",
+    "ubuntu.exe",
+    "debian.exe",
+    "kali.exe",
+    "git-bash.exe",
+    "mintty.exe",
+    "cygwin",
+    # System administration surfaces.
     "regedit.exe",
     "mmc.exe",
     "diskpart.exe",
+    "services.msc",
+    "gpedit.msc",
+    # Password managers and credential prompts. "Approve Notepad, then drive the
+    # password manager" is exactly what this list prevents; `password` also covers
+    # the `chrome_password` case the comment above promises, which the shipped list
+    # did not actually contain.
+    "password",
     "1password",
     "bitwarden",
     "keepass",
     "lastpass",
     "dashlane",
+    "keeper",
+    "nordpass",
+    "roboform",
+    "enpass",
+    "proton pass",
+    "protonpass",
     "credentialui",
     "logonui",
     "winlogon.exe",
@@ -153,7 +191,11 @@ def normalize_allow_list(items: Any) -> list[str]:
 
 
 def escape_hatch_armed(
-    driver: ScreenDriver, *, samples: int = 3, delay: float = 0.05
+    driver: ScreenDriver,
+    *,
+    screen: dict[str, Any] | None = None,
+    samples: int = 3,
+    delay: float = 0.05,
 ) -> bool:
     """True when the pointer is being held in a screen corner: control is revoked.
 
@@ -173,6 +215,12 @@ def escape_hatch_armed(
     The tolerance is a fixed pixel radius, not a percentage: a corner is a corner at
     any resolution, and a percentage would make the bottom-right corner of a 4K
     display a half-metre target.
+
+    ``screen`` is the capture the caller already took from the **configured**
+    monitor. Passing it keeps this check on the same monitor and avoids a second,
+    hardcoded ``capture(0)`` — the corner of a secondary screen was otherwise
+    measured against the primary screen's size. Callers without a capture (the
+    direct tests) may omit it and the driver is asked for one.
     """
     import time as _time
 
@@ -187,7 +235,8 @@ def escape_hatch_armed(
             _time.sleep(delay)
 
     try:
-        screen = driver.capture(0)
+        if screen is None:
+            screen = driver.capture(0)
         width = int(screen.get("width") or 0)
         height = int(screen.get("height") or 0)
     except Exception:  # noqa: BLE001
@@ -274,7 +323,7 @@ def validate_action(
     """
     if not approved:
         return ActionDecision(False, "this action has not been approved", False)
-    if escape_hatch_armed(driver):
+    if escape_hatch_armed(driver, screen=screen):
         return ActionDecision(
             False,
             "control was taken back: the pointer is in a screen corner",

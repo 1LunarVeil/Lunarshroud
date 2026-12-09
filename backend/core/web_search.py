@@ -1,21 +1,34 @@
-"""Optional web search — off by default, and honest about being a network call.
+"""Custom-endpoint search transport, plus the shared validation the providers use.
 
-This product's contract is offline-first: every launcher feature works with no
-internet. Search is the one **explicitly opt-in** exception, and the conditions
-are all enforced here rather than by the UI:
+**Read `core/web_search_providers.py` first**: it owns the provider catalogue
+(`wikipedia` / `duckduckgo` / `searxng` / `tavily` / `custom`), and it is the tool
+path the model actually calls (`api/chat.py` → `web_search_providers.search`).
+Since 2026-11-30 the product ships a key-free default provider, so the older
+statement "there is no built-in search provider" no longer holds.
 
-1. `web_search_enabled` must be true **and** an endpoint must be configured. One
-   without the other does nothing, so a half-filled settings form cannot quietly
-   start sending queries.
-2. The endpoint comes from config, never from the source. There is no built-in
-   search provider, so "where do my queries go" always has a visible answer.
-3. The request is a plain GET to that one host with `follow_redirects=False` —
-   a redirect to another host would silently change where the user's text goes.
-4. No system proxy: `trust_env=False`, and the loopback check is on the parsed
-   host. A search query is the user's text; sending it through an unconfigured
-   proxy would be exactly the kind of leak this project keeps a scanner for.
-5. Every call is approved individually in the transcript (`web_search` is a
-   `command`-class tool for that reason), and the approval card shows the query.
+What still lives here, and why the module is not deleted:
+
+- ``validate_endpoint`` — the loopback/remote endpoint rules, imported by
+  ``web_search_providers`` (custom + searxng) and by ``web_fetch``. One
+  implementation, three callers.
+- ``MIN/MAX/DEFAULT_TIMEOUT_SECONDS`` and ``MAX_QUERY_CHARS`` — the shared
+  clamps. ``web_fetch`` imports them on purpose so two modules reading one config
+  key cannot grow two different ceilings.
+- ``search`` — the transport for a **user-configured endpoint** (the ``custom``
+  provider delegates here). It is no longer the top-level entry point.
+
+The rules this transport enforces:
+
+1. ``validate_endpoint`` decides reachability: loopback by default, remote only
+   with the explicit opt-in env var.
+2. It is a plain GET to that one host with ``follow_redirects=False`` — a redirect
+   would silently change where the user's text goes.
+3. ``trust_env=False`` **because this endpoint is user-supplied and loopback by
+   default** (AGENTS §2.10/§2.48). Remote public providers take the opposite
+   setting and do honour the system proxy — see
+   ``web_search_providers``'s remote client.
+4. Every call is approved individually in the transcript (`web_search` is a
+   `command`-class tool), and the approval card shows the query.
 
 The response is bounded by both bytes and result count: a hostile or broken
 endpoint must not be able to fill the message budget that the tool result has to

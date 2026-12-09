@@ -342,6 +342,57 @@ def test_chat_proxy_streams_and_injects_stream_true(chat_client, monkeypatch):
     assert upstream.closed is True
 
 
+def test_chat_proxy_first_token_timeout_returns_a_readable_504(chat_client, monkeypatch):
+    """首字超时必须在流开始前判定，HTTP 状态码仍可读。
+
+    旧实现里 upstream 客户端是 ``read=None``（生成可以跑几分钟），于是没有任何
+    东西约束"第一个字节"。模型卡在预填充时界面会永远停在"正在生成"。现在第一块
+    在构造 StreamingResponse 之前读取，超时就是 504 + 明确原因。
+    """
+    client, main = chat_client
+    import config
+    from core.process_manager import InstanceStatus
+
+    class SlowUpstream:
+        status_code = 200
+        closed = False
+
+        async def aiter_raw(self):
+            import asyncio
+
+            await asyncio.sleep(0.5)
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+
+        async def aclose(self):
+            self.closed = True
+
+    upstream = SlowUpstream()
+
+    async def fake_open(inst, payload):
+        return FakeClient(), upstream
+
+    class FakePM:
+        def list_instances(self):
+            return []
+
+        def get_instance(self, instance_id):
+            return FakeInstance(InstanceStatus.RUNNING)
+
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+    monkeypatch.setattr(main, "get_process_manager", lambda: FakePM())
+    monkeypatch.setitem(config.get_config(), "first_token_timeout_ms", 30)
+
+    response = client.post(
+        "/api/instances/inst/chat/completions",
+        json={"messages": [{"role": "user", "content": "hello"}]},
+    )
+    assert response.status_code == 504
+    detail = response.json()["detail"]
+    assert "first token" in detail
+    assert "first_token_timeout_ms" in detail
+    assert upstream.closed is True
+
+
 def test_upstream_base_brackets_ipv6_and_translates_wildcards():
     """IPv6 字面量必须带方括号，通配地址必须翻译成回环。
 

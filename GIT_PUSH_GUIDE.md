@@ -42,8 +42,10 @@ python tools/check_release_mirror.py       # 镜像一致性 + 隐私门禁，�
 只有第三条是**本仓库特有**的：它逐字节比对工作树与 `github\`，并扫描本机路径/用户名泄漏。
 `FAIL` 时不要手动改 `github\`，跑 `--apply` 修。
 
-**基线数字**：`937 passed, 1 skipped`；覆盖率 ≥75%（当前 ~84.8%）。
-数字变了要在 `README.md` 与 `README.en.md` 同步改，否则文档漂移。
+**基线数字不写在这里。** `docs/README.md` 规定测试数与覆盖率的唯一来源是
+`.github/workflows/ci.yml` 里 `test` job 的运行输出（覆盖率门槛 `--cov-fail-under=75`
+就在同一步里），镜像文件数只看 `check_release_mirror.py` 自己的输出。本文件曾冻结
+`937 passed / ~84.8%`，而代码早已不同——任何抄进文档的快照都会在下一轮变成谎言。
 
 ---
 

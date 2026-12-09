@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   AGENT_TOOL_DECLARATIONS,
@@ -136,39 +138,72 @@ describe('chatToolDeclarations', () => {
       'create_directory',
       'move_path',
       'sequential_thinking',
+      'plan_write',
       'memory_read_notes',
       'memory_add_note',
       'memory_remove_note',
+      'kb_list',
+      'kb_search',
+      'kb_read',
+      'kb_manage',
       'write_file',
       'edit_file',
       'run_command',
     ]);
   });
 
-  it('offers nothing that touches the filesystem without a folder', () => {
-    // No folder ⇒ no file tools at all. That is the whole difference between a
-    // plain chat and a project chat.
-    expect(chatToolDeclarations({ toolRoot: null })).toEqual([]);
-    expect(chatToolDeclarations({ toolRoot: '   ' })).toEqual([]);
+  it('offers the rootless built-ins without a folder, and nothing that touches the filesystem', () => {
+    // No folder ⇒ no file tools; the knowledge/memory/thinking tools still work
+    // because they only read or write the launcher's own store.
+    expect(chatToolDeclarations({ toolRoot: null }).map((tool) => tool.function.name)).toEqual([
+      'sequential_thinking',
+      'plan_write',
+      'memory_read_notes',
+      'memory_add_note',
+      'memory_remove_note',
+      'kb_list',
+      'kb_search',
+      'kb_read',
+      'kb_manage',
+    ]);
+    expect(chatToolDeclarations({ toolRoot: '   ' }).map((tool) => tool.function.name)).toEqual([
+      'sequential_thinking',
+      'plan_write',
+      'memory_read_notes',
+      'memory_add_note',
+      'memory_remove_note',
+      'kb_list',
+      'kb_search',
+      'kb_read',
+      'kb_manage',
+    ]);
   });
 
-  it('offers web search only when it is both enabled and configured', () => {
-    const configured = chatToolDeclarations({
+  it('offers web search when the global flag and backend availability are both true', () => {
+    /*
+      可用性由**后端**判定（`GET /api/system/config` 的 `web_search_available`，
+      来自 `core.web_fetch.gate_reason()`），不再看端点是否非空：默认服务商
+      wikipedia 免端点，端点为空也必须能声明 `web_search`。
+    */
+    const available = chatToolDeclarations({
       toolRoot: ROOT,
       webSearchEnabled: true,
-      webSearchConfigured: true,
+      webSearchAvailable: true,
     }).map((tool) => tool.function.name);
-    expect(configured).toContain('web_search');
+    expect(available).toContain('web_search');
 
-    const halfConfigured = chatToolDeclarations({ toolRoot: ROOT, webSearchEnabled: true }).map(
-      (tool) => tool.function.name,
-    );
-    expect(halfConfigured).not.toContain('web_search');
+    // 后端判定不可用（如 searxng 缺端点、tavily 缺 key、总开关关闭）：不声明。
+    const unavailable = chatToolDeclarations({
+      toolRoot: ROOT,
+      webSearchEnabled: true,
+      webSearchAvailable: false,
+    }).map((tool) => tool.function.name);
+    expect(unavailable).not.toContain('web_search');
 
     const disabled = chatToolDeclarations({
       toolRoot: ROOT,
       webSearchEnabled: false,
-      webSearchConfigured: true,
+      webSearchAvailable: true,
     }).map((tool) => tool.function.name);
     expect(disabled).not.toContain('web_search');
   });
@@ -178,26 +213,27 @@ describe('chatToolDeclarations', () => {
     const open = chatToolDeclarations({
       toolRoot: ROOT,
       webSearchEnabled: true,
-      webSearchConfigured: true,
+      webSearchAvailable: true,
     }).map((tool) => tool.function.name);
     expect(open).toContain('web_search');
     expect(open).toContain('web_fetch');
 
-    // Endpoint missing: neither outbound tool is declared — declaring the fetch
-    // while the search waits for the endpoint would split "what may leave the
-    // machine" across two switches.
-    const halfConfigured = chatToolDeclarations({
+    // Backend says unavailable: neither outbound tool is declared — declaring the
+    // fetch while the search waits for a prerequisite would split "what may leave
+    // the machine" across two switches.
+    const unavailable = chatToolDeclarations({
       toolRoot: ROOT,
       webSearchEnabled: true,
+      webSearchAvailable: false,
     }).map((tool) => tool.function.name);
-    expect(halfConfigured).not.toContain('web_search');
-    expect(halfConfigured).not.toContain('web_fetch');
+    expect(unavailable).not.toContain('web_search');
+    expect(unavailable).not.toContain('web_fetch');
 
     // Global switch off: same.
     const disabled = chatToolDeclarations({
       toolRoot: ROOT,
       webSearchEnabled: false,
-      webSearchConfigured: true,
+      webSearchAvailable: true,
     }).map((tool) => tool.function.name);
     expect(disabled).not.toContain('web_fetch');
   });
@@ -217,14 +253,57 @@ describe('chatToolDeclarations', () => {
     expect(narrowed).toEqual(['read_file', 'run_command']);
   });
 
-  it('offers nothing without an authorized folder', () => {
-    expect(chatToolDeclarations({ toolRoot: '' })).toEqual([]);
+  it('offers only the rootless built-ins without an authorized folder', () => {
+    // No folder no longer means no tools: sequential_thinking, memory_* and kb_*
+    // take no path and touch no filesystem path, so they stay available.
+    expect(
+      chatToolDeclarations({ toolRoot: '' }).map((tool) => tool.function.name),
+    ).toEqual([
+      'sequential_thinking',
+      'plan_write',
+      'memory_read_notes',
+      'memory_add_note',
+      'memory_remove_note',
+      'kb_list',
+      'kb_search',
+      'kb_read',
+      'kb_manage',
+    ]);
   });
 
   it('server-side --tools still wins over every client declaration', () => {
     expect(
       chatToolDeclarations({ declaredTools: ['read_file'], toolRoot: ROOT }),
     ).toEqual([]);
+  });
+});
+
+describe('the chat page wires the gate at the call site', () => {
+  /*
+    纯函数测试只证明"传对参数时行为正确"，不证明调用点传的参数来自后端。
+    AGENTS §2.49 / `test_frontend_contracts.py` 的调用点门禁是这里的模板：
+    对源码钉住 ChatPage 的发送链，而不是只测 `chatToolDeclarations`。
+
+    - 可用性读后端字段，不再出现 `web_search_endpoint`；
+    - `webSearchEnabled` 仍是"全局开关 AND 本会话 params.web_search === true"，
+      即一次勾选了联网搜索的发送必须带着它。
+  */
+  const source = readFileSync(
+    path.resolve(__dirname, '..', 'src', 'features', 'chat', 'ChatPage.tsx'),
+    'utf-8',
+  );
+
+  it('reads availability from the backend, not the endpoint', () => {
+    expect(source).toContain('web_search_available');
+    expect(source).not.toContain('web_search_endpoint');
+  });
+
+  it('gates the send on the global flag AND the conversation checkbox', () => {
+    expect(source).toContain('Boolean(config.data?.web_search_enabled)');
+    expect(source).toContain('settings.params.web_search === true');
+    // 该布尔值必须真的进入请求（`useChatStream` 的 `webSearchEnabled`）。
+    expect(source).toContain('webSearchEnabled:');
+    expect(source).toContain('webSearchAvailable,');
   });
 });
 
@@ -399,9 +478,14 @@ describe('selectToolDeclarations', () => {
       'create_directory',
       'move_path',
       'sequential_thinking',
+      'plan_write',
       'memory_read_notes',
       'memory_add_note',
       'memory_remove_note',
+      'kb_list',
+      'kb_search',
+      'kb_read',
+      'kb_manage',
       'write_file',
       'edit_file',
       'run_command',

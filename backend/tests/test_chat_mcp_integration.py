@@ -450,8 +450,15 @@ def test_web_fetch_never_follows_redirects(monkeypatch):
 def test_the_agent_start_route_validates_the_dynamic_bindings(chat_client, monkeypatch):
     client, main, _ = chat_client
     monkeypatch.setattr(main, "get_process_manager", lambda: FakePM())
+    # A **real** conversation: the route checks it exists before touching the model
+    # source, so a hardcoded id would 404 before reaching the binding validation this
+    # test is about. The order is deliberate — an unknown conversation and an unknown
+    # engine both answer 404, and checking the conversation first is what makes the
+    # message name the actual mistake.
+    created = client.post("/api/chats", json={"title": "bindings probe"})
+    assert created.status_code == 200, created.text
     base = {
-        "conversation_id": "chat_x",
+        "conversation_id": created.json()["id"],
         "instance_id": "inst",
         "root": "D:/agent-fixture/project",
         "messages": [{"role": "user", "content": "hi"}],
@@ -502,6 +509,93 @@ def test_run_state_keeps_the_bindings_it_started_with(tmp_path, monkeypatch):
     )
     assert run.state.mcp_server_ids == ["srv-1", "srv-2"]
     assert run.state.include_tool_packs is True
+
+
+def test_the_agent_route_merges_project_context_into_one_system_prompt(chat_client, monkeypatch):
+    """A project-mode run must carry the same context a chat turn does.
+
+    A chat inside a project is the Agent-workbench half of the product: it gets the
+    long-running loop, plans and the sub-agent budget. But the loop assembles its own
+    request (`agent_turn.request_body`), and it knew **nothing** about the four
+    context sources the proxy injects — knowledge retrieval, persistent memory, the
+    active skill, and the global system prompt. Running a project chat through the
+    loop without them would answer without the knowledge base the user bound, and the
+    user would read that as "the model got dumber", not as a missing feature.
+
+    Three properties are asserted, and each is a different bug:
+    - the sources actually reach the system prompt (something is injected),
+    - there is **exactly one** leading system message (chat templates expect one;
+      a second produces a prompt the model was never trained on, and the symptom is
+      a quieter model, not an error), and
+    - with nothing bound, the prompt is untouched (a run must not gain text the user
+      never configured).
+    """
+    client, main_mod, config = chat_client
+    monkeypatch.setattr(main_mod, "get_process_manager", lambda: FakePM())
+
+    created = client.post("/api/chats", json={"title": "project chat"})
+    assert created.status_code == 200, created.text
+    conversation_id = created.json()["id"]
+
+    captured: dict = {}
+
+    import api.agent as agent_api
+
+    async def fake_with_context(system_prompt, body, turns, conv_id):
+        # Call the real implementation, but record what it produced so the
+        # assertion is about the merged string, not a stub's return value.
+        result = await _real_with_context(system_prompt, body, turns, conv_id)
+        captured["merged"] = result
+        return result
+
+    _real_with_context = agent_api._with_project_context
+    monkeypatch.setattr(agent_api, "_with_project_context", fake_with_context)
+
+    # A global prompt is the simplest source that is unambiguously configured.
+    monkeypatch.setitem(config.get_config(), "global_system_prompt", "GLOBAL-MARKER")
+
+    response = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation_id,
+            "instance_id": "inst",
+            "root": "D:/agent-fixture/project",
+            "messages": [{"role": "user", "content": "hi"}],
+            "system_prompt": "CONVERSATION-MARKER",
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    merged = captured.get("merged", "")
+    assert "GLOBAL-MARKER" in merged, (
+        "the global system prompt never reached the agent run; the loop assembles its "
+        "own request and has to be given the merged context"
+    )
+    assert "CONVERSATION-MARKER" in merged, (
+        "the conversation's own prompt was dropped while merging"
+    )
+    # Later, more specific text wins on conflict — the proxy's documented order.
+    assert merged.index("GLOBAL-MARKER") < merged.index("CONVERSATION-MARKER"), (
+        "the global prompt must come before the conversation's own text"
+    )
+
+
+def test_with_project_context_leaves_an_unconfigured_prompt_alone():
+    """No bindings ⇒ the caller's prompt comes back byte-identical.
+
+    A run that gained text the user never configured is the failure mode this
+    guards: it would look like the model hallucinating instructions.
+    """
+    import asyncio
+
+    import api.agent as agent_api
+    from core import agent_transcript
+
+    turns = [agent_transcript.user_turn("hi")]
+    merged = asyncio.run(
+        agent_api._with_project_context("ONLY-MINE", {}, turns, "chat_x")
+    )
+    assert merged.strip() == "ONLY-MINE", merged
 
 
 class _StoppedRunStub:

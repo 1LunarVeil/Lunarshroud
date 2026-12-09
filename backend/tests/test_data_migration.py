@@ -12,8 +12,11 @@ Two properties matter and neither is visible from the UI:
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import config as backend_config
@@ -158,6 +161,76 @@ def test_an_unwritable_override_falls_through_to_the_normal_chain(frozen_layout,
         os.environ.pop(backend_config.ENV_DATA_DIR, None)
     assert chosen != blocker
     assert backend_config._dir_is_writable(chosen)
+
+
+# ---------------------------------------------------------------------------
+# Source-mode override
+#
+# `LUNARSHROUD_DATA_DIR` used to be read only by `_frozen_data_dir()`, so a
+# source-mode run had no way to redirect storage and wrote into the real
+# `<repo>/data`. Source mode deliberately has **no fallback chain**: the repo
+# checkout is the default, and a broken override must fail loudly instead of
+# silently landing back on the developer's real data directory.
+# ---------------------------------------------------------------------------
+
+
+def test_source_mode_without_override_uses_the_repo_data_dir(monkeypatch):
+    monkeypatch.delenv(backend_config.ENV_DATA_DIR, raising=False)
+    assert backend_config._source_data_dir() == backend_config.PROJECT_ROOT / "data"
+
+
+def test_source_mode_override_selects_that_directory(monkeypatch, tmp_path):
+    target = tmp_path / "elsewhere"
+    monkeypatch.setenv(backend_config.ENV_DATA_DIR, str(target))
+    assert backend_config._source_data_dir() == target
+
+
+def test_source_mode_override_must_be_absolute(monkeypatch):
+    monkeypatch.setenv(backend_config.ENV_DATA_DIR, "relative/dir")
+    with pytest.raises(backend_config.DataDirError, match="absolute"):
+        backend_config._source_data_dir()
+
+
+def test_source_mode_unwritable_override_is_reported_not_ignored(monkeypatch, tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("file", encoding="utf-8")
+    monkeypatch.setenv(backend_config.ENV_DATA_DIR, str(blocker))
+    with pytest.raises(backend_config.DataDirError, match="writable"):
+        backend_config._source_data_dir()
+
+
+def test_source_mode_override_reaches_the_module_level_paths(tmp_path):
+    """The source branch must assign ``DATA_DIR`` from the override.
+
+    Run in a subprocess instead of `importlib.reload`: reloading ``config`` in
+    this process would undo ``conftest``'s session-level data-directory
+    isolation, and every later test would read/write the real ``data/``.
+    """
+    backend_dir = Path(__file__).resolve().parents[1]
+    target = tmp_path / "wired"
+    env = {
+        **os.environ,
+        backend_config.ENV_DATA_DIR: str(target),
+        "PYTHONPATH": str(backend_dir),
+    }
+    code = (
+        "import json, config; "
+        "print(json.dumps([str(config.DATA_DIR), str(config.CHATS_DB), "
+        "str(config.CONFIG_FILE)]))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(completed.stdout) == [
+        str(target),
+        str(target / "chats.db"),
+        str(target / "config.json"),
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -755,8 +755,10 @@ def probe_gguf_cached(path: str | Path, **options: Any) -> dict[str, Any] | None
 
 
 def clear_probe_cache() -> None:
+    """丢弃 GGUF 解析缓存（含词表签名缓存）。两者都是纯派生的可再生结果。"""
     with _CACHE_LOCK:
         _CACHE.clear()
+        _VOCAB_CACHE.clear()
 
 
 # ========== 配套文件发现 ==========

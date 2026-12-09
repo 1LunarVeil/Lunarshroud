@@ -40,6 +40,13 @@ async function setScale(page: import('@playwright/test').Page, scale: number) {
   expect(status, 'the scale write was refused').toBe(200);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-testid="nav-chat"]', { timeout: 20_000 });
+  /*
+    Keep the shared boot contract: the scale is applied in an effect **after**
+    `GET /api/system/config` resolves, so `nav-chat` existing is not "the layout
+    is on screen". Without this wait a loaded suite measures the default scale and
+    reports "1.25 was not applied" — the exact race `helpers.boot` documents.
+  */
+  await page.waitForSelector('html[data-hydrated="true"]', { timeout: 20_000 });
 }
 
 /**

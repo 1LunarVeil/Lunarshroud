@@ -1,10 +1,20 @@
 # RAG with LunarShroud
 
+> **Scope note (2026-12-08).** This page covers the **llama.cpp server-side
+> building blocks** the launcher exposes as parameters. LunarShroud now also
+> ships a **complete local knowledge base** — extraction, chunking, embedding,
+> trigram FTS + vector hybrid retrieval, reranking and citations — so the older
+> framing below ("a RAG pipeline is those blocks plus a client") is no longer the
+> whole picture. For the shipped feature, its quotas, retrieval quality
+> measurements and failure recovery, read
+> **[KNOWLEDGE_BASE.md](KNOWLEDGE_BASE.md)** first; come back here when you want
+> to know which upstream flags and endpoints the whole thing rests on.
+
 llama.cpp has no "enable RAG" switch, and this launcher deliberately does not
-invent one. What llama.cpp actually provides is a set of **server-side
-building blocks**; a RAG pipeline is those blocks plus a client that does the
-chunking, indexing and retrieval. This document says which blocks exist, how
-the launcher exposes them, and where the boundary is.
+invent one at the engine level. What llama.cpp actually provides is a set of
+**server-side building blocks**; the launcher's knowledge base is those blocks
+plus its own extraction, chunking, indexing and retrieval layer. This document
+says which blocks exist and how the launcher exposes them.
 
 Verified against llama.cpp `0.7.0-dev (build 11698)` on an 8 GB laptop GPU.
 
@@ -39,7 +49,8 @@ intent, not tuning:
 Recipes never set context size, layer counts, batch sizes or VRAM tiers, and
 never a model path. That is a deliberate line: tuned numbers drift with every
 llama.cpp release, which is also why this project has **no built-in preset
-templates** (see the module docstring of `backend/core/preset_store.py`).
+templates** (the preset feature was removed entirely on 2026-11-29; the
+replacement is per-model remembered settings stored in `model-defaults/`).
 Recipes whose flags your build does not have are disabled in the UI, with the
 reason in the tooltip — the same capability judgement that governs the command
 line.
@@ -96,11 +107,22 @@ instead of leaving a bare exit code.
 
 ## What the launcher does not do
 
-- No indexing, chunking, vector store or retrieval UI. That is client-side
-  work; embedding a specific vector database here would age badly.
-- No model downloading. v0.7.0's Web UI model manager can download models, but
-  Chat's WebUI mode embeds that UI in a sandboxed iframe (scripts, forms,
-  same-origin) which does not include downloads — use the external-browser
-  button in the Chat toolbar for that, or the launcher's own model library page
-  to inspect what is already on disk. Native Chat is the default mode.
-- No built-in presets or tuned VRAM tiers, for the drift reason above.
+> **Corrected 2026-12-08.** This section used to claim "no indexing, chunking,
+> vector store or retrieval UI". That was true when it was written and has been
+> false since the knowledge base shipped: `backend/core/knowledge_{extract,
+> indexer,store,retrieval,services}.py`, `api/knowledge.py` (14 routes) and
+> `ui/src/features/knowledge/` all exist. The list below is what is *actually*
+> still out of scope.
+
+- **No semantic chunking.** Chunking is fixed-length with paragraph/newline
+  alignment, overlap, and heading/page metadata. Real topic-boundary detection
+  needs one embedding per candidate boundary, which multiplies indexing cost;
+  see the measurements and reasoning in `KNOWLEDGE_BASE.md`.
+- **No automatic model downloading for embedding/rerank.** You point the library
+  at an existing GGUF. The opt-in model downloader (off by default, user-supplied
+  source) is a separate feature and does not choose an embedding model for you.
+- **No cross-knowledge-base reranking as one pool.** Each base ranks its own
+  hits; the merge is score-first across bases within a single merged context
+  budget (`MAX_CONTEXT_CHARS`), which does **not** grow with the number of bound
+  bases. See `knowledge_retrieval._merge_candidates`.
+- **No built-in presets or tuned VRAM tiers**, for the drift reason above.

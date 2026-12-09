@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/Button';
 import { Field, Switch } from '@/components/ui/Input';
 import type { AppConfig } from '@/lib/api/types';
 import { fileToBackgroundDataUrl } from '@/features/settings/persona';
+import { WALLPAPER_FADE_MASK, wallpaperBackgroundSize } from '@/lib/utils';
 
 /**
  * Wallpaper panel (2026-11-29).
@@ -141,14 +142,20 @@ export function WallpaperField({
         <PreviewCard
           title={translate('settings.wallpaperPreviewChat')}
           image={image}
-          visibility={visibility}
+          // **The same rule the real layer applies** (`App.tsx`), not a second
+          // interpretation: in a conversation the picture's alpha is
+          // `min(page visibility, conversation visibility)`. The previous version
+          // painted an *extra* canvas scrim at `1 - conversationVisibility / 100`,
+          // which is the old "veil thickness" semantic — it made the preview show
+          // the picture fading in as the slider went **down**, i.e. exactly the
+          // opposite of what the app does. A preview that contradicts the render
+          // is worse than no preview (AGENTS §2.55: one layer, one mapping).
+          visibility={Math.min(visibility, conversationVisibility)}
           blur={blur}
           fit={fit}
           position={position}
           fade={fade}
-          // The conversation card shows *both* numbers: the picture at its page
-          // visibility, under the same canvas scrim the transcript applies.
-          scrimOpacity={1 - conversationVisibility / 100}
+          scrimOpacity={0}
         />
       </div>
 
@@ -287,17 +294,13 @@ function PreviewCard({
           className="absolute inset-0"
           style={{
             backgroundImage: `url("${image}")`,
-            backgroundSize: fit === 'fill' ? '100% 100%' : fit === 'tile' ? 'auto' : fit,
+            backgroundSize: wallpaperBackgroundSize(fit),
             backgroundPosition: position,
             backgroundRepeat: fit === 'tile' ? 'repeat' : 'no-repeat',
             filter: blur > 0 ? `blur(${blur}px)` : undefined,
             opacity: Math.min(1, Math.max(0, visibility / 100)),
-            maskImage: fade
-              ? 'linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)'
-              : undefined,
-            WebkitMaskImage: fade
-              ? 'linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)'
-              : undefined,
+            maskImage: fade ? WALLPAPER_FADE_MASK : undefined,
+            WebkitMaskImage: fade ? WALLPAPER_FADE_MASK : undefined,
           }}
         />
       ) : (

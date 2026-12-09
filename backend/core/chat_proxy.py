@@ -13,6 +13,7 @@ FastAPI 的 app/router，也不依赖任何模块级全局（会话令牌、端�
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
@@ -440,6 +441,9 @@ def instance_api_key(inst: Any) -> str:
     ``extra_args`` can append ``--api-key`` after the panel parameters; the
     instance's argv is the authoritative command line, so the proxy must use the
     same last-wins value llama-server received.
+
+    2026-12-07：多引擎通道移除后这里只剩本机实例一种来源。`EngineTarget` 与
+    `engine_registry.api_key_for` 一并删除——同一个密钥不再有两个权威。
     """
     key = str((inst.params or {}).get("api_key") or "").strip()
     argv = getattr(inst, "argv", None) or []
@@ -514,20 +518,43 @@ async def count_chat_tokens(client: Any, base: str, inst: Any, text: str) -> int
 
 
 async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
-    """把历史裁进模型的真实上下文窗口；返回被裁掉的轮数。
+    """把历史裁进模型的真实上下文窗口；返回被裁掉的条数。
+
+    两层边界按顺序生效，且都作用在**同一份** ``payload["messages"]`` 上：
+
+    1. ``context_max_messages`` 先按条数截断（0 = 不限），保留开头 system 与最后
+       一条消息；
+    2. 再按 token 预算裁剪。``context_truncate_percent`` 把可用预算缩到
+       ``(100 - percent)%``，即"最多允许丢掉预算里的这么多"；
+    3. 预算仍不够且配置了 ``context_compress_model`` 时，用同一个本地实例把较早
+       的轮次总结成一条 system 消息（``context_compress_threshold`` 控制触发点）。
+
+    压缩不可用或失败时静默降级为裁剪——**这一轮必须继续**，但调用方（路由）会
+    在裁剪发生且没有压缩模型时把原因写进响应头，用户看得到"为什么丢了内容"。
 
     上下文未知（``ctx_size`` 拿不到）时**不裁**：宁可按原样发出去让上游报错，
     也不要凭一个猜的窗口丢用户的内容。``/tokenize`` 失败会直接抛出——静默降级
     成估算值就等于悄悄放弃"按 token 计量"这个前提。
     """
+    from config import get_config
+
     from core import chat_context
+
+    cfg = get_config()
+    messages = payload["messages"]
+    max_messages = _config_int(cfg, "context_max_messages", 0, 0, CHAT_MAX_MESSAGES)
+    messages, dropped_messages = chat_context.limit_messages(messages, max_messages)
+    payload["messages"] = messages
 
     context_size = chat_context.context_size_of(inst)
     if context_size <= 0:
-        return 0
+        return dropped_messages
     budget = chat_context.token_budget(context_size, payload)
     if budget <= 0:
-        return 0
+        return dropped_messages
+    truncate_percent = _config_int(cfg, "context_truncate_percent", 0, 0, 90)
+    effective_budget = max(1, budget * (100 - truncate_percent) // 100)
+
     base = upstream_base(inst)
     client = httpx.AsyncClient(trust_env=False, timeout=15.0)
     try:
@@ -554,21 +581,192 @@ async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
         original = await chat_context.measure_messages(
             payload["messages"], count_text
         )
-        if original <= budget:
-            return 0
+        if original <= effective_budget:
+            return dropped_messages
+
+        compress_model = _resolve_compress_model(
+            str(cfg.get("context_compress_model") or "").strip(),
+            payload,
+            inst,
+        )
+        threshold = _config_int(cfg, "context_compress_threshold", 80, 1, 100)
+        if compress_model and original * 100 >= effective_budget * threshold:
+            compressed = await _try_compress(
+                inst, base, compress_model, payload["messages"]
+            )
+            if compressed is not None:
+                payload["messages"] = compressed
+                original = await chat_context.measure_messages(compressed, count_text)
+                if original <= effective_budget:
+                    return dropped_messages
 
         kept, dropped, final = await chat_context.fit_messages_to_context(
-            payload["messages"], budget, count_text
+            payload["messages"], effective_budget, count_text
         )
         # 裁到只剩"system + 当前问题"还装不下：这不是历史太长，是窗口或这条
         # 输入本身的问题。必须说清楚，而不是继续丢内容或让上游回一句看不懂的话。
-        if final > budget and len(kept) <= 2:
+        if final > effective_budget and len(kept) <= 2:
             raise HTTPException(
                 400,
                 f"this prompt alone needs about {final} tokens but the context window is "
                 f"{context_size}; raise ctx_size or shorten the message",
             )
         payload["messages"] = kept
-        return dropped
+        return dropped_messages + dropped
     finally:
         await client.aclose()
+
+
+# 压缩摘要的提示词。只要求保留可继续推理的事实，不要求文风：摘要会进入下一轮
+# prompt，模型需要的是名字、数字、决定和未完成事项，而不是一段漂亮的复述。
+_COMPRESS_SYSTEM_PROMPT = (
+    "Summarise the conversation below for another model that will continue it. "
+    "Keep names, numbers, file paths, decisions, constraints and unfinished tasks. "
+    "Drop greetings and small talk. Reply with the summary only."
+)
+
+
+def _resolve_compress_model(configured: str, payload: dict[str, Any], inst: Any) -> str:
+    """Turn the `context_compress_model` setting into a model name the instance knows.
+
+    Three cases, and the default one is the reason this function exists:
+
+    - **`"auto"`** (the shipped default): use whatever model this instance is
+      already serving. Compression runs as a normal completion against the *same*
+      `llama-server`, so "which model" has exactly one correct answer — the one that
+      server has loaded. Requiring the user to type a second name made a working
+      feature never fire in its default state.
+    - **A concrete name**: honoured as-is (a server may expose several aliases).
+    - **Empty**: compression off, truncation only.
+
+    Resolution reads three signals in order, because none is always present:
+    the request payload's own `model` (what the client asked for), the instance's
+    configured model, and finally `""`. An empty result means "do not compress" —
+    guessing a name would send a 404 to the upstream and log it on every turn.
+    """
+    if configured != "auto":
+        return configured
+    requested = payload.get("model")
+    if isinstance(requested, str) and requested.strip():
+        return requested.strip()
+    instance_model = getattr(inst, "model", None)
+    if isinstance(instance_model, str) and instance_model.strip():
+        return instance_model.strip()
+    params = getattr(inst, "params", None)
+    if isinstance(params, dict):
+        from_params = params.get("model")
+        if isinstance(from_params, str) and from_params.strip():
+            return from_params.strip()
+    return ""
+
+
+def _config_int(cfg: dict[str, Any], key: str, default: int, low: int, high: int) -> int:
+    """Read one integer setting, clamped; a damaged value falls back to the default."""
+    value = cfg.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return min(high, max(low, value))
+
+
+async def _try_compress(
+    inst: Any,
+    base: str,
+    model: str,
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Summarise older turns through the **same local instance**; never raise.
+
+    A compression failure must not fail the turn: the caller falls back to plain
+    truncation. Returning ``None`` (rather than an exception) is what makes that
+    the only possible behaviour here.
+    """
+    from core import chat_context
+
+    headers = {"Content-Type": "application/json"}
+    key = instance_api_key(inst)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+
+    async def summarize(older: list[dict[str, Any]]) -> str:
+        lines: list[str] = []
+        for message in older:
+            text = chat_context._message_text(message)  # noqa: SLF001 - same package
+            if text.strip():
+                lines.append(f"{message.get('role', 'user')}: {text.strip()}")
+        if not lines:
+            return ""
+        client = httpx.AsyncClient(trust_env=False, timeout=120.0)
+        try:
+            response = await client.post(
+                f"{base}/v1/chat/completions",
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": _COMPRESS_SYSTEM_PROMPT},
+                        {"role": "user", "content": "\n\n".join(lines)},
+                    ],
+                    "stream": False,
+                    "temperature": 0.2,
+                    # 摘要不是答案：给它足够写清事实的额度，但别让它吃掉整段预算。
+                    "max_tokens": 1024,
+                },
+                headers=headers,
+            )
+        except httpx.HTTPError:
+            return ""
+        finally:
+            await client.aclose()
+        if response.status_code != 200:
+            return ""
+        try:
+            data = response.json()
+            content = data["choices"][0]["message"].get("content")
+        except (ValueError, KeyError, IndexError, TypeError):
+            return ""
+        return content if isinstance(content, str) else ""
+
+    try:
+        return await chat_context.compress_messages(messages, summarize)
+    except Exception:  # noqa: BLE001 - compression is best-effort, truncation is the floor
+        return None
+
+
+async def read_first_stream_chunk(
+    upstream: Any, timeout_ms: int
+) -> tuple[Any, bytes | None]:
+    """Read the first raw SSE chunk, bounded by ``first_token_timeout_ms``.
+
+    A local model that never produces a token used to leave the UI in
+    "generating" forever: ``read=None`` on the upstream client is deliberate (a
+    generation may run for minutes), so *nothing* bounded the wait for the first
+    byte. ``timeout_ms <= 0`` disables the bound.
+
+    The chunk is read **before** the ``StreamingResponse`` is constructed so a
+    timeout can still be a readable 504 instead of a 200 whose body never starts.
+    The caller relays ``first_chunk`` before the rest of ``iterator`` so no token
+    is lost.
+    """
+    iterator = upstream.aiter_raw()
+    try:
+        if timeout_ms > 0:
+            first = await asyncio.wait_for(
+                iterator.__anext__(), timeout=timeout_ms / 1000
+            )
+        else:
+            first = await iterator.__anext__()
+    except TimeoutError:
+        close = getattr(iterator, "aclose", None)
+        if close is not None:
+            try:
+                await close()
+            except (RuntimeError, StopAsyncIteration):
+                pass
+        raise HTTPException(
+            504,
+            f"llama-server did not send the first token within {timeout_ms} ms; "
+            "raise first_token_timeout_ms in Settings if the model is slow to start",
+        ) from None
+    except StopAsyncIteration:
+        return iterator, None
+    return iterator, first
+

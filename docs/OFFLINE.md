@@ -1,8 +1,10 @@
 # Offline contract
 
 LunarShroud is a **local launcher**: once installed, every launcher feature must
-work with no internet connection. This is a product invariant, not a best-effort
-goal. The automated guard is `backend/tests/test_offline_contract.py`.
+work with no internet connection *unless the user opts into an outbound feature
+below*. This is a product invariant, not a best-effort goal; "local data" does not
+mean "the app never sends a request", and search ships on. The automated guard is
+`backend/tests/test_offline_contract.py`.
 
 ## What never needs the network
 
@@ -26,12 +28,31 @@ goal. The automated guard is `backend/tests/test_offline_contract.py`.
 - Backups are local files under `DATA_DIR/backups/`; restore is verified and
   applied at the next startup. No cloud backup or remote account is involved.
 
-## The one external interaction
+## The one non-opted-in external interaction
+
+The opt-in network features (search, fetch, MCP, the model downloader) are listed
+below. Everything else works without a connection. Registered inference engines
+used to be a fourth exit and were removed on 2026-12-07 — see the section below;
+this sentence still named them until 2026-12-08, contradicting its own later
+paragraph. One thing is not a feature switch:
 
 `ui/src/features/help/HelpPage.tsx` contains links to llama.cpp releases and related public
 documentation. They are ordinary user-clicked `<a target="_blank">` links that
 open in the system browser. The app does not fetch them, and the UI remains
 fully usable when they are unavailable.
+
+## Registered engines were an outbound channel (removed 2026-12-07)
+
+This section used to describe a registry of user-supplied OpenAI-compatible
+engines (vLLM / SGLang / LM Studio on another host). **That channel is gone** —
+see `docs/ENGINES.md` for why. With it goes the corresponding outbound exit: the
+launcher no longer talks to any inference server other than the `llama-server` it
+starts itself, over loopback.
+
+The remaining outbound exits are unchanged: user-clicked documentation links, the
+optional web search, `web_fetch`, the optional model downloader, and MCP servers
+the user registers explicitly.
+
 
 ## Local prerequisites (not network dependencies)
 

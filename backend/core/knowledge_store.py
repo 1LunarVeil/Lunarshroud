@@ -14,6 +14,7 @@ import struct
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,31 @@ BASE_DEFAULTS = {
     "rerank_enabled": False,
     "rerank_model": "",
 }
+
+
+def _global_model_default(key: str) -> str:
+    """读取全局默认模型（``config.embedding_model`` / ``rerank_model``）。
+
+    读不到配置就返回空串：这是"没有默认值"，不是错误。全局值是**回落**，
+    不是第二个真相 —— 知识库自己的字段永远优先（见下面两个 helper）。
+    """
+    try:
+        raw = config.get_config().get(key, "")
+    except Exception:  # noqa: BLE001 - 配置不可读时按"未设置"处理
+        return ""
+    return str(raw or "").strip()
+
+
+def effective_embedding_model(base: dict[str, Any] | None) -> str:
+    """这个库实际使用的 embedding 模型：库内优先，否则回落到全局默认。"""
+    value = str((base or {}).get("embedding_model") or "").strip()
+    return value or _global_model_default("embedding_model")
+
+
+def effective_rerank_model(base: dict[str, Any] | None) -> str:
+    """这个库实际使用的 rerank 模型：库内优先，否则回落到全局默认。"""
+    value = str((base or {}).get("rerank_model") or "").strip()
+    return value or _global_model_default("rerank_model")
 
 
 def _db_path() -> Path:
@@ -512,6 +538,56 @@ def get_document_chunks(base_id: str, document_id: str, *, limit: int = 200) -> 
     return [dict(row) for row in rows]
 
 
+def find_chunks_by_article(
+    base_id: str,
+    document_ids: Sequence[str],
+    article: int,
+    *,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Every chunk of these documents whose `heading` names this article.
+
+    Exists because article numbers are unsearchable by meaning: a 0.6B embedding
+    model ranks `第十七条` past position 100 in a 377-chunk corpus (measured
+    2026-12-07). The heading field already holds the article, so the correct
+    lookup is a filter, not a ranking.
+
+    **Comparison is on the normalised number, not the text.** The index stores
+    `第十七条` because the marker is copied from the document; a user may type
+    `第17条`. Both arrive here as the integer 17, so no rewrite of stored data is
+    needed and a future re-index with Arabic numerals would keep working.
+
+    `document_ids` is required and is the caller's responsibility: the corpus has
+    eight documents, several with a seventeenth article, and this function cannot
+    tell which one the user meant. An empty list returns nothing — filtering by
+    "all documents" would be the unfiltered search this is meant to replace.
+    """
+    if not document_ids or article <= 0:
+        return []
+    init_db()
+    placeholders = ",".join("?" for _ in document_ids)
+    with _LOCK, closing(_connect()) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT c.id, c.document_id, c.ordinal, c.text, c.page, c.heading,
+                   c.token_estimate, d.path, d.display_name, d.kind
+            FROM chunks c JOIN documents d ON d.id = c.document_id
+            WHERE c.base_id = ? AND c.document_id IN ({placeholders})
+              AND c.heading IS NOT NULL AND c.heading != ''
+            ORDER BY c.ordinal ASC
+            """,
+            (base_id, *document_ids),
+        ).fetchall()
+    # Filtered in Python rather than SQL: the heading is Chinese numerals, and
+    # matching them in SQLite would need a regex extension or a second normalised
+    # column. The candidate set is one document's chunks (hundreds at most).
+    from core.knowledge_intent import QueryIntent
+
+    intent = QueryIntent(article=article)
+    hits = [dict(row) for row in rows if intent.heading_matches(row["heading"])]
+    return hits[: max(1, min(100, int(limit)))]
+
+
 def count_chunks(base_id: str, *, exclude_document_id: str | None = None) -> int:
     init_db()
     with _LOCK, closing(_connect()) as conn:
@@ -555,7 +631,15 @@ def replace_chunks(
     old index half-deleted.
     """
     init_db()
-    matrix = np.asarray(vectors, dtype=np.float32) if np is not None else None
+    # ``vectors is None`` means "keyword-only index": the caller embedded nothing,
+    # so the chunks are stored without an embedding. ``np.asarray(None)`` produces a
+    # 0-d array (not None), which then failed the shape check below — a keyword-only
+    # document could not be indexed at all.
+    matrix = (
+        np.asarray(vectors, dtype=np.float32)
+        if np is not None and vectors is not None
+        else None
+    )
     if matrix is not None and (matrix.ndim != 2 or matrix.shape[0] != len(chunks)):
         raise ValueError("embedding vector count does not match chunks")
     now = time.time()

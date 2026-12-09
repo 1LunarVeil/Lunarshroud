@@ -19,6 +19,17 @@ export interface ResolvedChatSettings {
   instanceId: string | null;
   model: string | null;
   /**
+   * The project this conversation belongs to, or null when ungrouped.
+   *
+   * **This is the product's mode switch** (2026-12-06): a conversation inside a
+   * project runs on the server-side Agent loop (24 turns, plan, sub-agents,
+   * approval cards, persisted turns), while an ungrouped conversation stays on the
+   * lightweight chat path (streaming, knowledge, vision, light tools). That is the
+   * "chatbox vs Agent workbench" split the product is built around, so the value is
+   * resolved here once rather than read ad hoc at each call site.
+   */
+  projectId: string | null;
+  /**
    * The authoritative binding: every base this conversation may retrieve from,
    * **in user-selected order** (the first one is the primary).
    *
@@ -49,7 +60,7 @@ export const CHAT_PARAM_DEFAULTS: Record<string, unknown> = {
 export type ChatSettingsSource = Pick<
   Conversation,
   'instance_id' | 'model' | 'knowledge_base_id' | 'params'
-> & { knowledge_base_ids?: string[] | null };
+> & { knowledge_base_ids?: string[] | null; project_id?: string | null };
 
 export function resolveChatSettings(
   conversation: ChatSettingsSource | null,
@@ -95,6 +106,7 @@ export function resolveChatSettings(
   return {
     instanceId: conversation?.instance_id ?? null,
     model: conversation?.model ?? null,
+    projectId: conversation?.project_id ?? null,
     knowledgeBaseIds,
     systemPrompt,
     thinking,

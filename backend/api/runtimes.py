@@ -31,10 +31,17 @@ async def api_list_runtimes():
     """列出已注册的运行时 profile 与默认选择。
 
     只读元数据；不会启动 llama-server，也不会改变当前实例。
+
+    每个 profile 附带**实时可用性**（``available`` / ``executable_exists`` /
+    ``availability_reason``）：持久化的 ``status`` 是注册当刻的结论，exe 被移动后
+    仍是 ``ok``，前端凭它无法判断"这一项还能不能启动"。
     """
     profiles = await asyncio.to_thread(runtime_registry.list_runtime_profiles)
     preferences = await asyncio.to_thread(runtime_registry.get_runtime_preferences)
-    return {"runtimes": profiles, "preferences": preferences.get("defaults", {})}
+    enriched = [
+        {**profile, **runtime_registry.runtime_availability(profile)} for profile in profiles
+    ]
+    return {"runtimes": enriched, "preferences": preferences.get("defaults", {})}
 
 
 @router.post("/api/runtimes")
@@ -80,6 +87,23 @@ async def api_set_runtime_preferences(body: dict):
         except (ValueError, OSError):
             LOGGER.exception("could not mirror default runtime into llama_server_path")
     return preferences
+
+
+@router.post("/api/runtimes/{runtime_id}/relocate")
+async def api_relocate_runtime(runtime_id: str, body: dict):
+    """把失效 profile 重新指向移动后的 llama-server.exe。
+
+    body: {path}
+    保留 profile id（见 ``runtime_registry.relocate_runtime``），默认偏好与历史
+    引用不失效。若新路径已注册，合并到已有 profile。
+    """
+    path = str(body.get("path") or body.get("executable_path") or "").strip()
+    if not path or len(path) > 4096:
+        raise HTTPException(400, "runtime executable path is required")
+    try:
+        return await asyncio.to_thread(runtime_registry.relocate_runtime, runtime_id, path)
+    except (ValueError, KeyError, OSError) as error:
+        raise _runtime_error(error) from error
 
 
 @router.post("/api/runtimes/{runtime_id}/probe")

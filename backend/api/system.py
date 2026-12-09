@@ -35,6 +35,27 @@ from fastapi import APIRouter, HTTPException, Query
 
 router = APIRouter()
 
+# `GET /api/system/config` 追加的**派生**字段（2026-12）。
+#
+# 它们不是配置项：不写入 `config.json`，也不在 `DEFAULT_CONFIG` 里。
+# `web_search_available` / `web_search_unavailable_reason` 由后端现场调用
+# `core.web_fetch.gate_reason()` 计算；前端据此决定聊天框联网搜索图标的可用性，
+# 不再用「端点是否非空」自行推断（默认服务商 wikipedia 免端点）。
+# `web_search_key_configured` 是密钥脱敏后的替身：GET/PUT 都不回传
+# `web_search_api_key` 本身（AGENTS §2.40），页面只能知道"是否已配置"。
+# `shortcuts` 是快捷键目录（动作、配置键、默认值与当前值）：设置页与窗口级
+# 处理函数都从这里取，避免在 UI 里再维护第二张绑定表。
+# 设置页会把整份 GET 响应播种进草稿再整体 PUT 回来，所以 PUT 必须忽略它们，
+# 否则会被 `update_config` 当成未知键 400。
+DERIVED_CONFIG_FIELDS = frozenset(
+    {
+        "web_search_available",
+        "web_search_unavailable_reason",
+        "web_search_key_configured",
+        "shortcuts",
+    }
+)
+
 
 @router.get("/api/system/health")
 async def api_system_health():
@@ -73,23 +94,49 @@ async def api_system_ready(
 async def api_get_config():
     """获取全局配置（凭据字段已脱敏）。
 
-    ``api_server_key`` 是网关的 Bearer 凭据，**不得回传给页面**：
-    ``api_server_admin.py`` 的状态端点在 2026-10 就确立了这条规则（只回
-    ``key_configured`` 布尔），``frontend/js/settings.js`` 的密码输入框也写死
-    ``value=""`` 并注明"后端也不回传它"。但这个端点一直直接返回
-    ``get_config()``，于是同一份密钥通过另一条路径进了 WebView 的 JS 内存
-    （2026-11-03 实测：``GET /api/system/config`` 的响应体里能看到明文）。
+    ``api_server_key`` 与 ``web_search_api_key`` 都是凭据，**不得回传给页面**
+    （AGENTS §2.40：密钥字段在每一条响应上都要脱敏）。``api_server_admin.py``
+    的状态端点在 2026-10 就确立了这条规则（只回 ``key_configured`` 布尔）；
+    ``web_search_api_key`` 曾经漏掉，以明文随本端点返回（2026-12-04 审计
+    finding 2，README 的"密钥不出现在 API 响应"承诺因此不成立）。现在两者都
+    被清空，联网搜索侧额外给出 ``web_search_key_configured`` 布尔。
 
-    契约保持"键在、值为空串"，**不新增键**：前端按 `DEFAULT_CONFIG` 的形状
-    渲染表单，缺键会让设置页显示出未定义的输入框；而**多**一个键会打破
-    `frontend/tests/browser/deep-paths.test.mjs` 的"每个配置键都能在设置页
-    编辑"断言（那个键没有对应的 `data-field` 输入）。空串正好等价于
-    "留空 = 保持不变"，与 ``frontend/js/settings.js`` 的保存逻辑一致；
-    "是否已设置"由 ``GET /api/api-server/status`` 的 ``key_configured`` 回答。
+    契约保持"键在、值为空串"：前端按 `DEFAULT_CONFIG` 的形状渲染表单，缺键会让
+    设置页显示出未定义的输入框。派生字段（见下）是唯一的例外：它们不在
+    `DEFAULT_CONFIG` 里、不落盘、不参与 PUT，因此不会让设置页出现"无对应
+    `data-field` 的配置键"。空串正好等价于"留空 = 保持不变"，与
+    ``frontend/js/settings.js`` 的保存逻辑一致；"是否已设置"由
+    ``web_search_key_configured``（联网搜索）与
+    ``GET /api/api-server/status`` 的 ``key_configured``（网关）回答。
     """
-    cfg = dict(get_config())
-    if str(cfg.get("api_server_key") or ""):
-        cfg["api_server_key"] = ""
+    raw = dict(get_config())
+    # 联网搜索可用性：**后端是唯一真相**（2026-12 缺陷修复）。
+    #
+    # 前端曾用「`web_search_endpoint` 非空」判断图标能否点击；而后端门禁只在
+    # 服务商 `needs_endpoint`（searxng/custom）或 `needs_key`（tavily）时才要求
+    # 对应项，默认的 `wikipedia` 免端点免密钥 —— 于是搜索完全可用、图标却永久
+    # 禁用。这里把 `gate_reason()` 的判定与可读原因直接下发：判定只有一份，
+    # 前端不再复制。
+    #
+    # 用**未脱敏**的配置判定：脱敏会清空密钥，若拿脱敏后的副本判定，`tavily`
+    # 会被误报成"缺 API Key"。
+    from core import web_fetch
+
+    reason = web_fetch.gate_reason(raw)
+
+    cfg = dict(raw)
+    # 两条凭据一并脱敏。`web_search_key_configured` 先从未脱敏副本取值，
+    # 保证它回答的是"库里有没有"，而不是"脱敏后还剩没剩"。
+    cfg["web_search_key_configured"] = bool(str(raw.get("web_search_api_key") or ""))
+    for secret in ("api_server_key", "web_search_api_key"):
+        if str(cfg.get(secret) or ""):
+            cfg[secret] = ""
+    cfg["web_search_available"] = reason is None
+    cfg["web_search_unavailable_reason"] = reason
+    # 快捷键目录。设置页渲染它、窗口级处理函数按它匹配按键 —— 只有这一份。
+    from core import shortcuts
+
+    cfg["shortcuts"] = shortcuts.describe(raw)
     return cfg
 
 
@@ -106,12 +153,13 @@ async def api_update_config(body: dict):
     同步失败不回滚配置保存：路径本身是有效设置，而注册表同步只是尽力而为，
     失败时保留"配置路径可用、注册表未跟随"的降级状态（启动仍按配置路径走）。
 
-    **空串 ``api_server_key`` 表示"保持不变"，不是"清空"。** GET 端点从不回传
-    密钥（见上），而设置页把整份响应播种进草稿再整体 PUT 回来 —— 于是"改个
-    端口后保存"会把用户已配置的网关密钥静默覆盖成空串，网关在下一次请求起
-    不再要求 Bearer（2026-11-23 前端审计复现）。要真正清除密钥用
-    ``DELETE /api/api-server/key``，那是独立路由，语义明确，不会在任何"保存
-    设置"的路径上被顺带触发。
+    **空串凭据表示"保持不变"，不是"清空"。** GET 端点从不回传
+    ``api_server_key`` / ``web_search_api_key``（见上），而设置页把整份响应
+    播种进草稿再整体 PUT 回来 —— 于是"改个端口后保存"会把用户已配置的密钥
+    静默覆盖成空串（2026-11-23 前端审计复现）。要真正清除密钥必须走独立路由：
+    网关用 ``DELETE /api/api-server/key``，联网搜索用
+    ``DELETE /api/system/web-search/key``。两条路由都有明确名字，不会被任何
+    "保存设置"的路径顺带触发（AGENTS §2.40）。
 
     **响应同样做脱敏。** 这个端点返回的是 `update_config()` 的完整配置，曾经
     把库里的密钥原样回显 —— GET 脱敏了、PUT 又漏出来，等于白做（引擎审计 F4）。
@@ -119,8 +167,13 @@ async def api_update_config(body: dict):
     import main
 
     updates = dict(body)
-    if not str(updates.get("api_server_key") or ""):
-        updates.pop("api_server_key", None)
+    for secret in ("api_server_key", "web_search_api_key"):
+        if not str(updates.get(secret) or ""):
+            updates.pop(secret, None)
+    # 设置页把 GET 的整份响应播种进草稿再整体 PUT 回来；派生字段不是配置项，
+    # 必须在这里剔除，否则 `update_config` 会以「不支持的配置项」400 拒绝整次保存。
+    for derived in DERIVED_CONFIG_FIELDS:
+        updates.pop(derived, None)
 
     updated = update_config(updates)
     if "llama_server_path" in updates:
@@ -136,9 +189,22 @@ async def api_update_config(body: dict):
     # Same redaction as the GET. The contract "the key never leaves the backend" has to
     # hold on every response, not just the one that was audited in 2026-11-03.
     response = dict(updated)
-    if str(response.get("api_server_key") or ""):
-        response["api_server_key"] = ""
+    for secret in ("api_server_key", "web_search_api_key"):
+        if str(response.get(secret) or ""):
+            response[secret] = ""
     return response
+
+
+@router.delete("/api/system/web-search/key")
+async def api_web_search_key_delete():
+    """清除已保存的联网搜索 API Key。
+
+    与 ``DELETE /api/api-server/key`` 同一条纪律：``PUT /api/system/config`` 把
+    空串当作"保持不变"（设置页会把脱敏后的整份配置回写），所以"清除"必须有
+    自己的路由，不能依附在任何"保存设置"的动作上（AGENTS §2.40）。
+    """
+    update_config({"web_search_api_key": ""})
+    return {"cleared": True, "web_search_key_configured": False}
 
 
 @router.get("/api/system/layout-limits")
@@ -480,6 +546,46 @@ async def api_system_paths():
 # Log bundle size ceiling. A chatty model produces megabytes per hour; an unbounded
 # bundle would be a memory spike on a machine already busy with a model.
 MAX_LOG_BUNDLE_BYTES = 50 * 1024 * 1024
+
+
+@router.post("/api/system/logs/cleanup")
+async def api_logs_cleanup(dry_run: bool = Query(False)):
+    """删除超过 ``log_retention_days`` 的实例日志（设置页的手动清理）。
+
+    只作用于 ``<data>/logs/instances``，具体边界见
+    ``core/log_retention.cleanup_instance_logs``。``dry_run=true`` 只统计不删除，
+    两种模式返回同一份计数，用户因此能看到"本应删除多少 / 实际删除多少"。
+    """
+    import main
+    from core import log_retention
+
+    retention_days = get_config().get("log_retention_days", 0)
+    try:
+        return await asyncio.to_thread(
+            log_retention.cleanup_instance_logs,
+            Path(main.DATA_DIR) / "logs",
+            retention_days,
+            dry_run=dry_run,
+        )
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+
+@router.post("/api/system/cache/clear")
+async def api_cache_clear():
+    """清理**可再生**缓存（探测/能力、GPU 快照、孤儿临时文件）。
+
+    白名单在 ``core/cache_cleanup.clear_regenerable_caches`` 里写死；数据库、
+    对话、知识库、模型与配置不在其中，也不存在"按目录清空"的分支。
+    """
+    import main
+    from core import cache_cleanup
+
+    return await asyncio.to_thread(
+        cache_cleanup.clear_regenerable_caches,
+        Path(main.DATA_DIR),
+        monitor=main.get_monitor(),
+    )
 
 
 @router.get("/api/system/logs/bundle")

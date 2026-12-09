@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sys
 import zipfile
@@ -88,6 +89,33 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _newest_backend_source() -> tuple[float, str] | None:
+    """返回后端源码里最新的 mtime 与路径；找不到返回 None。
+
+    与 `test_packaging_contracts.py` 用同一套口径（排除 dist/build/__pycache__/
+    tests/_internal），这样"打包脚本拒绝"与"测试变红"指向同一个事实，不会
+    一个说旧、一个说新。
+    """
+    base = REPO / "backend"
+    if not base.is_dir():
+        return None
+    newest: tuple[float, str] | None = None
+    skip = {"dist", "build", "__pycache__", "tests", "_internal", "data"}
+    for current, dirs, files in os.walk(base):
+        dirs[:] = [item for item in dirs if item not in skip]
+        for name in files:
+            if not name.endswith(".py"):
+                continue
+            path = Path(current) / name
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if newest is None or mtime > newest[0]:
+                newest = (mtime, str(path.relative_to(REPO)))
+    return newest
+
+
 def read_launcher_file_version(path: Path) -> str:
     """读 launcher exe 里内嵌的 FileVersion（Windows VERSIONINFO）。
 
@@ -97,7 +125,8 @@ def read_launcher_file_version(path: Path) -> str:
     1.0.0-portable，里面的壳却报 0.9.0-beta.2。用户装完看到的版本与说明不符，
     而所有自动化检查都是绿的。
 
-    非 Windows 或读不到版本时返回空串（不阻断，见调用方）。
+    非 Windows 或读不到版本时返回空串；调用方**必须**把它当作拒绝（`return 4`），
+    不能"读不到就跳过这道检查"——一个空的/损坏的 exe 会让大小与哈希都看起来正常。
     """
     if sys.platform != "win32":
         return ""
@@ -232,16 +261,52 @@ def main() -> int:
             return 2
 
     # 二进制自己的版本号也必须对得上。清单一致但 exe 是旧构建时，包名会撒谎。
+    #
+    # **读不到版本同样是拒绝，不是跳过。** 这一条曾经是 fail-open：读不出
+    # FileVersion 就打印一行 note 继续打包。2026-12-09 实测踩到——仓库根的
+    # `LunarShroud.exe` 是一个 **0 字节**的残留文件（12-08 13:41），
+    # `path.exists()` 为真、`GetFileVersionInfoSizeW` 返回 0，于是它会被原样
+    # 打进 zip，而包名、条目数、大小、哈希全都"正常"。这正是本文件
+    # `test_packaging_version_source.py` 的 docstring 早就写明要避免的形态
+    # （"版本读不到时**不**静默放行成功路径"），只是当时没有测试钉住那条分支。
     embedded = read_launcher_file_version(launcher)
-    if embedded and not versions_equivalent(embedded, VERSION):
+    if not embedded:
+        print(
+            f"cannot read {launcher.name}'s embedded FileVersion (size "
+            f"{launcher.stat().st_size} B); refusing to package a launcher whose "
+            "version cannot be verified. Rebuild the shell (cargo tauri build) and "
+            "re-deploy the pair."
+        )
+        return 4
+    if not versions_equivalent(embedded, VERSION):
         print(
             f"stale launcher: {launcher.name} reports {embedded} but this release is "
             f"{VERSION}; rebuild the shell (cargo tauri build) and re-deploy, "
             "or the package name will contradict its contents"
         )
         return 4
-    if not embedded:
-        print("note: could not read the launcher's embedded version; skipping that check")
+
+    # 后端的**新鲜度**是打包的前提，与版本号同等重要。
+    #
+    # 2026-12-06 实测：19:29 出了 backend.exe，19:41 修了后端源码，19:49 出了
+    # 启动器，然后打包"成功"——zip 里那个后端比源码旧 12 分钟，不含那次修复。
+    # 版本号一致、哈希全新、大小合理，**没有任何外部信号**指出问题；当时是靠
+    # 事后补跑 `test_packaging_contracts.py` 才发现的。
+    #
+    # 那条测试仍然保留（它是 CI 里的探测器），但发布链路不能只依赖"有人记得跑
+    # 全量测试"。这里在**打 zip 之前**直接比较，失败就拒绝产出。
+    newest_source = _newest_backend_source()
+    if newest_source is not None:
+        runtime_mtime = backend.stat().st_mtime
+        if runtime_mtime < newest_source[0]:
+            print(
+                f"stale backend runtime: {backend} is older than "
+                f"{newest_source[1]}; the zip would ship a backend that predates its "
+                "own source. Rebuild with "
+                "`cd backend && python -m PyInstaller backend.spec --clean -y`, "
+                "re-deploy the pair, then package again."
+            )
+            return 5
 
     if STAGE.exists():
         shutil.rmtree(STAGE)

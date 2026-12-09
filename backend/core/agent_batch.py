@@ -18,7 +18,14 @@ import time
 import uuid
 from typing import Any
 
-from core import agent_approvals, agent_preview, agent_tools, chat_tools, tool_permissions
+from core import (
+    agent_approvals,
+    agent_preview,
+    agent_tools,
+    chat_tools,
+    tool_output,
+    tool_permissions,
+)
 from core.agent_state import RunState
 from core.agent_transcript import tool_turn
 
@@ -114,7 +121,13 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
         call_id = str(call.get("id") or ("call_" + uuid.uuid4().hex[:12]))
 
         if arguments is None:
-            state.add_turns(tool_turn(call_id, stringify({"error": "arguments are not valid JSON"})))
+            invalid = stringify({"error": "arguments are not valid JSON"})
+            state.record(
+                tool_turn(call_id, invalid),
+                role="tool",
+                content=invalid,
+                tool_call_id=call_id,
+            )
             state.emit(
                 "tool_result",
                 call_id=call_id,
@@ -140,7 +153,13 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
             # Invalid or unsafe: report it as the tool result so the model can
             # correct itself rather than retrying blindly.
             reason = str(preview.get("reason") or "the call was rejected")
-            state.add_turns(tool_turn(call_id, stringify({"error": reason})))
+            rejected = stringify({"error": reason})
+            state.record(
+                tool_turn(call_id, rejected),
+                role="tool",
+                content=rejected,
+                tool_call_id=call_id,
+            )
             state.emit("tool_result", call_id=call_id, tool=tool, ok=False, output=reason)
             continue
 
@@ -155,7 +174,20 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
             risk=str(preview.get("risk") or ""),
             is_write=needs_approval(tool),
         )
-        if gate and not registry.session_allows(state.id, tool, preview):
+        # **A forced-approval MCP tool must ask even when the level says otherwise**
+        # (audit 2.1, 2026-12-08). `disabled_auto_approve_tools` means "do not let a
+        # session grant skip this tool", and `auto_approve_blocked` is its reader —
+        # which had zero production callers, so the setting only affected the UI and
+        # its tests. Forcing the gate here is not enough on its own: the
+        # `session_allows` short-circuit below would still skip it, so that is bypassed
+        # for the same tools.
+        forced = False
+        if tool.startswith("mcp__"):
+            from core import mcp_tools
+
+            forced = mcp_tools.auto_approve_blocked(tool)
+        gate = gate or forced
+        if gate and (forced or not registry.session_allows(state.id, tool, preview)):
             request = registry.register(state.id, tool, arguments, preview)
             state.emit("approval_requested", **request.to_dict())
             decision = registry.wait(request.id)
@@ -164,11 +196,12 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
                 raise ToolRunCancelled
             if decision not in ("allow_once", "allow_session"):
                 state.emit("tool_denied", call_id=call_id, tool=tool)
-                state.add_turns(
-                    tool_turn(
-                        call_id,
-                        stringify({"denied": True, "reason": "the user denied this call"}),
-                    )
+                denied = stringify({"denied": True, "reason": "the user denied this call"})
+                state.record(
+                    tool_turn(call_id, denied),
+                    role="tool",
+                    content=denied,
+                    tool_call_id=call_id,
                 )
                 continue
 
@@ -205,13 +238,46 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
         # "internal error: the query contains a null character" — after the command
         # had really executed, which is the worst possible moment to lose the
         # result (audit L1).
-        payload = chat_tools.sanitize_text(stringify(result))
-        state.add_turns(tool_turn(call_id, payload))
+        #
+        # `tool_output_max_chars` is applied here, at the one point where every
+        # tool path (command / pack / MCP) becomes model-facing text. The command
+        # reader's byte cap stays where it is: that bounds memory, this bounds the
+        # prompt.
+        limit = tool_output.configured_limit()
+        payload = tool_output.truncate(
+            chat_tools.sanitize_text(stringify(result)), limit
+        )
+        state.record(
+            tool_turn(call_id, payload),
+            role="tool",
+            content=payload,
+            tool_call_id=call_id,
+        )
         state.emit(
             "tool_result",
             call_id=call_id,
             tool=tool,
             ok=ok,
-            output=chat_tools.sanitize_text(output),
+            output=chat_tools.sanitize_text(tool_output.truncate(output, limit)),
             elapsed_ms=elapsed,
         )
+
+        # **A plan is a run-level contract, not just another tool result.**
+        #
+        # The model calls `plan_write` and the loop records it on the run, so the
+        # event stream and any reconnecting client see the same plan the user is
+        # approving — and a run that resumes can report what it actually executed
+        # against it. Keeping it only in the tool result would mean the page has to
+        # scrape JSON out of a transcript row to render a plan card.
+        if tool == "plan_write" and ok and isinstance(result, dict):
+            steps = result.get("steps")
+            if isinstance(steps, list):
+                state.set_plan(
+                    goal=str(result.get("goal") or ""),
+                    steps=[str(step) for step in steps],
+                )
+                state.emit(
+                    "plan_proposed",
+                    goal=str(result.get("goal") or ""),
+                    steps=[str(step) for step in steps],
+                )

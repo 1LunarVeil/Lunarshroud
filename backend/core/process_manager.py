@@ -467,7 +467,8 @@ class Instance:
     exit_code: int | None = None
     error_message: str = ""
     # 非致命提示（例如"ROCm 构建退回了 CPU"）：实例本身正常运行，界面不该把它
-    # 渲染成红色错误（见 dashboard.js 对 error_message 的处理）。
+    # 渲染成红色错误。前端在 `ui/src/features/observability/` 里按 `warnings`
+    # 与 `error_message` 分开渲染（`dashboard.js` 是 1.0 的文件，2026-12-08 更正）。
     warnings: list[str] = field(default_factory=list)
     history_record_id: int | None = None  # 启动历史记录 ID（用于状态同步）
     logs: deque[LogEntry] = field(default_factory=lambda: deque(maxlen=5000))
@@ -1187,7 +1188,7 @@ class ProcessManager:
         # 以为 ROCm 加速生效了。判据用启动前已缓存的设备枚举，不额外起进程。
         #
         # 写 `warnings` 而不是 `error_message`：后者在 RUNNING 态会被界面渲染成
-        # 红色错误横幅（dashboard.js），而这台服务是好的、只是没加速。
+        # 红色错误横幅，而这台服务是好的、只是没加速。
         try:
             if _is_rocm_build(instance.server_path) and not list_devices(instance.server_path):
                 note = (

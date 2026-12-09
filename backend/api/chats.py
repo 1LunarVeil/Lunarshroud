@@ -71,6 +71,21 @@ async def api_import_chat(body: dict):
         raise HTTPException(400, str(error)) from error
 
 
+@router.post("/api/chats/import-all")
+async def api_import_all_chats(body: dict):
+    """导入一个全量导出包（幂等；已存在的会话不覆盖、不重复）。"""
+    try:
+        return await asyncio.to_thread(chat_store.import_all_conversations, body)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+
+@router.get("/api/chats/export-all")
+async def api_export_all_chats():
+    """导出全部会话（带版本号的 JSON 包）。"""
+    return await asyncio.to_thread(chat_store.export_all_conversations)
+
+
 @router.get("/api/chats/{conversation_id}/export")
 async def api_export_chat(conversation_id: str):
     try:

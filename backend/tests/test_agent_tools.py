@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -41,6 +42,7 @@ from core import (  # noqa: E402
     agent_tools,
     agent_transcript,
     agent_writes,
+    chat_store,
     chat_tools,
 )
 
@@ -126,6 +128,63 @@ def test_every_declared_tool_can_actually_run():
     assert declared == runnable, (
         f"declared but not runnable: {sorted(declared - runnable)}; "
         f"runnable but not declared: {sorted(runnable - declared)}"
+    )
+
+
+def test_every_declared_tool_can_be_previewed(tmp_path):
+    """A tool that cannot be **previewed** can never be executed by the loop.
+
+    The test above reconciles declarations against the *dispatcher*, which is not
+    the gate the loop consults. `agent_batch` skips any call whose preview is not
+    `ok`:
+
+        if not preview.get("ok"):
+            … continue
+
+    So a tool present in both `tool_declarations()` and `available_tools()` is
+    still unreachable when `agent_preview.describe` has no branch for it.
+
+    Measured 2026-12-08: that was exactly the state of `plan_write` — declared,
+    runnable, and refused by `describe` with "tool is not available". The whole
+    plan-mode contract (`plan` event, `state.set_plan`, the approval card) was
+    implemented and dead while every existing test was green, because the two
+    *tables* were reconciled and the *preview* path was not.
+
+    Placeholder arguments are supplied per tool so this distinguishes "no branch
+    at all" (the string `tool is not available`) from "branch exists but rejects
+    these placeholders" (a tool-specific, readable reason).
+    """
+    from core import agent_preview
+
+    root = tmp_path / "work"
+    root.mkdir()
+    placeholders: dict[str, dict[str, Any]] = {
+        "plan_write": {"steps": ["step one"]},
+        "sequential_thinking": {"thought": "placeholder"},
+        "memory_add_note": {"text": "placeholder"},
+        "memory_remove_note": {"index": 1},
+        "kb_search": {"query": "placeholder"},
+        "kb_read": {"base_id": "kb_placeholder", "chunk_id": 1},
+        "kb_manage": {"action": "list"},
+    }
+
+    declared = [entry["function"]["name"] for entry in agent_declarations.tool_declarations()]
+    unreachable = []
+    for name in declared:
+        if name.startswith(("mcp__", "tool_")):
+            # Dynamic namespaces need a registry entry / manifest to preview; their
+            # own tests cover the gate, and they are not in the static catalogue.
+            continue
+        plan = agent_preview.describe(name, placeholders.get(name, {}), str(root), "request")
+        reason = str(plan.get("reason") or "")
+        if not plan.get("ok") and reason == "tool is not available":
+            unreachable.append(name)
+
+    assert not unreachable, (
+        f"declared tools that `describe()` cannot preview at all: {unreachable}. "
+        "The agent loop skips any call whose preview is not ok, so these can be "
+        "offered to the model and never executed — add a branch to "
+        "agent_preview.describe (see _plan_write_plan for the pattern)."
     )
 
 
@@ -1247,8 +1306,18 @@ def test_cancelling_a_run_reaches_the_running_command(project: Path):
     seen: dict[str, object] = {}
     original = agent_commands.run_command
 
-    def spy(root, argv, timeout_seconds=None, cwd=None, cancel=None, *, confined=True):
+    def spy(
+        root,
+        argv,
+        timeout_seconds=None,
+        cwd=None,
+        cancel=None,
+        *,
+        confined=True,
+        program_confined=None,
+    ):
         seen["cancel"] = cancel
+        seen["program_confined"] = program_confined
         return {"exit_code": 0, "stdout": "", "stderr": "", "cancelled": False}
 
     agent_commands.run_command = spy  # type: ignore[assignment]
@@ -1291,3 +1360,658 @@ def test_mixed_separator_unc_is_refused_before_touching_the_filesystem(project: 
         verdict = chat_tools.path_verdict(project, spelling)
         assert verdict["ok"] is False
         assert verdict["reason"] == "unc-path", (spelling, verdict)
+
+
+def test_a_persisting_run_writes_both_sides_of_every_turn(project: Path):
+    """A run that persists must leave the same turns on disk that the model saw.
+
+    The loop's transcript used to be memory-only: when the run ended, everything it
+    did disappeared with it. The event log is not a substitute — it is trimmed at
+    `MAX_RUN_EVENTS` and dies with the process.
+
+    Two failures this pins, and they are different bugs:
+    - nothing is written at all (the run is invisible after it ends), and
+    - the model's view and the database drift (a turn the model saw but the user
+      cannot, or the reverse). Writing both from one call site (`RunState.record`)
+      is what makes the second impossible; this test checks the observable result.
+
+    `persist=False` must stay the default — the unit suite drives this loop with
+    throwaway conversation ids, and writing from there would target a row that does
+    not exist (`test_a_non_persisting_run_writes_nothing` below).
+    """
+    model = FakeModel([reply(calls=[call("read_file", {"path": "data.txt"})]), reply("done")])
+
+    # Create the row the run will append to. The store owns id generation, so the
+    # id comes back rather than being chosen here.
+    conversation = chat_store.create_conversation(title="persist probe")["id"]
+
+    run = agent_registry.start_run(
+        conversation_id=conversation,
+        instance_id="instance:stub",
+        root=str(project),
+        transcript=[agent_transcript.Turn(role="user", content="read data.txt")],
+        params={},
+        client=model,
+        permission_level="auto",
+        persist=True,
+    )
+    run_to_completion(run)
+    assert run.state.status in ("done",), run.state.error
+
+    stored = chat_store.get_conversation(conversation)
+    messages = stored["messages"]
+    roles = [row["role"] for row in messages]
+    # One assistant turn that asked for a tool, one tool result, one final answer.
+    assert "assistant" in roles, roles
+    assert "tool" in roles, roles
+
+    # The assistant content the model produced is on disk verbatim.
+    assistant_rows = [row for row in messages if row["role"] == "assistant"]
+    assert any(row["content"] for row in assistant_rows), "assistant row has no content"
+    # And the tool row is tied to its call, which is what lets the UI pair them.
+    tool_rows = [row for row in messages if row["role"] == "tool"]
+    assert all(row.get("tool_call_id") for row in tool_rows), tool_rows
+
+
+def test_a_non_persisting_run_writes_nothing(project: Path):
+    """The default must not touch `chats.db`.
+
+    The loop is exercised by dozens of tests and by e2e scripts with synthetic
+    conversation ids. If `persist` defaulted to on, those runs would either fail on
+    a missing row (noise in every suite) or — far worse — append rows to a real
+    user's conversation whose id happened to be passed in.
+
+    Asserted directly on the store rather than on a flag, because the flag being
+    False while something else writes would still be a defect.
+    """
+    conversation = chat_store.create_conversation(title="no persist probe")["id"]
+    before = len(chat_store.get_conversation(conversation)["messages"])
+
+    model = FakeModel([reply("hello")])
+    run = agent_registry.start_run(
+        conversation_id=conversation,
+        instance_id="instance:stub",
+        root=str(project),
+        transcript=[agent_transcript.Turn(role="user", content="hi")],
+        params={},
+        client=model,
+        permission_level="auto",
+        # persist omitted on purpose: this is the default every test relies on.
+    )
+    run_to_completion(run)
+
+    after = len(chat_store.get_conversation(conversation)["messages"])
+    assert after == before, (
+        "a run without `persist` wrote to chats.db; the default must be off so "
+        "tests and e2e scripts cannot append to a real conversation"
+    )
+
+
+def test_a_plan_becomes_a_run_level_contract():
+    """`plan_write` must land on the run, not just in a transcript row.
+
+    Plan mode exists because "the agent did seven things I did not ask for" is a real
+    failure: the loop acted as it thought, with no artifact a human could approve
+    first. A plan is that artifact — and it is a **contract**, so it has to live on
+    the run where the event stream, a reconnecting client, and a resumed run can all
+    read it.
+
+    Keeping it only inside the tool result would mean every consumer parses JSON out
+    of a transcript row to render a plan card, and a reconnect would have to replay
+    the transcript to find it.
+
+    The validation rules are asserted too, because a plan the loop cannot honour is
+    worse than no plan: an empty step or a 41st step is refused at the boundary.
+    """
+    from core import agent_state, agent_tools
+
+    # Valid plans normalise and start fully pending.
+    result = agent_tools.run(
+        "plan_write",
+        {"goal": "整理仓库", "steps": ["读目录结构", "列出重复文件", "给出建议"]},
+        "",
+        permission_level="auto",
+    )
+    assert result["total_steps"] == 3
+    assert result["status"] == "pending_approval"
+
+    state = agent_state.RunState(
+        id="run_t",
+        conversation_id="c",
+        root="",
+        params={},
+        instance_id="i",
+    )
+    state.set_plan(goal=result["goal"], steps=result["steps"])
+    snapshot = state.plan_snapshot()
+    assert snapshot == {
+        "goal": "整理仓库",
+        "steps": ["读目录结构", "列出重复文件", "给出建议"],
+        "status": ["pending", "pending", "pending"],
+        "done": 0,
+        "total": 3,
+    }
+
+    # Advancing is idempotent and bounded: retrying a tool must not error, and an
+    # out-of-range index must not silently extend the plan.
+    assert state.mark_step_done(0) is True
+    assert state.mark_step_done(0) is True, "marking the same step twice must be a no-op"
+    assert state.mark_step_done(9) is False
+    assert state.plan_snapshot()["done"] == 1
+
+    # No plan ⇒ None, so the UI renders nothing rather than an empty card.
+    assert agent_state.RunState(
+        id="run_u", conversation_id="c", root="", params={}, instance_id="i"
+    ).plan_snapshot() is None
+
+    # Boundary refusals.
+    for bad in (
+        {},
+        {"steps": []},
+        {"steps": ["ok", "  "]},
+        {"steps": ["x"] * 41},
+        {"steps": ["y" * 401]},
+    ):
+        with pytest.raises(agent_tools.AgentToolError):
+            agent_tools.run("plan_write", bad, "", permission_level="auto")
+
+
+def test_a_second_run_on_the_same_conversation_is_refused():
+    """One conversation, one run.
+
+    Without this guard, two sends while a run is in flight start two loops against
+    the same conversation: both append turns to the same rows, both stream deltas
+    into the same page state, and the single stop button cancels only one of them —
+    the user sees interleaved text and a transcript that cannot be reconstructed.
+
+    Found by the P5 audit (2026-12-06): the UI's send guard tests the **chat
+    stream's** `streaming` flag, not `activeRunId`, so a second send during a project
+    run really did reach `POST /api/agent/runs`.
+
+    Refused rather than queued: the caller asked to start a run, and silently
+    serialising it behind an existing one would make the second send appear to do
+    nothing for up to fifteen minutes.
+    """
+    from core import agent_registry
+
+    conversation = "chat_" + uuid.uuid4().hex[:12]
+
+    class HangingClient:
+        def complete(self, _history: list[dict], _params: dict) -> dict:
+            time.sleep(0.02)
+            return {"content": "still here", "reasoning": "", "tool_calls": []}
+
+    first = agent_registry.start_run(
+        conversation_id=conversation,
+        instance_id="i",
+        root=str(Path(ROOT)),
+        transcript=[agent_transcript.user_turn("one")],
+        params={},
+        client=HangingClient(),
+    )
+    try:
+        with pytest.raises(agent_progress.AgentLoopError, match="already has a run"):
+            agent_registry.start_run(
+                conversation_id=conversation,
+                instance_id="i",
+                root=str(Path(ROOT)),
+                transcript=[agent_transcript.user_turn("two")],
+                params={},
+                client=HangingClient(),
+            )
+    finally:
+        first.cancel()
+        run_to_completion(first)
+
+    # Once finished, the conversation is free again — the guard is "in flight", not
+    # "ever used". A permanent block would make a conversation unusable after its
+    # first Agent run.
+    again = agent_registry.start_run(
+        conversation_id=conversation,
+        instance_id="i",
+        root=str(Path(ROOT)),
+        transcript=[],
+        params={},
+        client=FakeModel([reply("ok")]),
+    )
+    run_to_completion(again)
+    assert again.state.status == "done"
+
+
+def test_a_4xx_hidden_inside_a_turn_error_is_still_not_retried():
+    """The retry classifier has to unwrap `TurnError` to see the status.
+
+    `request_reply` wraps every failure in a `TurnError` so the loop has one
+    exception type to report — which also hid the HTTP status. `chat_collect` raises
+    `HTTPException(502)` upstream and the wrapper turned it into an opaque string, so
+    "4xx does not retry" was **dead code**: every failure looked retryable and a bad
+    request really would be sent three times.
+
+    Asserted through the real wrap (`raise ... from error`), not a hand-built object:
+    a test that constructs the chain itself would pass even if production stopped
+    chaining.
+    """
+    from core import agent_turn
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    def make(error: BaseException) -> agent_turn.TurnError:
+        try:
+            raise agent_turn.TurnError("model request failed") from error
+        except agent_turn.TurnError as wrapped:
+            return wrapped
+
+    assert agent_turn._is_retryable(make(StarletteHTTPException(400, "bad"))) is False
+    assert agent_turn._is_retryable(make(StarletteHTTPException(404, "missing"))) is False
+    assert agent_turn._is_retryable(make(StarletteHTTPException(503, "busy"))) is True
+    # A TurnError with no cause stays retryable: that is an unknown transport fault.
+    assert agent_turn._is_retryable(agent_turn.TurnError("no cause")) is True
+
+
+def test_a_live_run_appears_in_the_listing_without_its_event_log():
+    """The listing route is what makes a run survivable across a page reload.
+
+    The loop runs in a backend worker thread, so reloading the page does not stop it —
+    it keeps spending the model's time and the run's 900 s budget. Without a way to
+    *find* it, the UI showed nothing running and offered no way to stop it. The P5
+    audit (2026-12-06) called this the largest capability gap between the native loop
+    and the pi integration it replaces.
+
+    Two properties, and the second makes the route usable rather than merely present:
+    a live run appears, and the summary does **not** carry the event log —
+    `as_snapshot` returns up to 400 events per run, so listing with that shape would
+    ship megabytes to answer "is anything running?".
+    """
+    from core import agent_registry
+
+    conversation = "chat_" + uuid.uuid4().hex[:12]
+
+    class HangingClient:
+        def complete(self, _history: list[dict], _params: dict) -> dict:
+            time.sleep(0.02)
+            return {"content": "working", "reasoning": "", "tool_calls": []}
+
+    run = agent_registry.start_run(
+        conversation_id=conversation,
+        instance_id="i",
+        root=str(Path(ROOT)),
+        transcript=[agent_transcript.user_turn("go")],
+        params={},
+        client=HangingClient(),
+        permission_level="auto",
+    )
+    try:
+        summary = run.state.summary()
+        assert summary["conversation_id"] == conversation
+        assert summary["status"] == "running"
+        assert "events" not in summary, (
+            "the summary carries the event log; a handful of runs would ship megabytes"
+        )
+        assert "last_seq" in summary, (
+            "without the newest sequence number a reconnecting client cannot resume "
+            "`followRun` without replaying everything"
+        )
+    finally:
+        run.cancel()
+        run_to_completion(run)
+
+    # A finished run is not attached to: the listing's default filter is
+    # `active_only`, and history is read from `chats.db` instead.
+    assert run.finished()
+    assert run.state.summary()["status"] != "running"
+
+
+def test_the_run_summary_does_not_deadlock_on_its_own_lock():
+    """`summary()` must not take `self.lock` twice.
+
+    `self.lock` is a plain `threading.Lock`, not an RLock. The first version of
+    `summary()` called `plan_snapshot()`, which acquires it again — a guaranteed
+    deadlock the moment a run had a plan, and a silent one: the request hangs with no
+    error and only a timeout eventually fires.
+
+    Run in a thread with a join timeout so a regression fails instead of hanging the
+    suite.
+    """
+    import threading
+
+    from core import agent_state
+
+    state = agent_state.RunState(
+        id="run_deadlock", conversation_id="c", root="", params={}, instance_id="i"
+    )
+    state.set_plan(goal="g", steps=["a", "b"])
+
+    result: list[dict] = []
+    worker = threading.Thread(target=lambda: result.append(state.summary()), daemon=True)
+    worker.start()
+    worker.join(2.0)
+    assert not worker.is_alive(), (
+        "summary() deadlocked on its own lock; a run with a plan would hang every "
+        "listing request"
+    )
+    assert result and result[0]["plan"]["total"] == 2
+
+
+
+def test_the_run_route_accepts_only_a_running_local_instance():
+    """2026-12-07 产品收窄：多引擎通道移除，Agent 运行只接受本机实例。
+
+    这替换了此前两条测试（`EngineTarget` 形状、route 接受 `engine_id`），
+    它们断言的能力已经不存在。**反向**断言是必要的：如果只是删掉旧测试，一个
+    仍然接受 `engine_id` 的 route 也能全绿，而那条分支背后的注册表已经不存在
+    ——运行会在第一次请求时以 404 或 KeyError 收场。
+
+    同时断言 llama.cpp 那条路径仍在：删测试时最容易连带删掉"实例仍然可用"的
+    证据，而那是现在唯一的模型来源。
+    """
+    source = (BACKEND_DIR / "api" / "agent.py").read_text(encoding="utf-8")
+    # Assert on the *code*, not on the word: the module docstring still explains
+    # what was removed (and must, or the next reader re-proposes it), so a plain
+    # `"engine_id" not in source` would fail on a correct file.
+    assert 'body.get("engine_id")' not in source, (
+        "the run route still reads engine_id; the engine registry is gone, so that "
+        "branch can only fail at runtime"
+    )
+    assert "chat_proxy.EngineTarget(" not in source, (
+        "the route still adapts an engine to the proxy's instance shape"
+    )
+    # The surviving path must be explicit, not merely "not deleted".
+    assert "instance_id is required" in source
+    assert "get_instance(instance_id)" in source
+    assert "the instance is not running" in source
+
+
+def test_a_dead_model_service_produces_an_actionable_message():
+    """`[Errno 10061]` is not something a user can act on.
+
+    The P5 audit (2026-12-06) contrasted pi's crashed-process reporting
+    (`restart_count`, stderr tail) with the native loop, which surfaced whatever
+    `httpx` said. A connection refused after three retries means "your llama-server
+    exited", but the raw socket error names neither the cause nor the next step.
+
+    Both directions are asserted: a connection failure gets the hint, and an HTTP
+    error keeps its own message — relabelling a 400 as "the service stopped
+    responding" would send the user to check a process that is running fine.
+    """
+    import httpx
+    from core import agent_turn
+
+    for dead in (
+        httpx.ConnectError("refused"),
+        httpx.ConnectTimeout("timed out"),
+        httpx.ReadError("pipe closed"),
+        ConnectionRefusedError("10061"),
+    ):
+        hint = agent_turn._unavailable_hint(dead)
+        assert "stopped responding" in hint, dead
+        assert "saved" in hint, (
+            "the message must say the conversation is not lost; otherwise the user "
+            "assumes the whole run has to be redone"
+        )
+
+    # An HTTP status error is NOT a connection failure: the service answered.
+    request = httpx.Request("POST", "http://127.0.0.1:8080/v1/chat/completions")
+    response = httpx.Response(400, request=request)
+    status_error = httpx.HTTPStatusError("bad request", request=request, response=response)
+    assert agent_turn._unavailable_hint(status_error) == "", (
+        "a 400 was relabelled as a dead service; the user would go check a process "
+        "that is running correctly"
+    )
+
+
+def test_plan_write_needs_no_authorized_folder():
+    """Planning is read-only, so it must be declared without a root.
+
+    `ROOTLESS_TOOLS` decides what a root-less conversation may declare. A plan is
+    exactly what read-only exploration produces, so leaving it out would remove the
+    one structuring tool precisely when the run is least structured.
+    """
+    from core import agent_tools
+
+    assert "plan_write" in agent_tools.ROOTLESS_TOOLS
+    assert agent_tools.RISK_LEVELS["plan_write"] == "normal"
+    # And it is executable with an empty root, not merely listed.
+    out = agent_tools.run(
+        "plan_write", {"steps": ["a"]}, "", permission_level="auto"
+    )
+    assert out["total_steps"] == 1
+
+
+def test_transient_failures_retry_and_structural_ones_do_not():
+    """Retrying the wrong thing is worse than not retrying.
+
+    A llama-server that is still loading a model, or a dropped connection, recovers on
+    a second attempt. A **4xx** — wrong model, malformed payload — does not: retrying
+    it burns the run's 900 s budget and turns one readable error into three.
+
+    Both directions are asserted, because a guard that retried everything would pass a
+    one-sided test while making every bad request three times slower.
+    """
+    from core import agent_turn
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    # 4xx: not retryable.
+    assert agent_turn._is_retryable(StarletteHTTPException(400, "bad payload")) is False
+    assert agent_turn._is_retryable(StarletteHTTPException(404, "no such model")) is False
+    assert agent_turn._is_retryable(StarletteHTTPException(422, "nope")) is False
+    # 5xx: retryable — a server that was warming up.
+    assert agent_turn._is_retryable(StarletteHTTPException(502, "upstream")) is True
+    assert agent_turn._is_retryable(StarletteHTTPException(503, "busy")) is True
+    # Unknown exceptions (connection errors) are transient by nature.
+    assert agent_turn._is_retryable(ConnectionResetError("pipe closed")) is True
+
+    # The wrapper actually retries, and stops at the cap.
+    calls: list[int] = []
+
+    def flaky(*_args: object, **_kwargs: object) -> dict:
+        calls.append(1)
+        raise StarletteHTTPException(503, "busy")
+
+    original = agent_turn.request_reply
+    agent_turn.request_reply = flaky  # type: ignore[assignment]
+    delays: list[float] = []
+    original_sleep = agent_turn.time.sleep
+    agent_turn.time.sleep = lambda seconds: delays.append(seconds)  # type: ignore[assignment]
+    try:
+        with pytest.raises(StarletteHTTPException):
+            agent_turn.request_reply_with_retry("i", [], {}, on_retry=lambda *_a: None)
+    finally:
+        agent_turn.request_reply = original  # type: ignore[assignment]
+        agent_turn.time.sleep = original_sleep  # type: ignore[assignment]
+
+    assert len(calls) == agent_turn.MAX_TURN_ATTEMPTS, (
+        f"expected {agent_turn.MAX_TURN_ATTEMPTS} attempts, got {len(calls)}"
+    )
+    # Backoff happened between attempts (not before the first, not after the last).
+    assert len(delays) == agent_turn.MAX_TURN_ATTEMPTS - 1
+
+
+def test_an_injected_client_is_never_retried():
+    """The stub-client seam must stay single-attempt.
+
+    Dozens of tests raise deterministically from a stub to prove a failure path.
+    Retrying those would sleep through the real backoff and then fail anyway — every
+    such test slower, asserting nothing new.
+    """
+    from core import agent_turn
+
+    class Boom:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, _history: list[dict], _params: dict) -> dict:
+            self.calls += 1
+            raise RuntimeError("stub failure")
+
+    client = Boom()
+    with pytest.raises(RuntimeError):
+        agent_turn.request_reply_with_retry("i", [], {}, client=client)
+    assert client.calls == 1, (
+        "the retry wrapper retried the injected client; that makes every failure test "
+        "wait through the backoff for no new information"
+    )
+
+
+def test_the_agent_turn_fits_the_payload_to_the_context_window():
+    """The loop must trim before it sends, not after the model rejects.
+
+    Before this, `agent_turn.request_reply` called `chat_collect.collect_reply`
+    directly, so a long run grew the request without bound: 24 turns of tool output,
+    each up to `tool_output_max_chars`, is megabytes of prompt. The chat proxy has
+    always trimmed (`chat_proxy.fit_payload_to_context`); the agent path simply never
+    called it.
+
+    Asserted on the call site, not on the helper: a unit test of
+    `fit_payload_to_context` passes whether or not the agent loop invokes it, which
+    is exactly how the omission survived.
+    """
+    source = (BACKEND_DIR / "core" / "agent_turn.py").read_text(encoding="utf-8")
+    assert "fit_payload_to_context" in source, (
+        "the agent turn no longer fits the payload; a long run will grow until the "
+        "model rejects it"
+    )
+    # It has to run **before** the collect call, or the trimmed payload never leaves.
+    fit_at = source.index("await chat_proxy.fit_payload_to_context")
+    collect_at = source.index("await chat_collect.collect_reply")
+    assert fit_at < collect_at, (
+        "the payload is fitted after it was already collected; the trimming has no effect"
+    )
+    # And a failure there must not kill the run: trimming is an optimisation.
+    region = source[fit_at:collect_at]
+    assert "except Exception" in region, (
+        "a failure inside the fitter propagates; a run should not die because the "
+        "context estimator hiccuped"
+    )
+
+
+def test_streamed_text_is_published_as_it_arrives():
+    """The loop must emit `assistant_delta` while generating, not only the final message.
+
+    This is the precondition for moving the chat page onto this loop at all. The
+    browser path parses SSE and renders token by token; the agent loop used to
+    publish one complete `assistant_message` per turn. Swapping the two without
+    deltas would replace streaming with "stall, then the whole answer appears" — a
+    visible regression, so the deltas came first.
+
+    Two properties are asserted, and both matter:
+    - the fragments arrive **in order** and reassemble into the final content (a
+      renderer appends them, so order is the whole contract), and
+    - a caller that passes no callback is unaffected, because every existing
+      consumer of `collect_reply` relies on the return value alone.
+    """
+    import asyncio
+
+    from core import chat_collect
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, lines):
+            self._lines = lines
+
+        async def aread(self):
+            return b""
+
+        async def aiter_lines(self):
+            for line in self._lines:
+                yield line
+
+        async def aclose(self):
+            pass
+
+    class FakeClient:
+        async def aclose(self):
+            pass
+
+    async def fake_open(inst, body):
+        return FakeClient(), FakeResponse(
+            [
+                'data: {"choices":[{"delta":{"content":"你"}}]}',
+                'data: {"choices":[{"delta":{"content":"好"}}]}',
+                'data: {"choices":[{"delta":{"reasoning_content":"想"}}]}',
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+                "data: [DONE]",
+            ]
+        )
+
+    original = chat_collect.chat_proxy.open_chat_upstream
+    chat_collect.chat_proxy.open_chat_upstream = fake_open
+    try:
+        seen: list[tuple[str, str]] = []
+        out = asyncio.run(
+            chat_collect.collect_reply(
+                object(),
+                {"messages": []},
+                on_delta=lambda kind, text: seen.append((kind, text)),
+            )
+        )
+        assert seen == [("content", "你"), ("content", "好"), ("reasoning", "想")], seen
+        # Reassembly must equal what the caller without a callback gets, or the
+        # streamed view and the stored row would disagree.
+        assert out["content"] == "你好"
+        assert out["reasoning"] == "想"
+
+        plain = asyncio.run(chat_collect.collect_reply(object(), {"messages": []}))
+        assert plain["content"] == out["content"], (
+            "passing a delta callback changed the final result"
+        )
+    finally:
+        chat_collect.chat_proxy.open_chat_upstream = original
+
+    # And the loop must actually wire it: a callback that exists but is never passed
+    # would leave the delta test above passing while the product still stalls.
+    progress = (BACKEND_DIR / "core" / "agent_progress.py").read_text(encoding="utf-8")
+    assert 'emit("assistant_delta"' in progress, (
+        "the loop never emits assistant_delta; a consumer would see no text until "
+        "the turn completes"
+    )
+    assert "on_delta=on_delta" in progress, (
+        "the loop builds a callback but does not pass it to request_reply"
+    )
+
+
+def test_the_loop_passes_the_keyword_request_reply_actually_accepts():
+    """`include_tool_packs` vs `include_packs` — a mismatch that hid behind the test seam.
+
+    `agent_progress` called `request_reply(..., include_tool_packs=...)` while the
+    function's parameter is named `include_packs`. Python raises `TypeError` on the
+    call, so **the server-side loop could never complete a real turn** — every
+    attempt failed with "internal error: request_reply() got an unexpected keyword
+    argument".
+
+    It survived because every existing test injects `client=`, and... no: the
+    keyword is resolved at call time regardless of the client. The reason it went
+    unnoticed is that the loop has **no UI caller**, so nobody exercised it outside
+    these tests, and the tests that do run with a stub client were written before
+    the pack binding was added. This gate reads the signature and compares it to the
+    call site, so a future rename cannot silently break the real path again.
+    """
+    import inspect
+
+    from core import agent_turn
+
+    accepted = set(inspect.signature(agent_turn.request_reply).parameters)
+    for name in ("include_packs", "mcp_server_ids", "on_delta"):
+        assert name in accepted, f"request_reply lost the `{name}` parameter"
+
+    progress = (BACKEND_DIR / "core" / "agent_progress.py").read_text(encoding="utf-8")
+    # The loop now goes through the retry wrapper, which forwards `**kwargs` to
+    # `request_reply`. The keyword check therefore has to follow the same path: find
+    # the wrapper's call site in the loop and validate its keywords against the inner
+    # signature (which the wrapper passes through verbatim).
+    call_at = progress.index("agent_turn.request_reply_with_retry(")
+    call_block = progress[call_at : progress.index(")", call_at)]
+    import re
+
+    passed = set(re.findall(r"(\w+)\s*=", call_block))
+    unknown = passed - accepted - {"self"}
+    assert not unknown, (
+        "agent_progress passes keyword arguments request_reply does not accept: "
+        + ", ".join(sorted(unknown))
+    )
+    # And the wrapper must exist and forward to the real function — a wrapper with a
+    # typo inside would make the keyword check above pass while nothing ran.
+    wrapper_source = inspect.getsource(agent_turn.request_reply_with_retry)
+    assert "request_reply(*args, **kwargs)" in wrapper_source, (
+        "the retry wrapper does not forward to request_reply; the loop would call "
+        "nothing"
+    )

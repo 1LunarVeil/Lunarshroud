@@ -3975,7 +3975,8 @@ def test_config_missing_new_keys_are_filled_with_defaults_on_upgrade():
     validated = backend_config.validate_config(dict(legacy))
     assert validated["chat_background_image"] == ""
     assert validated["wallpaper_visibility"] == 70
-    assert validated["wallpaper_conversation_visibility"] == 0
+    # 升级路径补的是**当前**出厂默认，不是 2026-11-29 那一版。
+    assert validated["wallpaper_conversation_visibility"] == 70
     assert validated["chat_background_blur"] == 0
     # 旧值必须原样保留，不能被默认值覆盖
     for key, value in legacy.items():
@@ -4005,7 +4006,10 @@ def test_wallpaper_visibility_and_blur_are_ranged():
 
     assert "chat_background_opacity" not in backend_config.DEFAULT_CONFIG
     assert backend_config.DEFAULT_CONFIG["wallpaper_visibility"] == 70
-    assert backend_config.DEFAULT_CONFIG["wallpaper_conversation_visibility"] == 0
+    # 2026-12-06：默认值从 0 改为 70。0 与 `wallpaper_scope: "all"` 自相矛盾 ——
+    # "所有页面"却让唯一真正在用的页面（有对话的聊天页）不画图。用户把这撞成了
+    # 两个独立 bug（点联网搜索、启动模型），两个操作都只是进入对话态。
+    assert backend_config.DEFAULT_CONFIG["wallpaper_conversation_visibility"] == 70
     assert backend_config.DEFAULT_CONFIG["chat_background_blur"] == 0
     assert backend_config.DEFAULT_CONFIG["wallpaper_fade"] is True
     assert backend_config.DEFAULT_CONFIG["wallpaper_fit"] == "cover"
@@ -4086,16 +4090,75 @@ def test_a_wrong_past_default_reaches_existing_config_files_once():
     )
     assert again["_default_migrations"] == once["_default_migrations"]
 
-    # A deliberate "no picture in conversations" is expressed by the scope, not by
-    # a contradictory pair, and must not be rewritten.
+    # `scope: "new-chat"` is where a deliberate "no picture in conversations" lives,
+    # and a 0 there must survive: the scope label says exactly that.
     intentional = {
         **backend_config.DEFAULT_CONFIG,
         "chat_background_image": "data:image/png;base64,AAAA",
-        "wallpaper_scope": "all",
+        "wallpaper_scope": "new-chat",
         "wallpaper_conversation_visibility": 0,
+        "_default_migrations": [1, 2],
     }
     kept = backend_config._apply_one_time_default_updates(intentional)
     assert kept["wallpaper_conversation_visibility"] == 0
+
+
+def test_the_all_scope_never_silently_hides_the_wallpaper_in_a_conversation():
+    """`scope: "all"` + conversation visibility 0 is a contradiction, not a choice.
+
+    Measured twice on a deployed build (2026-12-05 acceptance): the user reported
+    "clicking the web-search pill makes the wallpaper disappear" and, as a separate
+    bug, "loading a model and starting a conversation makes it disappear". Both
+    actions only open a conversation — the picture was being multiplied by the
+    conversation alpha, and the shipped default for that alpha was **0**. So
+    `wallpaper_scope: "all"` promised every page and then painted nothing on the one
+    page the user was looking at.
+
+    Two things must hold:
+    - marker **2** reaches a file that already carries marker `[1]` (every existing
+      install does), and
+    - the corrected value is the master visibility, so the picture reads exactly as
+      strongly as on the home screen.
+    """
+    import config as backend_config
+
+    # Exactly the pair a real config.json carries after the 2026-11-29 defaults.
+    existing = {
+        **backend_config.DEFAULT_CONFIG,
+        "chat_background_image": "data:image/png;base64,AAAA",
+        "wallpaper_visibility": 70,
+        "wallpaper_scope": "all",
+        "wallpaper_conversation_visibility": 0,
+        "_default_migrations": [1],
+    }
+
+    fixed = backend_config._apply_one_time_default_updates(existing)
+    assert fixed["wallpaper_conversation_visibility"] == 70, (
+        "scope=all with a stored 0 hides the picture in the only state users are "
+        "actually in; the migration must adopt the master visibility"
+    )
+    assert 2 in fixed["_default_migrations"]
+    assert 1 in fixed["_default_migrations"], "the earlier marker must not be dropped"
+
+    # A fresh file (no markers) gets the same value from `DEFAULT_CONFIG`; the
+    # migration must not double-apply or disagree with it.
+    fresh = {
+        key: value
+        for key, value in backend_config.DEFAULT_CONFIG.items()
+        if not key.startswith("chat_background") and not key.startswith("wallpaper_")
+    }
+    validated = backend_config.validate_config(dict(fresh))
+    assert validated["wallpaper_conversation_visibility"] == 70, (
+        "a new install and an upgraded install must agree on the shipped default"
+    )
+
+    # Re-running is a no-op: a user who later drags the slider to 0 keeps it.
+    opted_out = {**fixed, "wallpaper_conversation_visibility": 0}
+    again = backend_config._apply_one_time_default_updates(opted_out)
+    assert again["wallpaper_conversation_visibility"] == 0, (
+        "the marker must stop the correction from overwriting a later choice"
+    )
+    assert again["_default_migrations"] == fixed["_default_migrations"]
 
 
 def test_chat_sidebar_widths_are_ranged_or_zero():
@@ -4594,10 +4657,26 @@ def test_the_system_config_endpoint_never_returns_the_gateway_key(monkeypatch):
     assert secret not in response.text
     body = response.json()
     assert body["api_server_key"] == ""
-    # 不得新增键：设置页按 DEFAULT_CONFIG 的形状渲染，deep-paths 的浏览器
-    # 测试要求"每个配置键都有可编辑的 data-field"。多一个键会让那条断言变红。
+    # 联网搜索的密钥同样不得回传（2026-12-04 审计 finding 2）；它只有"是否已
+    # 配置"这一个派生布尔。用运行前的真实状态做断言，避免把开发机 config.json
+    # 里恰好已有的 key 当成"未配置"而误报；已配置的分支在 test_web_search.py
+    # 里另有 monkeypatch 覆盖。
+    stored_search_key = str(config.get_config().get("web_search_api_key") or "")
+    if stored_search_key:
+        assert stored_search_key not in response.text
+    assert body["web_search_api_key"] == ""
+    assert body["web_search_key_configured"] is bool(stored_search_key)
+    # 不允许**配置项**以外的键悄悄出现：设置页按 DEFAULT_CONFIG 的形状渲染，
+    # deep-paths 的浏览器测试要求"每个配置键都有可编辑的 data-field"。
     assert "api_server_key_configured" not in body
-    assert set(body) == set(config.DEFAULT_CONFIG)
+    # 唯一的例外是后端派生字段（2026-12）：联网搜索可用性 / 密钥是否已配置 /
+    # 快捷键目录。它们不落盘、不参与 PUT，由后端现场计算或从目录生成。
+    from api.system import DERIVED_CONFIG_FIELDS
+
+    assert set(body) == set(config.DEFAULT_CONFIG) | set(DERIVED_CONFIG_FIELDS)
+    assert body["web_search_available"] in (True, False)
+    assert body["web_search_available"] is (body["web_search_unavailable_reason"] is None)
+    assert body["web_search_key_configured"] in (True, False)
 
 
 def test_putting_the_settings_form_back_does_not_clear_the_gateway_key(monkeypatch):
@@ -4623,6 +4702,12 @@ def test_putting_the_settings_form_back_does_not_clear_the_gateway_key(monkeypat
     # Exactly what the settings form sends: the redacted read, edited, written back.
     current = client.get("/api/system/config", headers=headers).json()
     assert current["api_server_key"] == ""
+    # The read really does carry the derived fields, so "PUT the whole read back"
+    # keeps covering the derived-field gate (a new derived field missing from
+    # `DERIVED_CONFIG_FIELDS` would turn this PUT into a 400).
+    from api.system import DERIVED_CONFIG_FIELDS
+
+    assert set(DERIVED_CONFIG_FIELDS) <= set(current)
     current["api_server_port"] = 4322
     saved = client.put("/api/system/config", headers=headers, json=current)
     assert saved.status_code == 200, saved.text

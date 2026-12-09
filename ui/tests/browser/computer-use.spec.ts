@@ -77,6 +77,25 @@ test('the panel stays hidden until the switch is on', async ({ page }) => {
   await expect(page.getByTestId('computer-capture')).toHaveCount(0);
 });
 
+test('the captured-monitor field sits with the computer-use controls', async ({ page }) => {
+  const evidence = collectEvidence(page);
+  await boot(page, evidence);
+  await page.getByTestId('nav-settings').click();
+  await page.getByTestId('settings-tab-security').click();
+
+  // Flip the draft switch (no save): the panel only renders while it is on, and
+  // this avoids racing the settings query's 60 s stale time after an out-of-band
+  // API write. `afterEach` restores the backend key.
+  await page.locator('#settings-computer-enabled').click();
+
+  const monitor = page.locator('#settings-computer-monitor');
+  await expect(monitor).toBeVisible();
+  // The field carries the range `validate_config` enforces, so the UI cannot
+  // produce a value the backend refuses.
+  await expect(monitor).toHaveAttribute('min', '0');
+  await expect(monitor).toHaveAttribute('max', '15');
+});
+
 test('an enabled feature with no driver says so instead of failing silently', async ({ page }) => {
   const evidence = collectEvidence(page);
   await boot(page, evidence);

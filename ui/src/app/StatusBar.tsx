@@ -45,7 +45,7 @@ export function StatusBar() {
     <footer
       aria-label={translate('app.statusLabel')}
       data-testid="status-bar"
-      className="meta-text flex h-[var(--statusbar-h)] shrink-0 items-center gap-3 border-t border-[var(--border)] bg-[var(--panel)] px-3"
+      className="meta-text flex h-[var(--statusbar-h)] shrink-0 items-center gap-3 border-t border-[var(--separator)] bg-[var(--panel)] px-3"
     >
       <span className="flex items-center gap-1.5 tnum">
         <Cpu size={12} aria-hidden="true" />

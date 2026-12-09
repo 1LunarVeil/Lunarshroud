@@ -84,6 +84,12 @@ _SAMPLES = {
     # pack directory name (api/tools.py).
     "server_id": "mcp_sample",
     "pack_id": "sample-pack",
+    # `session_id` is the launcher generation identifier: `/api/system/ready`
+    # takes it as a query parameter (the readiness challenge), and the
+    # `/ws/*` routes take it as a token-bearing handshake value. It is **not**
+    # an identity proof — the HMAC reply is (AGENTS §2.2). The old comment here
+    # pointed at `POST /api/agent/pi/sessions`, which was removed on 2026-12-08.
+    "session_id": "sess_sample",
 }
 
 

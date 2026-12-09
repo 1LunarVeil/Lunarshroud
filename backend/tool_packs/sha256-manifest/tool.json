@@ -1,0 +1,11 @@
+{
+  "name": "sha256-manifest",
+  "description": "为本工具包目录里的每个文件生成 SHA-256 清单。把要校验的文件放进这个目录后调用；命令与参数固定，不接受模型传参。",
+  "command": "powershell",
+  "args": [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    "Get-ChildItem -File | Get-FileHash -Algorithm SHA256 | Select-Object Path,Hash | Format-Table -AutoSize"
+  ]
+}

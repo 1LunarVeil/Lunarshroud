@@ -1,4 +1,4 @@
-import { Check, Copy, Pencil, RefreshCw, Split, Trash2, Volume2, VolumeX } from 'lucide-react';
+import { Check, Copy, Pencil, RefreshCw, Split, Trash2 } from 'lucide-react';
 import { memo, useState } from 'react';
 import type { ChatAttachment, ChatMessage, ChatToolCall } from '@/lib/api/types';
 import { classifyAttachmentContent, formatAttachmentSize } from '@/lib/ported/attachments';
@@ -7,8 +7,12 @@ import { cn } from '@/lib/utils';
 import { Markdown } from '@/components/chat/Markdown';
 import { Button } from '@/components/ui/Button';
 import { MessageBoundary } from '@/components/chat/MessageBoundary';
-import { ReasoningPanel } from '@/components/chat/ReasoningPanel';
-import { Citations, ToolCallBlock, ToolResultBlock } from '@/components/chat/ToolBlocks';
+import { ThinkingRun } from '@/components/chat/ThinkingRun';
+import { Citations } from '@/components/chat/ToolBlocks';
+import { ToolResultBlock } from '@/components/chat/ToolBlocks';
+import { parseToolCallArguments } from '@/lib/ported/chatTools';
+import { turnSegments, type TurnPart } from '@/features/chat/turnSegments';
+import { useToolPreviews } from '@/features/chat/useToolPreviews';
 
 /**
  * One row in the transcript.
@@ -33,7 +37,7 @@ export interface MessageRowProps {
   streaming?: boolean;
   reasoningMode?: 'auto' | 'expand' | 'collapse' | string;
   toolRoot?: string | null;
-  toolResults?: Record<string, { ok: boolean; content: string }>;
+  toolResults?: Record<string, { ok: boolean; content: string; unknown?: boolean }>;
   toolNamesByCallId?: Record<string, string>;
   /**
    * Display identity (config `chat_user_name` / `chat_assistant_name` and the two
@@ -71,9 +75,7 @@ export interface MessageRowProps {
   onRegenerate?: (message: ChatMessage) => void;
   onDelete?: (message: ChatMessage) => void;
   /** Read this reply aloud. Omitted when TTS is off or the webview has no synthesis. */
-  onSpeak?: (message: ChatMessage) => void;
   /** True while anything is being spoken; only one reply can play at a time. */
-  speaking?: boolean;
   onApproveTool?: (call: ChatToolCall) => void;
   onDenyTool?: (call: ChatToolCall) => void;
   /** Tools allowed for this session — their calls render without decisions. */
@@ -238,8 +240,6 @@ export const MessageRow = memo(function MessageRow({
   onBranch,
   onRegenerate,
   onDelete,
-  onSpeak,
-  speaking = false,
   onApproveTool,
   onDenyTool,
   sessionAllowedNames,
@@ -265,6 +265,16 @@ export const MessageRow = memo(function MessageRow({
   const isSystem = message.role === 'system';
 
   const toolCalls = Array.isArray(message.stats?.tool_calls) ? (message.stats.tool_calls as ChatToolCall[]) : [];
+
+  /*
+    **All hooks run before any early return.** The three role branches below
+    (`isTool` / `isSystem` / `isUser`) each return their own tree, so a hook called
+    after them would change call order between renders — `eslint`'s
+    `rules-of-hooks` caught exactly that when this moved here. The preview request
+    is a no-op for a row with no calls, so running it for every role costs nothing.
+  */
+  const { planFor } = useToolPreviews(toolCalls, toolRoot, permissionLevel ?? 'request');
+
   const sources = Array.isArray(message.stats?.sources)
     ? (message.stats.sources as Array<{
         index: number;
@@ -340,20 +350,6 @@ export const MessageRow = memo(function MessageRow({
           <Copy size={13} aria-hidden="true" />
         </IconAction>
       ) : null}
-      {/*
-        Read aloud. Assistant rows only: the reply is what a user wants to hear, and a
-        speaker on their own message would mostly be noise. The button toggles to a
-        stop icon because `speechSynthesis.cancel()` is global — a second reply
-        replaces the first.
-      */}
-      {!isUser && onSpeak && message.content.trim() ? (
-        <IconAction
-          label={speaking ? translate('chat.speechStopSpeaking') : translate('chat.speak')}
-          onClick={() => onSpeak(message)}
-        >
-          {speaking ? <VolumeX size={13} aria-hidden="true" /> : <Volume2 size={13} aria-hidden="true" />}
-        </IconAction>
-      ) : null}
       {isUser && onEdit ? (
         <IconAction label={translate('chat.edit')} onClick={() => onEdit(message)}>
           <Pencil size={13} aria-hidden="true" />
@@ -377,7 +373,23 @@ export const MessageRow = memo(function MessageRow({
     </div>
   );
 
+  /*
+    **Read aloud, always visible** (2026-12-06).
+
+    It used to live inside `actions` above, which is `opacity-0` until hover. That
+    made the feature undiscoverable — the user asked for "play the answer aloud" and
+    reported the capability as missing, because a control that only exists under the
+    pointer is a control nobody knows about. Listening is a primary action on a
+    reply, not a utility like copy/delete, so it gets its own always-visible slot.
+
+    Assistant rows only: the reply is what a user wants to hear; a speaker on their
+    own message would be noise. The button toggles to a stop icon because
+    `speechSynthesis.cancel()` is global — a second reply replaces the first.
+  */
+
+
   if (isTool) {
+    const resolved = message.tool_call_id ? toolResults?.[message.tool_call_id] : undefined;
     return (
       <article data-testid="message-tool" data-role="tool" className="group px-[var(--thread-pad)] py-1">
         <div className="mx-auto w-full max-w-[var(--thread-max)]">
@@ -385,6 +397,7 @@ export const MessageRow = memo(function MessageRow({
             name={toolNamesByCallId?.[message.tool_call_id ?? ''] ?? null}
             content={message.content}
             toolCallId={message.tool_call_id}
+            status={resolved ? (resolved.unknown ? 'unknown' : resolved.ok ? 'ok' : 'error') : undefined}
           />
         </div>
       </article>
@@ -488,35 +501,63 @@ export const MessageRow = memo(function MessageRow({
   }
 
   // Assistant.
+  /*
+    **One turn, drawn as the sequence it actually was.** Thinking and tool calls are
+    folded into `ThinkingRun` blocks and answer text stays as prose, in the order it
+    happened. Before this, the row rendered `ReasoningPanel` and `ToolCallBlock`
+    side by side regardless of what the model did, so a turn with six searches became
+    six full-width JSON cards above the answer (measured 2026-12-09 against the
+    user's own screenshots). `turnSegments` owns the rule; this only maps segments to
+    components.
+
+    The server preview lives in `useToolPreviews` (called above, before the early
+    returns) so the card's `risk` is the backend's classification — never a guess
+    (AGENTS §2.54).
+  */
+  const parts: TurnPart[] = [];
+  if (message.reasoning) parts.push({ type: 'reasoning', text: message.reasoning });
+  for (const call of toolCalls) {
+    parts.push({
+      type: 'tool',
+      call: {
+        call,
+        args: parseToolCallArguments(call.function.arguments),
+        plan: planFor(call),
+        result: call.id ? toolResults?.[call.id] : undefined,
+      },
+    });
+  }
+  if (message.content) parts.push({ type: 'text', text: message.content });
+  const segments = turnSegments(parts);
+
   return (
     <article data-testid="message-assistant" data-role="assistant" className="group px-[var(--thread-pad)] py-1.5">
       <div className="mx-auto w-full max-w-[var(--thread-max)]">
         <AuthorChip role="assistant" identity={identity} />
-        <ReasoningPanel
-          text={message.reasoning}
-          mode={reasoningMode}
-          streaming={streaming}
-          durationMs={durationMs}
-        />
-        {toolCalls.length ? (
-          <ToolCallBlock
-            calls={toolCalls}
-            root={toolRoot}
-            results={toolResults}
-            pending={!streaming}
-            onApprove={onApproveTool}
-            onDeny={onDenyTool}
-            sessionAllowedNames={sessionAllowedNames}
-            canSessionAllow={canSessionAllowTool}
-            onSessionAllow={onSessionAllowTool}
-            permissionLevel={permissionLevel ?? 'request'}
-          />
-        ) : null}
-        {message.content ? (
-          <MessageBoundary fallbackText={message.content}>
-            <Markdown text={message.content} className={streaming && !message.content ? 'opacity-60' : undefined} />
-          </MessageBoundary>
-        ) : streaming ? (
+        {segments.map((segment) =>
+          segment.kind === 'run' ? (
+            <ThinkingRun
+              key={segment.key}
+              reasoning={segment.reasoning}
+              calls={segment.calls}
+              streaming={streaming}
+              mode={reasoningMode}
+              pending={!streaming}
+              sessionAllowedNames={sessionAllowedNames}
+              canSessionAllow={canSessionAllowTool}
+              onApprove={onApproveTool}
+              onDeny={onDenyTool}
+              onSessionAllow={onSessionAllowTool}
+              permissionLevel={permissionLevel ?? 'request'}
+              durationMs={durationMs}
+            />
+          ) : (
+            <MessageBoundary key={segment.key} fallbackText={segment.text}>
+              <Markdown text={segment.text} />
+            </MessageBoundary>
+          ),
+        )}
+        {!message.content && !toolCalls.length && !message.reasoning && streaming ? (
           <div className="flex items-center gap-1 py-1" aria-live="polite" aria-label={translate('chat.sending')}>
             <span className="size-1.5 animate-bounce rounded-full bg-[var(--text-quaternary)] [animation-delay:-0.3s]" />
             <span className="size-1.5 animate-bounce rounded-full bg-[var(--text-quaternary)] [animation-delay:-0.15s]" />

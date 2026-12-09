@@ -128,17 +128,25 @@ export const LAUNCHER_OWNED_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Drop the launcher-owned keys.
+ * Drop the launcher-owned keys, except an explicit one-shot override.
  *
  * Used for the launch body **and** for what gets remembered per model. A stored
  * file written before the launch path was fixed may still contain `port`; passing
  * it back through this function on the way out keeps such a file from pinning the
  * port again.
+ *
+ * `options.keep` exists for the advanced editor's **single-launch port override**:
+ * the user typed a port for this launch only, so it must survive this filter while
+ * every other owned key (`host`, `api_key`, …) still cannot. It is deliberately an
+ * allow-list rather than "keep all", and the contract gate requires the only value
+ * passed here to be `'port'`. Remembered per-model defaults never pass `keep`.
  */
 export function withoutLauncherOwnedKeys(
   values: Record<string, unknown>,
+  options?: { keep?: readonly string[] },
 ): Record<string, unknown> {
+  const keep = new Set(options?.keep ?? []);
   return Object.fromEntries(
-    Object.entries(values).filter(([key]) => !LAUNCHER_OWNED_KEYS.has(key)),
+    Object.entries(values).filter(([key]) => keep.has(key) || !LAUNCHER_OWNED_KEYS.has(key)),
   );
 }

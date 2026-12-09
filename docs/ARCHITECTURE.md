@@ -26,15 +26,29 @@ FastAPI management backend (backend/)
   -> writes instance lifecycle transitions to the rotating backend file log
   -> bounded history/log/config/model-scan services persist local state
   -> local Chat SQLite store, SSE proxy, text attachments, prompts and search
-  -> agent tool execution: 16 built-in tools inside one authorized folder
+  -> agent tool execution: built-in tools inside one authorized folder
      (core/agent_declarations.py + core/agent_tools.py), MCP servers
      (core/mcp_registry.py / core/mcp_client.py / core/mcp_tools.py) and local
      tool packs (core/tools_dir.py) merge into the same declarations and the
-     same approval machinery — no channel gets its own guards
+     same approval machinery — no channel gets its own guards. The static
+     catalogue holds **19 tools**; `web_search` / `web_fetch` join it when the
+     egress gate is open, and `mcp_resource_list` / `mcp_resource_read` join it
+     when `mcp_enabled` is on and at least one server is bound.
+  -> computer use: policy in core/computer_use.py, Win32 driver in
+     core/computer_use_win32.py via ctypes (GDI capture + SendInput). Off by
+     default, allow-list plus a blocked list, and a pointer-corner escape check
+     before every injection. It is deliberately not a Rust command.
   -> GET /api/tools/catalog (api/tools.py) serves the unified tool catalogue;
      the GET is cache-only by contract — zero spawns, zero network
-  -> optional web_search / web_fetch (core/web_search.py, core/web_fetch.py)
-     are the only network egress: one shared gate, approved per call
+  -> network egress is explicit, not accidental: web_search / web_fetch
+     (core/web_search.py, core/web_fetch.py; one shared gate, approved per call),
+     MCP HTTP/SSE/streamableHttp transports (loopback by default, remote opt-in),
+     and the optional model downloader (core/model_download.py; off unless the
+     user enables it and supplies a source). run_command and tool packs can start
+     local programs that use the network themselves — that is a child-process
+     capability bounded by approval, not a launcher HTTP client.
+     **No inference-engine registry** (removed 2026-12-07): the launcher talks to
+     no inference server other than the `llama-server` it starts itself.
   -> local user-data backups and delayed restore under DATA_DIR/backups
 
 React frontend (ui/; build output ui/dist)
@@ -52,6 +66,18 @@ React frontend (ui/; build output ui/dist)
 
 llama-server.exe (user selected)
   -> model inference service, controlled through validated argv only
+
+Inference
+  -> llama.cpp is the **only** inference path (product narrowing, 2026-12-07):
+     the launcher spawns `llama-server` and owns its process tree, argv, port,
+     logs and health. There is no engine registry, no `launch: "remote"`, and no
+     per-conversation `engine_id`; see docs/ENGINES.md.
+  -> voice (STT/TTS) is not provided. No `tts_service`, no `api/tts.py`, no
+     speech config keys, no microphone or read-aloud controls.
+  -> the pi integration is **gone end to end** (2026-12-08). The frontend panel
+     stopped being mounted on 2026-12-07; the backend service, protocol module,
+     ten routes under the agent prefix, nine `pi_*` config keys and the shutdown
+     hook followed. The native Agent loop covers the capability (AGENTS §4).
 ```
 
 The Tauri process creates a random session ID and token, launches the bundled FastAPI backend, waits for a matching readiness response, and owns the backend process through a Windows Job Object. A supervisor thread rotates both the session ID and token when it restarts a crashed backend; `get_backend_session` only publishes the new token after the HMAC readiness check succeeds, and the frontend reacquires it before reconnecting. Launcher-side restart events are appended to `%APPDATA%/LunarShroud/logs/launcher.log`.

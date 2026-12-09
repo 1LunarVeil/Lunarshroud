@@ -88,18 +88,38 @@ def test_catalog_returns_builtins_mcp_and_dir_sections(api_client):
     assert response.status_code == 200
     payload = response.json()
     builtins = {item["name"]: item for item in payload["builtins"]}
-    # 静态目录恰好 16 个名字（契约：前端镜像逐字对齐）。
+    # 静态目录 = 19 个内置（含 `plan_write`）+ 2 个 MCP 资源名 + 2 个网络工具。
+    # `plan_write` 曾经漏在这里（第三方审计 F2，2026-12-08）：可声明、可预览、
+    # 可执行，却不在用户能看到的目录里。
     assert set(builtins) == {
         "read_file", "file_glob_search", "grep_search", "list_directory", "get_file_info",
         "write_file", "edit_file", "create_directory", "move_path", "run_command",
-        "sequential_thinking", "memory_read_notes", "memory_add_note", "memory_remove_note",
+        "sequential_thinking", "plan_write",
+        "memory_read_notes", "memory_add_note", "memory_remove_note",
+        "kb_list", "kb_search", "kb_read", "kb_manage",
+        "mcp_resource_list", "mcp_resource_read",
         "web_search", "web_fetch",
     }
     assert builtins["read_file"]["approval"] == "never"
     assert builtins["write_file"]["approval"] == "every_call"
     assert builtins["run_command"]["approval"] == "per_dial"
+    # `plan_write` 不碰任何东西（risk `normal`），但它是 CONTRACT_TOOL：`request`
+    # 档要批准。只按风险推导曾把它报成 `never`，与四档拨盘矛盾（审计 F2）。
+    assert builtins["plan_write"]["approval"] == "per_dial"
+    assert builtins["plan_write"]["risk"] == "normal"
     assert builtins["web_fetch"]["approval"] == "every_call"
     assert builtins["web_fetch"]["risk"] == "command"
+    # 知识库工具默认可用（无根工具）；kb_manage 是逐次批准的写工具。
+    for name in ("kb_list", "kb_search", "kb_read", "kb_manage"):
+        assert builtins[name]["available"] is True
+    assert builtins["kb_manage"]["approval"] == "every_call"
+    assert builtins["kb_manage"]["risk"] == "write"
+    assert builtins["kb_list"]["approval"] == "never"
+    # 资源工具跟随全局 MCP 门禁：默认关闭 → 不可用且给出原因。
+    for name in ("mcp_resource_list", "mcp_resource_read"):
+        assert builtins[name]["available"] is False
+        assert builtins[name]["approval"] == "every_call"
+        assert builtins[name]["unavailable_reason"] == "MCP 未启用"
     # **The defaults changed on 2026-11-30: search ships ON.**
     #
     # This used to assert the opposite ("default unavailable"), which was true only
@@ -285,3 +305,48 @@ def test_dir_pack_routes_reject_a_body_without_a_boolean(api_client):
         api_client.put("/api/tools/dir-packs/anything", json={"enabled": "yes"}).status_code
         == 400
     )
+
+
+def test_the_three_tool_tables_agree_on_the_static_names(api_client):
+    """Every table that describes "what tools exist" must name the same static set.
+
+    Third-party audit F2 (2026-12-08) found `plan_write` in the declaration table
+    and in the dispatcher but missing from the *catalogue the user reads*. Existing
+    gates compared only two of the three pairs (declarations <-> frontend mirror,
+    catalogue <-> a hardcoded set), so the third pair had no check at all and the
+    omission was frozen into the test that was supposed to prevent it.
+
+    Three-way assertion here, because two pairwise checks can still leave one table
+    free to drift as long as the other two move together.
+    """
+    from core import agent_declarations, agent_tools
+
+    declared = {
+        item["function"]["name"] for item in agent_declarations.tool_declarations()
+    }
+    runnable = set(agent_tools.available_tools())
+
+    response = api_client.get("/api/tools/catalog")
+    assert response.status_code == 200
+    catalogued = {item["name"] for item in response.json()["builtins"]}
+
+    # Names the catalogue deliberately adds: static resources and the network pair
+    # (the network pair IS declared only when the gate is open, so compare the
+    # intersection after removing these two categories).
+    catalogue_only = {"web_search", "web_fetch", "mcp_resource_list", "mcp_resource_read"}
+    static_declared = declared - {"web_search", "web_fetch"}
+    static_catalogued = catalogued - catalogue_only
+
+    assert static_declared == static_catalogued, (
+        "declarations and catalogue disagree: "
+        f"declared-only={sorted(static_declared - static_catalogued)}, "
+        f"catalogue-only={sorted(static_catalogued - static_declared)}"
+    )
+    assert declared <= runnable, (
+        f"declared but not dispatchable: {sorted(declared - runnable)}"
+    )
+    # And the catalogue must not advertise something with no executor.
+    assert static_catalogued <= runnable, (
+        f"catalogued but not runnable: {sorted(static_catalogued - runnable)}"
+    )
+

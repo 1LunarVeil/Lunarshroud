@@ -112,6 +112,22 @@ EXCLUDED_DIR_PREFIXES = (
     # LM Studio 学习资料：安装副本、.lmstudio 用户数据（会话/凭据/模型清单）
     # 与截图。整目录排除，避免误入工作树扫描或公开镜像。
     "study/",
+    # Playwright MCP 的页面快照目录：每次 browser_snapshot 都会掉一个
+    # page-<时间戳>.yml，内容是本机运行中的页面无障碍树，含临时目录绝对路径。
+    # 它不是测试资产，是**工具会话残留**，与 .mimosa/hook-state 同一类。
+    # 2026-12-06 一次浏览器验收就往仓库根写了 27 个文件，全部进了门禁的"缺失"清单。
+    ".playwright-mcp/",
+    # .trae 的 spec 目录：工作区自用规格，正文写有本机绝对路径
+    # （工作区根、审计报告目录）。AGENTS §2.34 第 4 类的同型：
+    # **工具/工作材料不是产品**。
+    # 注意 .gitignore 把 `.trae/` 收窄为只保留 `specs/`（2026-12-08），
+    # 但工作规格仍然不进公开镜像，所以这里继续整目录排除。
+    ".trae/",
+    # AI 编码/审计工具的工作记录目录：内含本机绝对路径和会话内容。
+    # 2026-12-08 一次第三方审计在这里写了 `memory/2026-12-08.md`，门禁以
+    # [workdir] 隐私命中拒绝同步。与 `.playwright-mcp/` 同一类：工具会话残留，
+    # 不是源码也不是资产。
+    ".workbuddy/",
 )
 
 # 构建产物/归档后缀（注意：.png/.ico 是源码资源，不能按后缀一刀切）
@@ -146,6 +162,12 @@ EXCLUDED_GLOBS = (
     # 实测 2026-10-18 出现 backend/jy4s_b4h（4 字节），不是源码也不是数据；
     # 按 8 字符名精确匹配，避免把正常源码文件一起排掉。
     "backend/????????",
+    # 同一种残留出现在**仓库根**（2026-12-06：`9omyql_f`，4 字节）。
+    # 这里不能写成 `????????` —— 它同样匹配 `setup.sh`（恰好 8 个字符），
+    # 会把一个真正的用户脚本从镜像里悄悄排掉。字符类限定为小写字母/数字/下划线，
+    # 实测对根目录全部文件名（LICENSE / setup.ps1 / README.md / 使用说明.txt）
+    # 零误伤。
+    "[a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_][a-z0-9_]",
 )
 
 # 规则 2：**刻意**不进镜像的工作树文件 —— 每一条都要有理由。
@@ -282,6 +304,12 @@ FORBIDDEN_GLOBS = (
     # `.claude/*` 匹配不到 `sub/.claude/x`，必须再给一条 `*/.claude/*`。
     ".claude/*", "*/.claude/*", ".mimosa/*", "*/.mimosa/*",
     ".zcode/*", "*/.zcode/*", "tmp/*", "github/*",
+    # 与 EXCLUDED_DIR_PREFIXES 里同名的两项：目录前缀只作用于工作树侧
+    # （expected_tree 剪枝），镜像侧走这里。两边都要有，否则 --apply 复制进去
+    # 之后规则 3 会把它报成"禁用路径"——同一个概念写一份清单必然漏一处。
+    ".playwright-mcp/*", "*/.playwright-mcp/*",
+    ".trae/*", "*/.trae/*",
+    ".workbuddy/*", "*/.workbuddy/*",
     "*__pycache__/*", "*.pytest_cache/*", "*.ruff_cache/*", "*.mypy_cache/*",
     "*.exe", "*.msi", "*.dll", "*.pyd", "*.so", "*.pyc", "*.pyo",
     "*.pdb", "*.lib", "*.exp",

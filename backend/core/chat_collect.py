@@ -20,12 +20,18 @@ from fastapi import HTTPException
 from core import chat_proxy
 
 
-def _merge(accumulated: list[dict[str, Any]], deltas: list[Any]) -> None:
+def merge_tool_calls(accumulated: list[dict[str, Any]], deltas: list[Any]) -> None:
     """Merge incremental tool-call fragments by index.
 
     Servers send the argument string in pieces; overwriting keeps only the last
     character, and pushing creates a dozen broken calls. `id` and `name` appear only
     in the first fragment, so the merge is "write when present", never "overwrite".
+
+    Public because the local API gateway's non-streaming aggregation uses the same
+    rule. A tool call must look identical whether it was collected for the agent
+    loop or reconstructed from SSE for a plain HTTP client; two copies of this
+    merge are how the gateway once dropped `tool_calls` entirely while the agent
+    path kept them.
     """
     for delta in deltas:
         if not isinstance(delta, dict):
@@ -40,6 +46,11 @@ def _merge(accumulated: list[dict[str, Any]], deltas: list[Any]) -> None:
         function = target.setdefault("function", {"name": "", "arguments": ""})
         if isinstance(delta.get("id"), str) and delta["id"]:
             target["id"] = delta["id"]
+        # `type` is normally "function" and only appears with the first fragment,
+        # but it is part of the OpenAI wire shape, so keep whatever the upstream
+        # sent verbatim rather than forcing a local guess over it.
+        if isinstance(delta.get("type"), str) and delta["type"]:
+            target["type"] = delta["type"]
         piece = delta.get("function") or {}
         if isinstance(piece.get("name"), str) and piece["name"]:
             function["name"] = piece["name"]
@@ -47,11 +58,24 @@ def _merge(accumulated: list[dict[str, Any]], deltas: list[Any]) -> None:
             function["arguments"] += piece["arguments"]
 
 
-async def collect_reply(inst: Any, payload: dict[str, Any]) -> dict[str, Any]:
+async def collect_reply(
+    inst: Any,
+    payload: dict[str, Any],
+    on_delta: Any | None = None,
+) -> dict[str, Any]:
     """Send one chat request and collect the streamed reply.
 
     Returns ``{content, reasoning, tool_calls, usage, finish_reason}``. Reasoning is
     collected separately because reasoning models interleave it with the answer.
+
+    ``on_delta`` is an optional callable invoked with each text fragment **as it
+    arrives**, so a caller that needs to show progress can do so without giving up
+    the "inspect the whole turn before acting" contract this module exists for: the
+    fragments are still accumulated and the return value is unchanged.
+
+    It receives ``(kind, text)`` where ``kind`` is ``"content"`` or ``"reasoning"``.
+    Tool-call fragments are **not** forwarded: they are meaningless to a renderer
+    until reassembled, and a partial `arguments` string would render as broken JSON.
     """
     body = dict(payload)
     body["stream"] = True
@@ -86,13 +110,17 @@ async def collect_reply(inst: Any, payload: dict[str, Any]) -> dict[str, Any]:
             delta = choice.get("delta") or {}
             if isinstance(delta.get("content"), str):
                 content.append(delta["content"])
+                if on_delta is not None and delta["content"]:
+                    on_delta("content", delta["content"])
             piece = delta.get("reasoning_content")
             if not isinstance(piece, str):
                 piece = delta.get("reasoning")
             if isinstance(piece, str):
                 reasoning.append(piece)
+                if on_delta is not None and piece:
+                    on_delta("reasoning", piece)
             if isinstance(delta.get("tool_calls"), list):
-                _merge(tool_calls, delta["tool_calls"])
+                merge_tool_calls(tool_calls, delta["tool_calls"])
             if choice.get("finish_reason"):
                 finish_reason = str(choice["finish_reason"])
     finally:

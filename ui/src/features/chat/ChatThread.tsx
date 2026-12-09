@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, MessageSquarePlus, Server, Sparkles } from 'lucide-react';
+import { ArrowDown, MessageSquarePlus, Server } from 'lucide-react';
 import type { ChatMessage, ChatToolCall, Instance } from '@/lib/api/types';
 import { translate } from '@/lib/i18n';
 import { basename, cn } from '@/lib/utils';
@@ -68,7 +68,6 @@ export function ChatThread({
   onSend,
   onStop,
   composerRef,
-  onNewConversation,
   onNavigate,
   onDeleteMessage,
   onBranchMessage,
@@ -93,12 +92,8 @@ export function ChatThread({
   threadWidth = 'default',
   composerPosition = 'bottom',
   pasteThreshold = 4000,
-  onToggleDictation,
-  dictationState = 'idle',
-  dictationError = null,
-  onTranscribeAudio,
-  onSpeak,
-  speaking = false,
+  showFirstRunGuide = false,
+  onDismissIntro,
 }: {
   messages: ChatMessage[];
   live: LiveStreamShape;
@@ -129,16 +124,15 @@ export function ChatThread({
   composerPosition?: 'bottom' | 'top';
   /** `chat_paste_threshold`: a longer paste becomes a `.txt` attachment; `0` disables. */
   pasteThreshold?: number;
-  /** Omitted when no speech engine is configured; the microphone then does not render. */
-  onToggleDictation?: () => void;
-  dictationState?: 'idle' | 'recording' | 'transcribing';
-  /** A readable reason the last dictation attempt failed (mic denied, dead engine). */
-  dictationError?: string | null;
-  /** Transcribe an attached audio file; omitted when no engine is configured. */
-  onTranscribeAudio?: (file: File) => Promise<string | null>;
-  /** Read one assistant reply aloud; omitted when TTS is off or unavailable. */
-  onSpeak?: (message: ChatMessage) => void;
-  speaking?: boolean;
+  /**
+   * Show the numbered first-run guide under the "no instance" empty state.
+   *
+   * Gated by the caller on `onboarding_dismissed`, because the guide is about this
+   * machine's setup and should survive a WebView storage reset.
+   */
+  showFirstRunGuide?: boolean;
+  /** Persists the dismissal so the guide does not return on the next launch. */
+  onDismissIntro?: () => void;
   toolRoot: string | null;
   toolResults: Record<string, { ok: boolean; content: string }>;
   identity?: ChatIdentity;
@@ -261,25 +255,71 @@ export function ChatThread({
   }, [messages]);
 
   /**
-   * Which calls already have a result.
+   * Which calls already have a result, and whether that result succeeded.
    *
    * In-memory results cover the current session; persisted `role: "tool"` rows cover
    * everything from before a reload. Both are needed: without the persisted half, a
    * conversation reopened tomorrow shows an "Allow" button for a call that already
    * ran, and pressing it executes the read a second time (and appends a second
    * result row that no longer pairs cleanly). Measured as a follow-on of the H5 fix.
+   *
+   * **`ok` comes from the row, and an unmarked row is not assumed successful.**
+   * This used to be a hardcoded `{ ok: true, content }`, which meant every reload
+   * repainted every tool result green — including denials, whose content is the
+   * literal "用户拒绝执行此工具。" banner. Combined with the red preview line the
+   * card then showed "该调用被拒绝" and a green `ok` side by side (2026-12-09
+   * screenshots). `stats.ok` is written by both persistence paths in `ChatPage`;
+   * rows written before that change carry no flag, so they read as `undefined`
+   * and the card renders a neutral state instead of inventing a verdict.
    */
   const resolvedToolResults = useMemo(() => {
-    const map: Record<string, { ok: boolean; content: string }> = { ...toolResults };
+    const map: Record<string, { ok: boolean; content: string; unknown?: boolean }> = {
+      ...toolResults,
+    };
     for (const message of messages) {
       if (message.role !== 'tool' || !message.tool_call_id) continue;
       if (message.tool_call_id in map) continue;
-      map[message.tool_call_id] = { ok: true, content: message.content };
+      const stored = message.stats?.ok;
+      map[message.tool_call_id] =
+        typeof stored === 'boolean'
+          ? { ok: stored, content: message.content }
+          : // Pre-2026-12-09 row: the outcome was never recorded. Report it as
+            // unknown rather than claiming success.
+            { ok: false, content: message.content, unknown: true };
     }
     return map;
   }, [messages, toolResults]);
 
+  /**
+   * Tool results whose requesting call is not in this transcript.
+   *
+   * Normal case has a matching `stats.tool_calls` entry, and the result is drawn
+   * inside its run — so the standalone row is skipped to avoid printing it twice.
+   * These are the exceptions, and they must stay visible or the output is lost:
+   * a row whose assistant message was deleted, a conversation persisted by a build
+   * that stored results but not calls, and project runs (whose assistant rows carry
+   * `stats: {}` by design, so their calls are never recoverable).
+   */
+  const orphanToolRows = useMemo(() => {
+    const known = new Set(Object.keys(toolNamesByCallId));
+    return messages.filter(
+      (message) =>
+        message.role === 'tool' &&
+        (!message.tool_call_id || !known.has(message.tool_call_id)),
+    );
+  }, [messages, toolNamesByCallId]);
+
   const showEmpty = !loading && messages.length === 0 && !streaming;
+
+  /**
+   * The home composition (Task 5.4).
+   *
+   * With a model available and no transcript yet, the page is the reference's
+   * landing state: a centred greeting above a wide rounded composer card, rather
+   * than a generic empty-state box. It is gated on `instance` so the first-run
+   * "start a model" state keeps its own, more useful screen.
+   */
+  const homeMode = showEmpty && Boolean(instance);
 
   /*
     Live tool-status strip. Sourced from the same buffer the streaming row renders
@@ -289,6 +329,43 @@ export function ChatThread({
     scrolls, which is the Unsloth contract's whole point.
   */
   const activity = useToolActivity(live.toolCalls, streaming);
+
+  /*
+    **One Composer node, mounted in one of two places.**
+
+    Home keeps the real composer (not a mock preview) so every pill, the model
+    chip, the microphone and send stay reachable before the first message; a
+    conversation docks the same node at the bottom. The draft and the page's
+    callbacks live above this component, so moving the node between slots does not
+    lose what the user typed.
+  */
+  const composerNode = (
+    <Composer
+      ref={composerRef}
+      value={draft}
+      onValueChange={onDraftChange}
+      onSend={(attachments) => void onSend(attachments)}
+      onStop={onStop}
+      streaming={streaming}
+      disabled={!instance}
+      supportsVision={Boolean(instance?.supports_vision)}
+      contextLabel={translate('chat.contextMeter', {
+        percent: Math.round(usage.ratio * 100),
+      })}
+      contextPercent={usage.used === null ? null : Math.round(usage.ratio * 100)}
+      sendKey={sendKey}
+      position={composerPosition}
+      pasteThreshold={pasteThreshold}
+      pills={composerPills}
+      statusStrip={activity.visible ? <ToolActivityStrip activity={activity} /> : null}
+      variant={homeMode ? 'hero' : 'docked'}
+      /* The model selector moved into the composer (Task 5.4): the reference apps
+         put it beside the input, and the toolbar capsule remains a second route to
+         the same place. */
+      modelLabel={modelLabel}
+      onOpenModel={() => onNavigate('params')}
+    />
+  );
 
   return (
     /*
@@ -334,32 +411,64 @@ export function ChatThread({
         ref={scrollerRef}
         onScroll={onScroll}
         data-testid="chat-thread"
-        className="min-h-0 flex-1 overflow-y-auto"
+        className={cn(
+          'min-h-0 flex-1',
+          // The home screen is a centred composition, not a scroller; a conversation
+          // owns the scroll. Keeping `chat-thread` mounted in both states preserves
+          // the geometry contract the browser specs measure.
+          homeMode ? 'flex flex-col justify-center overflow-visible' : 'overflow-y-auto',
+        )}
       >
         {loading ? (
           <LoadingState />
+        ) : homeMode ? (
+          /*
+            **The chat home screen** (Task 5.4): centred greeting above a wide,
+            rounded composer card — the reference's landing composition.
+
+            The composer here is the **real** one (same `composerNode` a
+            conversation docks at the bottom), so tools, web search, knowledge,
+            permission, the model selector, voice input and send are all reachable
+            before the first message. A decorative mock would have hidden exactly
+            the controls a new chat needs.
+          */
+          <div className="flex flex-col items-center px-[var(--thread-pad)]">
+            {/*
+              **The greeting** (Task 5.4). A large centred heading over the wide
+              composer card, not the old small empty-state box: this is the screen
+              the user sees on every new chat, and the reference apps make it the
+              calmest thing in the window. The copy is `chat.greeting`.
+            */}
+            <div className="mb-6 flex w-full max-w-[var(--thread-max)] flex-col items-center gap-3 text-center">
+              <span
+                aria-hidden="true"
+                className="grid size-12 place-items-center rounded-[var(--radius-lg)] bg-[var(--surface-sunken)] text-[var(--text-tertiary)]"
+              >
+                <MessageSquarePlus size={20} />
+              </span>
+              <h2 className="text-[length:var(--text-2xl)] font-semibold tracking-[var(--tracking-tight)] text-[var(--text)]">
+                {translate('chat.greeting')}
+              </h2>
+            </div>
+            <div className="w-full max-w-[var(--thread-max)] pb-3">{composerNode}</div>
+          </div>
         ) : showEmpty ? (
-          <div className="flex h-full items-center justify-center">
-            {instance ? (
-              <EmptyState
-                icon={<MessageSquarePlus size={20} />}
-                title={translate('chat.newChat')}
-                description={translate('chat.emptyHint2')}
-                action={
-                  <button
-                    type="button"
-                    onClick={onNewConversation}
-                    className="inline-flex h-[var(--control-h)] items-center gap-1.5 rounded-[var(--radius-md)] fill-primary px-3 text-[length:var(--text-sm)] font-medium"
-                  >
-                    <Sparkles size={14} aria-hidden="true" />
-                    {translate('chat.newChat')}
-                  </button>
-                }
-              />
-            ) : (
-              // "No instance yet" is the **normal** first-run state, not an error:
-              // a red warning triangle on a fresh install tells a new user their
-              // app is broken. It offers the one action that fixes it.
+          // "No instance yet" is the **normal** first-run state, not an error:
+          // a red warning triangle on a fresh install tells a new user their
+          // app is broken. It offers the one action that fixes it.
+          //
+          // **First-run guide** (2026-12-06). Reported as "on first launch there is
+          // no guide at all, so it is easy to have no idea what to do". The empty
+          // state answered "no instance" and offered two buttons, which assumes the
+          // user already knows that a model has to exist on disk, that a directory
+          // has to point at it, and that llama-server is a separate download. None of
+          // that is discoverable from this screen.
+          //
+          // Three numbered steps, in the order the app actually needs them, and the
+          // whole block is dismissible — a permanent tutorial is its own kind of
+          // noise, and this one is only about the first launch.
+          <div className="flex h-full items-center justify-center px-4">
+            <div className="w-full max-w-[var(--thread-max)]">
               <EmptyState
                 icon={<Server size={20} />}
                 title={translate('chat.emptyTitle')}
@@ -384,11 +493,52 @@ export function ChatThread({
                   </div>
                 }
               />
-            )}
+              {showFirstRunGuide ? (
+                <div
+                  data-testid="first-run-guide"
+                  className="mt-4 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-left"
+                >
+                  <div className="mb-2 flex items-start justify-between gap-3">
+                    <p className="text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
+                      {translate('chat.firstRunTitle')}
+                    </p>
+                    <button
+                      type="button"
+                      data-testid="first-run-dismiss"
+                      onClick={onDismissIntro}
+                      className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)] hover:underline"
+                    >
+                      {translate('chat.firstRunDismiss')}
+                    </button>
+                  </div>
+                  <ol className="flex flex-col gap-1.5 text-[length:var(--text-xs)] text-[var(--text-secondary)]">
+                    <li>{translate('chat.firstRunStep1')}</li>
+                    <li>{translate('chat.firstRunStep2')}</li>
+                    <li>{translate('chat.firstRunStep3')}</li>
+                    <li>{translate('chat.firstRunStep4')}</li>
+                  </ol>
+                </div>
+              ) : null}
+            </div>
           </div>
         ) : (
           <div className="pb-2 pt-4">
-            {messages.map((message, index) => (
+            {/*
+              **A tool result row is not drawn on its own.** Its content is already
+              inside the run that owns the call, attached by `tool_call_id`, so
+              rendering the `role: 'tool'` row as well printed every result twice:
+              once inside the folded run, and again as a bare `> kb_search call_…`
+              disclosure below the answer (measured 2026-12-09 in the transcript
+              screenshots, where six such rows sat under the reply).
+
+              The row still exists and still feeds `resolvedToolResults` — dropping
+              it would break pairing on reload. It just has nothing of its own left
+              to say. A result with **no** matching assistant row keeps its own
+              disclosure, so nothing can become unreachable: `orphanToolRows` below
+              holds exactly those.
+            */}
+            {messages.map((message, index) =>
+              message.role === 'tool' ? null : (
               <MessageRow
                 key={message.id}
                 message={message}
@@ -411,8 +561,6 @@ export function ChatThread({
                 showReplyTime={showReplyTime}
                 showModelName={showModelName}
                 modelName={modelLabel}
-                onSpeak={onSpeak}
-                speaking={speaking}
                 canRegenerate={index === lastAssistantIndex && !streaming}
                 onDelete={(item) => void onDeleteMessage(item)}
                 onBranch={(item) => void onBranchMessage(item)}
@@ -430,6 +578,17 @@ export function ChatThread({
                   setEditingId(null);
                   void onEditMessage(message, content);
                 }}
+              />
+            ))}
+
+            {/* Results with no owning call keep their own disclosure. */}
+            {orphanToolRows.map((message) => (
+              <MessageRow
+                key={message.id}
+                message={message}
+                toolResults={resolvedToolResults}
+                toolNamesByCallId={toolNamesByCallId}
+                showStats={false}
               />
             ))}
 
@@ -498,29 +657,11 @@ export function ChatThread({
         </button>
       ) : null}
 
-      <Composer
-        ref={composerRef}
-        value={draft}
-        onValueChange={onDraftChange}
-        onSend={(attachments) => void onSend(attachments)}
-        onStop={onStop}
-        streaming={streaming}
-        disabled={!instance}
-        supportsVision={Boolean(instance?.supports_vision)}
-        contextLabel={translate('chat.contextMeter', {
-          percent: Math.round(usage.ratio * 100),
-        })}
-        contextPercent={usage.used === null ? null : Math.round(usage.ratio * 100)}
-        sendKey={sendKey}
-        position={composerPosition}
-        pasteThreshold={pasteThreshold}
-        onToggleDictation={onToggleDictation}
-        dictationState={dictationState}
-        dictationError={dictationError}
-        onTranscribeAudio={onTranscribeAudio}
-        pills={composerPills}
-        statusStrip={activity.visible ? <ToolActivityStrip activity={activity} /> : null}
-      />
+      {/*
+        A conversation docks the composer at the bottom; the home screen already
+        mounted it inside the greeting above. Exactly one instance is on screen.
+      */}
+      {homeMode ? null : composerNode}
 
 
       {/* Reasoning-mode hint: the inspector owns the full control; this states which

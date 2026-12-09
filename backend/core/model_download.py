@@ -269,12 +269,18 @@ def download(
         # this passes, so nothing a model scanner picks up is ever unverified.
         expected = str(expected_sha256 or "").strip().lower()
         if expected:
-            job.sha256_verified = True
+            # **Compare first, then set the flag** (third-party audit F6,
+            # 2026-12-08). The flag was set before the comparison, so a progress
+            # callback observing `sha256_verified=True` could be looking at a file
+            # that was about to be rejected — and the field's whole meaning is
+            # "this content matched what the user asked for".
             if job.sha256.lower() != expected:
                 raise DownloadError(
                     "the downloaded file does not match the expected SHA-256: "
                     f"expected {expected}, got {job.sha256}"
                 )
+            # Only a digest that actually matched may be reported as verified.
+            job.sha256_verified = True
         # Only now does the file get the name a model scanner will pick up.
         os.replace(part, target)
         job.state = "done"

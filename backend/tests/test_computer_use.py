@@ -308,3 +308,54 @@ def test_application_names_are_deduplicated():
 def test_the_allow_list_is_capped():
     with pytest.raises(cu.ComputerUseError):
         cu.normalize_allow_list([f"app{index}.exe" for index in range(65)])
+
+
+def test_the_blocked_list_covers_every_shell_and_credential_store():
+    """The blocked list is the only line of defence once an app is allow-listed.
+
+    Measured 2026-12-08 (security audit): with the shipped table,
+    `powershell_ise.exe`, `pwsh-preview.exe`, `wt.exe`, `bash.exe`, `wsl.exe`,
+    `Keeper.exe`, `NordPass.exe`, `RoboForm.exe`, `Enpass.exe` and
+    `Proton Pass.exe` all returned `blocked=False`. Combined with an allow-list
+    entry that happens to match (`chrome` matches `chrome_password`), "approve
+    Notepad" became "drive the password manager".
+
+    Both directions: a list that blocked everything would also pass a one-sided
+    test, and it would make the feature useless.
+    """
+    blocked_even_if_allow_listed = [
+        "cmd.exe",
+        "powershell.exe",
+        "powershell_ise.exe",
+        "pwsh.exe",
+        "pwsh-preview.exe",
+        "wt.exe",
+        "WindowsTerminal.exe",
+        "bash.exe",
+        "wsl.exe",
+        "git-bash.exe",
+        "Keeper.exe",
+        "NordPass.exe",
+        "RoboForm.exe",
+        "Enpass.exe",
+        "Proton Pass.exe",
+        "1Password.exe",
+        "KeePassXC.exe",
+        # The comment above the table promises `chrome_password` is caught by
+        # `password`; the shipped table never contained that entry.
+        "chrome_password",
+    ]
+    allow = cu.AllowList(["cmd", "powershell", "wt", "bash", "wsl", "keeper",
+                          "nordpass", "roboform", "enpass", "proton", "password", "keepass"], [])
+    for name in blocked_even_if_allow_listed:
+        assert not allow.is_allowed(name), (
+            f"{name} is clickable even though it is on the allow-list; the blocked "
+            "list must win"
+        )
+
+    ordinary = cu.AllowList(["notepad", "chrome", "code", "explorer"], [])
+    for name in ("notepad.exe", "chrome.exe", "Code.exe", "explorer.exe"):
+        assert ordinary.is_allowed(name), (
+            f"{name} must stay clickable, or the guard has become 'refuse everything'"
+        )
+

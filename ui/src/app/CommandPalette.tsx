@@ -27,7 +27,8 @@ interface PaletteAction {
 }
 
 export function CommandPalette() {
-  const [open, setOpen] = useState(false);
+  const open = useUiStore((state) => state.commandPaletteOpen);
+  const setOpen = useUiStore((state) => state.setCommandPaletteOpen);
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const navigate = useUiStore((state) => state.navigate);
@@ -38,18 +39,16 @@ export function CommandPalette() {
   // let Ctrl+K list a different order than the sidebar shows after a reorder.
   const navItems = useOrderedNavItems();
 
+  /*
+    Opening is handled by the shell's single shortcut dispatcher, which reads the
+    configured binding. This effect only resets the search when the palette opens
+    — the old keydown listener here was a second hardcoded copy of the chord.
+  */
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        setOpen((value) => !value);
-        setQuery('');
-        setIndex(0);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+    if (!open) return;
+    setQuery('');
+    setIndex(0);
+  }, [open]);
 
   const actions = useMemo<PaletteAction[]>(() => {
     const nav = navItems.map((item) => ({
@@ -133,8 +132,7 @@ export function CommandPalette() {
         <div className="flex items-center gap-2 border-b border-[var(--border)] px-3">
           <Search size={15} aria-hidden="true" className="text-[length:var(--text-xs)] text-[var(--text-tertiary)]" />
           <input
-            // eslint-disable-next-line jsx-a11y/no-autofocus -- a command palette
-            // that does not focus its input is unusable.
+            // A command palette that does not focus its input is unusable.
             autoFocus
             value={query}
             onChange={(event) => {

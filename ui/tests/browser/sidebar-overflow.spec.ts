@@ -57,6 +57,25 @@ test('the sidebar footer stays clickable with many conversations', async ({ page
   await page.waitForSelector('#sidebar-list-slot [data-testid^="conversation-"]', {
     timeout: 20_000,
   });
+  /*
+    Wait until the *whole* seed has painted. Waiting for the first row only was a
+    race: under a loaded suite the geometry below ran while one row existed, so
+    `slotContent` was 104px and the test accused the layout of not overflowing.
+    Poll the property under test instead of sampling it once.
+  */
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const slot = document.getElementById('sidebar-list-slot');
+          if (!slot) return 0;
+          const inner = slot.querySelector('.overflow-y-auto') as HTMLElement | null;
+          const content = inner ? inner.scrollHeight : slot.scrollHeight;
+          return content - slot.getBoundingClientRect().height;
+        }),
+      { timeout: 20_000 },
+    )
+    .toBeGreaterThan(0);
 
   // Read real geometry, not text: the footer must be inside the viewport and the
   // point at its centre must actually belong to it.

@@ -104,6 +104,79 @@ test('dragging the sidebar handle writes the width back to config', async ({ pag
   });
 });
 
+test('a click on the resize handle persists an integer width, never a fraction', async ({
+  page,
+}) => {
+  /*
+    Regression for the 2.2.1 portable boot test: `PUT /api/system/config` answered
+    400 and the sidebar width never saved. The value that writer sends is
+    `clientX / currentScale()`, which is fractional (264.7249450683594 was the
+    actual value in the deployed WebView2 profile), while `validate_config`
+    requires an integer. A pointerdown+pointerup without a pointermove persists
+    the stored value verbatim, so the very first click on the handle failed too.
+
+    This pins the invariant at the **call site**: the payload `AppShell` writes
+    must be an integer, and the save must be accepted.
+  */
+  const evidence = collectEvidence(page);
+  await boot(page, evidence);
+
+  // The fractional value measured in the deployed profile. Seeding it makes the
+  // click path (no pointermove) exercise the legacy-value case directly.
+  await page.evaluate(() => {
+    localStorage.setItem('lunarshroud_sidebar_width', '264.7249450683594');
+  });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-testid="nav-chat"]', { timeout: 20_000 });
+  await page.waitForSelector('html[data-hydrated="true"]', { timeout: 20_000 });
+
+  const writes: Array<{ status: number; width: unknown }> = [];
+  page.on('response', async (response) => {
+    if (
+      response.url().includes('/api/system/config') &&
+      response.request().method() === 'PUT'
+    ) {
+      const raw = response.request().postData();
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      writes.push({ status: response.status(), width: body.chat_sidebar_width });
+    }
+  });
+
+  const handle = page.getByRole('separator', { name: /resize|调整/i }).first();
+  const box = await handle.boundingBox();
+  expect(box, 'the resize handle has no geometry').not.toBeNull();
+  if (box) {
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.up();
+  }
+
+  await expect.poll(() => writes.length, { timeout: 10_000 }).toBeGreaterThan(0);
+  const write = writes.at(-1);
+  if (!write) throw new Error('no PUT /api/system/config was observed');
+  expect(write.status, `PUT rejected: ${JSON.stringify(write)}`).toBe(200);
+  expect(
+    Number.isInteger(write.width),
+    `chat_sidebar_width must be an integer, got ${String(write.width)}`,
+  ).toBe(true);
+
+  const configured = await page.evaluate(async () => {
+    const response = await fetch('/api/system/config');
+    const body = (await response.json()) as { chat_sidebar_width: number };
+    return body.chat_sidebar_width;
+  });
+  expect(configured).toBe(write.width);
+
+  await page.evaluate(async () => {
+    await fetch('/api/system/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_sidebar_width: 0 }),
+    });
+    localStorage.removeItem('lunarshroud_sidebar_width');
+  });
+});
+
 test('an appearance profile exports and re-imports through the settings sheet', async ({
   page,
 }) => {

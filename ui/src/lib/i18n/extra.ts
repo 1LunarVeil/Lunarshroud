@@ -66,10 +66,49 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'chat.toolApproveSession': '本会话允许',
   'chat.toolBlocked': '该调用被拒绝',
   'chat.toolArgumentsBad': '参数不是合法 JSON',
+  'chat.toolStatusOk': '成功',
+  'chat.toolStatusFailed': '失败',
+  'chat.toolStatusRefused': '未执行',
+  'chat.toolStatusUnknown': '未知',
+  'chat.thinkingLive': '正在思考',
+  'chat.thinkingRunExpand': '展开这一轮的思考与工具调用',
+  'chat.thinkingRunCollapse': '收起这一轮的思考与工具调用',
+  'chat.toolCallsCount': '{count} 个工具调用',
+  'chat.toolAwaitingDecision': '{count} 个待决定',
+  'chat.toolNoOutput': '没有输出',
+  'chat.toolMoreLines': '还有 {count} 行',
+  'chat.toolExitCode': '退出码 {code}',
+  'chat.toolCommandCwd': '工作目录：{cwd}',
+  'chat.toolKbQuery': '检索：{query}',
+  'chat.toolKbQueryHits': '检索「{query}」· {count} 条结果',
+  'chat.toolKbHits': '{count} 条结果',
+  'chat.toolKbLimit': '上限 {limit}',
+  'chat.toolKbNoMatch': '没有匹配「{query}」的内容',
+  'chat.toolKbNoMatchBare': '没有匹配的内容',
+  'chat.toolKbUntitled': '未命名资料',
+  'chat.toolKbMore': '另有 {count} 条未显示',
+  'chat.toolWebNoResults': '没有搜索结果',
+  'chat.toolWebUntitled': '未命名结果',
+  'chat.copyTable': '复制表格',
+  'chat.downloadCsv': '导出 CSV',
+  'chat.mermaidFailed': '图表无法渲染，已显示源码',
+  'chat.mermaidRendering': '正在绘制图表…',
+  'chat.mermaidEmpty': '图表内容为空',
+  'chat.mermaidTooLarge': '图表内容过长，已按源码显示',
   'chat.toolRootPick': '选择授权目录',
   'chat.toolRootActive': '已授权目录',
   'chat.toolRootNone': '未授权任何目录',
   'chat.emptyHint2': '先选择一个模型并启动实例，或直接在这里开始对话。',
+  'chat.firstRunTitle': '第一次使用？四步就能开始',
+  'chat.firstRunStep1':
+    '① 准备一个 llama-server 可执行文件（llama.cpp 的 release 里挑一个匹配你显卡的构建），在「设置 → 常规」里填它的完整路径。',
+  'chat.firstRunStep2':
+    '② 准备一个 .gguf 模型，把「默认模型目录」指向它所在的文件夹。没有模型可以在「模型库」里下载一个。',
+  'chat.firstRunStep3': '③ 打开「模型库」，选中模型，按「立即启动」。',
+  'chat.firstRunStep4':
+    '④ 回到这里开始对话。项目里的对话会自动获得工具与文件访问能力（Agent 模式），普通对话就是纯聊天。',
+  'chat.firstRunDismiss': '知道了，不再显示',
+  'chat.firstRunDismissFailed': '没能保存「不再显示」，下次启动可能还会出现。',
   'chat.conversations': '对话',
   'chat.searchConversations': '搜索对话',
   'chat.pinned': '已置顶',
@@ -188,7 +227,8 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   // 是**运行时与监控**，外观 tab 复用它导致"外观"页标题显示成"运行时与监控"。
   'settings.catAppearance': '外观',
   'settings.catVoice': '语音',
-  'settings.voiceSubtitle': '麦克风输入、语音转文字与朗读。语音输入需要你自己运行的转写引擎；朗读使用系统语音，不联网。',
+  'settings.voiceSubtitle':
+    '麦克风输入、语音转文字与朗读。转写需要一个你运行的 OpenAI 兼容引擎（whisper.cpp / faster-whisper 等）；朗读优先用本地 GPT-SoVITS，不可用时回退系统语音。两者都不联网。',
   'settings.speechInputTitle': '语音输入',
   'settings.speechOutputTitle': '朗读',
   'settings.speechTestMic': '测试麦克风',
@@ -201,6 +241,53 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.speechPreviewSentence': '这是一段朗读试听，用来确认音色和语速。',
   'settings.speechTtsAuto': '自动朗读新回复',
   'settings.speechTtsAutoHelp': '每条回复完成后自动念一遍；默认关闭。',
+  'settings.speechConversationMode': '连续语音对话',
+  'settings.speechConversationModeHelp':
+    '开启后说话即发送，回复念完自动重新开麦；朗读期间不录音，避免把自己的声音转写回去。',
+  // GPT-SoVITS（本地服务，2026-12-05）：模型、权重与 CUDA 都不随产品分发，
+  // 但它是**本机**进程、由启动器管理，不是"外部服务"。
+  'settings.ttsGptSovitsTitle': 'GPT-SoVITS（本地服务）',
+  'settings.ttsGptSovitsHelp': '先填写并保存，再检查环境并启动；模型与 CUDA 不随产品分发',
+  'settings.ttsRoot': '安装根目录',
+  'settings.ttsRootHelp': '含 api.py 与 runtime 的目录',
+  'settings.ttsInterpreter': '解释器',
+  'settings.ttsInterpreterHelp': '相对根或绝对路径，通常是 runtime\\python.exe',
+  'settings.ttsSovitsModel': 'SoVITS 权重',
+  'settings.ttsGptModel': 'GPT 权重',
+  'settings.ttsWeightHelp': '相对根或绝对路径；产品不分发权重',
+  'settings.ttsReferWav': '参考音频',
+  'settings.ttsReferWavHelp': '3–10 秒清晰人声 wav；缺失会返回 400',
+  'settings.ttsPromptText': '参考音频文本',
+  'settings.ttsPromptTextHelp': '逐字填写音频内容',
+  'settings.ttsPromptLanguage': '参考音频语言',
+  'settings.ttsDevice': '设备',
+  'settings.ttsPort': '端口',
+  'settings.ttsStreamMode': '上游流式模式',
+  // 这个开关**只影响上游返回的容器格式**，不影响本产品的播放时机：后端仍是一次
+  // 返回整段音频，前端再把长回复按句分段、边合成边播。写清楚是为了避免用户以为
+  // 打开就"首字更快"（2026-12-06）。
+  'settings.ttsStreamModeHelp':
+    '只决定 GPT-SoVITS 服务端返回 WAV 还是 Ogg，不改变本产品的播放时机。close 最稳（时长解析最准）；normal / keepalive 返回 Ogg，需服务端支持。',
+  'settings.ttsStreamModeClose': 'close（完整 WAV，推荐）',
+  'settings.ttsStreamModeNormal': 'normal（Ogg 流）',
+  'settings.ttsStreamModeKeepalive': 'keepalive（Ogg 流 + 保活）',
+  'settings.systemEngineKindHelp':
+    '所有 OpenAI 兼容服务都选这个：vLLM / SGLang / LM Studio / llama.cpp / whisper.cpp。区别只在进程由谁启动，由「运行环境」区块管理的是启动器拉起的 llama-server。',
+  'settings.ttsTimeout': '合成超时（秒）',
+  'settings.ttsTimeoutHelp': '默认 120',
+  'settings.ttsAutostart': '自动启动',
+  'settings.ttsAutostartHelp': '首次朗读时拉起服务',
+  'settings.ttsEnvCheck': '检查环境',
+  'settings.ttsStart': '启动服务',
+  'settings.ttsStop': '停止服务',
+  'settings.ttsAudition': '试听',
+  'settings.ttsAuditionSentence': '你好，这是语音合成试听。',
+  'settings.ttsStateRunning': '运行中',
+  'settings.ttsStateStarting': '启动中',
+  'settings.ttsStateError': '异常',
+  'settings.ttsStateStopped': '已停止',
+  'settings.ttsStateUnknown': '状态未知',
+  'settings.ttsMissing': '缺失',
   'settings.catChat': '聊天',
   'settings.catSystem': '系统与引擎',
   'settings.catUsage': '用量统计',
@@ -244,18 +331,24 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.systemRegister': '登记',
   'settings.systemRuntimeAdded': '运行环境已登记',
   'settings.systemProbe': '探测',
+  'settings.systemRuntimeRegistered': '已在「系统与引擎」登记该路径；构建信息待探测（无需再填一次）',
   'settings.systemProbed': '已探测',
   'settings.systemUnprobed': '未探测',
-  'settings.systemEngines': '外部引擎',
+  // "外部引擎" → "引擎"（2026-12-06）。vLLM / SGLang / LM Studio / whisper.cpp
+  // 与 llama.cpp 是同一种东西：推理引擎。区别只在**谁启动了进程**——启动器拉起
+  // 的（spawned）与已经在你机器上跑的（remote）。"外部"这个词把它读成了二等支持。
+  'settings.systemEngines': '推理引擎',
   'settings.systemEnginesHelp':
-    '登记你已经在运行的服务（vLLM / SGLang / LM Studio 等 OpenAI 兼容端点）。启动器只做登记与连通性探测，不会安装或启动它们。',
-  'settings.systemEnginesEmpty': '还没有登记外部引擎',
+    '在这里登记任何 OpenAI 兼容的推理服务：vLLM / SGLang / LM Studio / llama.cpp / whisper.cpp 等。启动器会记录地址并探测连通性；由启动器拉起的引擎（llama.cpp）额外具有进程生命周期。',
+  'settings.systemEnginesEmpty': '还没有登记引擎',
   'settings.systemRemoteAllowed': '已允许非回环地址（LUNARSHROUD_ALLOW_REMOTE_ENGINES=1）。',
   'settings.systemReachable': '可连通',
   'settings.systemUnreachable': '不可连通',
   'settings.systemEngineKind': '类型',
   'settings.systemEngineLabel': '名称',
-  'settings.systemEngineUrl': '基址（含 /v1）',
+  'settings.systemEngineUrl': '基址（只填来源，不含 /v1）',
+  'settings.systemEngineUrlHelp':
+    '例如 http://127.0.0.1:8000。带 /v1 会被拒绝：启动器自己追加 /v1/models、/v1/chat/completions。',
   'settings.systemEngineModel': '模型 id',
   'settings.systemEngineKeyEnv': '密钥环境变量名',
   'settings.systemEngineKeyEnvHelp': '填写环境变量**名字**，不是密钥本身；后端不会保存密钥。',
@@ -552,12 +645,18 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.profileSubtitle': '你在界面上的显示身份',
   'settings.userName': '你的名字',
   'settings.assistantName': '助手的名字',
-  'settings.shortcutsSubtitle': '哪些键做什么；只有发送键可以改',
+  'settings.shortcutsSubtitle': '哪些键做什么；除发送键外，全局快捷键均可重新绑定',
+  'settings.shortcutGlobal': '全局快捷键',
   'settings.shortcutPalette': '打开命令面板',
-  'settings.shortcutSettings': '打开设置',
   'settings.shortcutSidebar': '折叠或展开侧栏',
-  'settings.shortcutClose': '关闭当前弹窗',
-  'settings.shortcutFixed': '固定快捷键',
+  'settings.shortcutModelPicker': '打开模型选择器',
+  'settings.shortcutLaunchParams': '启动当前参数',
+  'settings.shortcutChange': '更改',
+  'settings.shortcutRecording': '按下新的组合键…',
+  'settings.shortcutReset': '恢复默认',
+  'settings.shortcutResetAll': '全部恢复默认',
+  'settings.shortcutConflict': '与「{action}」冲突：同一组合只能绑定一个动作',
+  'settings.shortcutInvalid': '需要至少一个 Ctrl/Cmd 或 Alt，并且只能有一个主键',
   'settings.securitySubtitle': '哪些动作必须由你按下确认，以及工具能触达哪里',
   'settings.toolPermissionTitle': 'Agent 工具授权档位',
   'settings.toolPermissionHint':
@@ -611,6 +710,29 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.chatComposerTop': '顶部',
   'settings.chatPasteThreshold': '长粘贴转为附件',
   'settings.chatPasteThresholdHelp': '粘贴超过这么多字符时自动存成 .txt 附件；0 表示关闭。',
+  'settings.globalSystemPrompt': '全局系统提示',
+  'settings.globalSystemPromptHelp':
+    '每轮对话都由后端自动加在会话自身提示之前；会话里单独写的提示更具体，排在它后面并覆盖冲突部分。留空则不注入。',
+  'settings.contextMaxMessages': '每轮最多发送消息数',
+  'settings.contextMaxMessagesHelp':
+    '按条数先截断历史，保留开头的系统提示与最后一条消息；0 表示不限。',
+  'settings.contextTruncatePercent': '裁剪预留比例',
+  'settings.contextTruncatePercentHelp':
+    '超预算时最多可丢掉多少比例的上下文预算（0 表示用满预算）；只在需要裁剪时生效。',
+  'settings.contextCompressModel': '上下文压缩模型',
+  'settings.contextCompressModelHelp':
+    '填当前本地实例的模型名，会用它将较早的轮次总结成一段摘要；留空则直接裁剪。不会调用云端服务。',
+  'settings.contextCompressThreshold': '压缩触发阈值',
+  'settings.contextCompressThresholdHelp':
+    '历史占用超过预算的这个百分比时尝试压缩（1–100）；压缩失败会退回普通裁剪。',
+  'settings.firstTokenTimeout': '首字超时（毫秒）',
+  'settings.firstTokenTimeoutHelp':
+    '等待模型输出第一个 token 的上限；超时会提示可读错误而不是一直转圈。0 表示不限制。',
+  'settings.toolOutputMaxChars': '工具输出上限（字符）',
+  'settings.toolOutputMaxCharsHelp':
+    '单个工具结果最多交给模型多少字符（命令、工具包与 MCP 统一生效）；0 表示不限。进程输出的字节上限仍由后端单独约束。',
+  'chat.contextDegraded': '上下文已裁剪：{reason}',
+  'chat.contextNoCompressModel': '未配置压缩模型，较早的消息被直接丢弃',
   'settings.chatShowModelName': '显示回复模型',
   'settings.chatShowModelNameHelp': '在助手回复下方显示是哪个模型回答的。',
   'settings.chatShowReplyTime': '显示回复时间',
@@ -625,6 +747,47 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.uiScaleHelp':
     '整体放大文字、控件高度与圆角，100% 为默认。与 Windows 的显示缩放相互独立，两者会相乘（系统 150% + 这里 120% = 实际 180%）。',
   'settings.uiScaleReset': '恢复 100%',
+  'settings.knowledgeDefaultsTitle': '全局默认模型',
+  'settings.embeddingDefault': '默认嵌入模型',
+  'settings.embeddingDefaultHelp': '知识库没有单独配置嵌入模型时使用；留空表示不提供默认值。',
+  'settings.rerankDefault': '默认重排模型',
+  'settings.rerankDefaultHelp': '知识库没有单独配置重排模型时使用；留空表示不提供默认值。',
+  'settings.chatTransferTitle': '对话导出与导入',
+  'settings.chatTransferHelp': '导出全部对话为带版本号的 JSON 文件；导入时只补充缺失的对话，已存在的不会覆盖或重复。',
+  'settings.chatExportAll': '导出全部对话',
+  'settings.chatExportDone': '已导出 {count} 个对话。',
+  'settings.chatImportAll': '导入对话文件',
+  'settings.chatImportAllResult': '新建 {created} 个，跳过 {skipped} 个（已存在），无效 {invalid} 个。',
+  'settings.chatImportDone': '对话导入完成',
+  'settings.chatImportBadFile': '无法读取该文件：不是有效的对话导出包。',
+  'settings.maintenance': '维护',
+  'settings.logCleanup': '清理过期日志',
+  'settings.logCleanupResult':
+    '按保留策略命中 {matched} 个文件（{matchedBytes}），实际删除 {removed} 个（{removedBytes}）。只作用于 logs/instances。',
+  'settings.logCleanupDisabled': '当前保留策略为 0（永久保留），未删除任何文件。',
+  'settings.logCleanupMissing': '实例日志目录不存在，没有可清理的文件。',
+  'settings.cacheClear': '清理缓存',
+  'settings.cacheClearResult': '已清理 {names}；回收 {files} 个文件、{bytes}。',
+  'settings.cacheClearEmpty': '没有可清理的缓存。',
+  'settings.cacheClearedToast': '缓存已清理',
+  'settings.logRetention': '实例日志保留天数',
+  'settings.logRetentionHelp': '只清理 logs/instances 下超过该天数的实例日志；0 = 永久保留。可在「开发者诊断」里手动清理。',
+  'settings.density': '密度与代码',
+  'settings.densityMode': '界面密度',
+  'settings.densityHelp': '紧凑只收紧间距与控件高度，不改变字号；适合小屏幕或一屏看更多内容。',
+  'settings.densityComfortable': '舒适（默认）',
+  'settings.densityCompact': '紧凑',
+  'settings.codeTheme': '代码块主题',
+  'settings.codeThemeHelp': '只影响代码块的着色，不改变页面主题。',
+  'settings.codeThemeAuto': '跟随主题',
+  'settings.codeThemeLight': '浅色',
+  'settings.codeThemeDark': '深色',
+  'settings.codeLineNumbers': '显示行号',
+  'settings.codeLineNumbersHelp': '在代码块左侧显示行号；复制时不会带上行号。',
+  'settings.codeWrap': '默认自动换行',
+  'settings.codeWrapHelp': '代码块超过宽度时换行；仍可用每个代码块右上角的按钮临时切换。',
+  'settings.codeLigatures': '启用连字',
+  'settings.codeLigaturesHelp': '关闭后 =>、!= 等保持原样，不再显示为连字。',
   'settings.systemEngineTry': '测试对话',
   'settings.systemEngineTryFailed': '测试对话失败：',
   'settings.systemEngineTryOk': '引擎已回复：{reply}',
@@ -651,8 +814,28 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'params.vramKv': 'KV 缓存',
   'params.vramPartialKv': 'KV 缓存是按上界估的，实际可能更小。',
   'models.download': '下载模型',
+  'models.emptyNoneInstalled': '还没有模型',
+  'models.emptyNoneInstalledSub': '这个目录里没有 .gguf 文件。下面三步任选其一就能开始。',
+  'models.emptyStep1': '① 在「设置 → 常规」里把「默认模型目录」指向你放模型的文件夹。',
+  'models.emptyStep2': '② 把已有的 .gguf 文件直接复制进该目录，列表会自动刷新。',
+  'models.emptyStep3': '③ 或者从你信任的地址下载一个（需先在设置里开启「允许下载模型」）。',
+  'models.emptyDownload': '下载一个模型',
+  'models.emptyChooseFolder': '选择模型目录',
+  'models.downloadNeedsEnable':
+    '模型下载器默认关闭。请先在「设置 → 常规 → 模型下载」打开「允许下载模型」，再回到这里。',
   'models.downloadTitle': '下载模型文件',
   'models.downloadHint': '填入一个 .gguf 文件的直链。没有内置模型目录——源地址由你提供。',
+  'models.downloadGuideTitle': '不知道填什么？看这里',
+  'models.downloadGuideStep1':
+    '找一个提供 GGUF 的站点（Hugging Face 的模型页、ModelScope、你所在团队的内网共享都行），确认你要的是「GGUF」格式而不是原始 PyTorch 权重。',
+  'models.downloadGuideStep2':
+    '在文件列表里挑一个量化档：Q4_K_M 是通用起手（质量与体积平衡）；显存紧张用 Q3 或 IQ，够用就上 Q5/Q6。文件名一般以 .gguf 结尾。',
+  'models.downloadGuideStep3':
+    '点文件的「下载」得到直链（形如 某个域名/model-Q4_K_M.gguf），把它粘到下面。https 任何站点都行；http 只接受 127.0.0.1。',
+  'models.downloadGuideStep4':
+    '如果发布页给了 SHA-256，一并填进下一栏——这样后端会比对摘要，不匹配就删掉文件；不填也能下载，但只会显示算出来的值，不代表内容正确。',
+  'models.downloadGuideNote':
+    '下载器不会替你挑模型、不会安装 llama-server，也不会启动实例。文件落在「默认模型目录」（或在设置里单独指定的下载目录）。',
   'models.downloadSource': '源地址',
   'models.downloadSourcePh': '粘贴一个 .gguf 文件的直链',
   'models.downloadStart': '开始下载',
@@ -677,12 +860,16 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.downloadMaxBytes': '单次大小上限',
   'settings.downloadMaxBytesHelp': '以 MiB 为单位，1 MiB – 32 GiB。超过上限会在写入前被拒绝。',
   'chat.speechStart': '语音输入',
+  'chat.speechSetupRequired': '语音输入尚未配置，点此打开语音设置',
   'chat.speechStop': '停止录音',
   'chat.speechUnavailable': '当前环境无法录音，或还没有选择语音引擎',
   'chat.speechMicDenied': '麦克风权限被拒绝；请在系统或浏览器设置里允许后重试',
   'chat.speechEmpty': '没有识别到文字',
   'chat.speak': '朗读这条回复',
   'chat.speechStopSpeaking': '停止朗读',
+  'chat.speechNoEngine': '没有可用的语音引擎',
+  'chat.speechSystemFailed': '系统语音播放失败',
+  'chat.speechBackendFallback': 'GPT-SoVITS 朗读失败，已改用系统语音',
   'settings.speechTitle': '语音（可选）',
   'settings.speechDesc':
     '语音输入交给一个你自己运行的 OpenAI 兼容转写服务（whisper.cpp server、faster-whisper-server 等）。启动器不内置 whisper：那需要 torch/CUDA，会把便携包从 40 MB 变成数 GB。',
@@ -692,7 +879,12 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.speechLanguage': '识别语言',
   'settings.speechLanguageHelp': '留空由引擎自动判断；填 zh / en 能减少短句误判。',
   'settings.speechTtsEnabled': '朗读回复',
-  'settings.speechTtsEnabledHelp': '使用系统自带语音，不下载模型、不联网。',
+  'settings.speechTtsEnabledHelp':
+    '用一个语音引擎朗读；没选引擎时用系统语音。两者都不下载模型、不联网。',
+  'settings.speechTtsEngine': '朗读引擎',
+  'settings.speechTtsEngineHelp':
+    '留空用内置管理的 GPT-SoVITS；选一个已登记的引擎则走它的 /v1/audio/speech（audio.cpp、Kokoro、openedai-speech 等）。列表只显示声明了 tts 用途的引擎。',
+  'settings.speechTtsEngineGptSovits': 'GPT-SoVITS（内置进程管理）',
   'settings.speechTtsVoice': '音色',
   'settings.speechTtsVoiceHelp': '由系统提供；留空使用默认音色。',
   'settings.speechTtsVoiceDefault': '系统默认',
@@ -704,6 +896,9 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.computerEnable': '允许电脑操作',
   'settings.computerEnableHelp':
     '关闭时所有相关接口返回 403，面板不会出现。开启不等于放行——白名单与被阻止名单仍然生效。',
+  'settings.computerMonitor': '捕获的显示器',
+  'settings.computerMonitorHelp':
+    '显示器索引 0–15；0 通常是主显示器。截图与输入注入都使用这一项。',
   'settings.computerAllowed': '允许的应用',
   'settings.computerAllowedHelp': '每行一个进程名片段，例如 notepad.exe。留空则不驱动任何应用。',
   'settings.computerBlocked': '额外阻止的应用',
@@ -839,6 +1034,21 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'chat.projectNoFolder': '未设置工作目录（无文件访问）',
   'chat.projectFolderNone': '不授予文件访问',
   'chat.projectCreate': '创建项目',
+  // 通用拒绝文案：原生聊天拒绝工具调用时也用它（2026-12-08 起 pi 已整条移除，
+  // 这条键留下是因为原生路径在用，不是 pi 的遗留）。
+  'chat.piBlocked': '该工具调用已被拒绝',
+
+  // 网关密钥（2026-12-04）：空密钥不再等于“仅本机不校验”，而是拒绝启动。
+  // `settings.apiServerKeyPh` 的旧文案因此是错的，界面改用它下面的新键说明。
+  'apiServer.keyGenerate': '生成密钥',
+  'apiServer.keyRequired': '网关需要非空密钥才会启动',
+
+  // 联网搜索密钥状态（2026-12-04）：密钥不再回传页面，只能显示是否已配置。
+  'settings.webSearchApiKeySet': '已配置',
+  'settings.webSearchApiKeyUnset': '未配置',
+  'settings.webSearchApiKeyClear': '清除密钥',
+  'settings.webSearchApiKeyCleared': '密钥已清除',
+  'settings.webSearchApiKeyKeepHint': '留空表示保持现有密钥不变',
 };
 
 export const EN_US_EXTRA: Record<string, string> = {
@@ -890,10 +1100,50 @@ export const EN_US_EXTRA: Record<string, string> = {
   'chat.toolApproveSession': 'Allow for this session',
   'chat.toolBlocked': 'This call was denied',
   'chat.toolArgumentsBad': 'Arguments are not valid JSON',
+  'chat.toolStatusOk': 'ok',
+  'chat.toolStatusFailed': 'failed',
+  'chat.toolStatusRefused': 'not run',
+  'chat.toolStatusUnknown': 'unknown',
+  'chat.thinkingLive': 'Thinking',
+  'chat.thinkingRunExpand': 'Show this turn\u2019s thinking and tool calls',
+  'chat.thinkingRunCollapse': 'Hide this turn\u2019s thinking and tool calls',
+  'chat.toolCallsCount': '{count} tool calls',
+  'chat.toolAwaitingDecision': '{count} awaiting decision',
+  'chat.toolNoOutput': 'No output',
+  'chat.toolMoreLines': '{count} more lines',
+  'chat.toolExitCode': 'exit code {code}',
+  'chat.toolCommandCwd': 'Working directory: {cwd}',
+  'chat.toolKbQuery': 'Search: {query}',
+  'chat.toolKbQueryHits': '\u201c{query}\u201d \u00b7 {count} results',
+  'chat.toolKbHits': '{count} results',
+  'chat.toolKbLimit': 'limit {limit}',
+  'chat.toolKbNoMatch': 'Nothing matched \u201c{query}\u201d',
+  'chat.toolKbNoMatchBare': 'Nothing matched',
+  'chat.toolKbUntitled': 'Untitled document',
+  'chat.toolKbMore': '{count} more not shown',
+  'chat.toolWebNoResults': 'No search results',
+  'chat.toolWebUntitled': 'Untitled result',
+  'chat.copyTable': 'Copy table',
+  'chat.downloadCsv': 'Export CSV',
+  'chat.mermaidFailed': 'Diagram could not be rendered; showing its source',
+  'chat.mermaidRendering': 'Drawing diagram\u2026',
+  'chat.mermaidEmpty': 'Diagram is empty',
+  'chat.mermaidTooLarge': 'Diagram is too large; showing its source',
   'chat.toolRootPick': 'Choose a folder',
   'chat.toolRootActive': 'Authorized folder',
   'chat.toolRootNone': 'No folder authorized',
   'chat.emptyHint2': 'Start an instance from a model you pick, or begin the conversation right here.',
+  'chat.firstRunTitle': 'First time here? Four steps',
+  'chat.firstRunStep1':
+    '1. Get a llama-server executable (pick the llama.cpp release that matches your GPU) and enter its full path in Settings → General.',
+  'chat.firstRunStep2':
+    '2. Get a .gguf model and point “Default model directory” at its folder. The Model Library can download one for you.',
+  'chat.firstRunStep3': '3. Open the Model Library, pick the model, click Launch.',
+  'chat.firstRunStep4':
+    '4. Come back and start talking. Conversations inside a project gain tools and file access (Agent mode); plain conversations stay chat-only.',
+  'chat.firstRunDismiss': 'Got it, do not show again',
+  'chat.firstRunDismissFailed':
+    'Could not save “do not show again”; the guide may reappear next launch.',
   'chat.conversations': 'Conversations',
   'chat.searchConversations': 'Search conversations',
   'chat.pinned': 'Pinned',
@@ -1020,7 +1270,8 @@ export const EN_US_EXTRA: Record<string, string> = {
   // wrong page.
   'settings.catAppearance': 'Appearance',
   'settings.catVoice': 'Voice',
-  'settings.voiceSubtitle': 'Microphone input, speech-to-text and read-aloud. Input needs a transcription engine you run yourself; read-aloud uses system voices and never goes online.',
+  'settings.voiceSubtitle':
+    'Microphone input, speech-to-text and read-aloud. Transcription needs an OpenAI-compatible engine you run (whisper.cpp / faster-whisper and so on); read-aloud prefers local GPT-SoVITS and falls back to the system voice. Neither one goes online.',
   'settings.speechInputTitle': 'Voice input',
   'settings.speechOutputTitle': 'Read aloud',
   'settings.speechTestMic': 'Test microphone',
@@ -1033,6 +1284,54 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.speechPreviewSentence': 'This is a read-aloud preview, to check the voice and the rate.',
   'settings.speechTtsAuto': 'Read new replies aloud',
   'settings.speechTtsAutoHelp': 'Speak each reply once it completes. Off by default.',
+  'settings.speechConversationMode': 'Continuous voice conversation',
+  'settings.speechConversationModeHelp':
+    'Speak to send, and the microphone reopens once the reply is read. The mic is closed while speaking so the assistant does not transcribe itself.',
+  // GPT-SoVITS (local service, 2026-12-05): the models and CUDA are not bundled, but
+  // it is a **local** process the launcher manages — not an external service.
+  'settings.ttsGptSovitsTitle': 'GPT-SoVITS (local service)',
+  'settings.ttsGptSovitsHelp': 'Save first, then check and start; models and CUDA are not bundled',
+  'settings.ttsRoot': 'Install root',
+  'settings.ttsRootHelp': 'Folder containing api.py and runtime',
+  'settings.ttsInterpreter': 'Interpreter',
+  'settings.ttsInterpreterHelp': 'Relative or absolute; usually runtime\\python.exe',
+  'settings.ttsSovitsModel': 'SoVITS weight',
+  'settings.ttsGptModel': 'GPT weight',
+  'settings.ttsWeightHelp': 'Relative or absolute; weights are not bundled',
+  'settings.ttsReferWav': 'Reference audio',
+  'settings.ttsReferWavHelp': '3–10 s of clean speech; a missing file returns 400',
+  'settings.ttsPromptText': 'Reference transcript',
+  'settings.ttsPromptTextHelp': 'The exact words spoken',
+  'settings.ttsPromptLanguage': 'Reference language',
+  'settings.ttsDevice': 'Device',
+  'settings.ttsPort': 'Port',
+  'settings.ttsStreamMode': 'Upstream stream mode',
+  // This switch only changes the container the GPT-SoVITS server returns. The
+  // launcher still returns one complete clip per request and splits long replies
+  // into sentence-sized parts itself — so turning it on does **not** make the first
+  // word arrive sooner. Said plainly so the setting cannot be misread (2026-12-06).
+  'settings.ttsStreamModeHelp':
+    'Chooses whether the GPT-SoVITS server returns WAV or Ogg; it does not change when this app starts playing. close is the safest (exact duration); normal / keepalive need server-side support.',
+  'settings.ttsStreamModeClose': 'close (complete WAV, recommended)',
+  'settings.ttsStreamModeNormal': 'normal (Ogg stream)',
+  'settings.ttsStreamModeKeepalive': 'keepalive (Ogg stream + keepalive)',
+  'settings.systemEngineKindHelp':
+    'Every OpenAI-compatible server uses this: vLLM / SGLang / LM Studio / llama.cpp / whisper.cpp. The only difference is who starts the process; a llama-server the launcher starts is managed by the Runtimes section instead.',
+  'settings.ttsTimeout': 'Synthesis timeout (s)',
+  'settings.ttsTimeoutHelp': 'Default 120',
+  'settings.ttsAutostart': 'Autostart',
+  'settings.ttsAutostartHelp': 'Start on first read',
+  'settings.ttsEnvCheck': 'Check environment',
+  'settings.ttsStart': 'Start service',
+  'settings.ttsStop': 'Stop service',
+  'settings.ttsAudition': 'Audition',
+  'settings.ttsAuditionSentence': 'Hello, this is a speech synthesis test.',
+  'settings.ttsStateRunning': 'Running',
+  'settings.ttsStateStarting': 'Starting',
+  'settings.ttsStateError': 'Error',
+  'settings.ttsStateStopped': 'Stopped',
+  'settings.ttsStateUnknown': 'Unknown',
+  'settings.ttsMissing': 'Missing',
   'settings.catChat': 'Chat',
   'settings.catSystem': 'System & engines',
   'settings.catUsage': 'Usage',
@@ -1080,18 +1379,26 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.systemRegister': 'Register',
   'settings.systemRuntimeAdded': 'Runtime registered',
   'settings.systemProbe': 'Probe',
+  'settings.systemRuntimeRegistered':
+    'Registered this path under System & engines; build details await a probe (no need to enter it again)',
   'settings.systemProbed': 'Probed',
   'settings.systemUnprobed': 'Not probed',
-  'settings.systemEngines': 'External engines',
+  // "External engines" → "Inference engines" (2026-12-06). vLLM / SGLang /
+  // LM Studio / whisper.cpp are the same thing as llama.cpp: inference engines. The
+  // only difference is **who started the process** — the launcher (spawned) or the
+  // user (remote). "External" made them read as second-class support.
+  'settings.systemEngines': 'Inference engines',
   'settings.systemEnginesHelp':
-    'Register servers you already run (vLLM / SGLang / LM Studio and other OpenAI-compatible endpoints). The launcher only records and probes them; it never installs or starts one.',
-  'settings.systemEnginesEmpty': 'No external engine registered',
+    'Register any OpenAI-compatible inference server here: vLLM / SGLang / LM Studio / llama.cpp / whisper.cpp and so on. The launcher records the address and probes reachability; engines it starts itself (llama.cpp) additionally get process lifecycle.',
+  'settings.systemEnginesEmpty': 'No engine registered yet',
   'settings.systemRemoteAllowed': 'Non-loopback addresses are allowed (LUNARSHROUD_ALLOW_REMOTE_ENGINES=1).',
   'settings.systemReachable': 'Reachable',
   'settings.systemUnreachable': 'Unreachable',
   'settings.systemEngineKind': 'Kind',
   'settings.systemEngineLabel': 'Label',
-  'settings.systemEngineUrl': 'Base URL (with /v1)',
+  'settings.systemEngineUrl': 'Base URL (origin only, no /v1)',
+  'settings.systemEngineUrlHelp':
+    'For example http://127.0.0.1:8000. A /v1 suffix is refused: the launcher appends /v1/models and /v1/chat/completions itself.',
   'settings.systemEngineModel': 'Model id',
   'settings.systemEngineKeyEnv': 'API key env var',
   'settings.systemEngineKeyEnvHelp':
@@ -1393,12 +1700,20 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.profileSubtitle': 'How you appear in the interface',
   'settings.userName': 'Your name',
   'settings.assistantName': "Assistant's name",
-  'settings.shortcutsSubtitle': 'What each key does; only the send key is configurable',
+  'settings.shortcutsSubtitle':
+    'What each key does; every global shortcut can be rebound (the composer send key is separate)',
+  'settings.shortcutGlobal': 'Global shortcuts',
   'settings.shortcutPalette': 'Open the command palette',
-  'settings.shortcutSettings': 'Open settings',
   'settings.shortcutSidebar': 'Collapse or expand the sidebar',
-  'settings.shortcutClose': 'Close the current dialog',
-  'settings.shortcutFixed': 'Fixed shortcuts',
+  'settings.shortcutModelPicker': 'Open the model picker',
+  'settings.shortcutLaunchParams': 'Launch the current parameters',
+  'settings.shortcutChange': 'Change',
+  'settings.shortcutRecording': 'Press the new combination…',
+  'settings.shortcutReset': 'Reset',
+  'settings.shortcutResetAll': 'Reset all',
+  'settings.shortcutConflict':
+    'Conflicts with “{action}”: one combination can belong to only one action',
+  'settings.shortcutInvalid': 'Include Ctrl/Cmd or Alt, with exactly one non-modifier key',
   'settings.securitySubtitle':
     'Which actions need your confirmation, and how far a tool may reach',
   'settings.toolPermissionTitle': 'Agent tool consent level',
@@ -1460,6 +1775,29 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.chatPasteThreshold': 'Long pastes become attachments',
   'settings.chatPasteThresholdHelp':
     'A paste above this many characters is saved as a .txt attachment; 0 disables it.',
+  'settings.globalSystemPrompt': 'Global system prompt',
+  'settings.globalSystemPromptHelp':
+    'Prepended by the backend to every turn, before the conversation prompt. A per-conversation prompt is more specific and comes later, so it wins on conflicts. Leave empty to skip.',
+  'settings.contextMaxMessages': 'Max messages per turn',
+  'settings.contextMaxMessagesHelp':
+    'Trims history by count first, keeping the leading system prompt and the last message; 0 means unlimited.',
+  'settings.contextTruncatePercent': 'Truncation reserve',
+  'settings.contextTruncatePercentHelp':
+    'How much of the context budget truncation may free when over budget (0 uses the whole budget). Only applies when trimming is needed.',
+  'settings.contextCompressModel': 'Context compression model',
+  'settings.contextCompressModelHelp':
+    'Name of the model on the current local instance used to summarise older turns. Empty disables compression and falls back to plain truncation. No cloud service is contacted.',
+  'settings.contextCompressThreshold': 'Compression threshold',
+  'settings.contextCompressThresholdHelp':
+    'Try compression when history uses this share of the budget (1–100); a failed compression falls back to truncation.',
+  'settings.firstTokenTimeout': 'First-token timeout (ms)',
+  'settings.firstTokenTimeoutHelp':
+    'How long to wait for the model to emit its first token. On timeout you get a readable error instead of an endless spinner. 0 disables the bound.',
+  'settings.toolOutputMaxChars': 'Tool output cap (characters)',
+  'settings.toolOutputMaxCharsHelp':
+    'Maximum characters of one tool result handed to the model (commands, tool packs and MCP alike); 0 means unlimited. The process output byte cap stays separate.',
+  'chat.contextDegraded': 'Context trimmed: {reason}',
+  'chat.contextNoCompressModel': 'no compression model configured, so older messages were dropped',
   'settings.chatShowModelName': 'Show the replying model',
   'settings.chatShowModelNameHelp': 'Show which model produced each assistant reply.',
   'settings.chatShowReplyTime': 'Show reply time',
@@ -1475,6 +1813,47 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.uiScaleHelp':
     'Enlarges text, control heights and radii together; 100% is the default. Independent of Windows display scaling, and the two multiply (system 150% + 120% here = 180% effective).',
   'settings.uiScaleReset': 'Reset to 100%',
+  'settings.knowledgeDefaultsTitle': 'Global default models',
+  'settings.embeddingDefault': 'Default embedding model',
+  'settings.embeddingDefaultHelp': 'Used when a knowledge base has no embedding model of its own. Empty means no default.',
+  'settings.rerankDefault': 'Default rerank model',
+  'settings.rerankDefaultHelp': 'Used when a knowledge base has no rerank model of its own. Empty means no default.',
+  'settings.chatTransferTitle': 'Export and import conversations',
+  'settings.chatTransferHelp': 'Exports every conversation as a versioned JSON bundle. Import only adds what is missing — existing conversations are never overwritten or duplicated.',
+  'settings.chatExportAll': 'Export all conversations',
+  'settings.chatExportDone': 'Exported {count} conversation(s).',
+  'settings.chatImportAll': 'Import conversation file',
+  'settings.chatImportAllResult': 'Created {created}, skipped {skipped} (already present), invalid {invalid}.',
+  'settings.chatImportDone': 'Conversations imported',
+  'settings.chatImportBadFile': 'Could not read that file: not a valid conversation bundle.',
+  'settings.maintenance': 'Maintenance',
+  'settings.logCleanup': 'Clean up expired logs',
+  'settings.logCleanupResult':
+    'Retention selected {matched} file(s) ({matchedBytes}); removed {removed} ({removedBytes}). Only logs/instances is touched.',
+  'settings.logCleanupDisabled': 'Retention is 0 (keep forever); nothing was removed.',
+  'settings.logCleanupMissing': 'The instance log directory does not exist; nothing to clean.',
+  'settings.cacheClear': 'Clear cache',
+  'settings.cacheClearResult': 'Cleared {names}; freed {files} file(s), {bytes}.',
+  'settings.cacheClearEmpty': 'No regenerable cache to clear.',
+  'settings.cacheClearedToast': 'Cache cleared',
+  'settings.logRetention': 'Instance log retention (days)',
+  'settings.logRetentionHelp': 'Only removed from logs/instances after this many days; 0 keeps them forever. Clean up manually in Developer diagnostics.',
+  'settings.density': 'Density and code',
+  'settings.densityMode': 'Interface density',
+  'settings.densityHelp': 'Compact tightens spacing and control heights without changing type size; useful on small screens or to fit more on one screen.',
+  'settings.densityComfortable': 'Comfortable (default)',
+  'settings.densityCompact': 'Compact',
+  'settings.codeTheme': 'Code theme',
+  'settings.codeThemeHelp': 'Only affects syntax colours in code blocks, not the page theme.',
+  'settings.codeThemeAuto': 'Follow theme',
+  'settings.codeThemeLight': 'Light',
+  'settings.codeThemeDark': 'Dark',
+  'settings.codeLineNumbers': 'Show line numbers',
+  'settings.codeLineNumbersHelp': 'Shows line numbers beside code; copying still yields the code without them.',
+  'settings.codeWrap': 'Wrap lines by default',
+  'settings.codeWrapHelp': 'Wraps long code lines; the per-block button can still toggle it for one block.',
+  'settings.codeLigatures': 'Enable ligatures',
+  'settings.codeLigaturesHelp': 'Turn off to keep => and != as separate characters instead of ligature glyphs.',
   'settings.systemEngineTry': 'Test a message',
   'settings.systemEngineTryFailed': 'Test message failed:',
   'settings.systemEngineTryOk': 'The engine replied: {reply}',
@@ -1504,11 +1883,35 @@ export const EN_US_EXTRA: Record<string, string> = {
   'params.vramKv': 'KV cache',
   'params.vramPartialKv': 'KV cache is an upper bound; the real figure may be smaller.',
   'models.download': 'Download a model',
+  'models.emptyNoneInstalled': 'No models yet',
+  'models.emptyNoneInstalledSub':
+    'There are no .gguf files in this directory. Any one of these three steps gets you started.',
+  'models.emptyStep1':
+    '1. Point “Default model directory” in Settings → General at the folder where you keep models.',
+  'models.emptyStep2':
+    '2. Copy any existing .gguf file into that folder; the list refreshes on its own.',
+  'models.emptyStep3':
+    '3. Or download one from a source you trust (enable “Allow model downloads” in Settings first).',
+  'models.emptyDownload': 'Download a model',
+  'models.emptyChooseFolder': 'Choose model folder',
+  'models.downloadNeedsEnable':
+    'The downloader is off by default. Enable “Allow model downloads” in Settings → General → Model download, then come back.',
   'models.downloadTitle': 'Download a model file',
   'models.downloadHint':
     'Paste a direct link to a .gguf file. There is no built-in catalogue — the source is yours.',
   'models.downloadSource': 'Source URL',
   'models.downloadSourcePh': 'Paste a direct link to a .gguf file',
+  'models.downloadGuideTitle': 'Not sure what to paste?',
+  'models.downloadGuideStep1':
+    'Find a site that hosts GGUF files (a Hugging Face model page, ModelScope, your team share). Make sure it is the GGUF format, not the original PyTorch weights.',
+  'models.downloadGuideStep2':
+    'Pick a quantisation in the file list: Q4_K_M is the usual starting point (quality vs size). Tight VRAM: Q3/IQ. Room to spare: Q5/Q6. The name normally ends in .gguf.',
+  'models.downloadGuideStep3':
+    'Copy the file’s direct link (something like 某个域名/model-Q4_K_M.gguf) and paste it below. https works for any host; http is accepted only for 127.0.0.1.',
+  'models.downloadGuideStep4':
+    'If the publisher lists a SHA-256, put it in the next field: the backend then compares it and deletes a mismatch. Without one the file still downloads, but the digest is only reported — it does not prove the content.',
+  'models.downloadGuideNote':
+    'The downloader does not pick models for you, install llama-server, or start an instance. Files land in the default model directory (or the dedicated download directory set in Settings).',
   'models.downloadStart': 'Start download',
   'models.downloadDone': 'Downloaded {name}',
   'models.downloadCancelling': 'Cancel requested; stopping',
@@ -1534,6 +1937,7 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.downloadMaxBytesHelp':
     'In MiB, 1 MiB – 32 GiB. Anything larger is refused before a byte is written.',
   'chat.speechStart': 'Voice input',
+  'chat.speechSetupRequired': 'Voice input is not configured yet — open voice settings',
   'chat.speechStop': 'Stop recording',
   'chat.speechUnavailable': 'This environment cannot record, or no speech engine is selected',
   'chat.speechMicDenied':
@@ -1541,6 +1945,9 @@ export const EN_US_EXTRA: Record<string, string> = {
   'chat.speechEmpty': 'No text was recognised',
   'chat.speak': 'Read this reply aloud',
   'chat.speechStopSpeaking': 'Stop reading',
+  'chat.speechNoEngine': 'No speech engine is available',
+  'chat.speechSystemFailed': 'System speech failed',
+  'chat.speechBackendFallback': 'GPT-SoVITS failed; using system speech',
   'settings.speechTitle': 'Voice (optional)',
   'settings.speechDesc':
     'Voice input goes to an OpenAI-compatible transcription server you run yourself (whisper.cpp server, faster-whisper-server, and so on). The launcher does not bundle whisper: that needs torch/CUDA and would take the portable package from 40 MB to gigabytes.',
@@ -1553,7 +1960,11 @@ export const EN_US_EXTRA: Record<string, string> = {
     'Empty lets the engine detect it; zh / en reduce misdetection on short clips.',
   'settings.speechTtsEnabled': 'Read replies aloud',
   'settings.speechTtsEnabledHelp':
-    'Uses the system voices. No model download, no network.',
+    'Speak replies through a speech engine; with none selected it uses the system voice. Neither downloads a model or goes online.',
+  'settings.speechTtsEngine': 'Speech engine',
+  'settings.speechTtsEngineHelp':
+    'Empty uses the managed GPT-SoVITS service. Picking a registered engine sends the request to its /v1/audio/speech (audio.cpp, Kokoro, openedai-speech, …). Only engines that declare the tts purpose are listed.',
+  'settings.speechTtsEngineGptSovits': 'GPT-SoVITS (launcher-managed process)',
   'settings.speechTtsVoice': 'Voice',
   'settings.speechTtsVoiceHelp': 'Provided by the system; empty uses the default voice.',
   'settings.speechTtsVoiceDefault': 'System default',
@@ -1565,6 +1976,9 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.computerEnable': 'Allow computer use',
   'settings.computerEnableHelp':
     'Off means every related route is 403 and the panel does not render. On is not permission: the allow-list and the never-touch list still apply.',
+  'settings.computerMonitor': 'Captured monitor',
+  'settings.computerMonitorHelp':
+    'Monitor index 0–15; 0 is usually the primary display. Both screenshots and input injection use this value.',
   'settings.computerAllowed': 'Allowed applications',
   'settings.computerAllowedHelp':
     'One process-name fragment per line, e.g. notepad.exe. Empty drives nothing.',
@@ -1714,4 +2128,20 @@ export const EN_US_EXTRA: Record<string, string> = {
   'chat.projectNoFolder': 'No working folder (no file access)',
   'chat.projectFolderNone': 'No file access',
   'chat.projectCreate': 'Create project',
+  // Shared denial text: the native chat path uses it too (pi was removed entirely
+  // on 2026-12-08; this key stays because the native path reads it, not because pi
+  // does).
+  'chat.piBlocked': 'The tool call was blocked',
+
+  // Gateway key (2026-12-04): an empty key no longer means “local only, no check”,
+  // it means the gateway refuses to start. The old `apiServer.keyPh` text was wrong.
+  'apiServer.keyGenerate': 'Generate key',
+  'apiServer.keyRequired': 'The gateway will not start without a non-empty key',
+
+  // Web-search key state (2026-12-04): the key is never returned to the page.
+  'settings.webSearchApiKeySet': 'Configured',
+  'settings.webSearchApiKeyUnset': 'Not configured',
+  'settings.webSearchApiKeyClear': 'Clear key',
+  'settings.webSearchApiKeyCleared': 'Key cleared',
+  'settings.webSearchApiKeyKeepHint': 'Leave empty to keep the current key',
 };

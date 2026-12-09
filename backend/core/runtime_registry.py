@@ -277,12 +277,26 @@ def _build_profile(
     sidecar_warnings: list[str],
     display_name: str | None,
     created_at: float | None = None,
+    *,
+    probe: bool = True,
 ) -> dict[str, Any]:
-    probe = probe_server(path)
+    """Build one profile record.
+
+    ``probe=False`` skips `--help` / `--version` / `--list-devices` and records the
+    profile as *unprobed* (`build` None, version from the sidecar when available).
+
+    Why this exists: saving the settings form must not spawn two child processes.
+    That cost was the original reason `sync_config_path_to_default_preference`
+    refused to register an unknown path — and refusing meant the user had to type
+    the same path twice, in two different screens. Skipping the probe keeps the
+    save instant **and** keeps the two views in agreement; the Runtimes page probes
+    on demand (`POST /api/runtimes/{id}/probe`), which is when the cost is expected.
+    """
+    probe_result = probe_server(path) if probe else ServerProbe(path=str(path), probed=False)
     warnings = list(sidecar_warnings)
-    probe_build = probe.build
+    probe_build = probe_result.build
     build_int = None
-    for value in (probe_build, probe.version):
+    for value in (probe_build, probe_result.version):
         if isinstance(value, str):
             match = _BUILD_RE.search(value)
             if match:
@@ -290,8 +304,10 @@ def _build_profile(
                 break
 
     sidecar_version = sidecar.get("version") if isinstance(sidecar, dict) else None
-    version = probe.version or (sidecar_version if isinstance(sidecar_version, str) else None)
-    backend = _infer_backend(path, probe, sidecar)
+    version = probe_result.version or (
+        sidecar_version if isinstance(sidecar_version, str) else None
+    )
+    backend = _infer_backend(path, probe_result, sidecar)
     # 显示名：用户给的 > sidecar > 自动生成。
     #
     # 自动生成必须带后端族：CPU/Vulkan/OpenVINO/ROCm 四个官方包的 `--version`
@@ -300,13 +316,20 @@ def _build_profile(
     # 目录里既然有能分辨的后端信号（backend.family），就把它写进名字。
     auto_name: str | None = None
     if backend["family"] != "unknown":
-        auto_name = f"{str(backend['family']).upper()} · {(probe.version or path.stem)}"
-    name = display_name or _pick_display_name(sidecar) or auto_name or (probe.version or path.stem)
+        auto_name = f"{str(backend['family']).upper()} · {(probe_result.version or path.stem)}"
+    name = (
+        display_name
+        or _pick_display_name(sidecar)
+        or auto_name
+        or (probe_result.version or path.stem)
+    )
     name = str(name).strip()[:MAX_DISPLAY_NAME] or path.stem
     # 这份构建**实际**能用哪些设备（--list-devices）。版本串与 --help 在
     # CPU/Vulkan/OpenVINO/ROCm 四个官方包之间完全一致，只有这里能区分它们
     # 在本机的真实可用性；空列表是正常结果（如 CPU 包、无 ROCm 设备）。
-    devices = server_probe.list_devices(path) if probe.probed else []
+    # 未探测时同样留空 —— 空列表本来就表示"没有已知设备"，与"没问过"在
+    # 消费端（`canLaunch` 只看路径与版本）不冲突，而探测页会把它填上。
+    devices = server_probe.list_devices(path) if probe_result.probed else []
     now = _now()
     try:
         stat = path.stat()
@@ -329,7 +352,7 @@ def _build_profile(
         "build_text": probe_build if isinstance(probe_build, str) else None,
         "backend": backend,
         "devices": devices,
-        "domains": _domains(probe, sidecar),
+        "domains": _domains(probe_result, sidecar),
         "supported_model_formats": (
             [str(v)[:40] for v in sidecar.get("supported_model_formats", [])]
             if isinstance(sidecar, dict)
@@ -343,15 +366,22 @@ def _build_profile(
         "manifest": _sidecar_summary(sidecar),
         "warnings": warnings,
         "probe": {
-            "probed": bool(probe.probed),
-            "complete": bool(probe.complete),
-            "option_count": len(probe.options),
-            "version": probe.version,
-            "build": probe.build,
-            "error": probe.error,
+            "probed": bool(probe_result.probed),
+            "complete": bool(probe_result.complete),
+            "option_count": len(probe_result.options),
+            "version": probe_result.version,
+            "build": probe_result.build,
+            "error": probe_result.error,
             "probed_at": now,
         },
-        "status": "ok" if probe.probed else "probe_failed",
+        # Three states, not two. `probe_failed` used to be the only non-ok value, so a
+        # profile registered by the settings sync (probe skipped on purpose) would
+        # have been labelled "probe failed" — an accusation the UI cannot act on,
+        # since nothing actually went wrong. `unprobed` says "not asked yet, press
+        # probe" instead.
+        "status": "ok"
+        if probe_result.probed
+        else ("unprobed" if not probe else "probe_failed"),
         "artifacts": [
             {
                 "relative_path": path.name,
@@ -404,6 +434,43 @@ def list_runtime_profiles() -> list[dict[str, Any]]:
 
 def get_runtime_profile(profile_id: str) -> dict[str, Any] | None:
     return _read_profile(profile_id)
+
+
+def runtime_availability(profile: dict[str, Any]) -> dict[str, Any]:
+    """实时可用性：可执行文件是否还在、探测是否通过、不可用原因。
+
+    profile 里持久化的 ``status`` 是**注册/探测那一刻**的结论。exe 被移动或删除后
+    它仍然写着 ``ok``，前端若只信它就会把坏项当成可用项，随后 schema 请求 400，
+    整页变成错误屏（用户截图里的 ``runtime executable is missing: rt_...``）。
+    这里按当前磁盘状态重新判定，供 ``GET /api/runtimes`` 直接展示，前端不再猜。
+    """
+    path_text = str(profile.get("executable_path") or "")
+    exists = bool(path_text) and Path(path_text).is_file()
+    if not exists:
+        return {
+            "executable_exists": False,
+            "available": False,
+            "availability_reason": f"executable missing: {path_text or '<unset>'}",
+        }
+    status = str(profile.get("status") or "")
+    if status != "ok":
+        probe = profile.get("probe") if isinstance(profile.get("probe"), dict) else {}
+        detail = str((probe or {}).get("error") or "").strip()
+        return {
+            "executable_exists": True,
+            "available": False,
+            "availability_reason": f"probe failed: {detail or status or 'unknown'}",
+        }
+    return {"executable_exists": True, "available": True, "availability_reason": None}
+
+
+def _move_preference(old_id: str, new_id: str) -> None:
+    """把指向旧 profile 的默认偏好迁移到合并后的 profile。"""
+    prefs = get_runtime_preferences()
+    defaults = dict(prefs.get("defaults") or {})
+    changed = {key: (new_id if value == old_id else value) for key, value in defaults.items()}
+    if changed != defaults:
+        set_runtime_preferences({"defaults": changed})
 
 
 def adopt_legacy_server_path(configured: str | Path | None) -> dict[str, Any] | None:
@@ -460,10 +527,19 @@ def sync_config_path_to_default_preference(configured: str | Path | None) -> str
     → 镜像到配置路径"，这条是"用户在设置页填路径 → 镜像到注册表默认项"。
     没有它，两个视图会分叉：设置页显示 A、实际启动按注册表默认 B。
 
-    **只跟随已注册的 profile**（用户显式登记过的构建）。路径未注册时返回 ``None``
-    而不自动注册：注册会触发一次 --help/--list-devices 探测，把它塞进配置保存的
-    同步路径会让一次设置保存多花几百毫秒，而且用户只是改个端口也会顺带注册。
-    未注册的路径仍可正常启动（``_runtime_for_launch`` 在无默认项时回退到配置路径）。
+    **未注册的路径会自动登记。** 2026-12-06 用户报告："设置里常规部分登记了
+    llama-server 路径后系统与引擎不同步，还得重复登记。"
+
+    旧实现在这里返回 ``None``，理由是"注册要跑一次 --help/--list-devices 探测，
+    塞进配置保存会多花几百毫秒"。那个顾虑的方向是对的，但代价选错了：
+    用户在**一处**填了路径、界面在**另一处**继续显示"还没有登记任何运行环境"，
+    等于要求同一个事实录两遍——而第二条路径（运行环境页）还要求用户先把路径
+    再找一次。既然 `llama_server_path` 从来就是"我要用这个构建"的意思（它就是
+    启动实际读取的值），把它登记进注册表是**把已有意图表达出来**，不是替用户
+    做决定。
+
+    探测失败不阻断配置保存：注册表登记是增强，路径本身仍然可启动
+    （``_runtime_for_launch`` 回退到配置路径）。调用方已经用 try/except 包住。
     """
     raw = str(configured or "").strip()
     if not raw:
@@ -473,12 +549,17 @@ def sync_config_path_to_default_preference(configured: str | Path | None) -> str
     except (OSError, ValueError):
         return None
     target_id = _profile_id(path)
-    profile = _read_profile(target_id)
-    if profile is None:
-        return None
+    if _read_profile(target_id) is None:
+        try:
+            # `probe=False`: saving the settings form must not spawn `--help` and
+            # `--list-devices`. The Runtimes page fills those in on demand.
+            register_runtime(path, probe=False)
+        except (OSError, ValueError):
+            # 路径不可执行时仍不入库；配置路径照样生效（见 docstring 末段）。
+            return None
     preferences = get_runtime_preferences()
     if preferences.get("defaults", {}).get("gguf") == target_id:
-        return None
+        return target_id
     merged = dict(preferences.get("defaults") or {})
     merged["gguf"] = target_id
     set_runtime_preferences({"defaults": merged})
@@ -490,6 +571,7 @@ def register_runtime(
     *,
     manifest_path: str | None = None,
     display_name: str | None = None,
+    probe: bool = True,
 ) -> dict[str, Any]:
     path = _validate_executable(executable_path)
     sidecar, warnings = _sidecar_for(path, manifest_path)
@@ -500,6 +582,7 @@ def register_runtime(
         warnings,
         display_name,
         created_at=(existing or {}).get("created_at"),
+        probe=probe,
     )
     if manifest_path:
         try:
@@ -507,6 +590,42 @@ def register_runtime(
         except OSError:
             profile["manifest_path"] = None
     atomic_write_json(_profile_path(profile["id"]), profile)
+    return profile
+
+
+def relocate_runtime(profile_id: str, executable_path: str | Path) -> dict[str, Any]:
+    """把已有 profile 重新指向移动后的可执行文件（修复而非重注册）。
+
+    id 由路径哈希派生（:func:`_profile_id`），**不改变派生规则**。这里在修复时
+    尽量保留原 id：默认偏好、历史记录与调用方手里的 ``runtime_id`` 都指向它，
+    换 id 等于把这些引用一起作废。若新路径其实已经注册过（另一个 id），则合并到
+    已有 profile 并迁移默认偏好，避免同一个 exe 出现两条记录。
+    """
+    existing = _read_profile(profile_id)
+    if existing is None:
+        raise KeyError("runtime not found")
+    path = _validate_executable(executable_path)
+    target_id = _profile_id(path)
+    if target_id != profile_id:
+        target = _read_profile(target_id)
+        if target is not None:
+            _move_preference(profile_id, target_id)
+            try:
+                _profile_path(profile_id).unlink()
+            except OSError as error:
+                raise ValueError(f"could not remove duplicate runtime profile: {error}") from error
+            return target
+    sidecar, warnings = _sidecar_for(path, None)
+    profile = _build_profile(
+        path,
+        sidecar,
+        warnings,
+        existing.get("display_name"),
+        created_at=existing.get("created_at"),
+    )
+    # 保留原 id 与用户认得的名字；其余元数据按新 exe 重新探测。
+    profile["id"] = profile_id
+    atomic_write_json(_profile_path(profile_id), profile)
     return profile
 
 

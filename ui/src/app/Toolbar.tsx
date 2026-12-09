@@ -62,7 +62,7 @@ export function Toolbar() {
       sides contain. `mx-auto` alone centred it within the *remaining* space, so a
       wide right-hand cluster pushed it visibly left of centre.
     */
-    <header className="drag-region grid h-[var(--toolbar-h)] shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-[var(--border)] bg-[var(--panel)] px-3">
+    <header className="drag-region grid h-[var(--toolbar-h)] shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-[var(--separator)] bg-[var(--panel)] px-3">
       {/*
         Brand + page title. The brand is `select-none` so a drag that starts on it
         still moves the window (it is inside `.drag-region`), and the title is

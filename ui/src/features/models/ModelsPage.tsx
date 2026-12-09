@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useRef } from 'react';
 import { FolderOpen, Download, RefreshCw, Search } from 'lucide-react';
@@ -17,6 +17,7 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { usePreflightGate } from '@/components/launch/PreflightGate';
 import { withoutLauncherOwnedKeys } from '@/features/params/dependencies';
+import { rememberLaunchedInstance } from '@/features/chat/queries';
 
 /**
  * Model library.
@@ -33,6 +34,7 @@ import { withoutLauncherOwnedKeys } from '@/features/params/dependencies';
  */
 export function ModelsPage() {
   const navigate = useUiStore((state) => state.navigate);
+  const client = useQueryClient();
   const config = useQuery({ queryKey: ['system', 'config'], queryFn: systemApi.getConfig });
   const directory = String(config.data?.default_model_dir ?? '');
 
@@ -95,7 +97,13 @@ export function ModelsPage() {
         return;
       }
       const instance = await instancesApi.create({ params: body });
-      useHandoffStore.getState().requestChatInstance(instance.id);
+      /*
+        Same handoff as the parameter editor: the chat page's instance list may still
+        be a pre-launch cache, so it needs the launch response itself and a cache
+        seed to select the model that just started.
+      */
+      rememberLaunchedInstance(client, instance);
+      useHandoffStore.getState().requestChatInstance(instance);
       navigate('chat');
       toast.success(
         translate('dash.launched', {
@@ -218,7 +226,7 @@ export function ModelsPage() {
         >
           {scan.isPending ? (
             <LoadingState />
-          ) : scan.isError ? (
+          ) : scan.isError && !scan.data ? (
             <ErrorState
               message={localizeBackendError(scan.error instanceof Error ? scan.error.message : scan.error)}
               action={
@@ -228,10 +236,69 @@ export function ModelsPage() {
               }
             />
           ) : models.length === 0 ? (
-            <EmptyState
-              title={search ? translate('models.empty') : translate('models.empty')}
-              description={search ? undefined : translate('models.emptySub')}
-            />
+            /*
+              **An empty state that says what to do next.**
+
+              The old copy was "No matching models / try another keyword, or make
+              sure .gguf files are in the directory" — accurate and useless. On a
+              fresh install the directory *is* empty, so it told the user to confirm
+              something they had just been told did not exist, and the downloader
+              (behind an opt-in switch in Settings) was invisible. Reported as "the
+              front end is empty, there is nothing there".
+
+              Three actions, in the order a new user needs them: choose where models
+              live, put one there by hand, or fetch one from a URL they trust.
+            */
+            <div className="flex flex-col gap-3 px-5 py-8" data-testid="models-empty">
+              <EmptyState
+                title={search ? translate('models.empty') : translate('models.emptyNoneInstalled')}
+                description={search ? undefined : translate('models.emptyNoneInstalledSub')}
+              />
+              {search ? null : (
+                <div className="mx-auto flex max-w-lg flex-col gap-2">
+                  <ol className="flex flex-col gap-1.5 text-[length:var(--text-xs)] text-[var(--text-secondary)]">
+                    <li>{translate('models.emptyStep1')}</li>
+                    <li>{translate('models.emptyStep2')}</li>
+                    <li>{translate('models.emptyStep3')}</li>
+                  </ol>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        /*
+                          Opening the downloader from here must not require a second
+                          trip to Settings first. Two cases, and both are honest:
+                          enabled → open the dialog; disabled → say why and where the
+                          switch is, instead of a button that 403s.
+                        */
+                        if (downloadEnabled) {
+                          setDownloadOpen(true);
+                          return;
+                        }
+                        toast.info(translate('models.downloadNeedsEnable'));
+                      }}
+                      data-testid="models-empty-download"
+                    >
+                      <Download size={13} aria-hidden="true" />
+                      {translate('models.emptyDownload')}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        // Same destination as the header button: the directory field
+                        // lives in the General tab.
+                        useUiStore.getState().openSettings('general');
+                      }}
+                      data-testid="models-empty-settings"
+                    >
+                      {translate('models.emptyChooseFolder')}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
           ) : (
             <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
               {virtualizer.getVirtualItems().map((item) => {

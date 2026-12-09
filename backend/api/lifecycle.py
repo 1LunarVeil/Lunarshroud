@@ -106,6 +106,27 @@ async def lifespan(app):
         main.configure_file_logging(main.DATA_DIR / "logs")
     except OSError:
         main.LOGGER.exception("file logging unavailable; continuing without it")
+    # 实例日志按 `log_retention_days` 自动清理。可选、失败不阻断启动：删不掉
+    # 一个被占用的日志不该让启动器不可用（与上面其它启动期工作同一条纪律）。
+    # 0 = 永久保留，此时连目录都不碰。
+    try:
+        from core import log_retention
+
+        retention_days = main.get_config().get("log_retention_days", 0)
+        if retention_days:
+            result = await asyncio.to_thread(
+                log_retention.cleanup_instance_logs,
+                main.DATA_DIR / "logs",
+                retention_days,
+            )
+            if result.get("removed_files"):
+                main.LOGGER.info(
+                    "removed %d expired instance log file(s), %.1f KiB",
+                    result["removed_files"],
+                    result["removed_bytes"] / 1024,
+                )
+    except Exception:  # noqa: BLE001 - housekeeping must never block startup
+        main.LOGGER.exception("instance log retention cleanup failed")
     # History is diagnostic data. A locked or unrecoverable database must not
     # take model management down with it; history endpoints will fail
     # individually until the file is fixed.

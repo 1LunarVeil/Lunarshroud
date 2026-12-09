@@ -59,26 +59,57 @@ def test_setting_the_path_mirrors_into_the_registry_default(registry, tmp_path):
     assert registry.get_runtime_preferences()["defaults"]["gguf"] == vulkan_profile["id"]
 
 
-def test_syncing_an_already_default_path_is_a_no_op(registry, tmp_path):
+def test_syncing_an_already_default_path_keeps_the_same_default(registry, tmp_path):
+    """Already the default: the id comes back and nothing is rewritten.
+
+    The return value is "which profile this path **is**", not "did I change
+    anything" — callers only use it to report which build the setting now points
+    at. What must not happen is a second preference write or a second profile.
+    """
     exe = _make_exe(tmp_path, "only")
     profile = registry.register_runtime(str(exe))
     registry.set_runtime_preferences({"defaults": {"gguf": profile["id"]}})
 
-    assert registry.sync_config_path_to_default_preference(str(exe)) is None
+    assert registry.sync_config_path_to_default_preference(str(exe)) == profile["id"]
+    assert len(registry.list_runtime_profiles()) == 1, "a duplicate profile appeared"
+    assert registry.get_runtime_preferences()["defaults"]["gguf"] == profile["id"]
 
 
-def test_syncing_an_unregistered_path_does_not_invent_a_profile(registry, tmp_path):
-    """未注册路径不得触发自动注册。
+def test_syncing_an_unregistered_path_registers_it_without_probing(registry, tmp_path):
+    """未注册路径必须**被登记**，但不得触发子进程探测。
 
-    注册会跑一次 ``--help``（还有 ``--list-devices``）探测；把它塞进配置保存的
-    同步路径，会让"只改个端口"也顺带起两个子进程。未注册路径仍能正常启动
-    （``_runtime_for_launch`` 在无默认项时回退到配置路径）。
+    2026-12-06 用户报告："设置里常规部分登记了 llama-server 路径后系统与引擎
+    不同步，还得重复登记。"
+
+    旧行为的取舍是：同步路径不自动注册，因为注册要跑 ``--help`` 与
+    ``--list-devices``（两个子进程），塞进"保存设置"会让改个端口也卡一下。
+    那个成本是真的，但代价选错了——同一条事实要用户录两遍，而第二遍还得再把
+    路径找一次。
+
+    新行为把两件事拆开：**登记**（写一条 profile，不探测）在保存时立即完成，
+    **探测**推迟到用户打开系统与引擎页（``POST /api/runtimes/{id}/probe``），
+    那时几百毫秒是预期内的。所以这条测试同时断言两件事：入册，且没有起子进程。
     """
     stray = _make_exe(tmp_path, "stray")
 
-    assert registry.sync_config_path_to_default_preference(str(stray)) is None
-    assert registry.list_runtime_profiles() == []
-    assert registry.get_runtime_preferences()["defaults"] == {}
+    runtime_id = registry.sync_config_path_to_default_preference(str(stray))
+
+    assert runtime_id is not None, (
+        "an unregistered path must be registered by the sync, or the user has to "
+        "enter the same path again in the Runtimes screen"
+    )
+    profiles = registry.list_runtime_profiles()
+    assert [profile["id"] for profile in profiles] == [runtime_id]
+    assert profiles[0]["executable_path"] == str(stray.resolve())
+    assert registry.get_runtime_preferences()["defaults"]["gguf"] == runtime_id, (
+        "the registered path must also become the default, or launching still uses "
+        "the old build"
+    )
+    # Unprobed on purpose: `probe=False`. A build number means a child process ran.
+    assert profiles[0]["build"] is None, (
+        "saving the settings form must not run --version/--help; probing belongs to "
+        "the Runtimes page"
+    )
 
 
 def test_syncing_empty_or_missing_path_is_a_no_op(registry, tmp_path):

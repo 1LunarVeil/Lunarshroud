@@ -1,4 +1,5 @@
 import {
+  BookOpenText,
   Boxes,
   CircleHelp,
   MessageSquarePlus,
@@ -63,6 +64,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       // First row doubles as the **new-conversation action** (see `Sidebar`).
       { id: 'chat', icon: MessageSquarePlus, labelKey: 'nav.newChat' },
+      { id: 'knowledge', icon: BookOpenText, labelKey: 'nav.knowledge' },
       { id: 'serving', icon: Radio, labelKey: 'nav.api_server' },
       { id: 'models', icon: Boxes, labelKey: 'nav.models' },
       { id: 'observability', icon: Server, labelKey: 'nav.observability' },

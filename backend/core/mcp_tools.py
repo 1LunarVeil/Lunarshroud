@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Sequence
 from typing import Any
 
 from core import mcp_client, mcp_registry
@@ -49,6 +50,78 @@ CACHE_TTL_SECONDS = 60.0
 
 #: MCP 工具的风险分级，永远 `high`（见模块 docstring 第 1 条）。
 MCP_TOOL_RISK = "high"
+
+# ---------------------------------------------------------------------------
+# MCP resources（协议的「资源」半边）
+# ---------------------------------------------------------------------------
+#
+# 与 ``mcp__*`` 工具不同，资源没有「每服务器一个 wire 名」——它是协议级操作，
+# 名字固定，服务器范围由请求作用域（会话绑定 / ``server_ids`` 参数）决定。
+# 两者共用同一个执行器、同一个全局门禁与同一条绑定复检，不另开执行路径。
+RESOURCE_LIST_TOOL = "mcp_resource_list"
+RESOURCE_READ_TOOL = "mcp_resource_read"
+RESOURCE_TOOLS = frozenset({RESOURCE_LIST_TOOL, RESOURCE_READ_TOOL})
+
+MAX_RESOURCE_SERVERS = 10
+MAX_RESOURCE_ENTRIES = 200
+MAX_RESOURCE_TEXT_CHARS = 20000
+
+RESOURCE_DECLARATIONS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": RESOURCE_LIST_TOOL,
+            "description": (
+                "列出已启用 MCP 服务器发布的资源（uri、名称、MIME 类型）。"
+                "资源不属于工具调用，读取时用 mcp_resource_read 传 (server_id, uri)。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：只列出这些服务器的资源；省略表示本次运行绑定的全部服务器。",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": RESOURCE_READ_TOOL,
+            "description": (
+                "读取一个 MCP 资源。server_id 与 uri 来自 mcp_resource_list 的输出；"
+                "长文本可用 offset 分页，返回的 next_offset 是下一页起点。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server_id": {"type": "string", "description": "发布该资源的 MCP 服务器 id。"},
+                    "uri": {"type": "string", "description": "资源 uri（来自 mcp_resource_list）。"},
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "起始字符偏移（0 起），用于分页读取。",
+                    },
+                },
+                "required": ["server_id", "uri"],
+            },
+        },
+    },
+]
+
+
+def is_resource_tool(name: Any) -> bool:
+    """``mcp_resource_list`` / ``mcp_resource_read`` 的静态名字判定。"""
+    return str(name or "").strip() in RESOURCE_TOOLS
+
+
+def mcp_resource_declarations() -> list[dict[str, Any]]:
+    """资源工具的声明。**全局 MCP 门禁由调用方检查**（与 `mcp_tool_declarations` 一致）。"""
+    return [dict(item) for item in RESOURCE_DECLARATIONS]
 
 # Allowed slug characters. **Underscore is excluded on purpose**: `__` separates the
 # fields of a wire name (`mcp__<server>__<tool>`), so a server name containing it would
@@ -133,6 +206,72 @@ def _tools_for(server: mcp_registry.McpServer, *, cached_only: bool = False) -> 
 
 def _enabled_servers() -> list[mcp_registry.McpServer]:
     return [server for server in mcp_registry.list_servers() if server.enabled]
+
+
+def enabled_server_count() -> int:
+    """目录页判断资源工具可用性时用的计数（不探针、不 spawn）。"""
+    return len(_enabled_servers())
+
+
+# ---------------------------------------------------------------------------
+# 生命周期：sync / unsync（探针、缓存与声称的工具必须同时成立）
+# ---------------------------------------------------------------------------
+
+
+def sync_server(server_id: str) -> dict[str, Any]:
+    """重新连接一台服务器、刷新工具缓存并写入探针历史。
+
+    这是「探针」与「刷新」的共同实现：探针报告的就是同步的结果，刷新做的
+    就是重新同步。成功时把工具列表写进缓存，失败时清空缓存并记录错误——
+    「缓存里还留着上次的工具，但服务器已经死了」是这里唯一要避免的状态。
+    """
+    server = mcp_registry.get_server(str(server_id or ""))
+    if server is None:
+        raise McpToolError("unknown MCP server: " + str(server_id or ""))
+    bust_cache(server.id)
+    try:
+        tools = mcp_client.initialize_and_list(server)
+    except Exception as error:  # noqa: BLE001 - probe/refresh 的契约是可读报告
+        message = str(error)
+        _record_probe_quietly(server.id, message)
+        return {"status": mcp_registry.PROBE_STATUS_ERROR, "tool_count": 0, "error": message}
+    _TOOLS_CACHE[server.id] = (tools, time.monotonic())
+    _record_probe_quietly(server.id, None, tool_count=len(tools))
+    return {"status": mcp_registry.PROBE_STATUS_OK, "tool_count": len(tools), "error": None}
+
+
+def unsync_server(server_id: str, reason: str = "") -> dict[str, Any]:
+    """放弃一台服务器的工具缓存（服务器死亡 / 传输层故障）。
+
+    清缓存是**立即**生效的：下一次声明构建缓存未命中，会重新尝试同步；
+    如果仍然失败，该服务器被跳过（`_build_index` 的既有行为），于是会话里
+    不会继续出现一台已经不可用的服务器的工具。
+    """
+    text = str(server_id or "").strip()
+    if not text:
+        raise McpToolError("a server id is required")
+    bust_cache(text)
+    message = str(reason or "the MCP server is unreachable")
+    _record_probe_quietly(text, message)
+    return {"status": mcp_registry.PROBE_STATUS_ERROR, "tool_count": 0, "error": message}
+
+
+def _record_probe_quietly(
+    server_id: str, error: str | None, *, tool_count: int = 0
+) -> None:
+    try:
+        mcp_registry.record_probe(
+            server_id,
+            status=(
+                mcp_registry.PROBE_STATUS_OK
+                if error is None
+                else mcp_registry.PROBE_STATUS_ERROR
+            ),
+            tool_count=tool_count,
+            error=error,
+        )
+    except mcp_registry.McpRegistryError:
+        pass  # 注册表写不进去不影响"这台服务器此刻不可用"的结论
 
 
 def _build_index(*, cached_only: bool = False) -> dict[str, tuple[mcp_registry.McpServer, dict[str, Any]]]:
@@ -322,6 +461,8 @@ def execute_mcp_tool(
     """
     name = str(wire_name or "").strip()
     if not is_mcp_tool(name):
+        if is_resource_tool(name):
+            return _execute_resource(name, arguments, bound_server_ids)
         raise McpToolError("not an MCP tool name: " + name)
     # **The global switch is re-checked at execution**, not only when declaring.
     # With `mcp_enabled` off, the declaration list is empty and the chat route
@@ -357,6 +498,11 @@ def execute_mcp_tool(
     try:
         result = mcp_client.call_tool(server, tool_name, arguments, timeout)
     except mcp_client.McpError as error:
+        # 传输层 / 超时意味着这台服务器已经不在了：清掉它的工具缓存，下一次
+        # 声明构建会重新同步；同步仍失败就跳过它（不继续声称它可用）。协议层
+        # 错误（服务器答了、但这个工具报错）不触发 unsync——服务器是活的。
+        if isinstance(error, (mcp_client.McpTransportError, mcp_client.McpTimeoutError)):
+            unsync_server(server.id, str(error))
         raise McpToolError(str(error)) from error
     payload: dict[str, Any] = {
         "tool": name,
@@ -367,6 +513,121 @@ def execute_mcp_tool(
     if isinstance(result, dict) and result.get("isError"):
         payload["is_error"] = True
     return payload
+
+
+def _resource_servers(
+    bound_server_ids: Sequence[str] | None, requested: list[str] | None
+) -> list[mcp_registry.McpServer]:
+    servers = _enabled_servers()
+    if bound_server_ids is not None:
+        allowed = {str(item) for item in bound_server_ids}
+        servers = [server for server in servers if server.id in allowed]
+    if requested:
+        wanted = set(requested)
+        servers = [server for server in servers if server.id in wanted]
+    return servers[:MAX_RESOURCE_SERVERS]
+
+
+def _execute_resource(
+    name: str, arguments: Any, bound_server_ids: Sequence[str] | None
+) -> dict[str, Any]:
+    """资源工具的共用执行器（与 `mcp__*` 同一门禁、同一绑定复检）。"""
+    from config import get_config
+
+    if not get_config().get("mcp_enabled"):
+        raise McpToolError(
+            "MCP is disabled. Enable it in Settings → Tools before using MCP resources."
+        )
+    args = arguments if isinstance(arguments, dict) else {}
+
+    if name == RESOURCE_LIST_TOOL:
+        requested: list[str] | None = None
+        raw_ids = args.get("server_ids")
+        if raw_ids is not None:
+            if not isinstance(raw_ids, list) or not all(
+                isinstance(item, str) and item.strip() for item in raw_ids
+            ):
+                raise McpToolError("server_ids must be a list of non-empty server ids")
+            requested = [item.strip() for item in raw_ids]
+        servers = _resource_servers(bound_server_ids, requested)
+        if not servers:
+            raise McpToolError(
+                "no enabled MCP server is bound to this run, so there are no resources to list"
+            )
+        resources: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        total = 0
+        for server in servers:
+            try:
+                listed = mcp_client.list_resources(server)
+            except mcp_client.McpError as error:
+                warnings.append(server.name + ": " + str(error))
+                continue
+            for item in listed:
+                total += 1
+                if len(resources) >= MAX_RESOURCE_ENTRIES:
+                    continue
+                resources.append(
+                    {
+                        "server_id": server.id,
+                        "server_name": server.name,
+                        "uri": str(item.get("uri") or ""),
+                        "name": str(item.get("name") or ""),
+                        "description": str(item.get("description") or ""),
+                        "mime_type": str(item.get("mimeType") or ""),
+                    }
+                )
+        return {
+            "tool": RESOURCE_LIST_TOOL,
+            "resources": resources,
+            "total": total,
+            "truncated": total > len(resources),
+            "warnings": warnings,
+        }
+
+    server_id = str(args.get("server_id") or "").strip()
+    uri = str(args.get("uri") or "").strip()
+    if not server_id:
+        raise McpToolError("server_id is required")
+    if not uri:
+        raise McpToolError("uri is required")
+    servers = _resource_servers(bound_server_ids, [server_id])
+    if not servers:
+        raise McpToolError(
+            "MCP server "
+            + server_id
+            + " is not enabled and bound to this run"
+        )
+    server = servers[0]
+    try:
+        payload = mcp_client.read_resource(server, uri)
+    except mcp_client.McpError as error:
+        if isinstance(error, (mcp_client.McpTransportError, mcp_client.McpTimeoutError)):
+            unsync_server(server.id, str(error))
+        raise McpToolError(str(error)) from error
+
+    text = str(payload.get("text") or "")
+    total_chars = len(text)
+    try:
+        offset = int(args.get("offset") or 0)
+    except (TypeError, ValueError) as error:
+        raise McpToolError("offset must be an integer") from error
+    offset = max(0, min(total_chars, offset))
+    content = text[offset : offset + MAX_RESOURCE_TEXT_CHARS]
+    end = offset + len(content)
+    return {
+        "tool": RESOURCE_READ_TOOL,
+        "server_id": server.id,
+        "server_name": server.name,
+        "uri": str(payload.get("uri") or uri),
+        "mime_type": str(payload.get("mime_type") or ""),
+        "binary": bool(payload.get("binary")),
+        "binary_bytes": int(payload.get("binary_bytes") or 0),
+        "total_chars": total_chars,
+        "offset": offset,
+        "next_offset": end if end < total_chars else None,
+        "content": content,
+    }
 
 
 def mcp_enabled_for(params: dict[str, Any] | None, config: Any) -> bool:

@@ -56,7 +56,9 @@ def test_packager_refuses_a_stale_launcher_binary():
     绿的。这条检查就是为那次事故钉的。
 
     它必须 fail-closed：版本读不到时**不**静默放行成功路径，读得到但不一致
-    时必须返回非 0 退出码。
+    时必须返回非 0 退出码。后半句原来只断言了 `return 4` 存在 —— 而 `return 4`
+    在"读得到但不一致"分支里，读不到的那条分支完全绕开了它。分支本身由
+    `test_packager_refuses_a_launcher_whose_version_cannot_be_read` 钉住。
     """
     source = PACKAGER.read_text(encoding="utf-8")
     assert "read_launcher_file_version" in source, (
@@ -67,6 +69,58 @@ def test_packager_refuses_a_stale_launcher_binary():
     assert re.search(r"return\s+4", source), (
         "stale launcher must abort packaging with a non-zero exit"
     )
+
+
+def test_packager_refuses_a_launcher_whose_version_cannot_be_read():
+    """读不到版本必须拒绝，不能"打印一行 note 就继续"。
+
+    2026-12-09 实测：仓库根的 `LunarShroud.exe` 是一个 **0 字节**文件
+    （2026-12-08 13:41 的部署残留）。`path.exists()` 为真，
+    `GetFileVersionInfoSizeW` 返回 0，而当时的代码打印
+    `note: could not read the launcher's embedded version; skipping that check`
+    后**继续**打包 —— 一个 0 字节的壳会被原样写进 zip，而版本号、条目数、
+    大小、哈希四项检查全部"正常"。
+
+    这正是本文件第一条测试 docstring 里写明的 fail-closed 要求，只是当时没有
+    任何断言覆盖那条分支：`assert "stale launcher"` 与 `assert re.search("return 4")`
+    在"读不到"路径上都不成立，因为它们属于另一条 if。
+    """
+    source = PACKAGER.read_text(encoding="utf-8")
+    assert "skipping that check" not in source, (
+        "the packager must not skip the embedded-version check when it cannot read one"
+    )
+    # `if not embedded:` 之后必须紧接一个 return 4，而不是 print 完继续往下走。
+    assert re.search(r"if not embedded:\s*\n(?:.*\n)*?\s*return\s+4", source), (
+        "an unreadable launcher version must abort packaging with a non-zero exit"
+    )
+
+
+def test_packager_refuses_a_backend_older_than_its_source():
+    """版本号一致、哈希全新，也可能装着一个不含最新修复的后端。
+
+    2026-12-06 实测链条：19:29 出 backend.exe → 19:41 改后端源码 → 19:49 出
+    启动器 → 打包"成功"。zip 里那个后端比源码旧 12 分钟，不含那次路由修复，
+    而版本号、条目数、大小、哈希全都正常。当时是靠事后补跑
+    `test_packaging_contracts.py` 才发现的 —— 而那条测试在打包时被 `--ignore`
+    跳过了。
+
+    所以新鲜度必须是**打包脚本自己的**前置条件，不能只依赖"有人记得跑测试"。
+    与 `test_packaging_contracts.py` 用同一套 mtime 口径，两处指向同一个事实。
+    """
+    source = PACKAGER.read_text(encoding="utf-8")
+    assert "_newest_backend_source()" in source, (
+        "packager must compute the newest backend source mtime"
+    )
+    assert "stale backend runtime" in source, (
+        "packager must refuse to ship a backend that predates its own source"
+    )
+    assert re.search(r"return\s+5", source), (
+        "a stale backend must abort packaging with a non-zero exit, not a warning"
+    )
+    # 口径必须与契约测试一致，否则一个说旧、一个说新。
+    assert '"dist", "build", "__pycache__", "tests", "_internal"' in source or (
+        re.search(r'skip\s*=\s*\{[^}]*"dist"[^}]*\}', source) is not None
+    ), "the freshness scan must exclude build outputs and tests"
 
 
 def test_file_version_comparison_tolerates_the_four_part_form():

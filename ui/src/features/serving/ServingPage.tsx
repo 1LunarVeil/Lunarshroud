@@ -5,7 +5,7 @@ import { Copy, Download, RefreshCw, Trash2 } from 'lucide-react';
 import { apiServerApi, systemApi } from '@/lib/api';
 import type { ApiServerLogEntry, ApiServerStatus } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
-import { cn } from '@/lib/utils';
+import { cn, generateApiKey } from '@/lib/utils';
 import { Badge, EmptyState, LoadingState, SectionHeader } from '@/components/ui/Feedback';
 import { Button } from '@/components/ui/Button';
 import { Field, Input, Switch } from '@/components/ui/Input';
@@ -66,6 +66,17 @@ export function ServingPage() {
     onError: (error) => toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
   });
 
+  const clearKey = useMutation({
+    mutationFn: apiServerApi.clearKey,
+    onSuccess: () => {
+      setDraftKey('');
+      void client.invalidateQueries({ queryKey: ['api-server'] });
+      void client.invalidateQueries({ queryKey: ['system', 'config'] });
+      toast.success(translate('settings.apiServerKeyCleared'));
+    },
+    onError: (error) => toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
+  });
+
   const copy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -89,10 +100,39 @@ export function ServingPage() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  /** Generate, save and apply a new key in one action. */
+  const generateKey = async () => {
+    const next = generateApiKey();
+    setDraftKey(next);
+    try {
+      await saveConfig.mutateAsync({ api_server_key: next });
+      await restart.mutateAsync();
+    } catch {
+      // The mutation's own onError already showed the readable reason.
+    }
+  };
+
   const toggle = async (enabled: boolean) => {
-    saveConfig.mutate({ api_server_enabled: enabled });
-    // Applying the flag takes effect on the next start; restart now so the toggle means
-    // what it says instead of "takes effect after a relaunch".
+    if (!enabled) {
+      saveConfig.mutate({ api_server_enabled: false });
+      // Applying the flag takes effect on the next start; restart now so the toggle means
+      // what it says instead of "takes effect after a relaunch".
+      setTimeout(() => restart.mutate(), 400);
+      return;
+    }
+    // A gateway with an empty key refuses to start (it is not "local only, no
+    // auth" any more). Generate a key in the same click so enabling the feature
+    // does not leave a dead service behind.
+    if (!data?.key_configured && !draftKey.trim()) {
+      const next = generateApiKey();
+      setDraftKey(next);
+      try {
+        await saveConfig.mutateAsync({ api_server_key: next });
+      } catch {
+        return;
+      }
+    }
+    saveConfig.mutate({ api_server_enabled: true });
     setTimeout(() => restart.mutate(), 400);
   };
 
@@ -163,6 +203,15 @@ export function ServingPage() {
             </p>
           ) : null}
 
+          {!data?.key_configured ? (
+            <p
+              role="alert"
+              className="mt-2 rounded-[var(--radius-sm)] bg-[var(--warning-subtle)] px-2 py-1 text-[length:var(--text-xs)] text-[var(--warning)]"
+            >
+              {translate('apiServer.keyRequired')}
+            </p>
+          ) : null}
+
           <div className="mt-4 grid gap-3 md:grid-cols-2">
             <Field label={translate('apiServer.port')} hint={translate('apiServer.portHelp')} htmlFor="api-port">
               <Input
@@ -178,28 +227,59 @@ export function ServingPage() {
               />
             </Field>
             <Field label={translate('apiServer.key')} hint={translate('apiServer.keyKeepHint')} htmlFor="api-key">
-              <Input
-                id="api-key"
-                type="password"
-                autoComplete="new-password"
-                value={draftKey}
-                onChange={(event) => setDraftKey(event.target.value)}
-                placeholder={data?.key_configured ? translate('apiServer.keySet') : translate('apiServer.keyUnset')}
-                trailing={
-                  draftKey ? (
+              <div className="flex flex-col gap-2">
+                <p className="text-[length:var(--text-xs)] text-[var(--text-secondary)]" data-testid="api-key-state">
+                  {data?.key_configured ? translate('apiServer.keySet') : translate('apiServer.keyUnset')}
+                </p>
+                <Input
+                  id="api-key"
+                  type="password"
+                  autoComplete="new-password"
+                  value={draftKey}
+                  onChange={(event) => setDraftKey(event.target.value)}
+                  placeholder={data?.key_configured ? translate('apiServer.keySet') : translate('apiServer.keyUnset')}
+                  trailing={
+                    draftKey ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          saveConfig.mutate({ api_server_key: draftKey });
+                          setDraftKey('');
+                        }}
+                      >
+                        {translate('apiServer.save')}
+                      </Button>
+                    ) : undefined
+                  }
+                />
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="api-key-generate"
+                    loading={saveConfig.isPending}
+                    onClick={() => void generateKey()}
+                  >
+                    {translate('apiServer.keyGenerate')}
+                  </Button>
+                  {draftKey ? (
+                    <Button size="sm" variant="ghost" onClick={() => void copy(draftKey)}>
+                      {translate('apiServer.copy')}
+                    </Button>
+                  ) : null}
+                  {data?.key_configured ? (
                     <Button
                       size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        saveConfig.mutate({ api_server_key: draftKey });
-                        setDraftKey('');
-                      }}
+                      variant="dangerGhost"
+                      loading={clearKey.isPending}
+                      onClick={() => clearKey.mutate()}
                     >
-                      {translate('apiServer.save')}
+                      {translate('settings.apiServerClearKey')}
                     </Button>
-                  ) : undefined
-                }
-              />
+                  ) : null}
+                </div>
+              </div>
             </Field>
             <Field
               label={translate('apiServer.cors')}

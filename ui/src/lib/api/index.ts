@@ -22,14 +22,20 @@ import {
   type SocketHandlers,
   type SocketWatcher,
 } from './client';
+// pi runs as an external process; its typed surface lives with the agent
+// client because it shares the stream/follow semantics with native runs.
 import type {
   ApiServerLogEntry,
   ApiServerRecipes,
   ApiServerStatus,
   AppConfig,
+  SystemConfigResponse,
   BackupEntry,
   BuildCommandResult,
+  CacheClearResult,
   ChatAttachment,
+  ChatExportBundle,
+  ChatImportAllResult,
   ChatMessage,
   ChatSearchHit,
   ChatToolCall,
@@ -37,8 +43,6 @@ import type {
   ConversationDetail,
   DiagnoseResult,
   DiagnosisReport,
-  EngineList,
-  EngineRecord,
   HistoryRecord,
   Instance,
   KnowledgeBase,
@@ -48,6 +52,7 @@ import type {
   KnowledgeSearchHit,
   KnowledgeServicesStatus,
   LayoutLimits,
+  LogCleanupResult,
   ModelEntry,
   ModelDefaults,
   ModelScanResult,
@@ -84,7 +89,7 @@ const enc = encodeURIComponent;
 // ---------------------------------------------------------------------------
 
 export const systemApi = {
-  getConfig: () => apiGet<AppConfig>('/api/system/config'),
+  getConfig: () => apiGet<SystemConfigResponse>('/api/system/config'),
   updateConfig: (body: Partial<AppConfig>) => apiPut<AppConfig>('/api/system/config', body),
   overview: () => apiGet<SystemOverview>('/api/system/overview'),
   paths: () => apiGet<SystemPaths>('/api/system/paths'),
@@ -107,6 +112,18 @@ export const systemApi = {
    * bare href cannot carry a header.
    */
   logsBundlePath: () => '/api/system/logs/bundle',
+  /**
+   * Delete (or preview, with `dryRun`) instance logs older than the configured
+   * retention. The backend only touches `<data>/logs/instances`, never the rest
+   * of `logs/`; `dryRun` returns the same counters without deleting.
+   */
+  logsCleanup: (dryRun = false) =>
+    apiPost<LogCleanupResult>(
+      `/api/system/logs/cleanup${dryRun ? '?dry_run=true' : ''}`,
+      {},
+    ),
+  /** Clear regenerable caches only; databases, chats, knowledge and models are untouched. */
+  cacheClear: () => apiPost<CacheClearResult>('/api/system/cache/clear', {}),
   capabilities: (model?: string, runtimeId?: string) =>
     apiGet<Record<string, unknown>>(
       `/api/system/capabilities${qs({ model, runtime_id: runtimeId })}`,
@@ -127,6 +144,18 @@ export const systemApi = {
   /** Roll a migration back by deleting the pointer file. */
   clearDataDirLocation: () =>
     apiDelete<{ removed: boolean; restart_required: boolean }>('/api/system/data-dir/location'),
+  /**
+   * Remove the stored web-search API key.
+   *
+   * Its own route because an empty `web_search_api_key` in a config PUT means
+   * "keep": the settings form seeds itself from a GET that never returns the key,
+   * so saving an unrelated field must not erase the secret. The reply mirrors the
+   * derived GET field, `web_search_key_configured: false`.
+   */
+  clearWebSearchKey: () =>
+    apiDelete<{ cleared: boolean; web_search_key_configured: boolean }>(
+      '/api/system/web-search/key',
+    ),
 };
 
 // ---------------------------------------------------------------------------
@@ -268,30 +297,6 @@ export const modelsApi = {
 };
 
 // ---------------------------------------------------------------------------
-// Speech
-// ---------------------------------------------------------------------------
-
-export const speechApi = {
-  /**
-   * Transcribe one clip through the user's own OpenAI-compatible speech engine.
-   *
-   * The audio is base64 in a JSON body rather than multipart: the launcher's own API
-   * is JSON everywhere, and a multipart endpoint would be the only exception. The
-   * backend decodes it strictly, so a truncated recording fails loudly instead of
-   * becoming noise.
-   */
-  transcribe: (body: {
-    engine_id: string;
-    audio: string;
-    filename?: string;
-    language?: string;
-  }) =>
-    apiPost<{ text: string; language: string }>('/api/speech/transcribe', body, {
-      timeoutMs: LONG_TIMEOUT_MS * 5,
-    }),
-};
-
-// ---------------------------------------------------------------------------
 // Computer use (screen capture + input injection, behind an approval gate)
 // ---------------------------------------------------------------------------
 
@@ -309,11 +314,15 @@ export const computerUseApi = {
    * One screenshot. The backend refuses with 403 when the foreground process is on
    * the never-touch list or off the allow-list — the check happens **before** the
    * image is returned, because the image is the disclosure.
+   *
+   * No monitor argument: the configured `computer_use_monitor` is the only source
+   * (the route ignores a body override). Two sources meant Settings could show one
+   * screen while a caller captured another.
    */
-  capture: (monitor?: number) =>
+  capture: () =>
     apiPost<{ width: number; height: number; png_base64: string; process: string }>(
       '/api/computer/capture',
-      { monitor },
+      {},
       { timeoutMs: LONG_TIMEOUT_MS },
     ),
   /**
@@ -338,6 +347,16 @@ export const runtimesApi = {
     }>('/api/runtimes'),
   register: (body: { path: string; manifest_path?: string; display_name?: string }) =>
     apiPost<RuntimeProfile>('/api/runtimes', body, { timeoutMs: LONG_TIMEOUT_MS }),
+  /**
+   * Point an existing profile at a moved executable.
+   *
+   * The route keeps the profile id stable where it can, so the default
+   * preference, history rows and in-flight `runtime_id` references stay valid.
+   */
+  relocate: (id: string, path: string) =>
+    apiPost<RuntimeProfile>(`/api/runtimes/${enc(id)}/relocate`, { path }, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
   probe: (id: string) =>
     apiPost<RuntimeProfile>(`/api/runtimes/${enc(id)}/probe`, undefined, {
       timeoutMs: LONG_TIMEOUT_MS,
@@ -469,6 +488,10 @@ export const chatsApi = {
   export: (id: string) => apiGet<Record<string, unknown>>(`/api/chats/${enc(id)}/export`),
   import: (payload: unknown) =>
     apiPost<{ imported: number; skipped?: number }>('/api/chats/import', payload),
+  exportAll: () => apiGet<ChatExportBundle>('/api/chats/export-all'),
+  /** Idempotent: existing conversations are never overwritten or duplicated. */
+  importAll: (payload: unknown) =>
+    apiPost<ChatImportAllResult>('/api/chats/import-all', payload),
 };
 
 // ---------------------------------------------------------------------------
@@ -653,17 +676,22 @@ export const scheduledApi = {
  * The caller owns the AbortController: a generation can legitimately run for
  * minutes, so this call has no timeout. It also does not parse the stream —
  * `ported/chatStream.ts` does, and is unit-tested independently.
+ *
+ * **There is exactly one target: a llama-server instance this launcher spawned.**
+ * Until 2026-12-07 a second variant ({ kind: 'engine' }) pointed at
+ * `/api/engines/{id}/chat/completions` for a user-registered OpenAI-compatible
+ * server. That whole channel was removed (AGENTS §2.38), so the variant built a
+ * URL no route answers — a 404 that would have read as "the model is down".
+ *
+ * The `string` overload is kept because every existing call site passes a bare
+ * instance id.
  */
 export function streamChatCompletion(
-  instanceId: string,
+  target: string,
   body: Record<string, unknown>,
   options: { signal?: AbortSignal } = {},
 ): Promise<Response> {
-  return openStream(
-    `/api/instances/${enc(instanceId)}/chat/completions`,
-    body,
-    options,
-  );
+  return openStream(`/api/instances/${enc(target)}/chat/completions`, body, options);
 }
 
 export const chatApi = {
@@ -823,47 +851,6 @@ export const apiServerApi = {
 };
 
 // ---------------------------------------------------------------------------
-// External engines (registry only)
-// ---------------------------------------------------------------------------
-
-export const enginesApi = {
-  list: () => apiGet<EngineList>('/api/engines'),
-  upsert: (body: {
-    id?: string;
-    kind: string;
-    label?: string;
-    base_url: string;
-    model?: string;
-    api_key_env?: string;
-  }) => apiPost<EngineRecord>('/api/engines', body),
-  remove: (id: string) => apiDelete<{ deleted: boolean }>(`/api/engines/${enc(id)}`),
-  probe: (id: string) =>
-    apiPost<{ ok: boolean; models: string[]; error: string | null; engine: EngineRecord | null }>(
-      `/api/engines/${enc(id)}/probe`,
-      undefined,
-      { timeoutMs: LONG_TIMEOUT_MS },
-    ),
-  capabilities: (id: string) =>
-    apiGet<{
-      id: string;
-      kind: string;
-      launch: boolean;
-      capabilities: string[];
-      exact_token_count: boolean;
-    }>(`/api/engines/${enc(id)}/capabilities`),
-  /**
-   * Stream a chat completion from a registered external engine.
-   *
-   * The engine's own `model` wins over whatever is in `body` — the configured model
-   * is the one that was probed, and letting the caller override it produces a 404
-   * the user cannot explain. Token counts on such an engine are estimates: a
-   * generic OpenAI server has no `/tokenize`.
-   */
-  chatStream: (id: string, body: Record<string, unknown>, options: { signal?: AbortSignal } = {}) =>
-    openStream(`/api/engines/${enc(id)}/chat/completions`, body, options),
-};
-
-// ---------------------------------------------------------------------------
 // Usage statistics
 // ---------------------------------------------------------------------------
 
@@ -924,6 +911,16 @@ export const toolsApi = {
       undefined,
       { timeoutMs: LONG_TIMEOUT_MS },
     ),
+  /**
+   * Enable/disable one synced tool. A dedicated endpoint instead of round-tripping
+   * the whole `disabled_tools` list: the catalog only caches the tools listed this
+   * round, so rebuilding the list here would drop stale entries silently.
+   */
+  setMcpToolDisabled: (id: string, name: string, disabled: boolean) =>
+    apiPost<{ server: McpServerPublic }>(`/api/tools/mcp-servers/${enc(id)}/tools`, {
+      name,
+      disabled,
+    }),
   setToolPackEnabled: (id: string, enabled: boolean) =>
     apiPut<{ pack: ToolPackInfo }>(`/api/tools/dir-packs/${enc(id)}`, { enabled }),
   /** Rescan the tool directory; answers the new pack list, not a delta. */
@@ -932,6 +929,11 @@ export const toolsApi = {
       timeoutMs: LONG_TIMEOUT_MS,
     }),
 };
+
+// The `pi_*` type re-exports were removed on 2026-12-08. The integration is gone
+// end to end (AGENTS §4): ten backend routes, nine config keys and `followPiSession`
+// all deleted, so exporting six types for a 404 was dead surface that a future
+// caller would have trusted.
 
 // ---------------------------------------------------------------------------
 // Aggregate export, for call sites that prefer one object
@@ -949,7 +951,6 @@ export const api = {
   history: historyApi,
   backups: backupsApi,
   apiServer: apiServerApi,
-  engines: enginesApi,
   usage: usageApi,
   memory: memoryApi,
   projects: projectsApi,

@@ -34,8 +34,12 @@ LOGGER = logging.getLogger("lunarshroud.backend.data_migration")
 # Files and directories that make up "the data". Anything else in the directory
 # (a stray log, a temp file) is not copied: the list is a statement about what a
 # migration is responsible for.
+#
+# `engines.json` was removed from this list on 2026-12-08 (third-party audit F9):
+# the multi-engine registry is gone (AGENTS §2.38), so copying that file would
+# carry a dead artifact forward into every migrated data directory.
 SQLITE_FILES = ("chats.db", "history.db", "knowledge.db")
-COPY_FILES = ("config.json", "engines.json", "runtime-preferences.json")
+COPY_FILES = ("config.json", "runtime-preferences.json")
 COPY_DIRS = ("runtimes", "model-defaults", "manifest-backups")
 
 _LOCK = threading.Lock()

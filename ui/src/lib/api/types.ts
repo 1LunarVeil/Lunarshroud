@@ -214,38 +214,6 @@ export interface DataUsage {
 }
 
 // ---------------------------------------------------------------------------
-// External engines (registry only — the launcher never installs or spawns one)
-// ---------------------------------------------------------------------------
-
-export type EngineKind = 'llama_cpp' | 'openai_compat';
-
-export interface EngineRecord {
-  id: string;
-  kind: EngineKind | string;
-  label: string;
-  base_url: string;
-  /** Model id to request; empty = let the engine pick its default. */
-  model: string;
-  /** **Name** of an environment variable, never the key itself. */
-  api_key_env: string;
-  created_at?: number;
-  updated_at?: number;
-  last_probe_at?: number | null;
-  last_probe_ok?: boolean | null;
-  last_error?: string | null;
-  models_seen?: string[];
-  capabilities?: string[];
-  /** True when the launcher could resolve and run this kind itself. */
-  launch?: boolean;
-}
-
-export interface EngineList {
-  engines: EngineRecord[];
-  /** Whether a non-loopback base_url is permitted on this machine. */
-  allow_remote: boolean;
-}
-
-// ---------------------------------------------------------------------------
 // Usage statistics (aggregated from chats.db message stats)
 // ---------------------------------------------------------------------------
 
@@ -515,7 +483,14 @@ export interface RuntimeProfile {
     error: string | null;
     probed_at: number | null;
   };
-  status: 'ok' | 'probe_failed' | string;
+  /**
+   * `unprobed` means "registered, never asked". The settings form's sync registers
+   * a path without spawning `--help`/`--list-devices` (that would make saving the
+   * form cost two child processes), so a freshly synced profile starts here and the
+   * Runtimes page offers a probe button. It is **not** a failure: `probe_failed`
+   * means a probe ran and the binary did not answer.
+   */
+  status: 'ok' | 'probe_failed' | 'unprobed' | string;
   artifacts: Array<{ relative_path: string; size: number | null; mtime: number | null; executable: boolean }>;
   created_at: number;
   updated_at: number;
@@ -949,16 +924,36 @@ export interface AppConfig {
   startup_timeout: number;
   health_check_interval_ms: number;
   log_buffer_lines: number;
+  /** Days to keep instance logs under `logs/instances`; `0` keeps them forever. */
+  log_retention_days: number;
   monitor_interval_seconds: number;
   monitor_history_seconds: number;
   history_max_records: number;
   persist_instance_logs: boolean;
   launch_guardrail: 'off' | 'warn' | 'strict';
   theme: string;
+  /** Token-driven spacing scale: `compact` tightens spacing, not type size. */
+  ui_density: 'comfortable' | 'compact';
+  /** Shiki theme for fenced code; `auto` follows the resolved app theme. */
+  code_theme: 'auto' | 'light' | 'dark';
+  code_line_numbers: boolean;
+  code_wrap: boolean;
+  code_ligatures: boolean;
   close_to_tray: boolean;
   chat_reasoning: 'auto' | 'expand' | 'collapse';
   /** Which key combo sends: Enter, or Ctrl+Enter (Enter inserts a newline). */
   chat_send_key: 'enter' | 'ctrl-enter';
+  /**
+   * Global shortcut bindings, in the backend's canonical notation
+   * (`core.shortcuts`): `mod` is Ctrl on Windows/Linux and Cmd on macOS, the
+   * remaining tokens are `alt`, `shift` and one key name. The settings page
+   * renders the catalogue delivered by `GET /api/system/config`, so these keys
+   * are typed here but the action/key/default mapping lives only in the backend.
+   */
+  shortcut_command_palette: string;
+  shortcut_toggle_sidebar: string;
+  shortcut_model_picker: string;
+  shortcut_launch_params: string;
   /** Whether the per-message stats row is shown at all. */
   chat_show_stats: 'always' | 'never';
   chat_show_timestamps: boolean;
@@ -986,6 +981,26 @@ export interface AppConfig {
   /** Where the composer sits in the transcript. */
   chat_composer_position: 'bottom' | 'top';
   /**
+   * Global system prompt prepended by the **backend** to every turn.
+   *
+   * The page never sends it: the conversation's own prompt travels as
+   * `messages[0]`, and the backend prepends this one before it. Keeping the
+   * global prompt out of the page is what makes a single truth possible.
+   */
+  global_system_prompt: string;
+  /** Max messages sent per turn (including system and the last user turn); 0 = unlimited. */
+  context_max_messages: number;
+  /** Share of the token budget truncation may free (0 = use the whole budget). */
+  context_truncate_percent: number;
+  /** Local model name used to summarise older turns; empty disables compression. */
+  context_compress_model: string;
+  /** History occupancy (% of the budget) at which compression starts, 1–100. */
+  context_compress_threshold: number;
+  /** Max wait for the first streamed token, ms; 0 disables the bound. */
+  first_token_timeout_ms: number;
+  /** Max characters of one tool result handed to the model; 0 = unlimited. */
+  tool_output_max_chars: number;
+  /**
    * Optional model downloader. **Off by default** — see `docs/OFFLINE.md`.
    *
    * Enabled, a directory and a per-request source URL are all required: there is no
@@ -998,21 +1013,12 @@ export interface AppConfig {
   /** Per-download byte ceiling, 1 MiB .. 32 GiB. */
   model_download_max_bytes: number;
   /**
-   * Speech-to-text engine id. **Empty means voice input is unavailable** and the
-   * microphone control does not render: a button that always fails is worse than no
-   * button. The engine is an OpenAI-compatible transcription server the user runs.
+   * The first-run guide was dismissed.
+   *
+   * Stored in `config.json`, not `localStorage`: the guide is about the machine's
+   * setup, so it should not reappear because the WebView's storage profile changed.
    */
-  speech_engine_id: string;
-  /** Recognition language; empty lets the engine detect it. */
-  speech_language: string;
-  /** Read replies aloud through the WebView's own speech synthesis (no cloud). */
-  speech_tts_enabled: boolean;
-  /** Voice name; empty uses the system default. */
-  speech_tts_voice: string;
-  /** 0.1 .. 10.0, the Web Speech API's own accepted range. */
-  speech_tts_rate: number;
-  /** Read each new reply aloud once it completes. Default off. */
-  speech_tts_auto: boolean;
+  onboarding_dismissed: boolean;
   /**
    * Computer use — screen capture plus input injection. **Off by default**; when
    * off every related route is a 403 and the panel does not render.
@@ -1107,6 +1113,55 @@ export interface AppConfig {
    * sandboxed like the built-in ones.
    */
   mcp_enabled: boolean;
+  /**
+   * Global knowledge-base model defaults (2026-12-05). A knowledge base's own
+   * `embedding_model` / `rerank_model` always wins; these are only the fallback
+   * used when that base leaves them empty. Empty means "no default".
+   */
+  embedding_model: string;
+  rerank_model: string;
+  // The `pi_*` keys were removed on 2026-12-08 together with the integration.
+  // Keeping them here would have been the §2.46 failure mode: `apiGet<T>` does no
+  // runtime validation, so a type naming fields the backend no longer returns reads
+  // as `undefined` at the call site with no error anywhere.
+}
+
+/**
+ * `GET /api/system/config` 的响应：`AppConfig` 加两个**派生**字段。
+ *
+ * 它们不是配置键，所以不能进 `AppConfig`——那个接口被
+ * `test_the_app_config_type_matches_the_backend_config_keys` 双向钉住（多一个字段
+ * 就是 PUT 400）。联网搜索是否可用由后端 `core/web_fetch.gate_reason()` 判定，
+ * 这里只负责把它下发；`PUT` 会在写入前剔除它们。
+ */
+export interface SystemConfigResponse extends AppConfig {
+  web_search_available: boolean;
+  web_search_unavailable_reason: string | null;
+  /**
+   * Whether a web-search API key is stored. The key itself is **never** returned:
+   * `GET`/`PUT /api/system/config` blank `web_search_api_key` exactly like
+   * `api_server_key` (AGENTS §2.40), and an empty value in a PUT means "keep".
+   * Clearing therefore has its own route, `DELETE /api/system/web-search/key`.
+   */
+  web_search_key_configured: boolean;
+  /**
+   * The remappable global shortcuts (`core.shortcuts.describe`). One row per
+   * action in display order; the settings tab and the window handlers both read
+   * this list, so the UI never keeps a second binding/default table.
+   */
+  shortcuts: ShortcutBindingInfo[];
+}
+
+/** One row of the shortcut catalogue delivered with the system config. */
+export interface ShortcutBindingInfo {
+  /** Action id the handlers match on (`command_palette`, `toggle_sidebar`, …). */
+  action: string;
+  /** The `AppConfig` key that stores this binding. */
+  config_key: keyof AppConfig;
+  /** Factory binding; the row's Reset action writes it back. */
+  default: string;
+  /** The stored, canonical binding the handlers currently match. */
+  value: string;
 }
 
 /**
@@ -1208,6 +1263,23 @@ export interface McpServerCatalogEntry {
   /** Environment variable **names** only — values are never sent to the catalog. */
   env_keys: string[];
   tools: McpToolInfo[];
+  /**
+   * How the server would actually be launched, resolved without spawning it.
+   *
+   * Present for stdio servers (absolute program, argv, cwd, env names) and for
+   * URL transports (`url`). `error` carries the readable reason when the launch
+   * could not be resolved; `resolved_command` is null in that case.
+   */
+  launch?: {
+    type: string;
+    command: string;
+    args: string[];
+    cwd: string;
+    env_keys: string[];
+    resolved_command: string | null;
+    error: string | null;
+    url?: string;
+  };
 }
 
 /** One tool pack found in the tool directory. */
@@ -1328,3 +1400,66 @@ export type InstanceSocketMessage =
   | PingMessage
   | LogsMessage
   | LogsDroppedMessage;
+
+// ---------------------------------------------------------------------------
+// Housekeeping (`POST /api/system/logs/cleanup`, `POST /api/system/cache/clear`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Result of an instance-log retention pass.
+ *
+ * `matched_*` is what the threshold selected; `removed_*` is what was actually
+ * deleted. They are reported separately so the UI can show "would remove" and
+ * "removed" in one round trip (the same shape serves the `dry_run` preview).
+ */
+export interface LogCleanupResult {
+  logs_dir: string;
+  instances_dir: string;
+  retention_days: number;
+  dry_run: boolean;
+  /** `true` when retention is `0` — nothing was considered. */
+  retention_disabled: boolean;
+  /** `true` when `logs/instances` does not exist (nothing to do, not an error). */
+  directory_missing: boolean;
+  matched_files: number;
+  matched_bytes: number;
+  removed_files: number;
+  removed_bytes: number;
+  /** File names (not full paths) that matched the threshold. */
+  files: string[];
+}
+
+export interface CacheClearEntry {
+  name: string;
+  scope: 'memory' | 'disk';
+  files?: number;
+  bytes?: number;
+}
+
+export interface CacheClearResult {
+  cleared: CacheClearEntry[];
+  freed_bytes: number;
+  freed_files: number;
+}
+
+/**
+ * Versioned, all-conversations export bundle.
+ *
+ * Conversations are the same objects `GET /api/chats/{id}` returns, so the
+ * single-conversation import endpoint stays able to read any entry of a bundle.
+ */
+export interface ChatExportBundle {
+  format: string;
+  version: number;
+  exported_at: number;
+  conversation_count: number;
+  conversations: Conversation[];
+}
+
+export interface ChatImportAllResult {
+  created: number;
+  skipped: number;
+  invalid: number;
+  total: number;
+  version: number;
+}

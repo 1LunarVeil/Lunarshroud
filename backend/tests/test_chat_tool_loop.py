@@ -301,3 +301,82 @@ def test_full_reaches_outside_the_folder_and_the_other_levels_do_not(client, tmp
     assert envelope["ok"] is True
     assert "reachable" in str(envelope["result"].get("content", ""))
 
+
+def test_a_skill_allow_list_also_gates_the_network_and_mcp_branches(client):
+    """The skill's allow-list must cover **every** tool category, not just built-ins.
+
+    Third-party audit F3 (2026-12-08): the `allowed_tools` check sat *after* the
+    `web_search` / `mcp__` / `tool_` fast-return branches, so an active skill that
+    forbade `web_fetch` or `mcp__srv__tool` still let those names through when the
+    model echoed one from an earlier turn. Declaration filtering is advice to the
+    model; the executor is the authorisation.
+
+    Before the fix, `web_search` with a restrictive allow-list executed (or failed
+    later on its own config gate) instead of being refused with the skill message.
+    """
+    test_client, _main = client
+    conversation_id = _new_conversation(test_client)
+
+    for tool in ("web_search", "web_fetch", "mcp__any__thing"):
+        response = test_client.post(
+            "/api/chat/tools/execute",
+            json={
+                "name": tool,
+                "arguments": {"query": "x"} if tool != "mcp__any__thing" else {},
+                "root": "",
+                "conversation_id": conversation_id,
+                # The skill allows exactly one unrelated tool.
+                "allowed_tools": ["read_file"],
+            },
+        )
+        assert response.status_code == 400, (
+            f"{tool} was not gated by the skill allow-list: "
+            f"{response.status_code} {response.text[:160]}"
+        )
+        assert "not enabled by the active skill" in response.text, (
+            f"{tool} was refused for the wrong reason: {response.text[:160]}"
+        )
+
+
+def test_the_skill_allow_list_is_resolved_on_the_server(client):
+    """Omitting `allowed_tools` must not widen what a skill permits.
+
+    Merged audit 2.3 (2026-12-08): `executeTool`'s request type in
+    `ui/src/lib/api/index.ts` has no `allowed_tools` field and `grep` across
+    `ui/src` finds it only in the skill *editor* — so `body.get("allowed_tools")`
+    was always `None` and the check was dead. Worse, even if the frontend had sent
+    it, that would put the authorisation decision in the client.
+
+    The conversation's pinned skill is now the authority: a tool the skill forbids
+    is refused even when the request says nothing about skills.
+    """
+    test_client, _main = client
+    import config
+    from core import chat_store
+
+    conversation_id = _new_conversation(test_client)
+    skill = chat_store.create_skill(
+        "read_only",
+        "只读",
+        ["read_file"],
+    )
+    chat_store.update_conversation(
+        conversation_id, {"params": {"skill_id": skill["id"]}}
+    )
+
+    response = test_client.post(
+        "/api/chat/tools/execute",
+        json={
+            "name": "run_command",
+            "arguments": {"argv": ["echo", "x"]},
+            "root": str(config.DATA_DIR),
+            "conversation_id": conversation_id,
+            # Deliberately absent: the server must not need to be told.
+        },
+    )
+    assert response.status_code == 400, (
+        f"a skill-limited conversation executed a forbidden tool: "
+        f"{response.status_code} {response.text[:160]}"
+    )
+    assert "not enabled by the active skill" in response.text
+

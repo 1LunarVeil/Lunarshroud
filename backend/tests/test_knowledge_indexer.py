@@ -295,3 +295,60 @@ def test_worker_coalesces_schedules_during_a_job(monkeypatch):
     assert second_done.wait(2.0)
     indexer.shutdown()
     assert started == [("kb", False), ("kb", True)]
+
+
+def test_chunks_are_embedded_with_their_document_context(
+    store, fake_services, monkeypatch, tmp_path
+):
+    """The vector must see where the chunk came from, not only its own sentences.
+
+    A few-hundred-token passage often does not say what it is about — which
+    document, which section. "The limit is 4,000 yuan" is unretrievable unless the
+    text around it says what the limit applies to, and that surrounding text was
+    **not** part of the embedding input.
+
+    Anthropic's contextual-retrieval measurement put this first: ~50–100 tokens of
+    situating context per chunk cut top-20 retrieval failures by 35%, more than any
+    chunk-size change they tested. We already store the situating facts, so the
+    header is built deterministically — no extra model call, which matters because
+    the launcher has to work offline with one embedding model resident.
+
+    Two properties are asserted, and the second matters as much as the first:
+
+    - the embedded text carries the file name and the section heading;
+    - the **stored** chunk text does not. The header exists to place the vector in
+      the right neighbourhood; leaking it into stored text would put words in the
+      document's mouth and show up in citations.
+    """
+    sent: list[list[str]] = []
+
+    def capture(url, texts, **kwargs):
+        sent.append(list(texts))
+        return _fake_embedding(url, texts, **kwargs)
+
+    monkeypatch.setattr(llama_services, "embed_texts", capture)
+
+    base = _base(store, chunk_chars=200, chunk_overlap=0)
+    path = tmp_path / "租赁管理办法.txt"
+    path.write_text("第一章 总则\n甲条款 押金上限为四千元。\n", encoding="utf-8")
+    document = _add_document(store, base, path)
+
+    knowledge_indexer.KnowledgeIndexer()._index_base(base["id"])
+
+    assert sent, "nothing was embedded"
+    embedded = "\n".join(text for batch in sent for text in batch)
+    assert "租赁管理办法.txt" in embedded, (
+        "the embedding input omits the document name; a passage like "
+        "'the limit is 4,000 yuan' then has nothing saying what the limit is for"
+    )
+    assert "第一章 总则" in embedded, (
+        "the embedding input omits the section heading"
+    )
+
+    stored = knowledge_store.get_document_chunks(base["id"], document["id"], limit=50)
+    assert stored, "no chunks were stored"
+    for chunk in stored:
+        assert "租赁管理办法.txt" not in str(chunk.get("text") or ""), (
+            "the context header leaked into the stored chunk text; retrieval and "
+            "citations must return the source text, not our annotation"
+        )

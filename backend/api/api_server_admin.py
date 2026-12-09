@@ -92,7 +92,7 @@ async def api_api_server_logs_clear():
 
 @router.delete("/api/api-server/key")
 async def api_api_server_key_delete():
-    """清除网关的 Bearer 密钥（回到"仅本机访问、不校验"）。
+    """清除网关的 Bearer 密钥。
 
     为什么需要一条独立路由：`PUT /api/system/config` 把**空串**当作"保持不变"
     （设置页会把脱敏后的整份配置回写，空串不能被理解成删除）。没有这条路由，
@@ -101,10 +101,18 @@ async def api_api_server_key_delete():
 
     清除是一个**安全控制的移除**，所以它有自己的端点：任何"保存设置"的路径
     都不会顺带触发它。
+
+    **清除后网关不再提供服务。** 空密钥曾经等价于"仅本机、不校验"；现在它是
+    "拒绝启动/拒绝服务"（2026-12-04 审计 finding 1）。这里立即按新配置对齐一次，
+    让已运行的服务停下并把原因写进状态，而不是留下一个"仍在监听但每个请求
+    都 503"的僵尸端口。
     """
-    from config import update_config
+    from config import get_config, update_config
+
+    from api import gateway
 
     update_config({"api_server_key": ""})
+    await gateway.gateway_manager().apply(get_config())
     return {"cleared": True, "key_configured": False}
 
 
@@ -175,6 +183,6 @@ async def api_api_server_recipes():
         "note": (
             f"把网关访问密钥放进环境变量 {env_name}；未设置密钥时该请求头可省略。"
             if has_key
-            else "当前未设置访问密钥（仅本机可访问），请求头可省略。"
+            else "当前未设置访问密钥；网关在生成或填写密钥之前不会启动。"
         ),
     }

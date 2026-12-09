@@ -58,7 +58,7 @@ export function Sidebar({
       // also overflows. The desktop minimum window is 1024px, so this only matters for
       // the reflow audit and for a user who drags the window very small.
       className={cn(
-        'flex shrink-0 flex-col border-e border-[var(--border)] bg-[var(--panel)]',
+        'material-backdrop flex shrink-0 flex-col bg-[var(--panel)]',
         'max-[720px]:fixed max-[720px]:inset-y-0 max-[720px]:start-0 max-[720px]:z-[var(--z-sidebar)]',
       )}
     >
@@ -124,7 +124,7 @@ export function Sidebar({
         className="min-h-0 basis-3/5 overflow-hidden empty:hidden"
       />
 
-      <div className="flex items-center gap-1 border-t border-[var(--border)] p-2">
+      <div className="flex items-center gap-1 border-t border-[var(--separator)] p-2">
         <button
           type="button"
           data-testid="nav-settings"

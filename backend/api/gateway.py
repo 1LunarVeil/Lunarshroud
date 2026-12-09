@@ -185,11 +185,33 @@ def _request_key(request: Request) -> str:
     return (request.headers.get("x-api-key") or "").strip()
 
 
+# 空密钥不再意味着"仅本机、不校验"。网关把用户的对话数据交出去；Windows 的
+# 回环端口不按用户隔离，同机任意进程都能访问，所以"空密钥放行"等于把网关
+# 变成无鉴权数据面（2026-12-04 审计 finding 1）。产品硬约束是：默认开启的
+# 网关必须有非空密钥；空密钥既不能放行请求，也不能让服务启动。
+KEY_REQUIRED_MESSAGE = (
+    "the local API server requires a non-empty api_server_key; "
+    "generate or set one in Settings > Local API"
+)
+
+
+def require_configured_key(cfg: dict[str, Any]) -> str:
+    """返回已配置的网关密钥；为空时以 503 拒绝服务。
+
+    用 503 而不是 401：这不是"你带错了钥匙"，而是"服务在当前配置下根本
+    不提供"。客户端据此能提示用户去设置里生成密钥，而不是反复重试凭据。
+    """
+    expected = str(cfg.get("api_server_key") or "")
+    if not expected:
+        raise HTTPException(503, KEY_REQUIRED_MESSAGE)
+    return expected
+
+
 def check_key(request: Request, cfg: dict[str, Any]) -> None:
     """校验网关钥匙。
 
-    配置为空 = 不校验（仅本机使用）。非空时用 ``compare_digest`` 常数时间比较
-    —— 这是一个会被本机程序反复猜的字符串。
+    密钥为空时**拒绝服务**（503），绝不放行。非空时用 ``compare_digest``
+    常数时间比较 —— 这是一个会被本机程序反复猜的字符串。
 
     **必须比较 bytes，不能比较 str。** ``hmac.compare_digest`` 对含非 ASCII
     字符的 ``str`` 抛 ``TypeError``（不是返回 False），于是
@@ -200,9 +222,7 @@ def check_key(request: Request, cfg: dict[str, Any]) -> None:
     """
     import hmac
 
-    expected = str(cfg.get("api_server_key") or "")
-    if not expected:
-        return
+    expected = require_configured_key(cfg)
     provided = _request_key(request)
     try:
         allowed = hmac.compare_digest(
@@ -318,6 +338,8 @@ def _router():
         cfg = get_config()
         if not cfg.get("api_server_enabled"):
             raise HTTPException(503, "local API server is disabled")
+        # 预检也走同一道密钥门槛：空密钥时网关不提供服务，预检不该暗示可用。
+        require_configured_key(cfg)
         response = JSONResponse({"ok": True})
         return _add_cors_headers(response, request, cfg)
 
@@ -461,9 +483,20 @@ def _cors_header_dict(request: Request, cfg: dict[str, Any]) -> dict[str, str]:
 
 
 async def _aggregate(client, upstream, started: float, model_label: str) -> dict[str, Any]:
-    """把上游 SSE 聚合成一个非流式 JSON 响应。"""
+    """把上游 SSE 聚合成一个非流式 JSON 响应。
+
+    ``tool_calls`` 必须在这里合并而不是丢弃：上游（llama-server）永远以流式
+    回答，函数调用的 ``id`` / ``name`` 只出现在第一片 delta 里，参数则被拆成
+    多片。非流式客户端（任何标准 OpenAI SDK）只看这一个 JSON，丢掉
+    ``tool_calls`` 会让 ``finish_reason: "tool_calls"`` 变成一条没有任何调用
+    可执行的空回复。合并规则与 agent 循环共用
+    :func:`core.chat_collect.merge_tool_calls`，避免两份实现各自腐化。
+    """
+    from core.chat_collect import merge_tool_calls
+
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
     finish_reason = None
     usage: dict[str, Any] = {}
     model_echo = model_label
@@ -488,6 +521,8 @@ async def _aggregate(client, upstream, started: float, model_label: str) -> dict
                     content_parts.append(str(delta["content"]))
                 if delta.get("reasoning_content"):
                     reasoning_parts.append(str(delta["reasoning_content"]))
+                if isinstance(delta.get("tool_calls"), list):
+                    merge_tool_calls(tool_calls, delta["tool_calls"])
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
     finally:
@@ -497,6 +532,8 @@ async def _aggregate(client, upstream, started: float, model_label: str) -> dict
     message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
     if reasoning_parts:
         message["reasoning_content"] = "".join(reasoning_parts)
+    if tool_calls:
+        message["tool_calls"] = tool_calls
     record_request(started, method="POST", path="/v1/chat/completions",
                    status=200, model=model_echo, stream=False)
     return {
@@ -535,9 +572,16 @@ class GatewayManager:
 
     async def start(self, port: int) -> None:
         import uvicorn
+        from config import get_config
 
         await self.stop()
         self.error = ""
+        # 空密钥不启动。`apply()` 已经拦过一次，这里再拦一次是因为 `start()`
+        # 也可能被直接调用（包括测试），而"服务真的在监听"必须同样受约束：
+        # 一个无鉴权的数据面不能因为调用路径不同而出现。
+        if not str(get_config().get("api_server_key") or ""):
+            self.error = KEY_REQUIRED_MESSAGE
+            return
         # **Bind the socket ourselves.** `uvicorn.Server.serve()` calls
         # `sys.exit(3)` from `startup()` when `create_server` fails, and `SystemExit`
         # is a `BaseException` — neither the `except Exception` in the lifespan nor a
@@ -604,6 +648,13 @@ class GatewayManager:
         import main
 
         if not cfg.get("api_server_enabled"):
+            await self.stop()
+            return
+        # 配置了"开启"但密钥为空：拒绝启动并给出可读原因，而不是退回无鉴权
+        # 模式。必须先于"已在运行就跳过"的判断，否则清空密钥后旧服务会继续
+        # 监听到下一次重启。
+        if not str(cfg.get("api_server_key") or ""):
+            self.error = KEY_REQUIRED_MESSAGE
             await self.stop()
             return
         port = int(cfg.get("api_server_port") or 0)

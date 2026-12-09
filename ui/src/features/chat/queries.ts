@@ -1,5 +1,6 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, type QueryClient } from '@tanstack/react-query';
 import { chatsApi, instancesApi } from '@/lib/api';
+import type { Instance } from '@/lib/api/types';
 
 /** Query keys, centralised so invalidation cannot drift from the readers. */
 export const chatKeys = {
@@ -39,4 +40,22 @@ export function useChatInstances() {
           (instance.status === 'running' || instance.status === 'starting'),
       ),
   });
+}
+
+/**
+ * Make a just-created instance visible to the chat page **before** it mounts.
+ *
+ * Launching navigates immediately; `useChatInstances` is then served from whatever
+ * the cache held, and its 1.5 s `staleTime` means a recent list would not refetch on
+ * mount at all — the new instance never appeared and the page silently bound to the
+ * first old one (the "runtime lost" report). Writing the create response into the
+ * cache closes that window; invalidating afterwards lets the server list settle the
+ * status/port without ever dropping the binding.
+ */
+export function rememberLaunchedInstance(client: QueryClient, instance: Instance): void {
+  client.setQueryData<Instance[]>(chatKeys.instances(), (current) => {
+    const list = current ?? [];
+    return list.some((item) => item.id === instance.id) ? list : [...list, instance];
+  });
+  void client.invalidateQueries({ queryKey: chatKeys.instances() });
 }

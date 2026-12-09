@@ -206,3 +206,118 @@ def test_auto_display_names_distinguish_builds_with_identical_versions(tmp_path,
     assert len(set(names)) == len(names), f"显示名重复，无法区分构建：{names}"
     assert any("VULKAN" in name for name in names)
     assert any("OPENVINO" in name for name in names)
+
+
+# ---------------------------------------------------------------------------
+# 运行环境可用性与修复（2026-12-04：exe 被移动后整页报错且无法恢复）
+# ---------------------------------------------------------------------------
+
+def _probe(path: str) -> server_probe.ServerProbe:
+    return server_probe.ServerProbe(
+        path=path,
+        probed=True,
+        version="0.7.0-dev (build 11929)",
+        build="b11929",
+        options={},
+    )
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_registry._config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(runtime_registry, "probe_server", lambda path: _probe(str(path)))
+    monkeypatch.setattr(runtime_registry.server_probe, "list_devices", lambda path: [])
+    return runtime_registry
+
+
+def _make_exe(tmp_path, name: str) -> Path:
+    directory = tmp_path / name
+    directory.mkdir()
+    exe = directory / "llama-server.exe"
+    exe.write_bytes(b"fake")
+    return exe
+
+
+def test_runtime_availability_reports_ok_and_missing(registry, tmp_path):
+    """可用性必须按**当前磁盘**判定，而不是注册时的旧状态。"""
+    exe = _make_exe(tmp_path, "cuda")
+    profile = registry.register_runtime(str(exe))
+
+    ok = registry.runtime_availability(profile)
+    assert ok == {"executable_exists": True, "available": True, "availability_reason": None}
+
+    exe.unlink()
+    missing = registry.runtime_availability(profile)
+    assert missing["executable_exists"] is False
+    assert missing["available"] is False
+    assert "executable missing" in missing["availability_reason"]
+    # 持久化 status 仍是 ok —— 这正是前端不能再只看 status 的原因
+    assert profile["status"] == "ok"
+
+
+def test_runtime_availability_reports_probe_failure(registry, tmp_path):
+    exe = _make_exe(tmp_path, "broken")
+    profile = registry.register_runtime(str(exe))
+    profile["status"] = "probe_failed"
+    profile["probe"] = {"probed": False, "error": "exit code 1"}
+
+    result = registry.runtime_availability(profile)
+    assert result["executable_exists"] is True
+    assert result["available"] is False
+    assert "probe failed" in result["availability_reason"]
+    assert "exit code 1" in result["availability_reason"]
+
+
+def test_list_runtimes_route_reports_availability(registry, tmp_path):
+    """``GET /api/runtimes`` 直接带可用性，前端无需自行猜测。"""
+    import asyncio
+
+    from api import runtimes as runtimes_api
+
+    exe = _make_exe(tmp_path, "route")
+    registry.register_runtime(str(exe))
+    exe.unlink()
+
+    payload = asyncio.run(runtimes_api.api_list_runtimes())
+    assert len(payload["runtimes"]) == 1
+    item = payload["runtimes"][0]
+    assert item["available"] is False
+    assert item["executable_exists"] is False
+    assert "executable missing" in item["availability_reason"]
+
+
+def test_relocate_runtime_keeps_the_profile_id_and_points_at_the_new_exe(registry, tmp_path):
+    """重新定位：id 不变、路径更新、默认偏好继续有效。"""
+    old_exe = _make_exe(tmp_path, "old")
+    new_exe = _make_exe(tmp_path, "new")
+    profile = registry.register_runtime(str(old_exe))
+    registry.set_runtime_preferences({"defaults": {"gguf": profile["id"]}})
+    old_exe.unlink()
+
+    relocated = registry.relocate_runtime(profile["id"], str(new_exe))
+
+    assert relocated["id"] == profile["id"]
+    assert relocated["executable_path"] == str(new_exe.resolve())
+    assert registry.runtime_availability(relocated)["available"] is True
+    stored = registry.get_runtime_profile(profile["id"])
+    assert stored is not None
+    assert stored["executable_path"] == str(new_exe.resolve())
+    # 默认偏好没有被改写到另一个 id
+    assert registry.get_runtime_preferences()["defaults"]["gguf"] == profile["id"]
+
+
+def test_relocate_runtime_merges_into_an_existing_profile(registry, tmp_path):
+    """新路径已经注册过时合并到已有 profile，并迁移默认偏好，避免重复记录。"""
+    old_exe = _make_exe(tmp_path, "moved")
+    existing_exe = _make_exe(tmp_path, "already-registered")
+    moved = registry.register_runtime(str(old_exe))
+    existing = registry.register_runtime(str(existing_exe))
+    registry.set_runtime_preferences({"defaults": {"gguf": moved["id"]}})
+    old_exe.unlink()
+
+    merged = registry.relocate_runtime(moved["id"], str(existing_exe))
+
+    assert merged["id"] == existing["id"]
+    assert registry.get_runtime_profile(moved["id"]) is None
+    assert registry.get_runtime_preferences()["defaults"]["gguf"] == existing["id"]
+    assert len(registry.list_runtime_profiles()) == 1

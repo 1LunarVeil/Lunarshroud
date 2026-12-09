@@ -4,23 +4,34 @@ Install Python 3.11+, Node.js 22, WebView2, Visual Studio Build Tools with “De
 
 ```powershell
 .\setup.ps1
-# Fixed metadata makes the backend byte-reproducible; without these two
-# variables consecutive PyInstaller builds differ.
+
+# 1) 前端必须先构建。`tauri.conf.json` 的 `frontendDist` 指向 `ui/dist`，而
+#    `src-tauri/build.rs` 在 release 构建里**直接 panic** 于缺失的
+#    `ui/dist/index.html` —— 它不会替你跑 Vite（没有 `beforeBuildCommand`）。
+#    此外有三个后端测试要读 `ui/dist/index.html`，缺了会红而不是跳过。
+Set-Location ui
+npm ci
+npm run build
+Set-Location ..
+
+# 2) 后端。固定元数据让构建可重复：没有这两个变量，连续两次 PyInstaller
+#    产物会不同。
+#    **必须从 backend/ 里跑** —— PyInstaller 写到"当前目录"的 dist/，从仓库根
+#    跑会产出 <repo>/dist/ 并把旧的 binary 留在 backend/dist/，见下文。
 $env:SOURCE_DATE_EPOCH = '1790000000'
 $env:PYTHONHASHSEED = '0'
 Set-Location backend
 ..\.venv\Scripts\python.exe -m PyInstaller backend.spec --clean -y
 Set-Location ..\src-tauri
-# Two things in RUSTFLAGS, both required:
-#  1. Registry crate paths (which contain the build machine's user name) end up
-#     in the binary via Rust panic location strings; remap them to a neutral
-#     prefix so the public artifact carries no builder identity.
-#  2. `/Brepro` tells the MSVC linker to write a content-derived PE timestamp
-#     instead of the current time. WITHOUT IT the launcher hash changes on every
-#     build even with SOURCE_DATE_EPOCH set: measured, the COFF TimeDateStamp was
-#     `1793601298` (the wall clock) on one build and `968523806` after adding
-#     /Brepro. Two /Brepro builds on unchanged sources then produced the
-#     identical hash 7eae1d96…. SOURCE_DATE_EPOCH alone does NOT fix this.
+
+# 3) 启动器。RUSTFLAGS 里两件事都是必需的：
+#  1. cargo registry 的 crate 路径（含构建机用户名）会经 Rust panic location
+#     字符串进二进制；重映射到中性前缀，公开产物才不带构建者身份。
+#  2. `/Brepro` 让 MSVC 链接器写内容派生的 PE 时间戳而不是当前时间。没有它，
+#     即使设了 SOURCE_DATE_EPOCH，启动器哈希每次构建仍然不同：实测 COFF
+#     TimeDateStamp 一次是 `1793601298`（墙钟），加 /Brepro 后是 `968523806`；
+#     两次带 /Brepro 的构建在源码未变时得到同一个哈希 7eae1d96…。
+#     **只设 SOURCE_DATE_EPOCH 不管用。**
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo-registry -C link-arg=/Brepro"
 cargo tauri build --ci -- --locked
 ```

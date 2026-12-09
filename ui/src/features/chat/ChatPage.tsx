@@ -5,9 +5,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useUiStore } from '@/lib/stores/ui';
 import { useHandoffStore } from '@/lib/stores/handoff';
 import { translate, localizeBackendError } from '@/lib/i18n';
-import { chatsApi, speechApi, systemApi } from '@/lib/api';
+import { chatsApi, systemApi } from '@/lib/api';
 import { pickPath } from '@/lib/api/client';
-import type { ChatMessage, ChatToolCall, Conversation } from '@/lib/api/types';
+import type { ChatMessage, ChatToolCall, Conversation, Instance } from '@/lib/api/types';
 import { ChatSidebarList } from '@/features/chat/ChatSidebarList';
 import { ChatThread } from '@/features/chat/ChatThread';
 import {
@@ -16,6 +16,12 @@ import {
   applyParamChanges,
   type ResolvedChatSettings,
 } from '@/features/chat/settings';
+import { agentApi, followRun } from '@/lib/agent/client';
+import {
+  dispatchRunEvent,
+  runsAsAgent,
+  toRunMessages,
+} from '@/features/chat/projectRun';
 import {
   normalizeKnowledgeIds,
   primaryKnowledgeBaseId,
@@ -31,10 +37,8 @@ import {
 import { ComposerPills } from '@/components/chat/ComposerPills';
 import { ChatInspector } from '@/features/chat/ChatInspector';
 import { useChatStream, type StreamOutcome } from '@/features/chat/useChatStream';
-import { useSpeechInput } from '@/features/chat/useSpeechInput';
-import { useSpeechOutput } from '@/features/chat/useSpeechOutput';
-import { plainTextForSpeech } from '@/features/chat/speechText';
 import { useChatInstances } from '@/features/chat/queries';
+import { selectChatInstance } from '@/features/chat/instanceSelection';
 
 /**
  * Safety cap for the session-allowed auto-execution loop.
@@ -116,6 +120,33 @@ export function ChatPage() {
   const [settings, setSettings] = useState<ResolvedChatSettings>(() => resolveChatSettings(null));
   const [toolResults, setToolResults] = useState<Record<string, { ok: boolean; content: string }>>({});
   const [toolRoot, setToolRoot] = useState<string | null>(null);
+  /**
+   * The id of the Agent run currently driving this conversation, if any.
+   *
+   * Non-null means the composer should show "stop the run" rather than "send", and
+   * that a second send would queue behind a live run. Kept in state (not a ref)
+   * because the UI renders from it.
+   */
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  /**
+   * The detach function for the active event subscription.
+   *
+   * A ref, not state: it is only ever called, never rendered, and putting it in
+   * state would re-render the page on every run start.
+   */
+  const activeRunDetach = useRef<(() => void) | null>(null);
+  /**
+   * The live buffer for a project run, kept **separate** from `useChatStream`'s.
+   *
+   * Two paths, two buffers, on purpose: the chat hook's `live` is fed by its own SSE
+   * parser and reset by its own `stop()`. Sharing one would mean a project run and a
+   * chat turn could overwrite each other's partial reply — and since the two can
+   * never be active at once, the only effect of sharing is that bug.
+   */
+  const [runLive, setRunLive] = useState<{ content: string; reasoning: string }>({
+    content: '',
+    reasoning: '',
+  });
   /** Full conversation row, needed by the inspector (params, instance, knowledge). */
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
   /**
@@ -173,80 +204,92 @@ export function ChatPage() {
   const { streaming, live, elapsed, run, stop, executeTool } = useChatStream();
 
   /*
-    Speech in both directions. The engine id comes from config: **empty means voice
-    input is unavailable**, and the microphone does not render at all. The transcript
-    is appended to the existing draft rather than replacing it, because dictating into
-    a half-written message is the normal case.
-  */
-  const speech = useSpeechInput({
-    engineId: String(config.data?.speech_engine_id ?? ''),
-    language: String(config.data?.speech_language ?? ''),
-    onText: (text) => setDraft((current) => (current ? `${current} ${text}` : text)),
-  });
-  const tts = useSpeechOutput({
-    enabled: config.data?.speech_tts_enabled === true,
-    voice: String(config.data?.speech_tts_voice ?? ''),
-    rate: Number(config.data?.speech_tts_rate ?? 1),
-  });
-  /**
-   * Auto-read each new reply once it completes (`speech_tts_auto`).
-   *
-   * Deliberately keyed on the **persisted** assistant message count, not on the
-   * streaming buffer: speaking a reply that is still being written would read the
-   * first sentence and then stop mid-word. `lastSpokenRef` prevents re-reading the
-   * same message when an unrelated state change re-renders the page, and nothing is
-   * spoken when the turn errored or the user pressed Stop (they are reading, or the
-   * answer is incomplete).
-   */
-  const ttsAuto = config.data?.speech_tts_auto === true;
-  const lastSpokenRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!ttsAuto || !tts.enabled || !tts.available) return;
-    const last = [...messages].reverse().find((message) => message.role === 'assistant');
-    if (!last || !last.content.trim()) return;
-    // `ChatMessage.id` is `number | string` (SQLite rowid or a client token); the
-    // ref is a string, so compare on a stable string form.
-    const key = String(last.id);
-    if (lastSpokenRef.current === key) return;
-    lastSpokenRef.current = key;
-    tts.speak(plainTextForSpeech(last.content));
-    // `tts` changes identity on every render (it owns state), so depending on it
-    // would re-run this effect constantly; the guards above make the body idempotent.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, ttsAuto, tts.enabled, tts.available]);
+    Speech in both directions.
 
-  const instanceList = instances.data ?? [];
+    The engine id comes from config; **empty means dictation cannot run**, but the
+    microphone still renders and opens the Voice settings tab — a capability the user
+    cannot find is a capability they report as missing (2026-12-06).
+
+    The transcript is appended to the existing draft rather than replacing it,
+    because dictating into a half-written message is the normal case. In continuous
+    conversation mode it is sent instead (see `speechConversation` below).
+  */
+  /*
+    `send` is declared far below (it closes over `activeInstance`, the settings and
+    the streaming hook), so a callback created here cannot capture it directly.
+    2026-12-07：语音（听写/朗读/连续对话）随多引擎一起移除，这个 ref 仍被
+    Agent 运行的发送路径复用（`startProjectRun` 之后的自动发送）。
+  */
+  const sendDictatedTurnRef = useRef<(text: string) => Promise<void>>(async () => {});
+  /**
+   * Re-attach to a live run after a reload.
+   *
+   * A ref because the implementation (which needs `subscribeToRun`) is declared below
+   * `loadConversation`, and the load path that calls it is declared above. A reload
+   * happens after the first render, so the ref is always assigned by the time anything
+   * calls it — same reasoning as the send ref above.
+   */
+  const attachRunRef = useRef<(conversationId: string) => Promise<void>>(async () => {});
+
+  // `instances.data` is undefined while the first request is in flight; `?? []`
+  // created a new array on every render and made `activeInstance` recompute.
+  const instanceList = useMemo(() => instances.data ?? [], [instances.data]);
   /**
    * The instance this page is talking to.
    *
    * **A freshly launched instance wins** (2026-11-29). `ParamsPage.launch()` and
-   * the model library's "launch now" write the new instance id into the handoff
-   * slot before navigating here, so the conversation binds to the model the user
-   * just started instead of to "the first running instance", which is arbitrary
-   * when several are up. The slot is consumed once; after that the conversation's
-   * own binding decides, then the first running instance.
+   * the model library's "launch now" hand over the created instance (id, model
+   * path, address) before navigating here, so the conversation binds to the model
+   * the user just started instead of to "the first running instance", which is
+   * arbitrary when several are up.
+   *
+   * The launch response is read straight from the store during this render and
+   * consumed by the effect below, so there is no frame where the page resolves to
+   * a stale conversation binding or `instanceList[0]`. **Never call
+   * `takeChatInstance()` during render**: StrictMode runs the render twice and the
+   * first pass would clear the slot the second pass needs.
    */
-  const handedOffInstanceId = useHandoffStore((state) => state.chatInstanceId);
+  const handedOffInstance = useHandoffStore((state) => state.chatInstance);
   const takeChatInstance = useHandoffStore((state) => state.takeChatInstance);
-  const [launchTargetId, setLaunchTargetId] = useState<string | null>(null);
+  const [consumedLaunch, setConsumedLaunch] = useState<Instance | null>(null);
+  const launchTarget = handedOffInstance ?? consumedLaunch;
   useEffect(() => {
-    if (!handedOffInstanceId) return;
-    setLaunchTargetId(handedOffInstanceId);
+    if (!handedOffInstance) return;
+    setConsumedLaunch(handedOffInstance);
     takeChatInstance();
-  }, [handedOffInstanceId, takeChatInstance]);
+  }, [handedOffInstance, takeChatInstance]);
+  /**
+   * A launch stops outranking the conversation once the user makes an explicit
+   * choice (selecting a conversation or saving an instance in the inspector).
+   * Without this, the page would stay pinned to the launched instance forever and
+   * the inspector's instance picker would look broken.
+   */
+  const clearLaunchTarget = useCallback(() => setConsumedLaunch(null), []);
 
-  const activeInstance = useMemo(() => {
-    // Prefer the instance we were just handed by a launch.
-    const launched = launchTargetId
-      ? instanceList.find((instance) => instance.id === launchTargetId)
-      : undefined;
-    if (launched) return launched;
-    // Then the conversation's bound instance; fall back to the first running one.
-    const bound = settings.instanceId
-      ? instanceList.find((instance) => instance.id === settings.instanceId)
-      : undefined;
-    return bound ?? instanceList[0] ?? null;
-  }, [instanceList, settings.instanceId, launchTargetId]);
+  const activeInstance = useMemo(
+    () =>
+      selectChatInstance({
+        instances: instanceList,
+        launched: launchTarget,
+        conversationInstanceId: settings.instanceId,
+      }),
+    [instanceList, launchTarget, settings.instanceId],
+  );
+
+  /**
+   * The registered engine this conversation talks to, if any (2026-12-06).
+   *
+   * Empty means "use the spawned instance above", which is the pre-existing
+   * behaviour. When set, chat turns go to
+   * `POST /api/engines/{id}/chat/completions` instead of
+   * `POST /api/instances/{id}/chat/completions` — same SSE contract, different
+   * process owner. Without this a registered vLLM/SGLang server could be probed
+   * and "tested" from Settings but never selected as a conversation's model, which
+   * is what made the old "external engine" wording untrue in practice.
+   *
+   * 2026-12-07：多引擎通道移除。会话不再有 `engine_id` 绑定，模型来源只有
+   * 本机正在运行的 llama-server 实例（`activeInstance`）。
+   */
 
   /**
    * Publish "is a conversation open" for `wallpaper_scope`.
@@ -262,11 +305,15 @@ export function ChatPage() {
     setChatInConversation(Boolean(activeId));
   }, [activeId, setChatInConversation]);
 
-  /** The endpoint half of the web-search triple gate (the global flag is the other). */
-  const webSearchConfigured = useMemo(
-    () => Boolean(String(config.data?.web_search_endpoint ?? '').trim()),
-    [config.data],
-  );
+  /**
+   * 联网搜索可用性来自**后端**（Task 1.1），前端不再看「端点是否非空」。
+   *
+   * `web_search_available` 已包含全局开关与服务商前置条件（searxng/custom 需
+   * 端点、tavily 需 key、wikipedia 免端点），判定与后端 `gate_reason()` 同源。
+   * 不可用时把后端原因作为图标提示。
+   */
+  const webSearchAvailable = config.data?.web_search_available === true;
+  const webSearchUnavailableReason = config.data?.web_search_unavailable_reason ?? null;
 
   /**
    * Guards "last response wins" for the conversation detail load.
@@ -290,6 +337,23 @@ export function ChatPage() {
       setActiveConversation(detail);
       setToolRoot(detail.tool_root ?? null);
       setToolResults({});
+      /*
+        **Re-attach to a run that is still going** (2026-12-06).
+
+        The loop runs in a backend worker thread, so a page reload does not stop it —
+        it keeps spending the model's time and the run's 900 s budget. Before this,
+        `activeRunId` lived only in React state, so a refresh lost every trace of a
+        live run: the UI showed nothing running and offered no way to stop it.
+
+        Attaching is a **subscribe with a cursor**, not a restart: `followRun` replays
+        from `last_seq`, so the page catches up on the events it missed instead of
+        duplicating the ones it already rendered.
+
+        Declared far below (it needs the subscriber), so it is reached through a ref —
+        the same pattern as `sendDictatedTurnRef`. A reload happens after the first
+        render, never during it, so the ref is always assigned by then.
+      */
+      void attachRunRef.current(id);
     } catch (error) {
       // A superseded request must not toast about a conversation the user already
       // navigated away from, nor blank the transcript the newer one just loaded.
@@ -468,6 +532,16 @@ export function ChatPage() {
           role: 'tool',
           content: result.content,
           tool_call_id: call.id,
+          /*
+            **Persist the outcome, not just the text.** A `role: 'tool'` row used to
+            carry only `content`, so after a reload `ChatThread` had no way to tell a
+            successful read from a refusal and defaulted every persisted row to
+            `ok: true`. Measured 2026-12-09 in the user's own screenshots: a denied
+            call came back with a green `ok` pill *beside* its "该调用被拒绝" line.
+            `stats` is already a passthrough column on the append route
+            (`backend/api/chats.py`), so the flag rides there — no schema change.
+          */
+          stats: { ok: result.ok },
         });
         next = [...base, saved];
         setMessages((current) => [...current, saved]);
@@ -563,7 +637,7 @@ export function ChatPage() {
         enabledTools: enabledToolsParam(settings.params),
         webSearchEnabled:
           Boolean(config.data?.web_search_enabled) && settings.params.web_search === true,
-        webSearchConfigured,
+        webSearchAvailable,
         memory: settings.params.memory === true,
         memoryScope:
           typeof settings.params.memory_scope === 'string'
@@ -576,6 +650,18 @@ export function ChatPage() {
       if (outcome.error) toast.error(localizeBackendError(outcome.error));
       if (outcome.droppedTurns > 0) {
         toast.warning(translate('chat.droppedTurns', { count: outcome.droppedTurns }));
+      }
+      if (outcome.contextNotes.length > 0) {
+        // Trimming is the floor, not a silent failure: say *why* the earlier
+        // turns are gone (today: no compression model is configured).
+        const reason = outcome.contextNotes
+          .map((note) =>
+            note === 'no-compression-model'
+              ? translate('chat.contextNoCompressModel')
+              : note,
+          )
+          .join('; ');
+        toast.warning(translate('chat.contextDegraded', { reason }));
       }
       if (outcome.thinkingExhausted) {
         toast.warning(translate('chat.thinkingExhaustedShort'));
@@ -620,12 +706,22 @@ export function ChatPage() {
               Both go through the same executor and persist the same `tool` row;
               the only difference is what the human was shown beforehand, and the
               transcript still renders the card with its result.
+
+              **`risk` is the conservative answer, not a literal `'write'`.**
+              This loop runs before any server preview exists, so the real
+              classification (`agent_preview.describe`) is not in hand. Passing
+              `'write'` made `delegate` treat every command as routine: measured
+              2026-12-08, `run_command(["python","x.py"])` is `high` on the
+              backend and `delegate` asks for it, while this loop computed "no
+              approval" and executed it. `'high'` makes the unknown fail closed —
+              at `delegate` it asks, which is what a call whose risk nobody has
+              classified must do.
             */
             const granted =
               sessionAllowedTools.has(name) && canSessionAllowTool(name);
             const autoByLevel = !requiresApproval(permissionLevel, {
               isWrite: isWriteTool(name),
-              risk: 'write',
+              risk: 'high',
               tool: name,
             });
             if (!granted && !autoByLevel) continue;
@@ -649,8 +745,308 @@ export function ChatPage() {
       sessionAllowedTools,
       executeAndPersistToolCall,
       canSessionAllowTool,
-      webSearchConfigured,
+      webSearchAvailable,
+      // The global switch lives on the same config query as availability; without
+      // this the callback keeps the flag from the render that created it, so a
+      // toggle in Settings would not reach the next message.
+      config.data?.web_search_enabled,
       permissionLevel,
+    ],
+  );
+
+  /*
+    **The Agent-workbench driver for a project conversation** (2026-12-06).
+
+    Starts a server-side run and relays its events into the same page state the
+    chat path uses, so the transcript, tool cards and approval cards render from one
+    model of the world rather than two.
+
+    What the page does NOT do here: execute tools. The run's worker thread does
+    that; this only forwards the two human decisions (approve / cancel). That split
+    is what makes the run survive a tab reload — the loop keeps going and the page
+    re-attaches with a cursor.
+
+    The system prompt travels separately because the loop re-attaches it per turn;
+    passing it inside `messages` would duplicate it on every round.
+  */
+  /*
+    **One event subscriber, two entry points** (2026-12-06).
+
+    Extracted because a run can now be reached two ways: started from this page, or
+    found again after a reload (`attachExistingRun`). Both need the identical mapping
+    from loop events into page state — two copies would drift, and the symptom would
+    be a reloaded page that renders approvals but not text (or the reverse).
+
+    The buffers live in this closure, not in state: deltas arrive in bursts, and a
+    `setState` per fragment would re-render the transcript hundreds of times a second.
+    `setRunLive` is called once per fragment only because the render is cheap here;
+    the accumulated text is what the bubble shows.
+  */
+  const subscribeToRun = useCallback(
+    (runId: string, conversationId: string) => {
+      let buffer = '';
+      let reasoningBuffer = '';
+      const pendingApprovals = new Map<string, { tool: string; summary: string }>();
+
+      const detach = followRun(runId, {
+        onEvent: (event) =>
+          dispatchRunEvent(event as unknown as Record<string, unknown> & { type: string }, {
+            onDelta: (kind, text) => {
+              if (kind === 'reasoning') reasoningBuffer += text;
+              else buffer += text;
+              setRunLive({ content: buffer, reasoning: reasoningBuffer });
+            },
+            onAssistant: (content, reasoning) => {
+              buffer = content;
+              reasoningBuffer = reasoning;
+              /*
+                **Append the finished turn to the transcript here.** The loop persists
+                it (`persist=True` on the route), so this must not POST it again — but
+                it MUST land in `messages`. Before 2026-12-06 this only wrote
+                `runLive`, and `onEnd` then cleared that buffer: the reply appeared
+                for as long as the run was live and vanished the moment it finished.
+                Switching conversations looked like it "brought the reply back"
+                because `loadConversation` re-read the persisted row — the data was
+                always there, only the render path lost it.
+
+                The local id is optimistic and stable for this render; a reload
+                replaces it with the store's row via `loadConversation`.
+              */
+              if (content.trim().length > 0) {
+                setMessages((current) => [
+                  ...current,
+                  {
+                    id: `agent-reply-${Date.now()}-${current.length}`,
+                    conversation_id: conversationId,
+                    role: 'assistant',
+                    content,
+                    reasoning: reasoning || '',
+                    tool_call_id: null,
+                    stats: {},
+                    created_at: Date.now(),
+                  } as ChatMessage,
+                ]);
+              }
+              setRunLive({ content: '', reasoning: '' });
+            },
+            onApprovalRequested: (request) => {
+              pendingApprovals.set(request.approvalId, {
+                tool: request.tool,
+                summary: request.summary,
+              });
+              /*
+                **The approval row must be a tool-call row, not a plain tool result.**
+
+                It used to be `role: 'tool'` with the request JSON in `content`.
+                `MessageRow` routes every `role: 'tool'` message to
+                `ToolResultBlock` — a read-only `<details>` — while the
+                Allow/Deny buttons live in `ToolCallBlock`, which renders only
+                when `stats.tool_calls` is non-empty. The row had no `stats`, so
+                no button was ever drawn, `approveToolCall`/`denyToolCall` were
+                unreachable, and `pendingApprovals` was written and never read.
+
+                Net effect (measured by tracing, 2026-12-08): every project-mode
+                write or command parked for the backend's 600 s timeout and was
+                then auto-denied, with a raw JSON blob on screen.
+
+                So the request is published as a **tool call** whose `arguments`
+                carry the `awaitingApproval` marker `parseProjectApproval` already
+                looks for. That makes the existing card, the three decisions and
+                the existing resolve path all work without a second UI.
+              */
+              setMessages((current) => [
+                ...current,
+                {
+                  id: `agent-approval-${request.approvalId}`,
+                  role: 'assistant',
+                  content: '',
+                  stats: {
+                    tool_calls: [
+                      {
+                        id: `agent-approval-${request.approvalId}`,
+                        type: 'function',
+                        function: {
+                          name: request.tool,
+                          arguments: JSON.stringify({
+                            awaitingApproval: true,
+                            approvalId: request.approvalId,
+                            summary: request.summary,
+                            arguments: request.arguments,
+                            risk: request.risk,
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                  created_at: Date.now(),
+                } as ChatMessage,
+              ]);
+            },
+            onPlanProposed: (plan) => {
+              /*
+                Render the plan as its own transcript row.
+
+                `role: 'assistant'` with a structured block would need a new message
+                kind the store does not have; a `tool` row is the closest existing
+                shape and renders through the same card path, with the plan JSON in
+                `content` so it survives a reload. The step list is what the user
+                actually approves, so it is stored as data rather than prose.
+              */
+              setMessages((current) => [
+                ...current,
+                {
+                  id: `agent-plan-${Date.now()}`,
+                  role: 'tool',
+                  content: JSON.stringify({
+                    plan: true,
+                    goal: plan.goal,
+                    steps: plan.steps,
+                  }),
+                  created_at: Date.now(),
+                } as ChatMessage,
+              ]);
+            },
+            onToolResult: (result) => {
+              // Replace the awaiting card for this call with its outcome, so the
+              // transcript shows one card per call rather than a card plus a result.
+              setMessages((current) =>
+                current.map((message) =>
+                  message.role === 'tool' &&
+                  message.content.includes(result.callId)
+                    ? ({ ...message, content: result.output } as ChatMessage)
+                    : message,
+                ),
+              );
+            },
+            onToolDenied: (result) => {
+              setMessages((current) =>
+                current.map((message) =>
+                  message.role === 'tool' && message.content.includes(result.callId)
+                    ? ({
+                        ...message,
+                        content: translate('chat.piBlocked'),
+                      } as ChatMessage)
+                    : message,
+                ),
+              );
+            },
+            onError: (message) => toast.error(localizeBackendError(message)),
+            /*
+              A retry is a status, not an error: the loop is waiting out a backoff
+              before trying again, and staying silent would look like a hang. The
+              toast is `info` rather than `error` because the attempt may succeed.
+            */
+            onRetry: (info) =>
+              toast.info(
+                translate('chat.agentRetrying', {
+                  attempt: info.attempt,
+                  seconds: info.delaySeconds,
+                }),
+              ),
+            onEnd: () => {
+              setActiveRunId(null);
+              setRunLive({ content: '', reasoning: '' });
+            },
+          }),
+        onEnd: () => setActiveRunId(null),
+        onTransportError: (message) => {
+          setActiveRunId(null);
+          toast.error(localizeBackendError(message));
+        },
+      });
+
+      activeRunDetach.current = detach;
+      return detach;
+    },
+    [],
+  );
+
+  /*
+    **Re-attach to a run this page did not start.**
+
+    `subscribeToRun` is cursor-based, so the same call serves "I just started this" and
+    "I reloaded while it was running": the replay starts at `last_seq` and the page
+    catches up without duplicating events it already rendered.
+
+    Only the newest live run is attached and the previous subscription is detached
+    first — one conversation has at most one run (`_running_for_conversation`), so a
+    second subscription would render the same deltas twice.
+  */
+  const attachExistingRun = useCallback(
+    async (conversationId: string): Promise<void> => {
+      if (activeRunId) return; // already attached
+      try {
+        const { runs } = await agentApi.list({ conversationId, activeOnly: true });
+        const live = runs.find((run) => run.status === 'running');
+        if (!live) return;
+        activeRunDetach.current?.();
+        setActiveRunId(live.id);
+        setRunLive({ content: '', reasoning: '' });
+        subscribeToRun(live.id, conversationId);
+      } catch {
+        // Re-attaching is a convenience: a failure here must not turn "open a
+        // conversation" into an error toast. The run is still visible in history.
+      }
+    },
+    [activeRunId, subscribeToRun],
+  );
+  attachRunRef.current = attachExistingRun;
+
+  const startProjectRun = useCallback(
+    async (conversationId: string, history: ChatMessage[]): Promise<void> => {
+      /*
+        A run needs one model source: a running local llama-server instance.
+        2026-12-07：多引擎通道移除后不再有 engine 分支，所以这里是唯一条件。
+      */
+      if (!activeInstance || !toolRoot) {
+        toast.error(translate('chat.newChatNeedsInstance'));
+        return;
+      }
+
+      let runId: string;
+      try {
+        const started = await agentApi.start({
+          conversationId,
+          instanceId: activeInstance?.id ?? '',
+          root: toolRoot,
+          messages: toRunMessages(history),
+          params: settings.params,
+          // The conversation's own prompt; the loop merges it with the global /
+          // skill / memory / knowledge sources on the server.
+          systemPrompt: settings.systemPrompt,
+          mcpServerIds: Array.isArray(settings.params.enabled_mcp_servers)
+            ? (settings.params.enabled_mcp_servers as string[]).filter(
+                (item) => typeof item === 'string',
+              )
+            : undefined,
+          permissionLevel,
+        });
+        runId = started.run_id;
+      } catch (error) {
+        toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+        return;
+      }
+
+      setActiveRunId(runId);
+
+      /*
+        The streamed text accumulates locally and is flushed as one bubble. The
+        loop also emits a complete `assistant_message`; when it arrives it replaces
+        the buffer, so a lost delta (transport hiccup) cannot leave the page showing
+        less than the run actually produced.
+      */
+      subscribeToRun(runId, conversationId);
+    },
+    [
+      activeInstance,
+      toolRoot,
+      settings.params,
+      settings.systemPrompt,
+      permissionLevel,
+      // The subscriber owns the event mapping; without it in the list this callback
+      // keeps a stale one and a second run in the same page session would render
+      // through the first render's closures.
+      subscribeToRun,
     ],
   );
 
@@ -684,6 +1080,7 @@ export function ChatPage() {
       attachments: Parameters<typeof run>[0]['attachments'],
       explicitText?: string,
     ) => {
+      // 2026-12-07：唯一的模型来源是本机运行中的实例，所以条件回到只有实例。
       if (!activeInstance) {
         toast.error(translate('chat.newChatNeedsInstance'));
         return;
@@ -721,12 +1118,57 @@ export function ChatPage() {
       }
       setMessages((current) => [...current, userMessage]);
 
+      /*
+        **Project conversations run on the Agent loop** (2026-12-06).
+
+        This is the product's mode switch, not an optimisation: a conversation
+        inside a project with a working folder is the "Agent workbench" half —
+        24 turns, plans, approval cards, turns persisted by the loop. An ungrouped
+        conversation stays a chatbox: one streamed reply, no run budget.
+
+        `runsAsAgent` owns the predicate (`ui/src/features/chat/projectRun.ts`) so
+        this call site cannot disagree with any future one.
+
+        **Attachments are refused here rather than silently dropped.** The run route
+        takes text-only messages (`api/agent.py` rejects non-string content), so a
+        project chat with an image would reach the model without it — the model
+        would answer about a picture it never saw. Saying so is the lesser defect.
+      */
+      if (runsAsAgent({ projectId: settings.projectId, toolRoot })) {
+        if (attachments.length > 0) {
+          toast.error(translate('chat.agentAttachmentsUnsupported'));
+          return;
+        }
+        return startProjectRun(conversationId, [...messages, userMessage]);
+      }
+
       // Attachments travel with this turn only: they are already inside the user
       // message the model receives, so the stream request carries none of its own.
       return streamTurn(conversationId, [...messages, userMessage]);
     },
-    [activeInstance, createConversation, draft, messages, streamTurn],
+    [
+      activeId,
+      activeInstance,
+      createConversation,
+      draft,
+      messages,
+      streamTurn,
+      settings.projectId,
+      toolRoot,
+      startProjectRun,
+    ],
   );
+
+  /*
+    Hand `send` to the dictation callback declared above.
+
+    `send` takes `(attachments, explicitText)`; a dictation result has no
+    attachments, and passing the text explicitly is required — the closure would
+    otherwise read the pre-render `draft`, which is empty in continuous mode.
+  */
+  sendDictatedTurnRef.current = async (text: string) => {
+    await send([], text);
+  };
 
   /**
    * Drain the queue once the current turn settles.
@@ -774,8 +1216,59 @@ export function ChatPage() {
    * refusing them here would make an MCP call unapprovable in a conversation
    * that never authorized a folder.
    */
+  /*
+    Turn a run approval card back into the decision the worker thread is waiting for.
+
+    The card's content is the JSON `startProjectRun` wrote (`{awaitingApproval,
+    approvalId, …}`), so the page can tell a run approval from an ordinary tool call
+    without a second store. Returns null for anything that is not a project approval,
+    which is how the chat path stays unchanged.
+  */
+  const parseProjectApproval = useCallback(
+    (call: ChatToolCall): { approvalId: string } | null => {
+      const raw = call.function?.arguments;
+      if (typeof raw !== 'string' || !raw.includes('awaitingApproval')) return null;
+      try {
+        const parsed = JSON.parse(raw) as { awaitingApproval?: boolean; approvalId?: string };
+        if (parsed.awaitingApproval && typeof parsed.approvalId === 'string') {
+          return { approvalId: parsed.approvalId };
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    },
+    [],
+  );
+
+  const resolveProjectApproval = useCallback(
+    async (approvalId: string, decision: 'allow_once' | 'allow_session' | 'deny') => {
+      if (!activeRunId) return;
+      try {
+        await agentApi.approve(activeRunId, approvalId, decision);
+      } catch (error) {
+        toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+      }
+    },
+    [activeRunId],
+  );
+
   const approveToolCall = useCallback(
     async (call: ChatToolCall) => {
+      /*
+        **A project run's approval is answered on the run, not executed here**
+        (2026-12-06).
+
+        The run's approval card carries the `approval_id` inside its tool-call
+        `arguments` (see `onApprovalRequested`), and the decision must travel to the
+        worker thread that is parked waiting for it. Executing the tool in the page
+        would run it twice — once here, once when the loop resumes.
+      */
+      const projectApproval = parseProjectApproval(call);
+      if (projectApproval) {
+        await resolveProjectApproval(projectApproval.approvalId, 'allow_once');
+        return;
+      }
       if (!activeId) return;
       if (CHAT_TOOLS_NEEDING_ROOT.has(call.function?.name ?? '') && !toolRoot) {
         toast.error(translate('chat.toolNoRoot'));
@@ -787,7 +1280,18 @@ export function ChatPage() {
       // nothing".
       await streamTurn(activeId, nextMessages);
     },
-    [activeId, executeAndPersistToolCall, messages, streamTurn, toolRoot],
+    [
+      activeId,
+      executeAndPersistToolCall,
+      messages,
+      streamTurn,
+      toolRoot,
+      // Both are needed: the first classifies the card, the second sends the
+      // decision. Leaving either out keeps the callback from the render that
+      // created it, so an approval after a run restart would target the old run id.
+      parseProjectApproval,
+      resolveProjectApproval,
+    ],
   );
 
   /**
@@ -893,6 +1397,13 @@ export function ChatPage() {
   /** A denial is persisted too, so the model can choose another approach. */
   const denyToolCall = useCallback(
     async (call: ChatToolCall) => {
+      // A project run's denial is a decision on the run, same as approval: the
+      // worker thread is parked and must be told, or the run waits forever.
+      const projectApproval = parseProjectApproval(call);
+      if (projectApproval) {
+        await resolveProjectApproval(projectApproval.approvalId, 'deny');
+        return;
+      }
       if (!activeId || !call.id) return;
       const content = translate('chat.toolDeniedResult');
       setToolResults((current) => ({ ...current, [call.id]: { ok: false, content } }));
@@ -902,6 +1413,9 @@ export function ChatPage() {
           role: 'tool',
           content,
           tool_call_id: call.id,
+          // A denial is a failed call, and the persisted row has to say so or a
+          // reload paints it green. See the note on the execution path above.
+          stats: { ok: false },
         });
         nextMessages = [...messages, saved];
         setMessages(nextMessages);
@@ -910,7 +1424,7 @@ export function ChatPage() {
       }
       await streamTurn(activeId, nextMessages);
     },
-    [activeId, messages, streamTurn],
+    [activeId, messages, streamTurn, parseProjectApproval, resolveProjectApproval],
   );
 
   const abort = useCallback(() => stop(), [stop]);
@@ -1014,8 +1528,8 @@ export function ChatPage() {
       toolRoot={toolRoot}
       onChooseToolRoot={chooseToolRoot}
       onClearToolRoot={clearToolRoot}
-      webSearchGateOpen={Boolean(config.data?.web_search_enabled)}
-      webSearchConfigured={webSearchConfigured}
+      webSearchAvailable={webSearchAvailable}
+      webSearchUnavailableReason={webSearchUnavailableReason}
       permissionLevel={permissionLevel}
       onSetPermissionLevel={(level: PermissionLevel) => {
         // Written through the ordinary config PUT, optimistically: the pill has to
@@ -1100,21 +1614,20 @@ export function ChatPage() {
   return (
     <div
       /*
-        **Flush against the sidebar — no radius, no gap.**
+        **The rounded material lives on the shell's content pane** (2026-12-05).
 
-        I put `rounded-ss`/`rounded-es` here to satisfy "give the chat box rounded
-        corners", and it produced the opposite of what was asked: a rounded left edge
-        next to a square sidebar reads as *a separate panel floating beside the
-        column*, which is exactly the "对话框左侧与侧栏完全没有贴合" report. The
-        radius belongs where the window meets its content — the **composer** and the
-        message surfaces — not on the boundary between two columns of the same page.
+        `AppShell` now paints the chat area as a rounded, inset `.material-pane`
+        card, which is the macOS arc the user asked for where the transcript meets
+        the sidebar. This surface therefore paints **no ground of its own**: a
+        second `--chat-well` fill here would stack another translucent layer over
+        the picture and turn the frosted pane into a heavier veil.
 
-        The ground is `--chat-well`, which `App.tsx` sets to `transparent` while a
-        wallpaper is on, so the picture runs continuously from the sidebar across the
-        transcript.
+        The picture still runs continuously: the pane is translucent, not opaque,
+        so the wallpaper is visible through the chat area — what
+        `wallpaper_visibility` / `wallpaper_conversation_visibility` control.
       */
       data-testid="chat-surface"
-      className="flex min-h-0 flex-1 overflow-hidden bg-[var(--chat-well)]"
+      className="flex min-h-0 flex-1 overflow-hidden bg-transparent"
     >
       {/*
         The chat page's subject is the conversation, so a visible "Chat" heading would be
@@ -1124,10 +1637,42 @@ export function ChatPage() {
       */}
       <h1 className="sr-only">{translate('nav.chat')}</h1>
       <div className="flex min-w-0 flex-1 flex-col">
+        {/*
+          **There is no second transcript** (pi removed 2026-12-08).
+
+          `PiSessionPanel` used to render above the native transcript whenever
+          `pi_enabled` was on, which put a second, external-process conversation
+          *above* the app's own one — two Agent runtimes in one pane with different
+          failure modes and no way to tell which one answered.
+
+          The integration is now gone end to end: the panel stopped being mounted on
+          2026-12-07, and the backend service, protocol module, ten `/api/agent/pi/*`
+          routes, nine config keys, the shutdown hook and the `pi_*` config type
+          followed on 2026-12-08. The native loop covers what pi was kept for: plans,
+          per-call approval, streaming deltas and persisted history.
+
+          AGENTS §4 records the removal so it is not re-proposed. A future external
+          agent binary starts from that section, not from this comment.
+        */}
         <ChatThread
           messages={messages}
-          live={live}
-          streaming={streaming}
+          /*
+            One live slot for whichever path is active. A project run and a chat turn
+            can never run at once (the composer is disabled while a run is live), so
+            the page shows the buffer that belongs to the active one — the run's wins
+            because a stale chat buffer can still hold the previous turn's text.
+          */
+          live={
+            activeRunId
+              ? {
+                  ...live,
+                  content: runLive.content,
+                  reasoning: runLive.reasoning,
+                  toolCalls: [],
+                }
+              : live
+          }
+          streaming={streaming || activeRunId !== null}
           loading={loadingConversation}
           instance={activeInstance}
           reasoningMode={reasoningMode}
@@ -1204,65 +1749,53 @@ export function ChatPage() {
             }
             await send(attachments);
           }}
-          onStop={abort}
-          composerRef={composerRef}
-          onToggleDictation={
-            speech.available
-              ? () => {
-                  if (speech.state === 'recording') speech.stop();
-                  else void speech.start();
-                }
-              : undefined
-          }
-          dictationState={speech.state}
           /*
-            Speech failures used to be **invisible**: `useSpeechInput` returns an
-            error (mic denied, empty clip, dead engine) and nothing rendered it, so
-            the mic button just returned to idle. The composer already has an error
-            slot for attachments; the transcript is where dictation is initiated.
+            One stop button, two backends. A chat turn aborts its fetch; a project
+            run must be cancelled **on the server**, because the loop keeps running
+            in its own worker thread — aborting the page's subscription would leave
+            it going, and the next reload would re-attach to a run the user thought
+            they had stopped.
           */
-          dictationError={speech.error}
-          onTranscribeAudio={
-            speech.available
-              ? async (file: File) => {
-                  try {
-                    const buffer = await file.arrayBuffer();
-                    let binary = '';
-                    const bytes = new Uint8Array(buffer);
-                    const CHUNK = 0x8000;
-                    for (let index = 0; index < bytes.length; index += CHUNK) {
-                      binary += String.fromCharCode(...bytes.subarray(index, index + CHUNK));
-                    }
-                    const result = await speechApi.transcribe({
-                      engine_id: String(config.data?.speech_engine_id ?? ''),
-                      audio: btoa(binary),
-                      filename: file.name,
-                      language: String(config.data?.speech_language ?? ''),
-                    });
-                    return result.text.trim() || null;
-                  } catch (error) {
-                    toast.error(
-                      localizeBackendError(error instanceof Error ? error.message : error),
-                    );
-                    return null;
-                  }
-                }
-              : undefined
-          }
-          onSpeak={
-            tts.enabled && tts.available
-              ? (message) => {
-                  if (tts.speaking) {
-                    tts.stop();
-                    return;
-                  }
-                  // Strip Markdown before speaking: the synthesiser reads `##`,
-                  // backticks and link syntax as words or spells them out.
-                  tts.speak(plainTextForSpeech(message.content));
-                }
-              : undefined
-          }
-          speaking={tts.speaking}
+          onStop={() => {
+            if (activeRunId) {
+              void agentApi
+                .cancel(activeRunId)
+                .catch((error: unknown) =>
+                  toast.error(
+                    localizeBackendError(
+                      error instanceof Error ? error.message : error,
+                    ),
+                  ),
+                );
+              return;
+            }
+            abort();
+          }}
+          composerRef={composerRef}
+          /*
+            语音输入/朗读/连续对话在 2026-12-07 随多引擎一起移除。这里不再传
+            `onToggleDictation` / `onTranscribeAudio` / `onSpeak` / `speaking`，
+            `ChatThread` 也就不会渲染麦克风与朗读键——界面不提供做不到的按钮。
+          */
+          /*
+            First-run guide: shown only while the backend says it has not been
+            dismissed. The flag lives in `config.json`, so it belongs to this
+            installation rather than to the WebView's storage — otherwise clearing
+            the cache would make an experienced user read the tutorial again, and
+            the source-run and packaged channels would disagree.
+          */
+          showFirstRunGuide={config.data?.onboarding_dismissed !== true}
+          onDismissIntro={() => {
+            // Optimistic: the guide is cosmetic, so a failed write must not keep it
+            // on screen while an error toast explains itself. The invalidation puts
+            // the real value back if the write was rejected.
+            void systemApi
+              .updateConfig({ onboarding_dismissed: true })
+              .then(() => client.invalidateQueries({ queryKey: ['system', 'config'] }))
+              .catch(() =>
+                toast.error(translate('chat.firstRunDismissFailed')),
+              );
+          }}
           onNewConversation={() => void createConversation()}
           onNavigate={(page) => navigate(page)}
           onDeleteMessage={async (message) => {
@@ -1301,6 +1834,7 @@ export function ChatPage() {
             <ChatSidebarList
               activeId={activeId}
               onSelect={(id) => {
+                clearLaunchTarget();
                 setActiveId(id);
               }}
               onNew={() => void createConversation()}
@@ -1317,8 +1851,10 @@ export function ChatPage() {
           activeInstanceId={activeInstance?.id ?? null}
           toolRoot={toolRoot}
           width={inspectorWidth}
+          webSearchAvailable={webSearchAvailable}
           onClose={() => setInspectorOpen(false)}
           onSaved={(next) => {
+            clearLaunchTarget();
             setSettings(next);
             if (activeId) void loadConversation(activeId);
           }}

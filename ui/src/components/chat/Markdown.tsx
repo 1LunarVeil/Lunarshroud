@@ -6,9 +6,12 @@ import rehypeKatex from 'rehype-katex';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import { Check, Copy, WrapText } from 'lucide-react';
 import { translate } from '@/lib/i18n';
+import { useCodeAppearance } from '@/lib/codeAppearance';
 import { highlightCode } from '@/lib/highlight';
 import { markdownWithinBudget } from '@/lib/markdownBudget';
 import { cn } from '@/lib/utils';
+import { MermaidBlock } from '@/components/chat/MermaidBlock';
+import { TableFrame } from '@/components/chat/TableFrame';
 
 /**
  * Markdown renderer for model output.
@@ -106,10 +109,14 @@ interface CodeBlockProps {
 }
 
 const CodeBlock = memo(function CodeBlock({ language, code }: CodeBlockProps) {
+  const appearance = useCodeAppearance();
   const [html, setHtml] = useState<string | null>(null);
-  const [wrap, setWrap] = useState(false);
+  // `null` = follow the configured default; a click pins this block (the old
+  // per-block toggle keeps working and still wins for the current block).
+  const [wrapOverride, setWrapOverride] = useState<boolean | null>(null);
   const [copied, setCopied] = useState(false);
   const mounted = useRef(true);
+  const wrap = wrapOverride ?? appearance.wrap;
 
   useEffect(() => {
     mounted.current = true;
@@ -122,13 +129,13 @@ const CodeBlock = memo(function CodeBlock({ language, code }: CodeBlockProps) {
     let cancelled = false;
     // A language we do not ship returns null immediately, so the plain <pre>
     // renders without waiting on anything.
-    void highlightCode(code, language).then((result) => {
+    void highlightCode(code, language, appearance.theme).then((result) => {
       if (!cancelled && mounted.current) setHtml(result);
     });
     return () => {
       cancelled = true;
     };
-  }, [code, language]);
+  }, [code, language, appearance.theme]);
 
   const copy = useCallback(async () => {
     try {
@@ -141,15 +148,27 @@ const CodeBlock = memo(function CodeBlock({ language, code }: CodeBlockProps) {
   }, [code]);
 
   return (
-    <div className="code-block" data-wrap={wrap} data-testid="code-block">
+    <div
+      className="code-block"
+      data-wrap={wrap}
+      data-line-numbers={appearance.lineNumbers}
+      data-ligatures={appearance.ligatures}
+      data-testid="code-block"
+    >
       <div className="code-block__head">
         <span className="code-block__lang">{language || 'text'}</span>
         <div className="code-block__actions">
           <button
             type="button"
-            onClick={() => setWrap((value) => !value)}
+            onClick={() => setWrapOverride(!wrap)}
             aria-pressed={wrap}
-            title={translate('chat.copyCode')}
+            /*
+              Wrap/unwrap, not "copy code" (merged audit 2.10, 2026-12-08). The
+              title was the copy button's key while the aria-label correctly said
+              Wrap/Unwrap — a screen reader and a hovering user were told different
+              things about the same control.
+            */
+            title={translate(wrap ? 'chat.unwrapCode' : 'chat.wrapCode')}
             aria-label={wrap ? 'Unwrap lines' : 'Wrap lines'}
             className={cn(
               'grid size-6 place-items-center rounded-[var(--radius-xs)]',
@@ -260,9 +279,29 @@ export const Markdown = memo(function Markdown({ text, className }: MarkdownProp
             ) {
               const props = (child as { props: { className?: string; children?: ReactNode } }).props;
               const language = props.className?.replace('language-', '') ?? '';
-              return <CodeBlock language={language} code={extractText(props.children)} />;
+              const code = extractText(props.children);
+              /*
+                A ```mermaid fence is a **diagram**, not source. Rendering it as a
+                code block was the worst of both worlds: the reader got the syntax
+                instead of the picture. `MermaidBlock` falls back to a code block on
+                a parse error, so this branch cannot lose text.
+              */
+              if (language === 'mermaid') return <MermaidBlock source={code} />;
+              return <CodeBlock language={language} code={code} />;
             }
             return <pre>{children}</pre>;
+          },
+          /*
+            Tables get a frame so a wide one scrolls inside the message column
+            instead of overflowing it (`.markdown table` is `width: 100%` with no
+            container). The copy/CSV affordances live in its toolbar.
+          */
+          table({ children, node: _tableNode, ...rest }) {
+            return (
+              <TableFrame>
+                <table {...rest}>{children}</table>
+              </TableFrame>
+            );
           },
         }}
       >

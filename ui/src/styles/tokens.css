@@ -2,7 +2,7 @@
    LunarShroud 2.0 — design tokens
 
    **This file is the only place in `ui/` allowed to contain colour literals.**
-   `backend/tests/test_design_tokens.py` scans `ui/src` and fails on a hex,
+   `backend/tests/test_ui_tokens.py` scans `ui/src` and fails on a hex,
    rgb(), hsl() or oklch() value anywhere else.
 
    Direction: "月蚀界面" — the *look* of a macOS native tool, the *behaviour* of a
@@ -51,6 +51,26 @@
      surfaces and paid for it in contrast and compositing cost. */
   --overlay-scrim: rgb(0 0 0 / 0.28);
   --overlay-scrim-strong: rgb(0 0 0 / 0.44);
+
+  /* ---------- Materials (macOS translucency) ----------
+     Two pieces of one material: a translucent surface (`--material-well` for the
+     rounded content card, `--material-panel` for chrome) and a frost radius that
+     `app.css` applies only where text needs it (the sidebar). Every value derives
+     from a surface or text token, so both themes follow automatically — a literal
+     here would stop the dark theme from adapting. `--material-edge` is the hairline
+     that catches light on the pane's rim.
+
+     None of these is an opaque coat: at `--material-well` the wallpaper is still
+     visible through the pane, which is the whole point of Task 5.3. */
+  --material-panel: color-mix(in srgb, var(--panel) 72%, transparent);
+  /* Kept deliberately low: the picture must still read through the card. On the
+     home screen the bottom wash is the gradient's job, not the pane's. */
+  --material-well: color-mix(in srgb, var(--canvas) 34%, transparent);
+  --material-edge: color-mix(in srgb, var(--text) 8%, transparent);
+  --material-blur: 1.25rem;
+  /* A separator is quieter than `--border`: it exists to hint a seam between two
+     panes of the same material, not to outline anything the user must see. */
+  --separator: color-mix(in srgb, var(--text) 9%, transparent);
 
   /* ---------- Text ramp (measured, see header) ---------- */
   --text: #1a1c1f; /* 15.28 canvas / 16.52 panel / 17.08 surface */
@@ -319,6 +339,79 @@
   --bubble-user: color-mix(in srgb, var(--text) 5%, transparent);
   --bubble-user-solid: #ececef;
   --trace-ink: color-mix(in srgb, var(--text-secondary) 82%, transparent);
+
+  /* ---------- Tool/thinking run (2026-12-09) ----------
+     One running block that holds a turn's thinking *and* its tool calls, so a
+     transcript with six searches is one collapsible row instead of six cards.
+     Two roles, deliberately separate from `--surface-sunken`:
+
+     - `--tool-run-bg` sits **between** the well and a card: it must read as
+       "grouped subordinate content", not as another surface competing with the
+       answer. Measured before this: tool cards used `--surface-sunken` on a well
+       of `--canvas`, which are one step apart, so the whole column looked flat.
+     - `--tool-run-border` is stronger than the decorative `--border` because the
+       block has no shadow and nothing else to separate it from prose. */
+  --tool-run-bg: color-mix(in srgb, var(--surface) 55%, var(--surface-sunken));
+  --tool-run-border: var(--border-strong);
+
+  /* ---------- Wallpaper presentation (2026-12-05) ----------
+     One image layer stays the single source of truth (see `app.css`); these
+     tokens describe *how it reads*, never a second copy of the picture. They are
+     consumed by `wallpaperPresentation()` in `lib/utils.ts` and painted by
+     `App.tsx` onto the same `body::before` layer.
+
+     - Home: a soft light wash rising from the bottom third, so the composer card
+       sits in daylight the way Unsloth's home screen does.
+     - Conversation: a stronger bottom wash plus a slight zoom, so a transcript
+       over the picture stays readable without a second opaque coat.
+
+     Both derive from `--surface`, so the dark theme gets its own wash without a
+     duplicated block. The scale factors are unitless on purpose: they are a
+     transform, not a length, and must not follow the UI scale. */
+  --wallpaper-gradient-home:
+    linear-gradient(
+      to top,
+      color-mix(in srgb, var(--surface) 58%, transparent) 0%,
+      color-mix(in srgb, var(--surface) 24%, transparent) 44%,
+      transparent 78%
+    );
+  --wallpaper-gradient-conversation:
+    linear-gradient(
+      to top,
+      color-mix(in srgb, var(--surface) 78%, transparent) 0%,
+      color-mix(in srgb, var(--surface) 36%, transparent) 58%,
+      transparent 92%
+    );
+  --wallpaper-scale-home: 1.04;
+  --wallpaper-scale-conversation: 1.08;
+}
+
+/* ---------- Density (`ui_density`) ----------
+   `compact` re-declares **only** spacing and control-height tokens: the same
+   type sizes in a tighter rhythm, which is what "denser" means. Scaling the
+   font down as well would make this a second UI-scale slider with a different
+   name. Every value stays rem so the scale slider keeps working; `--space-0`
+   and `--space-px` are true absolutes and are deliberately not repeated. */
+:root[data-density='compact'] {
+  --space-0-5: 0.0625rem;
+  --space-1: 0.1875rem;
+  --space-1-5: 0.25rem;
+  --space-2: 0.375rem;
+  --space-2-5: 0.5rem;
+  --space-3: 0.5rem;
+  --space-4: 0.75rem;
+  --space-5: 1rem;
+  --space-6: 1.25rem;
+  --space-8: 1.75rem;
+  --space-10: 2rem;
+  --space-12: 2.5rem;
+  --space-16: 3rem;
+  --control-h-sm: 1.5rem;
+  --control-h: 1.75rem;
+  --control-h-lg: 2.125rem;
+  --control-h-compact: 1.375rem;
+  --nav-row-h: 1.625rem;
+  --thread-pad: var(--space-4);
 }
 
 :root.theme-dark {
@@ -396,6 +489,11 @@
   --bubble-user: color-mix(in srgb, var(--text) 8%, transparent);
   --bubble-user-solid: #2a2a30;
   --trace-ink: color-mix(in srgb, var(--text-secondary) 74%, transparent);
+
+  /* Tool/thinking run, dark. `--surface-sunken` is nearly black here, so mixing
+     toward `--surface` lands the block just above the well instead of below it. */
+  --tool-run-bg: color-mix(in srgb, var(--surface) 70%, var(--canvas));
+  --tool-run-border: var(--border-strong);
 }
 
 /* Windows exposes "show animations" in Settings; the OS maps it to this query. */

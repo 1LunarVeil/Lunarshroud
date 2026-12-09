@@ -41,21 +41,20 @@ def atomic_write_json(
             raise
 
 
-def cleanup_orphan_tmp_files(
+def find_orphan_tmp_files(
     directory: Path, *, min_age_seconds: float = ORPHAN_TMP_MIN_AGE_SECONDS
-) -> int:
-    """删除中断遗留的写入临时件（形如 ``.<目标名>.<随机>.tmp``），返回删除数。
+) -> list[Path]:
+    """列出中断遗留的写入临时件（形如 ``.<目标名>.<随机>.tmp``）。
 
-    atomic_write_json 在 mkstemp 与 os.replace 之间崩溃会留下孤儿 .tmp；
-    启动时顺手清理，防止 data/ 里的残留无限积攒。
-    只清够旧的：新的 tmp 可能属于另一个正在写入的进程。
+    命名规则只在这里写一次：``cleanup_orphan_tmp_files`` 与设置页的缓存清理
+    都从这一份结果出发，避免两处对"什么算孤儿临时件"给出不同答案。
     """
-    removed = 0
     try:
         entries = list(directory.iterdir())
     except OSError:
-        return 0
+        return []
     deadline = time.time() - min_age_seconds
+    orphans: list[Path] = []
     for entry in entries:
         name = entry.name
         if not (name.startswith(".") and name.endswith(".tmp")):
@@ -63,6 +62,24 @@ def cleanup_orphan_tmp_files(
         try:
             if entry.stat().st_mtime > deadline:
                 continue
+        except OSError:
+            continue
+        orphans.append(entry)
+    return orphans
+
+
+def cleanup_orphan_tmp_files(
+    directory: Path, *, min_age_seconds: float = ORPHAN_TMP_MIN_AGE_SECONDS
+) -> int:
+    """删除中断遗留的写入临时件，返回删除数。
+
+    atomic_write_json 在 mkstemp 与 os.replace 之间崩溃会留下孤儿 .tmp；
+    启动时顺手清理，防止 data/ 里的残留无限积攒。
+    只清够旧的：新的 tmp 可能属于另一个正在写入的进程。
+    """
+    removed = 0
+    for entry in find_orphan_tmp_files(directory, min_age_seconds=min_age_seconds):
+        try:
             entry.unlink()
             removed += 1
         except OSError:

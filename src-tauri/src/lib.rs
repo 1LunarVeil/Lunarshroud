@@ -1001,6 +1001,10 @@ fn backend_readiness_is_authentic(
 /// 的回环端口不按用户隔离，任意进程都能 bind 127.0.0.1:17520）。改用
 /// 挑战-应答：外壳每次探测生成一个新的 256 位 nonce，只有持令牌的后端能算出
 /// `HMAC-SHA256(token, context+nonce)`；占端口的进程只看到问题、看不到答案。
+///
+/// **nonce 与期望摘要必须在循环内生成**（第三方审计 F8，2026-12-08）。此处曾
+/// 在循环外只取一次 nonce，于是 500 ms 间隔的所有探测共享同一挑战——与上一句
+/// "每次探测生成一个新的 nonce" 直接矛盾，并在同一启动窗口内留下应答重放面。
 fn wait_backend_ready(
     child: &mut std::process::Child,
     port: u16,
@@ -1008,19 +1012,6 @@ fn wait_backend_ready(
     session_token: &str,
     timeout: Duration,
 ) -> bool {
-    let nonce = match random_session_secret() {
-        Ok(value) => value,
-        Err(error) => {
-            append_launcher_log(&format!("readiness nonce generation failed: {error}"));
-            return false;
-        }
-    };
-    let url = ready_probe_url(port, session_id, &nonce);
-    let expected_proof = if session_token.is_empty() {
-        None
-    } else {
-        Some(readiness_proof(session_token, &nonce))
-    };
     // no_proxy: the probe targets 127.0.0.1. reqwest otherwise honours
     // HTTP_PROXY/HTTPS_PROXY from the environment, so a dead system proxy
     // (Clash/V2Ray set one and the user did not start it yet) turns a healthy
@@ -1045,6 +1036,23 @@ fn wait_backend_ready(
             append_launcher_log(&format!("backend exited before readiness: {status}"));
             return false;
         }
+        // A fresh challenge per attempt: the nonce and the digest computed from it
+        // are single-use, so a recorded `(nonce, proof)` pair from an earlier poll
+        // cannot answer a later one. Generating them once outside the loop (the
+        // previous behaviour) meant every 500 ms attempt reused the same challenge.
+        let nonce = match random_session_secret() {
+            Ok(value) => value,
+            Err(error) => {
+                append_launcher_log(&format!("readiness nonce generation failed: {error}"));
+                return false;
+            }
+        };
+        let url = ready_probe_url(port, session_id, &nonce);
+        let expected_proof = if session_token.is_empty() {
+            None
+        } else {
+            Some(readiness_proof(session_token, &nonce))
+        };
         if let Ok(resp) = client.get(&url).send() {
             if resp.status().is_success() {
                 // 只读有界长度：端口上的任意本地进程都可以流式返回一个超大
@@ -2066,9 +2074,16 @@ fn open_path_verdict(path: &str) -> Result<&str, String> {
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_lowercase())
     {
-        const EXECUTABLE_SUFFIXES: [&str; 14] = [
+        //
+        // Shortcut/container formats are just as dangerous as scripts: ShellExecuteW
+        // on a `.lnk` starts its target, a `.url` hands the URL to the default
+        // browser, `.msc`/`.cpl` load control panels, `.jar` starts a JVM and
+        // `.hta` runs an HTML application. The original list only covered
+        // executables and scripts (2026-12-04 audit finding 5), which left the
+        // "documents and folders only" promise incomplete.
+        const EXECUTABLE_SUFFIXES: [&str; 20] = [
             "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
-            "msi", "scr",
+            "msi", "scr", "lnk", "url", "msc", "cpl", "jar", "hta",
         ];
         if EXECUTABLE_SUFFIXES.contains(&extension.as_str()) {
             return Err(format!(
@@ -2222,6 +2237,35 @@ mod tests {
         let doc = dir.path().join("notes.txt");
         std::fs::write(&doc, b"hello").expect("create test doc");
         assert!(open_path_verdict(&doc.to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn open_path_refuses_shortcuts_and_container_formats() {
+        // `ShellExecuteW` does not "open" these — it executes/loads them:
+        // `.lnk`/`.url` dispatch to their target, `.msc`/`.cpl` load a control
+        // panel, `.jar` starts a JVM and `.hta` runs an HTML application. The
+        // denylist used to stop at executables and scripts (audit finding 5).
+        //
+        // Files are created so `exists()` passes and the suffix is the only reason
+        // left to refuse; otherwise the assertion would prove nothing about it.
+        let dir = TestDir::new("open-path-shortcuts");
+        for name in [
+            "shortcut.lnk",
+            "website.url",
+            "console.msc",
+            "panel.cpl",
+            "tool.jar",
+            "app.hta",
+        ] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, b"stub").expect("create test file");
+            let text = file.to_string_lossy().into_owned();
+            let verdict = open_path_verdict(&text);
+            assert!(
+                verdict.is_err(),
+                "a shortcut/container ({name}) was accepted for opening: {verdict:?}"
+            );
+        }
     }
 
     #[test]

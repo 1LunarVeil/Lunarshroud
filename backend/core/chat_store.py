@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -135,10 +136,17 @@ PARAM_KEYS = {
     # 过滤：不存在的名字天然不会出现在 tool_declarations 的合并结果里。
     "enabled_tools",
     "enabled_mcp_servers",
+    # `engine_id` was removed on 2026-12-08 together with the multi-engine channel
+    # (AGENTS §2.38). It had stayed in this set after the registry was deleted, so a
+    # client could still write a per-conversation `engine_id` into `params_json`: a
+    # value no code reads, that survives exports and backups, and that would look
+    # like a real binding to the next person reading the data. An unknown key is now
+    # rejected like any other, which is the correct answer for a channel that no
+    # longer exists.
 }
 
 # 会话级白名单的形状约束。每项 ≤64 字符（MCP 的 wire 名上限是 63，内置工具名
-# 最长 20 左右；64 留了余量），最多 50 项（内置全集是 16 个，MCP 每服务器上限
+# 最长 20 左右），最多 50 项（静态内置是 19 个，MCP 每服务器上限
 # 200 —— 50 项装得下一次对话真正会勾选的规模，同时把 params_json 的体积钉住）。
 MAX_ENABLED_TOOL_NAME_CHARS = 64
 MAX_ENABLED_TOOL_ENTRIES = 50
@@ -1363,6 +1371,136 @@ def export_conversation(conversation_id: str) -> dict[str, Any]:
         "version": 1,
         "exported_at": time.time(),
         "conversation": conversation,
+    }
+
+
+BUNDLE_FORMAT = "lunarshroud-chat-bundle"
+BUNDLE_VERSION = 1
+
+
+def _content_fingerprint(conversation: dict[str, Any]) -> str:
+    """一段与 id/时间戳无关的内容指纹，用于导入去重。
+
+    导入会重写 id 与 created_at/updated_at（见 ``import_conversation``），所以
+    指纹不能包含它们，否则同一个文件导入两次会永远认不出"已经导过"。只取用户
+    真正看得见的内容：标题、每条消息的角色/正文/思考/tool_call_id 与附件名。
+    """
+    messages = conversation.get("messages")
+    payload = {
+        # 与 `_normalize_title` 同一条规范化：标题在导入时会被 strip 并按 120
+        # 字符截断，不先规范化会让长标题在第二次导入时对不上。
+        "title": str(conversation.get("title") or "").strip()[:MAX_TITLE_CHARS],
+        "messages": [
+            {
+                "role": message.get("role"),
+                "content": message.get("content"),
+                "reasoning": message.get("reasoning") or "",
+                "tool_call_id": message.get("tool_call_id"),
+                "attachments": [
+                    [str(item.get("name") or ""), int(item.get("size") or 0)]
+                    for item in (message.get("attachments") or [])
+                    if isinstance(item, dict)
+                ],
+            }
+            for message in (messages if isinstance(messages, list) else [])
+            if isinstance(message, dict)
+        ],
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def export_all_conversations() -> dict[str, Any]:
+    """导出**全部**会话为一个带版本号的 JSON 包。
+
+    与单条 ``export_conversation`` 复用同一个结构（``format``/``version`` +
+    完整 conversation），所以单条导入仍能吃其中任意一项。
+    """
+    init_db()
+    with _LOCK, closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT id FROM conversations ORDER BY updated_at DESC, rowid DESC"
+        ).fetchall()
+    conversations = [get_conversation(row["id"]) for row in rows]
+    return {
+        "format": BUNDLE_FORMAT,
+        "version": BUNDLE_VERSION,
+        "exported_at": time.time(),
+        "conversation_count": len(conversations),
+        "conversations": conversations,
+    }
+
+
+def import_all_conversations(payload: Any) -> dict[str, Any]:
+    """幂等、冲突安全地导入一个导出包。
+
+    规则：
+    * 已存在的会话**永不覆盖**，也不会因为重复导入产生第二份 —— 去重靠
+      ``_content_fingerprint``，它与 id/时间戳无关。
+    * 单条坏数据只跳过该条并计入 ``invalid``，不让整包失败（用户拿到的
+      应该是"其余的都导进来了"而不是一个 400 和零结果）。
+    * 返回 ``created`` / ``skipped`` / ``invalid`` / ``total``，设置页直接展示。
+    """
+    init_db()
+    if not isinstance(payload, dict):
+        raise ValueError("import bundle must be an object")
+    if payload.get("format") != BUNDLE_FORMAT:
+        raise ValueError("unsupported import bundle format")
+    try:
+        version = int(payload.get("version"))
+    except (TypeError, ValueError) as error:
+        raise ValueError("unsupported import bundle version") from error
+    if version < 1:
+        raise ValueError("unsupported import bundle version")
+    raw = payload.get("conversations")
+    if not isinstance(raw, list):
+        raise ValueError("import bundle has no conversations")
+    if len(raw) > MAX_CONVERSATIONS:
+        raise ValueError(
+            f"import bundle has too many conversations (limit {MAX_CONVERSATIONS})"
+        )
+
+    existing: set[str] = set()
+    with _LOCK, closing(_connect()) as conn:
+        rows = conn.execute("SELECT id FROM conversations").fetchall()
+    for row in rows:
+        try:
+            existing.add(_content_fingerprint(get_conversation(row["id"])))
+        except (KeyError, ValueError):
+            continue
+
+    created = 0
+    skipped = 0
+    invalid = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            invalid += 1
+            continue
+        try:
+            fingerprint = _content_fingerprint(item)
+        except (TypeError, ValueError):
+            invalid += 1
+            continue
+        if fingerprint in existing:
+            skipped += 1
+            continue
+        try:
+            import_conversation(
+                {"format": "lunarshroud-chat", "version": 1, "conversation": item}
+            )
+        except (TypeError, ValueError, KeyError):
+            invalid += 1
+            continue
+        created += 1
+        existing.add(fingerprint)
+    return {
+        "created": created,
+        "skipped": skipped,
+        "invalid": invalid,
+        "total": len(raw),
+        "version": BUNDLE_VERSION,
     }
 
 

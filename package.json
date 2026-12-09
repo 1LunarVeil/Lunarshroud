@@ -1,7 +1,7 @@
 {
   "name": "lunarshroud",
   "private": true,
-  "version": "2.1.1",
+  "version": "2.2.1",
   "type": "module",
   "description": "Repository-root manifest. The UI has its own manifest in ui/; this one exists so the root tree states the same version the release manifests do.",
   "license": "MIT",

@@ -2,7 +2,7 @@
 
 ## Trust boundaries
 
-LunarShroud trusts the installed application files, the current Windows user, the user-selected `llama-server.exe`, and model files. It does not treat web content, imported presets, filesystem paths, REST bodies, WebSocket clients, or llama-server output as trusted.
+LunarShroud trusts the installed application files, the current Windows user, the user-selected `llama-server.exe`, and model files. It does not treat web content, imported model manifests, filesystem paths, REST bodies, WebSocket clients, or llama-server output as trusted.
 
 "`llama-server.exe` is user-selected" is literal: the `llama_server_path` setting has **no default**. A non-empty default would let an implicit bare filename be resolved — and the first resolution candidate is the application directory, which is user-writable (the portable runtime lands wherever the user unpacked it). The launcher then probes that executable at every startup with no user action, so an unchosen default would silently become "execute whatever `llama-server.exe` is sitting in `<install>\backend`". With an empty default the launcher executes nothing until the user picks a path. Explicitly configured bare names are still resolved (application directory, then `PATH`), but that is then a real choice.
 
@@ -18,7 +18,99 @@ Conversation text, local text attachments and saved prompts are stored locally i
 
 Model manifests are optional files beside a user-selected GGUF. The in-app editor treats its input as untrusted, validates it with the normal bounded parser, writes atomically, and backs up the old file under `DATA_DIR/manifest-backups/`. It requires the model path to be an existing `.gguf` and refuses to create a second manifest format beside an existing one, so it cannot be used as an arbitrary-path file writer.
 
-In-app backups live under `DATA_DIR/backups/` and contain config, history/chat snapshots and presets. They are ordinary local files with no encryption. Restore manifests are treated as untrusted: names are restricted, manifest paths are resolved and rejected if they escape the backup directory, every file hash is verified, and restore is applied only at the next backend start before SQLite opens. A pre-restore backup is created first; a failure leaves a `.failed.json` marker and `restore-result.json` for diagnosis.
+In-app backups live under `DATA_DIR/backups/` and contain `config.json`, SQLite snapshots of `history.db` / `chats.db` / `knowledge.db`, and the per-model launch settings under `model-defaults/`. They are ordinary local files with no encryption; optional instance logs are included only when the user asks. Restore manifests are treated as untrusted: names are restricted, manifest paths are resolved and rejected if they escape the backup directory, every file hash is verified, and restore is applied only at the next backend start before SQLite opens. A pre-restore backup is created first; a failure leaves a `.failed.json` marker and `restore-result.json` for diagnosis.
+
+## Boundaries the model can reach
+
+Four high-impact capabilities were missing from this document until the 2026-12-08
+third-party audit flagged it. Each is stated as what the code enforces, and what it
+deliberately does **not**.
+
+**Computer use (input injection).** Off by default (`computer_use_enabled: False`).
+When enabled, an allow-list is necessary but not sufficient: a built-in blocked list
+of shells, terminal hosts, WSL launchers, system-admin tools and credential managers
+is consulted **first** and the allow-list cannot override it. Coordinates outside the
+captured screen are refused, not clamped. Before every injection the pointer is
+sampled three times and must not be in a screen corner; if it is, control is revoked
+for the rest of the turn. The Win32 driver runs in the backend process via ctypes,
+so a compromised backend can call it directly — this bounds a *model* that has gone
+wrong, not an attacker with code execution in the backend.
+
+**MCP servers and local tool packs.** Both are user-supplied executables. Neither may
+be spawned by bare name at call time: `argv[0]` is re-resolved through `which_on_path`
+on **every** invocation (a registry entry validated at save time is not trusted
+later), a `.bat`/`.cmd` image is refused because `CreateProcess` routes those through
+`cmd.exe` and would expand `%VAR%` in the configured arguments, and the child
+environment is the minimal allow-list with `LUNARSHROUD_*` stripped. HTTP transports
+use `trust_env=False` + `follow_redirects=False` and re-check loopback per call. MCP
+calls are graded `high` regardless of the dial, so `request` and `delegate` always
+ask; `auto`/`full` do not, which is the dial's definition rather than a claim that
+third-party tools are safe.
+
+**Chat tool approval is a *client-side* gate.** `POST /api/chat/tools/execute`
+states that it assumes the call was already approved — it enforces path confinement,
+tool-name validity, the skill allow-list and the configured risk level, but it cannot
+verify a human clicked anything. Anyone holding the session token can execute the
+same tools directly; that token is already full management authority, so this is not a
+separate escalation path, but "the user approved it" is a UX property, not a
+server-side guarantee. A server-side one-shot approval token bound to the call would
+close the gap; it is not implemented.
+
+**`web_fetch` allows loopback and private addresses.** The URL comes from the
+**model**, and the only human control is the approval card (which shows the full URL).
+Loopback and private ranges are deliberately allowed because fetching from a local
+documentation server is normal use. Link-local `169.254.0.0/16` (including the
+cloud-metadata address) and known metadata hostnames are refused, after normalising
+trailing dots and unwrapping IPv4-mapped IPv6. Hostnames are **not** resolved by the
+validator — a DNS name pointing into link-local space is accepted by construction,
+which is a documented boundary rather than an oversight. Redirects are never followed.
+
+## Known windows and unimplemented guarantees
+
+Stated here rather than fixed, so no reader is told a guarantee the code does not
+provide. Each came from the 2026-12-08 merged audit (three independent reviewers).
+
+**At `auto`, a bare program name still reaches anything on `PATH`.** The audit's 2.2
+finding was that an *absolute* program outside the authorized folder ran unconfined
+at `auto`; that is fixed — `resolve_program` is given the root for `auto` only, and
+`program_confined` is separate from the cwd rule so `request`/`delegate` can still
+approve `python -c …` on a visible card. What remains: a **bare name** resolves
+through `PATH`, which is how `git`, `python` and every system tool work, so at `auto`
+the model can run `cmd.exe`. The program *path* is confined; the program *name* is
+not. Closing it would require a positive allow-list of runnable names, which is a
+different feature rather than a bug fix.
+
+**Chat tool approval is a client-side gate** — see "Boundaries the model can reach"
+above. The merged audit's 2.3 half is fixed (the skill allow-list is now resolved on
+the server from the conversation's pinned skill, not from a request field the client
+never sent), but the approval click itself remains a WebView responsibility.
+
+**The scheduled-task loop is single-threaded with no per-task budget.** One hung
+model call delays every later task, and `stop()` gives up after a 5 s join, leaving
+the run row `running` until the next startup reconciles it. Native chat deliberately
+has no read timeout; whether the scheduler should have one is a product question,
+not an oversight to patch quietly.
+
+**Two restart-path windows are acknowledged, not closed.** `ProcessManager.start_instance`
+reserves the port and registers the instance in two separate `_lock` sections — argv
+building and OpenVINO device enumeration can spawn a child, so the lock cannot be held
+across them. In that gap a stopping generation's monitor thread can `discard` the new
+reservation (`_release_port` only scans `_instances`, where the newcomer is not yet
+visible). The outcome is a later bind failure the user can retry, not a process
+running unmanaged. A generation-tagged reservation would close it; that is a
+structural change with its own verification, so it is recorded rather than rushed.
+Likewise, if termination times out on the launch-failure path the instance is marked
+`FAILED` while `wait(5)` is still outstanding — a very low-probability branch.
+
+**The MCP stdio close path has a theoretical deadlock.** A child that stops reading
+stdin can block the background writer while holding the IO lock, and `close()` then
+calls `stdin.close()` on the main thread before the kill-tree timeouts run. Static
+reasoning only — reproducing it needs a specific CPython lock interleaving, which the
+audit itself did not achieve.
+
+**`X-LunarShroud-Memory: used` is emitted but nothing renders it.** The header is
+tested and correct; the WebView does not read it, so a turn that injected memory looks
+identical to one that did not. Wiring a notice is a UI decision, not a defect fix.
 
 ## Residual risks
 
@@ -31,3 +123,6 @@ In-app backups live under `DATA_DIR/backups/` and contain config, history/chat s
 - The management server does not cap concurrent connections or WebSocket count; a token-holding local client can attempt resource exhaustion.
 - Request bodies are capped by declared `Content-Length` and, when absent, by a bounded stream read of the same limit; response sizes from llama-server itself are not capped by the launcher.
 - Chat transcripts and exported Markdown are not encrypted; same-user malware and backups can read them.
+- **`GET`/`PUT /api/system/config` redact every credential field.** Both `api_server_key` and `web_search_api_key` are blanked before replying (AGENTS §2.40); the web-search side reports `web_search_key_configured` as a boolean instead of the value. Because an empty value in a PUT means "keep the stored key", clearing is a separate, explicitly named route for each credential: `DELETE /api/api-server/key` and `DELETE /api/system/web-search/key`. The endpoint remains loopback-only and session-authenticated, but a same-user process that can read the response learns only whether a key exists, not what it is.
+- **The local OpenAI-compatible gateway requires a non-empty key.** `api_server_key` still defaults to an empty string, but an empty key no longer means "no authentication": the gateway refuses to start (`GatewayManager.apply`/`start`) and every data-plane request answers 503 until a key is generated or set. When a key is present, callers must send `Authorization: Bearer` (or `x-api-key`) and requests are compared in constant time. The port stays loopback-only; Windows does not isolate loopback ports per user, so the key is what keeps a same-machine process out. `DELETE /api/api-server/key` stops the running gateway rather than returning it to an unauthenticated mode.
+- **`open_path` is a Tauri IPC command, not just a UI helper.** It accepts an absolute, existing path and passes it to `ShellExecuteW`; it refuses URLs, UNC paths and 20 executable/shortcut/container suffixes (`exe/com/bat/cmd/ps1/psm1/vbs/vbe/js/jse/wsf/wsh/msi/scr/lnk/url/msc/cpl/jar/hta`). `.lnk`/`.url`/`.msc`/`.cpl`/`.jar`/`.hta` are refused because the shell would execute or load their target rather than open a document. The suffix list is still a denylist, not a sandbox: other document types (`.html`, `.pdf`, …) open with their registered handler, which can itself run code. Every current caller is a "reveal in folder"/"open data directory" button, and a compromised webview already shares the user's privileges, so this bounds an accidental path injection rather than an attacker who can already invoke IPC.

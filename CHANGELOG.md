@@ -4,8 +4,265 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
 
 ## [Unreleased]
 
-Fixes reported after the 2.1.1 release. Not yet packaged — the next release will
-carry them.
+Fixes reported after the 2.1.1 release, folded into the 2.2.1 continuing-adjustment
+round below. No release has been made. A portable zip was built locally on
+2026-12-09 as a **verification artifact** only (see `docs/RELEASE.md`); it is not a
+release and must not be cited as one.
+
+### Changed — the transcript is a sequence again, not a stack of cards (2026-12-09)
+
+Reported against five screenshots of one conversation: *"前端对话界面回复等设计我不满意"*,
+naming tool-call display, thinking display, structured output, code, diagrams, lists and
+colour. Each complaint traced to a specific implementation, not to taste.
+
+**One run, one block.** A turn used to render its thinking and its tool calls as two
+independent things regardless of what the model did: a reasoning panel, then one
+full-width card per call, each printing `JSON.stringify(arguments, null, 2)`. A single
+question that produced six `kb_search` attempts therefore emitted six white cards and
+~140 lines of JSON between the question and the reply, and the answer was pushed off
+screen. Thinking, tool calls and blank text now fold into **one** collapsible run —
+`思考了 1s · 6 个工具调用 · kb_search × 3 · …` — and only non-blank answer text ends it.
+The rule lives in `ui/src/features/chat/turnSegments.ts` as a pure function with twelve
+tests of its own.
+
+**Each tool has a view; JSON is the fallback.** `kb_search` returns passages with
+document names and pages, and now draws them as entries — document, page, heading,
+snippet — instead of an object literal. `read_file` shows its resolved path as a header,
+`web_search` shows title and host per result. `run_command` deliberately has **no**
+command-line view: an argv laid out like a shell string invites copying it into a
+terminal, where the quoting differs, and the executor never uses a shell (AGENTS §2.37).
+Anything unrecognised falls back to JSON.
+
+**A run awaiting a decision cannot be collapsed.** Folding Allow/Deny behind a header
+would bury the one interaction the turn is blocked on, so the block forces itself open
+and reports how many decisions are pending.
+
+**`role: 'tool'` rows are no longer drawn on their own.** Their content is already inside
+the run that owns the call, so drawing both printed every result twice — six bare
+`> kb_search call_…` disclosures under the reply. A result whose requesting call is
+missing from the transcript keeps its own disclosure, so nothing becomes unreachable.
+
+**Diagrams and tables.** ```` ```mermaid ```` fences render as SVG through a lazily
+loaded `mermaid` (≈665 KB, separate chunk; a conversation without a diagram never loads
+it). Parsing is bounded at 20,000 characters, `securityLevel: 'strict'` is mandatory
+because the source is model output, and a syntax error falls back to a code block rather
+than throwing into the transcript boundary. Tables gained a copy-TSV / export-CSV
+toolbar and a scroll container — a wide table used to overflow the message column with
+no way to reach the last columns.
+
+**Thinking is live while it runs.** The header shimmers during generation and settles to
+the elapsed time; a manual toggle still always wins (`ReasoningPanel`'s precedence rule,
+unchanged).
+
+### Fixed — a tool result could read as denied and successful at once (2026-12-09)
+
+Seen in the user's screenshots and traced to two independent verdicts: the red
+"该调用被拒绝" line keyed off the *preview*'s `plan.ok`, while the green `ok` pill keyed
+off `result.ok`. Once a result exists there is no question left, so the approval card is
+no longer drawn for it — the tool's own view is, and a refused plan can no longer sit
+beside a successful result.
+
+**Reload no longer turns every result green.** `ChatThread` built the persisted half of
+`resolvedToolResults` as a hardcoded `{ ok: true }`, because the append route stored only
+`content`. A denied call — whose content is the literal "用户拒绝执行此工具。" — therefore
+came back with a success pill after a reopen. The outcome is now written to the row's
+`stats.ok` by both persistence paths and read back; a row written before this change
+carries no flag and renders a neutral "unknown" state instead of asserting success.
+
+### Changed — the preview hook is shared, not copies (2026-12-09)
+
+Moving the approval card inside the run would have duplicated `agent_preview.describe`'s
+request loop. It is now `ui/src/features/chat/useToolPreviews.ts`, used by both the card
+and the run. That matters beyond tidiness: `risk` has no client-side equivalent, and a
+second copy of the request is a second place for the field that must have exactly one
+source to drift (AGENTS §2.54).
+
+### Fixed — three-blind-audit follow-up (2026-12-08)
+
+Three independent reviewers audited the tree on 2026-12-08. Eleven findings; five
+were fixed here and six are recorded as known windows in `docs/SECURITY_MODEL.md`
+rather than quietly patched.
+
+**At `auto`, an absolute program outside the authorized folder ran unconfined.**
+`resolve_program` now receives the authorized root for `auto` only: that is the
+level whose definition is "nothing asks", so it is the only level where confining
+the program *path* is required. `request`/`delegate` still approve an absolute
+program on a visible card, which is why the new `program_confined` argument is
+separate from the cwd rule. The first attempt defaulted it to "confined" and broke
+eleven tests — `sys.executable` is outside the project folder and running it is
+normal use, not an attack. Pinned by
+`test_agent_commands.py`'s `program_confined` cases.
+
+**MCP approvals could degrade to a session-wide allow, and
+`auto_approve_blocked` had no caller.** `agent_batch` now asks
+`mcp_tools.auto_approve_blocked` before consulting the session allow-list, so
+`disabled_auto_approve_tools` means what it says for `mcp__*` tools. Pinned by
+`test_mcp_tools.py`.
+
+**The skill allow-list was dead code on the server.** `POST
+/api/chat/tools/execute` read `allowed_tools` from the request body, which the
+frontend never sends — `ui/src` contains that word only inside the skill editor.
+The list is now resolved on the server from the conversation's pinned skill
+(`params.skill_id` → `chat_store.get_skill` → `skills.allowed_tools`), moved to the
+route entry so it covers every category branch. Red-green measured: with the
+server-side resolution commented out, a tool the skill forbids returns **200 and
+actually executes**. Pinned by
+`test_chat_tool_loop.py::test_the_skill_allow_list_is_resolved_on_the_server`.
+
+**`kb_manage` was in `ROOTLESS_TOOLS` and accepted arbitrary paths.** An HTTP
+proof of concept read `api_server_key` out of `config.json`; the tool now runs
+through the same `path_verdict` confinement as every other file tool. `_PATH_TOOLS`
+also grew from three to eight entries, so the `full` level's path rebase covers
+every single-path tool instead of a third of them.
+
+**The code block's wrap toggle was titled "copy code".** The `title` used the copy
+button's key while `aria-label` said Wrap/Unwrap — a screen reader and a hovering
+user were told different things about one control. Now both use the new
+`chat.wrapCode` / `chat.unwrapCode` keys.
+
+**`_inject_knowledge_context` had twelve unreachable lines** after its `return
+headers`. Deleted; the function's only exit is the one that actually runs.
+
+### Fixed — the packager would zip a launcher it could not identify (2026-12-09)
+
+`tools/package_portable.py` read the launcher's embedded `FileVersion` and, when
+that failed, printed `note: could not read the launcher's embedded version;
+skipping that check` and **continued**. The repository-root `LunarShroud.exe` was
+a **0-byte** file dated 2026-12-08 13:41: `path.exists()` was true,
+`GetFileVersionInfoSizeW` returned 0, so that empty file would have been copied
+into the zip — with the name, entry count, size and SHA-256 all looking normal.
+
+This is the failure mode the file's own test docstring had already named
+("版本读不到时**不**静默放行成功路径"); it was never pinned because the existing
+assertions (`"stale launcher" in source`, `re.search("return 4")`) both live in the
+*other* branch. Unreadable now aborts with `return 4`, and the printed message
+names the observed size. Pinned by
+`test_packaging_version_source.py::test_packager_refuses_a_launcher_whose_version_cannot_be_read`
+(red-green: restoring the old two lines makes it fail on
+`'skipping that check' not in source`).
+
+**Not fixed, and written down instead** (`docs/SECURITY_MODEL.md`, "Known windows
+and unimplemented guarantees"): at `auto` a *bare* program name still resolves
+through `PATH`; chat tool approval is a client-side gate; the scheduled-task loop is
+single-threaded with no per-task budget; two restart-path windows around port
+reservation; a theoretical MCP stdio close deadlock; and
+`X-LunarShroud-Memory` is emitted but nothing renders it.
+
+### Changed — context compression on by default, RAG retrieval hardened (2026-12-07)
+
+**Context compression now ships enabled.** `context_compress_model` defaults to
+`"auto"`, which resolves to the model the running instance is already serving
+(request `model` → instance record → launch params). It previously defaulted to an
+empty string, so the feature was implemented, tested, and **never fired**: a long
+conversation silently lost its beginning to truncation with no alternative. Both
+Chat and Agent runs share `chat_proxy.fit_payload_to_context`, so this applies to
+both paths from one change.
+
+**Chunks are embedded with their document context.** The vector was built from
+`chunk.text` alone, so a passage reading "the limit is 4,000 yuan" carried nothing
+saying what the limit applies to — which document, which section, which page.
+Each chunk is now embedded with a deterministic header (file name · heading ·
+page). Anthropic's contextual-retrieval measurement put this before chunk-size
+changes: ~50–100 tokens of situating context cut top-20 retrieval failures by 35%.
+No extra model call, so it still works offline. The **stored** text is unchanged —
+the header places the vector, it does not annotate the document.
+
+**The rerank candidate pool grew from 20 to 50.** It was the same number as
+`top_k`, so reranking could only shuffle what fusion had already chosen. Their
+measurement rescored 150 and kept 20; 50 is the compromise for an 8 GB GPU, since
+rerank cost is linear and the shortlist must actually be larger than the output
+for reranking to change anything.
+
+### Fixed — sidebar and pi (2026-12-07)
+
+**Project conversations no longer appear twice.** The Projects section is the entry
+point, but the conversation list also rendered a block per project, so every
+project chat showed up in both places — and the two sections blurred the product's
+own distinction between a plain chat and an Agent session with tools. The list now
+shows only conversations with no project; moving one into a project makes it leave
+the list, which is also the clearest feedback that the move happened. Pinned
+project chats are excluded for the same reason.
+
+**The pi transcript is no longer mounted.** `PiSessionPanel` rendered a second,
+external-process conversation above the native one, so the chat pane could show two
+transcripts with different runtimes and different failure modes. Project
+conversations already have plans, per-call approval, streaming deltas and persisted
+history natively. The backend and settings tab are untouched (retiring ~2.7k lines
+needs its own verification); the copy now says "retired" instead of "external
+process", because "external process" read as a recommendation.
+
+### Removed — voice and the multi-engine channel (2026-12-07)
+
+*"也许是我的追求太多了…我决定了，将语音功能与多引擎剔除，以后只做好 llama.cpp
+的支持以及对 llm 的推理打磨。"*
+
+**Scope narrowed to llama.cpp.** Everything below is gone, not hidden:
+
+- **Engine registry** — `core/engine_registry.py`, `core/engine_client.py`,
+  `api/engines.py`, the `EngineTarget` adapter, the per-conversation `engine_id`
+  binding, and the "System & engines" registry form. `POST /api/agent/runs` takes
+  `instance_id` only.
+- **Speech** — `core/tts_service.py`, `api/tts.py`, the Voice settings tab, the
+  dictation and read-aloud hooks, the composer microphone, the read-aloud action on
+  replies, the sidebar voice entry, `speech_*` and `tts_gpt_sovits_*` config keys,
+  and the 46 MiB transcription body limit.
+- **Docs** — `docs/ENGINES.md` is now a retirement note; `docs/OFFLINE.md` lost the
+  "registered engines are an outbound channel" section (that exit no longer exists).
+
+Why: every layer of that channel looked finished — schema validation, a probe
+route, a client, a documented protocol, 45 tests — and it still did not let anyone
+use a non-llama.cpp model without first solving WSL, drivers and multi-GB
+downloads. Three half-features instead of one solid path. `AGENTS.md` §2.38 and §4
+record the decision so it is not re-proposed as an incremental feature.
+
+Two gates pin the removal in both directions: the modules/routers/client must be
+absent **and** the llama.cpp path must still be wired
+(`test_the_multi_engine_channel_is_gone_from_every_layer`,
+`test_the_speech_config_keys_are_gone_from_the_config_and_the_client`).
+
+### Fixed — five reports from a real-device session (2026-12-06)
+
+**1. A project conversation's reply disappeared.** The server loop persisted the
+turn (`persist=True`), so the data was never lost — `onAssistant` only wrote the
+`runLive` buffer, and `onEnd` cleared it. The bubble therefore existed only while
+the run was live; navigating away and back re-read the persisted row, which is
+exactly the reported "leave and come back and it's there, ask again and it's gone".
+The finished turn is now appended to `messages` (with the live buffer cleared so it
+does not render twice), and a call-site gate pins it.
+
+**2. Settings → General and System & engines disagreed.** Saving
+`llama_server_path` only mirrored into the runtime registry when the path was
+already registered, so a first-time entry left the Runtimes screen saying "no
+runtimes registered yet" and the user had to type the same path again. Saving now
+**registers** the build (with `probe=False`, so the save stays instant: no
+`--help`/`--list-devices` child processes) and makes it the default; the frontend
+invalidates the runtimes queries and says the build details await a probe. Profiles
+gained an `unprobed` status so "not asked yet" is not mislabelled "probe failed".
+
+**3. No first-run guidance.** A fresh install showed "No instance" with two buttons
+and no explanation that a model has to exist on disk, that a directory has to point
+at it, and that llama-server is a separate download. There is now a four-step guide
+under that empty state, dismissible, with the dismissal stored in `config.json`
+(`onboarding_dismissed`) so it follows the installation rather than the WebView's
+storage.
+
+**4. TTS was one hard-wired implementation, not a protocol.** The engine registry
+declared `purposes: {chat, stt, tts}` and the Voice tab filtered by it, but
+**nothing consumed `tts`**: read-aloud only ever called the managed GPT-SoVITS
+service, so registering audio.cpp / Kokoro / openedai-speech had no effect at all.
+`/api/speech/tts` now routes by request: an `engine_id` goes to that engine's
+`/v1/audio/speech` (`engine_client.synthesize`), omitting it keeps the
+launcher-managed GPT-SoVITS process. `speech_tts_engine_id` persists the choice and
+the Voice tab offers a "speech engine" picker filtered by `purposes`.
+
+**5. The model downloader had no guidance.** The empty Model Library said "make
+sure .gguf files are in the directory" — accurate, and useless on a fresh install —
+while the downloader sat behind an opt-in switch in Settings. The empty state now
+gives three concrete paths (choose a folder, copy a file in, or download one) and
+the download dialog explains what to look for: GGUF vs PyTorch weights, what the
+quantisation suffixes mean, that `https` works for any host while `http` is
+loopback-only, and that a supplied SHA-256 upgrades the result from "digest
+reported" to "digest compared".
 
 ### Fixed — the instance port could not be changed (2026-12-03)
 
@@ -41,6 +298,566 @@ written before this fix, which may still contain `port`).
 pins it **at the call site**, not on the helper: a unit test of
 `withoutLauncherOwnedKeys` stays green when the call site is reverted — verified by
 reverting it and watching the first version of the test pass.
+
+## [2.2.1] - 2026-12-05 (continuing adjustment, unreleased)
+
+This round is a **continuing adjustment**, not a release. **Nothing was published or
+tagged.** Version 2.2.1 is the single number every manifest, both READMEs and the
+version gate now agree on. A portable zip exists under `release/` from a local
+verification build (2026-12-09); it is an artifact for checking the build itself,
+not a release.
+
+### Fixed — the wallpaper disappeared the moment a conversation opened (2026-12-06)
+
+Reported twice as two separate bugs on a deployed build: *"点击聊天框内的联网搜索
+功能键后，背景图即刻失效丢失"* and *"一旦加载模型并启动对话，背景图即刻失效"*.
+
+Both actions just open a conversation, and both met the same contradiction. The
+shipped `DEFAULT_CONFIG` carried `wallpaper_scope: "all"` **and**
+`wallpaper_conversation_visibility: 0`. `App.tsx` multiplies correctly —
+`min(page visibility, conversation visibility)` — so the picture was painted at
+full alpha on the home screen and at **zero** inside a chat. "Every page" and
+"never in a conversation" were both stored, and the smaller number won.
+
+- The default is now `70`, matching the master visibility: a new install sees the
+  picture in a conversation exactly as strongly as on the home screen.
+- A **second** one-time migration marker fixes existing files. Marker `1` already
+  existed, so gating the new correction behind it would have shipped to new installs
+  only — every user whose `config.json` already said `[1]` would have kept the broken
+  pair. `_default_migrations` is now a set of steps, not one boolean.
+- `scope: "new-chat"` is deliberately untouched: hiding the picture in conversations
+  is what that scope says, and the label is the only place that choice belongs.
+- The settings **preview** was a second implementation with the opposite meaning
+  (`scrimOpacity = 1 - conversationVisibility / 100`), so it showed the picture
+  appearing as the slider went **down**. It now applies the same `min()` the renderer
+  does.
+
+Pinned twice, because either half alone can pass while the pair is broken:
+`test_regressions.py::test_the_all_scope_never_silently_hides_the_wallpaper_in_a_conversation`
+(backend default + migration reaching an existing `[1]` file) and
+`test_frontend_contracts.py::test_the_all_wallpaper_scope_cannot_hide_the_picture_in_a_conversation`
+(the renderer keeps scope-before-alpha ordering and the `min()`). Both were verified
+red by reverting the default to `0`.
+
+### pi is deprecated, not deleted — and the reason is written down (2026-12-06)
+
+P5d closes the internalisation work, and it changes the plan: **pi is marked
+deprecated rather than removed.**
+
+Nine capabilities were compared one by one. The native loop now has all of them:
+long-running multi-turn sessions, tool calls, the four-tier approval dial,
+incremental streaming (`assistant_delta`), plans (`plan_write`), persistence
+(`chats.db`), reattachment after a reload (`GET /api/agent/runs`), runs without a
+local instance (`EngineTarget`), and an actionable message when the model service
+dies (`_unavailable_hint`).
+
+**Deleting it anyway would have violated the project's own rule.** AGENTS §4 says to
+remove backend code that has no product value **and no frontend entry** — and pi has a
+frontend entry (`PiTab`, `PiSessionPanel`, behind `pi_enabled`). It also still has
+three things the native loop does not:
+
+- a TypeScript extension mechanism (though the launcher only ever allows its own gate
+  file, so this is not user-facing),
+- exponential-backoff auto-restart after a crash,
+- a multi-session management UI with per-session health checks.
+
+The last two are **process management**, not "Agent capability" — outside what
+internalising pi was meant to cover. So the honest state is: superseded in capability,
+retained in code, marked as such in both languages, with the deletion checklist written
+into AGENTS so the next round does not have to re-derive it.
+
+`test_the_pi_integration_is_marked_deprecated_and_its_boundary_is_written_down`
+asserts the marker exists in **both** languages, that the note names the replacement
+rather than just announcing the deprecation, and that AGENTS still lists the three
+pi-only items — a future deletion without that list would silently drop crash-restart
+and multi-session management.
+
+### An Agent run can use a registered engine, and says why when the model dies (2026-12-06)
+
+P5b and P5c — the remaining two gaps from the capability audit.
+
+**Runs no longer require a local instance.** `POST /api/agent/runs` demanded a
+*running* spawned instance, so an Agent run could not use an engine the user had
+registered — a capability plain chat had held since P3b. `chat_proxy.EngineTarget`
+adapts an engine record to the four attributes `open_chat_upstream` actually reads
+(`host`/`port`/`params`/`argv`), so the entire streaming path — SSE parsing, delta
+events, tool accumulation — is reused rather than duplicated.
+
+Three details that are each a bug if wrong:
+
+- **The engine's base URL is used verbatim.** Rebuilding `http://host:port` from a
+  parsed URL destroys an `https` scheme or a deployment sub-path.
+- **The key resolves through `engine_registry.api_key_for`**, never copied into
+  `params` — that dict is logged and echoed in run summaries.
+- **A portless URL gets 443/80**, not `None`; `upstream_base` cannot express "the
+  scheme default".
+
+**A dead model service now produces an actionable message.** The audit contrasted
+pi's crashed-process reporting (`restart_count`, stderr tail) with the native loop,
+which surfaced whatever `httpx` said — typically `[Errno 10061] No connection could be
+made`. That names a socket error, not "your llama-server exited".
+
+`_unavailable_hint` walks the cause chain and, for a connection failure, says: *the
+model service stopped responding mid-run; start the instance again and retry — the
+conversation up to this turn is saved*. An HTTP status error keeps its own message: a
+400 must not be relabelled "the service stopped responding", or the user goes to check
+a process that is running fine. Both directions are asserted.
+
+### A live run can be found again after a reload (2026-12-06)
+
+P5a, and the first of three gaps the P5 capability audit found between the native
+loop and the pi integration it is meant to replace.
+
+**The loop runs in a backend worker thread, so reloading the page does not stop it.**
+It keeps spending the model's time and the run's 900 s budget — but `activeRunId`
+lived only in React state, so a refresh lost every trace of it: the UI showed nothing
+running and offered no way to stop it.
+
+`GET /api/agent/runs?conversation_id=…&active_only=true` now lists live runs, and
+`loadConversation` re-attaches to one with `followRun` from its `last_seq` — a
+**subscribe with a cursor, not a restart**, so the page catches up on missed events
+instead of duplicating rendered ones.
+
+Three details that make it usable rather than merely present:
+
+- **Summaries, not snapshots.** `as_snapshot` returns up to 400 events per run;
+  listing with that shape would ship megabytes to answer "is anything running?".
+  `RunState.summary()` carries identity, progress, `last_seq` and the plan.
+- **`active_only` defaults to true.** The retained-but-finished tail is diagnostic
+  history; a page must not attach to it.
+- **The subscriber is one function, shared by both entry points.** A started run and
+  a re-attached run need identical event→state mapping; two copies would drift into
+  "the reloaded page renders approvals but not text".
+
+**A deadlock the gate caught.** The first `summary()` called `plan_snapshot()`, which
+takes `self.lock` — and `summary()` already holds it. `threading.Lock` is not reentrant,
+so any run with a plan would have hung every listing request with no error. Split into
+`plan_snapshot_locked()`; the test runs in a thread with a join timeout so a regression
+fails instead of hanging the suite, and it was verified red by restoring the double
+acquire.
+
+### Transient model failures retry; structural ones do not (2026-12-06)
+
+P4-3. `request_reply_with_retry` wraps the turn with at most three attempts. The
+distinction it draws matters more than the retrying:
+
+- **5xx and connection errors retry.** A llama-server that is still loading a model,
+  or a single dropped pipe, recovers on the second attempt — that is the case this
+  exists for.
+- **4xx does not.** Wrong model, malformed payload: retrying burns the run's 900 s
+  budget and turns one readable error into three identical ones.
+
+Both directions are asserted, because a classifier that retried everything would pass
+a one-sided test while making every bad request three times slower.
+
+> **Correction (2026-12-06, same day).** As first written this did not work: 
+> `request_reply` wraps every failure in a `TurnError`, so the classifier never saw an
+> `HTTPException` and every failure looked retryable — a 400 really would be sent
+> three times. `_is_retryable` now walks the `__cause__` chain. Found by the P5
+> capability audit; the original test passed because it built the exception chain
+> itself instead of going through the production wrap.
+
+Two details that keep it from becoming a foot-gun:
+
+- **An injected `client` is never retried.** That is the test seam: dozens of tests
+  raise deterministically from a stub, and retrying would sleep through the real
+  backoff and then fail anyway.
+- **Each retry is an event** (`turn_retry`). A silent retry is indistinguishable from
+  a hang, and the loop can sit there for seconds.
+
+### Plan mode: the model can now propose before it acts (2026-12-06)
+
+P4-1. The reference workbenches all have a step where the agent shows what it
+intends to do and waits. Its absence is why "the agent did seven things I did not ask
+for" was possible: the loop acted as it thought, with no artifact a human could look
+at first.
+
+New `plan_write` tool (18 → 19 builtins). Distinct from `sequential_thinking`, and
+the description says so: thinking is the model's own reasoning draft; a plan is a
+**contract the user approves**.
+
+Three design decisions, each because the alternative is worse:
+
+- **The plan lives on the run, not in a transcript row.** `RunState.set_plan` /
+  `mark_step_done` / `plan_snapshot` hold it, and the loop emits a `plan_proposed`
+  event. Keeping it only inside the tool result would make every consumer parse JSON
+  out of a message row to render a plan card, and a reconnecting client would have to
+  replay the transcript to find it.
+- **Bounded.** At most 40 steps, at most 400 characters each, no empty steps. The run
+  has a 24-turn budget; approving a 200-step plan would be approving a promise the
+  loop cannot keep. The frontend declaration states the same `minItems`/`maxItems`,
+  so the schema the model sees matches the validator — which required adding those
+  two fields to `ToolDeclaration`, absent until now.
+- **Rootless.** Planning touches nothing on disk, so it is declared without an
+  authorized folder. Gating it on a root would remove the one structuring tool
+  precisely when the run is least structured.
+
+`mark_step_done` is deliberately idempotent: a retried tool must not halt a run that
+was working correctly.
+
+> **Correction (2026-12-06, same day).** The first version of this entry claimed plan
+> mode was a real approval gate. It was not: `plan_write` was graded `normal` and left
+> out of `WRITE_TOOLS`, so `requires_approval` returned `False` at **every** level —
+> the model could publish a plan and start executing in the same turn, which is
+> exactly the behaviour the feature was added to prevent. `CONTRACT_TOOLS` now makes
+> it stop at `request` (and only there: `delegate`/`auto`/`full` are the user saying
+> "don't ask me about the how"). Found by the P5 capability audit, not by a test.
+
+The bidirectional catalogue gate caught the missing frontend mirror immediately —
+`test_the_frontend_and_backend_agree_on_the_tool_catalogue` failed with
+"tools declared by the backend but absent from chatTools.ts: ['plan_write']", which
+is the contract working as intended rather than a test to relax.
+
+### Project conversations now run on the Agent loop (2026-12-06)
+
+The "chatbox vs Agent workbench" split, finally real.
+
+A conversation **inside a project with a working folder** now runs on the
+server-side loop (`agent_progress` + `agent_batch`): 24 turns, 900 s, 60 tool calls,
+the four-tier permission dial, approval cards, and turns persisted by the loop
+itself. An ungrouped conversation keeps the lightweight chat path — one streamed
+reply, knowledge retrieval, vision, no run budget.
+
+`runsAsAgent()` in `ui/src/features/chat/projectRun.ts` owns the predicate. A project
+**without** a working folder is grouping only and stays on the chat path: it has no
+files and no commands, so the workbench loop would add a budget and nothing else.
+
+### The server could not have run a project chat before today
+
+Two gaps, both invisible while the loop had no caller:
+
+1. **No context injection.** `agent_turn.request_body` assembles its own request, so
+   it knew nothing about knowledge retrieval, persistent memory, the active skill or
+   the global system prompt — all of which the proxy path injects. A project chat on
+   the loop would have answered *without the knowledge base the user bound*, which
+   reads as "the model got dumber", not as a missing feature.
+2. **The run's turns vanished.** P2 fixed this (`RunState.record` + `persist`), but it
+   only matters now that something calls the loop.
+
+`_with_project_context` reuses `api/chat.py`'s four injectors rather than copying
+them — they encode the documented order (global → skill → memory → knowledge →
+the conversation's own prompt) and the "exactly one leading system message" rule
+chat templates depend on.
+
+### An event-shape bug caught by a test written against the real payload
+
+`dispatchRunEvent` first read `event.id` for the approval. The backend sends
+**`approval_id`** (`agent_approvals.ApprovalRequest.to_dict()`). Every approval would
+have looked malformed: no card rendered, and the run waited forever for a decision
+nobody could make.
+
+The fix is pinned twice — one test uses the real payload, and a second asserts that
+`id` is **not** accepted, so a future "it works with `id`" refactor fails loudly
+instead of passing against an invented shape.
+
+**Approval had to be wired end to end, and that was nearly missed.** Rendering the
+card is not enough: the run's worker thread is *parked* waiting for the decision, so
+a card nobody can answer is a run that hangs until its 900 s budget expires while the
+user believes they already approved. `approveToolCall` / `denyToolCall` now recognise
+a project-approval card (its content carries the `approvalId`) and answer the run
+instead of executing the tool in the page — executing it here would run it twice,
+once now and once when the loop resumes.
+
+The `INTENTIONALLY_UNWIRED` freeze list caught this: `agentApi.start` and
+`agentApi.cancel` gained callers, and the bidirectional assertion failed because
+their entries still carried a "no in-app caller" reason. That is the list working as
+designed — it goes red when reality improves, not only when it regresses.
+
+### Deliberate boundaries
+
+- **Attachments are refused in project mode**, with a readable message. The run route
+  takes text-only messages, so an image would reach the model without it and the
+  model would answer about a picture it never saw.
+- **Stop is per-backend.** A chat turn aborts its fetch; a project run is cancelled
+  on the server (`agentApi.cancel`), because the loop keeps running in its own worker
+  thread — aborting the page's subscription would leave it going.
+- **Two live buffers, not one.** The run's streamed text lives beside the chat hook's,
+  because sharing one would let the two overwrite each other's partial reply.
+
+10 unit tests (`ui/tests/projectRun.test.ts`), all verified red by reverting the
+mapping they cover.
+
+### The agent loop streams, and it can now actually run (2026-12-06)
+
+P3a of the pi-internalisation work.
+
+**The loop could never complete a real turn.** `agent_progress` called
+`request_reply(..., include_tool_packs=...)` while the parameter is named
+`include_packs`. Python resolves keyword arguments at call time, so every real run
+died with `internal error: request_reply() got an unexpected keyword argument
+'include_tool_packs'`. It survived because the loop has no UI caller: the only code
+that exercises it is the test suite, and those tests inject a stub `client` — but the
+keyword is resolved before the client is consulted, so the tests were passing only
+because... they were not running that call path with the pack binding. Either way the
+product path was dead and nothing noticed.
+
+Fixed, plus a gate that reads `inspect.signature(request_reply)` and compares it to
+the keyword arguments at the call site, so a future rename cannot silently kill the
+real path again.
+
+**Turns are now published incrementally.** `chat_collect.collect_reply` gained an
+optional `on_delta(kind, text)` callback, and the loop wires it to a new
+`assistant_delta` event. Without this the loop could only offer "one complete
+`assistant_message` per turn", and moving the chat page onto it would have replaced
+token-by-token streaming with stall-then-dump — a visible regression, which is why
+the deltas came before the switchover.
+
+Details that are deliberate:
+
+- Tool-call fragments are **not** forwarded. A partial `arguments` string renders as
+  broken JSON and nothing can act on a half-reassembled call.
+- A caller that passes no callback gets exactly the previous behaviour; the
+  accumulated return value is identical either way (asserted).
+- The callback runs on the worker thread and goes through `emit`, which takes the
+  state lock, so a delta cannot be published after a terminal event.
+
+Two gates, both verified red by reverting: fragments arrive in order and reassemble
+to the final content (and match what a callback-less caller gets), and the call site's
+keywords are a subset of the real signature.
+
+### Agent runs now leave a trace, and fit inside the model's window (2026-12-06)
+
+P2 of the pi-internalisation work. Two defects in the server-side agent loop
+(`agent_progress` + `agent_batch`), both invisible while the loop had no UI caller
+and both fatal the moment it gets one.
+
+**The run's transcript died with the process.** Every `add_turns` went to an
+in-memory list; nothing ever reached `chats.db`. The 400-entry event log is not a
+substitute — it is trimmed and it is not persisted either. So "an Agent ran here"
+left no history: reopen the conversation and the turns are gone.
+
+`RunState.record()` now writes both halves from one call site — the transcript the
+model sees next turn, and the row the user sees. One site rather than two because a
+turn the model saw but the user cannot (or the reverse) is the defect that two
+independent writes invite. Persistence is **opt-in** (`persist=False` by default):
+the loop is driven by dozens of tests and e2e scripts with synthetic conversation
+ids, and writing from there would either fail on a missing row or append into a real
+user's conversation. `POST /api/agent/runs` opts in **after** verifying the
+conversation exists (`404` rather than a silent unbound run, `503` when the store is
+unavailable). A storage failure mid-run is logged and does not fail the run.
+
+**The loop never trimmed its payload.** `agent_turn.request_reply` called
+`chat_collect.collect_reply` directly, so 24 turns of tool output — each up to
+`tool_output_max_chars` — grew the request without bound until the model rejected it.
+The chat proxy has trimmed and compressed for a long time
+(`chat_proxy.fit_payload_to_context`: message cap, token budget with
+`context_truncate_percent`, optional summarisation via `context_compress_model`);
+the agent path simply never called it. It does now, before the collect, and a failure
+inside the fitter is logged and ignored — trimming is an optimisation, and a run
+dying because the context estimator hiccuped would be worse than sending as-is.
+
+Three gates, each verified red by reverting the change: a persisting run writes
+assistant and tool rows with `tool_call_id` intact; a run without `persist` writes
+**nothing** (asserted on the store, not on the flag); and the fit call site sits
+before the collect with its own `except`.
+
+### Fixed — a registered engine can now carry a conversation (2026-12-06)
+
+`POST /api/engines/{id}/chat/completions` existed, worked, and was covered by
+`manual_engine_e2e.py`. `docs/ENGINES.md` had always claimed "Chat: POST
+/v1/chat/completions". And the route had **exactly one caller**: the connectivity
+test in Settings.
+
+So the user could register a vLLM or SGLang server, watch it probe as reachable,
+and still have no way to talk to it. That is what made the retired "external
+engine" framing untrue in practice — the engines were not second-class, they were
+unusable. The wording problem and the wiring problem were the same problem seen from
+two sides.
+
+Now a conversation stores an `engine_id` binding (`PARAM_KEYS` in `chat_store.py`),
+the Chat inspector offers a picker of `chat`-capable engines, and `streamChatCompletion`
+takes a `ChatTarget` that routes to either
+`/api/instances/{id}/chat/completions` or `/api/engines/{id}/chat/completions`.
+Both speak the same SSE contract, so chunk parsing, tool accumulation and usage
+stats are untouched — only the destination differs.
+
+Details that matter:
+
+- **The engine wins when both bindings are present.** The user explicitly chose an
+  engine; a leftover `instance_id` from an earlier launch must not silently win.
+- **Choosing an engine clears the instance binding**, so one target at a time.
+- **Sending is no longer gated on `activeInstance`.** That guard was correct while
+  only instances existed; with an engine bound it would refuse to send on a valid
+  conversation.
+- `instanceId` is still passed alongside `target` — the transcript, tool
+  declarations and stats all read it, and an empty string there would render as
+  "no model".
+
+Pinned by `test_frontend_contracts.py::test_a_registered_engine_can_carry_a_conversation`
+(three links: storage, route, picker), verified red by reverting the stream hook to
+`request.instanceId`.
+
+### Fixed — the engine kind picker offered an option that could not work (2026-12-06)
+
+The registry form listed `llama_cpp` next to `openai_compat`. It was a lie:
+`api/engines.py` says in its own docstring that this registry never spawns anything,
+`engine_client` has no `kind` branch, and the real llama-server is managed by the
+Runtimes section plus `ProcessManager`. Choosing `llama_cpp` stored an entry that
+behaved exactly like `openai_compat` while the UI implied a managed process.
+
+Every server this registry talks to — vLLM, SGLang, LM Studio, llama.cpp's own
+server, whisper.cpp, faster-whisper-server — speaks the OpenAI wire format, so the
+field now shows the single honest value with a hint naming those brands. The
+distinction that actually matters is `launch` (spawned vs remote), and that is
+derived, not chosen.
+
+### Voice — pipelined synthesis, and stream mode described honestly (2026-12-06)
+
+Two corrections to the read-aloud path after the user asked what `stream_mode` is
+for:
+
+- **Synthesis is pipelined.** The loop used to synthesise part N, play part N, then
+  synthesise N+1 — so every gap between parts cost a full synthesis. The next
+  request now starts while the current part plays. The transport is unchanged
+  (one complete clip per request): real chunked audio would need `MediaSource` and a
+  chunked route, and the first part already plays as soon as it is ready.
+- **`stream_mode` is labelled as what it is.** It selects the container the
+  GPT-SoVITS *server* returns (WAV vs Ogg); it does **not** change when this app
+  starts playing, because the backend still returns one complete clip. The hint says
+  so, so "I turned on streaming and it did not get faster" is not a mystery. The
+  three values are named with their trade-off (close = exact duration and most
+  stable; normal / keepalive = Ogg, server support required).
+
+### Voice became a real conversational loop (2026-12-06)
+
+The capability existed; the round-trip did not. Three separate problems, each of which
+made voice read as unimplemented rather than unconfigured.
+
+**The read-aloud button was inside the hover-only action row.** `MessageRow` puts
+copy / edit / branch / delete in a container that is `opacity-0` until the pointer
+enters the row. Listening to an answer is a primary action on a reply, not a utility,
+so it now has its own always-visible slot above the stats line.
+
+**Continuous conversation.** New `speech_conversation_mode` (off by default): speech
+to send, reply read aloud, microphone reopens. Three details make it work and each is
+pinned by a test:
+
+- `useSpeechOutput` gained an `onEnd` callback that fires **only on natural
+  completion**. `stop()` bumps the generation before cancelling, so pressing stop does
+  not reopen the mic.
+- The reopen is delayed 300 ms so the tail of the synthesised audio is not transcribed
+  into the next user turn.
+- The dictation result is **sent**, not parked in the draft. (Half-auto mode — the
+  default — still fills the draft and waits for the user.)
+
+**Long replies were refused, not spoken.** `/api/speech/tts` caps one request at 4000
+characters, so a longer answer fell back to the system voice for the whole text — the
+configured engine was silently bypassed for exactly the answers most worth listening
+to. `splitForSynthesis` now breaks on sentence boundaries (hard-cutting only a single
+over-long sentence), plays the parts in order, and fires `onEnd` after the last one.
+
+Four more gaps closed while in here:
+
+- **TTS language was never sent.** `speech_language` existed but `ChatPage` did not
+  pass it, so GPT-SoVITS always used the reference clip's language.
+- **The 2 MiB transport wall blocked audio.** `engine_client` allows 32 MiB of audio
+  while `middleware.py` rejected anything over 2 MiB with a bare "request body too
+  large" — two minutes of Opus hits it. `/api/speech/transcribe` now has its own
+  limit, with the real admission still in the engine layer.
+- **Recording format was whatever the browser picked** while the filename was
+  hardcoded `.webm`. The recorder now negotiates `audio/webm;codecs=opus` →
+  `audio/ogg;codecs=opus` → `audio/webm` → default, and the extension follows the
+  blob's actual type.
+- **Engines gained `purposes`** (`chat` / `stt` / `tts`, closed set, derived from
+  `kind` when absent). The Voice picker used to list every registered engine, so a
+  vLLM chat server appeared as a transcription target and selecting it produced an
+  unexplained 404.
+
+### Fixed — "external engine" was the wrong model, and it hid three bugs (2026-12-06)
+
+The user's objection: *"我们不止是做 llama.cpp 的支持，而是要对所有主流引擎做支持，
+因此何来外部引擎一说？"* They were right, and the wording had buried real defects.
+
+Two orthogonal properties replace the old binary:
+
+- **`kind` = the protocol** (`llama_cpp` vs `openai_compat`).
+- **`launch` = who started the process** (`spawned` vs `remote`).
+
+`managed` / `external` are retired: still accepted when reading an older
+`engines.json`, never emitted. The UI copy ("外部引擎" / "External engines"),
+`docs/ENGINES.md`, `docs/ARCHITECTURE.md`, both READMEs and AGENTS §2.38 all follow.
+
+Bugs the old framing hid:
+
+1. **A `base_url` ending in `/v1` was accepted** while the client appended
+   `/v1/models` — so a user following the form's own label ("Base URL (with /v1)")
+   got `/v1/v1/models`: a 404 from a server that was actually running, with nothing
+   pointing at the cause. Now a 400 naming the fix, plus corrected labels.
+2. **`launch` was declared `boolean` in TypeScript** while the route sends a string,
+   so `if (engine.launch)` was truthy for *both* values and every branch on it was
+   dead. Now `'spawned' | 'remote'`, which makes a wrong comparison fail typecheck.
+3. **`llama_cpp` was an unreachable kind** — described as "the managed, spawned case"
+   but never instantiated by any production code, only referenced by one test.
+
+### Fixed — the rounded corner was a veil, not the interface (2026-12-06)
+
+Acceptance, verbatim: *"并非添加有圆弧设计的蒙版，而是直接将原生的界面边角改成圆弧
+设计"*. The content pane was `m-1.5` + `border` + `shadow-md`, i.e. an inset floating
+card: it had rounded corners, but it also lifted the transcript off the window and
+drew a lit rim and a drop shadow around it. That reads as a veil laid over the page,
+which is exactly why the first attempt was rejected.
+
+The pane is now flush with the sidebar and the window edges, with the arc on its own
+start-side corners (`rounded-s-[var(--radius-pane)]`) and only a `border-s` seam. No
+inset, no frame, no shadow — the interface itself has the rounded corner.
+`ui/tests/wallpaper.test.ts` asserts all three "veil" utilities are absent and the
+arc is present, verified red by restoring the old classes.
+
+### Fixed — three capabilities existed but had no way in (2026-12-06)
+
+Acceptance reported each as missing. None was unimplemented; every unit test passed
+while the user could not reach any of them.
+
+- **Sidebar had no knowledge entry.** `KnowledgePage` existed and was routable, but
+  the only path was Settings → Knowledge. Added to the sidebar model as `nav.knowledge`.
+- **Sidebar had no voice entry.** Added `nav-voice`, opening the Voice settings tab
+  directly (speech is a first-class capability: STT engine plus GPT-SoVITS TTS).
+- **The composer microphone did not render at all without a speech engine.** The old
+  rule was "hide the button unless an engine is configured", so on a fresh install it
+  was absent and voice read as unimplemented. It is now always rendered; without an
+  engine it explains what is missing and opens the Voice tab.
+
+Pinned by `test_frontend_contracts.py::test_the_capabilities_users_asked_for_are_reachable_from_the_sidebar`,
+verified red by restoring the `onToggleDictation ? (` conditional.
+
+### Fixed — stale comments that pointed at code which does not exist
+
+- `ui/src/styles/tokens.css` and `app.css` referenced `test_design_tokens.py`, a 1.0
+  file that no longer exists; the real gate is `backend/tests/test_ui_tokens.py`.
+  (AGENTS §2.34: a comment pointing at a non-existent path is the same defect class
+  as a document doing it — readers follow it and hit a wall.)
+- `backend/api/computer_use.py` said the Rust shell registers the driver. It is
+  `api/lifecycle.py` wiring the Python `ctypes` driver; the shell has no part in it.
+
+### Fixed — the four reported defects
+
+- **Web search could not be enabled from the composer.** The UI inferred
+  availability from "endpoint is non-empty"; the backend gate only requires an
+  endpoint or a key for the providers that need one. Availability now comes from
+  the backend as the single source of truth, so the default provider (Wikipedia,
+  no endpoint or key) can be toggled from the chat box.
+- **The instance port was locked to 8080.** Preview and launch bodies now strip
+  launcher-owned keys, so the port is auto-allocated from the configured range,
+  with an advanced, per-launch explicit override that the preview renders
+  faithfully.
+- **A missing runtime replaced the whole parameter editor with an error screen.**
+  The editor now degrades in place, marks unusable runtime profiles with a reason
+  and recovery actions, respects the user's default profile, and can register a
+  runtime inline.
+- **The model and address were not selected after launch.** The parameter-editor
+  → chat handoff now binds the new instance idempotently, without falling back to
+  an empty or stale selection when the instance list refreshes late.
+
+### Changed — repository and documentation
+
+- Non-source content (build outputs, run data, the duplicate `github/` tree and
+  caches) is being isolated outside the workspace with a manifest and SHA-256
+  hashes before any deletion; dead backend routes and orphan frontend code are
+  assessed before removal.
+- Documentation drift is being corrected: "current version" statements, the
+  1.0.0-era risk and sanitization notes, and descriptions of removed surfaces.
+  UI and capability restoration (parameter editor, shell texture, wallpaper,
+  built-in tools/MCP, agent and voice external services) is still in progress.
 
 ## [2.1.1] - 2026-11-30
 
@@ -1679,8 +2496,10 @@ green tests do not mean the product works.
   model, embedding service killed mid-index, rerank misconfiguration) and
   requires the UI to admit each.
 - `backend/tests/test_web_root_hygiene.py` pins the web-root allowlist.
-- `backend/tests/test_version_consistency.py` keeps the version, the README
-  statement and the CHANGELOG entry from drifting apart.
+- `backend/tests/test_regressions.py::test_release_version_is_consistent_across_manifests`
+  keeps the version, the README statement and the CHANGELOG entry from drifting apart.
+  (This line named `test_version_consistency.py`, a file that no longer exists; the
+  check moved into `test_regressions.py`.)
 
 ### Changed
 

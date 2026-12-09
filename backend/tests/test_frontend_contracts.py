@@ -360,13 +360,14 @@ def test_every_key_the_settings_sheet_writes_exists_in_the_backend():
     written: dict[str, str] = {}
     for path in sources:
         text = path.read_text(encoding="utf-8")
-        # `patch({ key: value })` — the shared helper every tab uses.
-        for key in re.findall(r"\bpatch\(\{([^{}]*)\}", text, re.S):
+        # `patch({ key: value })` — the shared helper every tab uses. The class
+        # excludes braces but **not** newlines, so a flat object spanning lines is
+        # already covered. Do not add a `.*?` / re.S variant: an unbalanced
+        # `patch({` earlier in the file then matches across unrelated calls and
+        # reports their option fields (`timeoutMs`, `noRetry`, `probes`) as config
+        # keys — exactly the false positive this gate used to emit.
+        for key in re.findall(r"\bpatch\(\{([^{}]*)\}", text):
             for name in re.findall(r"(\w+)\s*:", key):
-                written.setdefault(name, path.name)
-        # Multi-line patch({ ... }) calls where the object spans lines.
-        for match in re.finditer(r"\bpatch\(\{(.*?)\}\s*\)", text, re.S):
-            for name in re.findall(r"(\w+)\s*:", match.group(1)):
                 written.setdefault(name, path.name)
         # Direct draft writes: setDraft({ ...draft, key: value }).
         for key in re.findall(r"setDraft\(\{[^}]*?\b(\w+):", text, re.S):
@@ -415,8 +416,11 @@ def test_every_config_key_the_ui_writes_also_has_a_non_settings_reader():
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
-        for match in re.finditer(r"\bpatch\(\{(.*?)\}\s*\)", text, re.S):
-            written.update(re.findall(r"(\w+)\s*:", match.group(1)))
+        # Same flat-object scan as the write-key gate: `[^{}]*` spans lines, and
+        # excluding braces keeps an unrelated call's option fields from counting
+        # as config keys.
+        for match in re.findall(r"\bpatch\(\{([^{}]*)\}", text):
+            written.update(re.findall(r"(\w+)\s*:", match))
         for key in re.findall(r"\.\.\.draft,\s*\n\s*(\w+):", text):
             written.add(key)
 
@@ -608,6 +612,72 @@ def test_the_preset_feature_is_gone_from_every_layer():
     assert "modelsApi.saveDefaults" in editor
     assert "modelsApi.defaults" in editor
     assert "modelsApi.clearDefaults" in editor
+
+
+def test_the_agent_workbench_run_options_module_is_gone():
+    """The workbench page was removed; its run-options module died with it.
+
+    `ui/src/lib/agent/runOptions.ts` only existed to shape `POST /api/agent/runs`
+    for the deleted workbench form (`buildStartPayload` / `summarizeStartPayload`
+    / the server-selection filters). After the page went away it had zero
+    importers and zero tests — a second, unverified copy of the request-shaping
+    rule. The external run API itself stays: `lib/agent/client.ts` is the
+    reference client and the backend routes are the documented surface.
+
+    Both directions are asserted so this cannot be satisfied by deleting the
+    capability: the module must be absent, and the external API must still exist.
+    """
+    assert not (UI_SRC / "lib" / "agent" / "runOptions.ts").exists(), (
+        "runOptions.ts is back although the workbench page that used it is gone"
+    )
+    code_only = "".join(
+        _strip_comments(path.read_text(encoding="utf-8", errors="ignore"))
+        for path in _ui_sources()
+    )
+    for token in (
+        "runOptions",
+        "buildStartPayload",
+        "summarizeStartPayload",
+        "bindableServerIds",
+        "toggledServerSelection",
+    ):
+        assert token not in code_only, (
+            f"{token!r} survived the workbench removal; the module it belonged to is gone"
+        )
+
+    # The external protocol is not the casualty: the reference client and the
+    # backend routes must both remain.
+    client = (UI_SRC / "lib" / "agent" / "client.ts").read_text(encoding="utf-8")
+    assert "agentApi" in client and "/api/agent/runs" in client, (
+        "the external Agent run API client was deleted along with the dead form module"
+    )
+    routes = (REPO_ROOT / "backend" / "api" / "agent.py").read_text(encoding="utf-8")
+    assert '@router.post("/api/agent/runs")' in routes, (
+        "the external Agent run API route disappeared"
+    )
+
+
+def test_wallpaper_scaling_and_fade_are_single_sourced():
+    """The real wallpaper and its settings preview must agree by construction.
+
+    The preview used to re-derive the `wallpaper_fit` → `background-size` mapping
+    and re-type the fade gradient. That is the repository's recurring "same
+    concept twice, only one path correct" defect: `center` is not a
+    `background-size` keyword, so the second copy was already drifting. Both call
+    the helper in `lib/utils.ts` now; this gate keeps a third copy from appearing.
+    """
+    utils = (UI_SRC / "lib" / "utils.ts").read_text(encoding="utf-8")
+    assert "export function wallpaperBackgroundSize" in utils
+    assert "export const WALLPAPER_FADE_MASK" in utils
+
+    for name in ("app/App.tsx", "features/settings/WallpaperField.tsx"):
+        source = (UI_SRC / name).read_text(encoding="utf-8")
+        assert "wallpaperBackgroundSize(" in source, f"{name} re-derives the fit mapping"
+        assert "WALLPAPER_FADE_MASK" in source, f"{name} re-types the fade gradient"
+        assert (
+            "linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)"
+            not in source
+        ), f"{name} carries a second copy of the fade gradient"
 
 
 def test_the_queue_drain_passes_its_text_instead_of_relying_on_unrendered_state():
@@ -816,7 +886,7 @@ def test_launch_lands_in_chat_and_the_model_source_is_the_backend():
     # The chat page consumes the handoff before falling back to "first running".
     chat = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
     assert "takeChatInstance()" in chat
-    assert "launchTargetId" in chat
+    assert "launchTarget" in chat
 
 
 def test_layout_limits_are_single_sourced():
@@ -1202,7 +1272,10 @@ def test_the_frontend_and_backend_agree_on_the_tool_catalogue():
 
     def _names_in(block_name: str) -> set[str]:
         block = ui_source.split(f"export const {block_name}", 1)[1]
-        block = block.split("];", 1)[0] if "];" in block.split("\n", 1)[1][:2000] else block[:4000]
+        # Take the whole array literal. The previous "first 2000/4000 chars"
+        # heuristic silently truncated longer tables, so a tool appended past the
+        # cut-off looked absent from the UI while the backend declared it.
+        block = block.split("];", 1)[0]
         return set(re.findall(r"name:\s*'([a-z_]+)'", block))
 
     ui_names = _names_in("TOOL_DECLARATIONS") | _names_in("AGENT_TOOL_DECLARATIONS")
@@ -1639,9 +1712,6 @@ INTENTIONALLY_UNWIRED: dict[str, str] = {
         "implemented and tested server-side but unused by this UI; wiring it is a "
         "reactivity decision, not an oversight"
     ),
-    "enginesApi.capabilities": (
-        "the engine list already embeds capabilities per record"
-    ),
     "modelsApi.browse": (
         "path fields use the native dialog (PathInput -> pickPath), not a server-side "
         "directory listing. The route itself stays: it is documented external "
@@ -1676,23 +1746,20 @@ INTENTIONALLY_UNWIRED: dict[str, str] = {
         "its catalogue route — the in-app surface for the same data is "
         "`GET /api/tools/catalog`, which the Tools page and the composer pills read"
     ),
-    "agentApi.start": (
-        "the workbench page is gone; the run API remains for external callers and is "
-        "documented in docs/AGENT_WORKBENCH.md as an API surface, not as a UI"
-    ),
     "agentApi.snapshot": (
         "polling fallback for the run event stream, kept for external reconnect "
-        "support; no in-app caller after the workbench page was removed"
+        "support; the page uses `followRun` (the streaming route) instead of polling"
     ),
-    "agentApi.approve": (
-        "the run API's approval endpoint; the in-app approval path is now the chat "
-        "transcript's inline card (`POST /api/chat/tools/execute`), so this stays for "
-        "external callers only"
-    ),
-    "agentApi.cancel": (
-        "the run API's cancel endpoint, external callers only after the workbench page "
-        "was removed"
-    ),
+    # `agentApi.start` and `agentApi.cancel` **left this list** on 2026-12-06: a
+    # conversation inside a project now starts a server-side run and cancels it on
+    # stop (`ui/src/features/chat/projectRun.ts` + the `onStop` handler in
+    # `ChatPage.tsx`). Removing them is the direction that keeps this list honest —
+    # the bidirectional assertion below fails if an entry keeps a reason after it
+    # gained a caller, which is how a freeze list rots into a list of excuses.
+    #
+    # pi and the speech surface no longer appear here at all: pi was removed on
+    # 2026-12-08 and voice on 2026-12-07, so neither has a client method left to
+    # freeze. A future re-introduction must start from AGENTS §2.38/§4.
 }
 
 
@@ -1733,11 +1800,18 @@ def _strip_python_comments(text: str) -> str:
 def _strip_comments(text: str) -> str:
     """Remove `//` and `/* */` comments from TS/TSX source.
 
-    Deliberately simple: it does not understand string literals, so a `//` inside a
-    URL would be truncated. That is acceptable here because the caller only asks
-    "does this identifier appear in executable code" — truncating a string literal
-    can only cause a **false red**, never a false green, and a false red is the
-    direction a gate should fail in.
+    Deliberately simple: it does not program a real lexer, so a `//` inside a
+    *template literal* or a regex literal is still treated as a comment start.
+
+    **The earlier claim that this "can only cause a false red, never a false
+    green" is wrong**, and the correction matters because a gate is trusted on it:
+    a truncated line can hide code that follows the comment marker on the same
+    line. Measured 2026-12-08 — `const u = 'http://x' + '/api/engines/'` became
+    `const u = 'http:` and the forbidden token disappeared. Two mitigations are in
+    place: the scheme is protected by the `(?<![:"'])` lookbehind below (which is
+    what keeps ordinary URL literals intact), and any gate that must not miss a
+    reintroduction also scans for the token in its short form (`api/engines/`)
+    where that is meaningful.
     """
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
     text = re.sub(r"(?m)^\s*//.*$", " ", text)
@@ -1764,6 +1838,19 @@ RUNTIME_ONLY_CONFIG: dict[str, str] = {
     "backend:startup_timeout": "spawn timeout enforced by process_manager",
     "backend:health_check_interval_ms": "health-probe cadence in process_manager",
     "backend:log_buffer_lines": "instance log ring-buffer size",
+    "backend:log_retention_days": (
+        "read by core/log_retention.py at startup and by /api/system/logs/cleanup; "
+        "the page edits the number and renders the cleanup result, but the deletion "
+        "decision is entirely backend-side"
+    ),
+    "backend:embedding_model": (
+        "fallback resolved by core/knowledge_store.effective_embedding_model when a "
+        "knowledge base leaves its own field empty; the page only edits the default"
+    ),
+    "backend:rerank_model": (
+        "fallback resolved by core/knowledge_store.effective_rerank_model when a "
+        "knowledge base leaves its own field empty; the page only edits the default"
+    ),
     "backend:monitor_interval_seconds": "metric sampling cadence in gpu_monitor",
     "backend:monitor_history_seconds": "metric retention window in gpu_monitor",
     "backend:history_max_records": "launch-history trimming in history_store",
@@ -1785,20 +1872,55 @@ RUNTIME_ONLY_CONFIG: dict[str, str] = {
         "never returned to the page: the settings form treats an empty value as "
         "'keep the stored key', so the UI cannot read it back by design"
     ),
+    "backend:web_search_endpoint": (
+        "consumed by web_fetch.gate_reason and the provider implementations. The page "
+        "must **not** read it: availability is delivered as `web_search_available`, "
+        "and inferring it from a non-empty endpoint was exactly the 2026-12 defect "
+        "(the default wikipedia provider needs no endpoint but is fully usable)"
+    ),
     "backend:model_download_max_bytes": "download ceiling in core/model_download.py",
     "backend:model_download_dir": "destination resolved by api/models.py",
     "backend:computer_use_enabled": "every computer-use route 403s while false",
     "backend:computer_use_allowed_apps": "allow-list enforced by core/computer_use.py",
     "backend:computer_use_blocked_apps": "blocked list wins over the allow-list",
-    "backend:computer_use_monitor": "monitor index passed to the driver at capture",
+    "backend:computer_use_monitor": (
+        "the Security tab now edits it, but the backend is still the only consumer: "
+        "api/computer_use.py reads it for both capture and act (the request body can "
+        "no longer override it), and no non-settings UI file reads the value"
+    ),
     "backend:launch_guardrail": "preflight severity decided by core/diagnostics.py",
     "backend:agent_tool_permission": (
         "consumed when a run starts: agent_registry reads it once and stores it on "
         "the run, and agent_batch gates each call from there. The UI only edits it — "
         "reading it per render would let the panel disagree with the run in flight"
     ),
-    "backend:speech_tts_voice": "applied inside the TTS hook from config",
-    "backend:speech_tts_rate": "applied inside the TTS hook from config",
+    # The `backend:pi_*` entries were removed on 2026-12-08 with the integration.
+    # Leaving them here would have been worse than a stale doc: this table is the
+    # allowlist for "a config key no UI reads", so a dead key in it silently
+    # exempts a *future* real key from the gate.
+    # 2.2.1 chat-side settings. The page edits them but must not act on them: the
+    # probe loop lives in the backend, and a second UI-side copy is exactly the
+    # "two truths" this wave removed.
+    "backend:global_system_prompt": (
+        "merged by api/chat.py before the request leaves the backend; the page never "
+        "sends it, so there is exactly one assembly point"
+    ),
+    "backend:context_max_messages": "message-count cap applied in core/chat_proxy.py",
+    "backend:context_truncate_percent": "budget scaling applied in core/chat_proxy.py",
+    "backend:context_compress_model": (
+        "summarisation model name used by core/chat_proxy.py against the local "
+        "instance; the page only edits it"
+    ),
+    "backend:context_compress_threshold": (
+        "compression trigger point read in core/chat_proxy.py"
+    ),
+    "backend:first_token_timeout_ms": (
+        "first-chunk deadline enforced in core/chat_proxy.py (route wiring in api/chat.py)"
+    ),
+    "backend:tool_output_max_chars": (
+        "caps model-facing tool text in core/tool_output.py; the workbench and the "
+        "chat envelope both read it there"
+    ),
     "shell:close_to_tray": "the Rust shell reads it from config.json before the WebView exists",
 }
 
@@ -1930,6 +2052,110 @@ def test_every_launch_call_site_strips_launcher_owned_params():
     deps = (UI_SRC / "features" / "params" / "dependencies.ts").read_text(encoding="utf-8")
     for key in ("'port'", "'host'", "'api_key'", "'cors_origins'", "'log_file'"):
         assert key in deps, f"LAUNCHER_OWNED_KEYS is missing {key}"
+
+    # ------------------------------------------------------------------
+    # The **preview** call site is a second launch-shaped body.
+    #
+    # It used to post `{...values}`, so the preview showed `--port 8080` while
+    # the launch body stripped it — the exact "preview is not what runs" bug.
+    # The assertion is on the call site, next to `paramsApi.buildCommand`, not on
+    # the helper, for the same reason as above.
+    # ------------------------------------------------------------------
+    preview_calls = list(re.finditer(r"paramsApi\.buildCommand\(", page))
+    assert preview_calls, (
+        "ParamsPage no longer previews the command; update this gate rather than "
+        "deleting it"
+    )
+    for match in preview_calls:
+        window = page[max(0, match.start() - 1200) : match.start() + 200]
+        assert "withoutLauncherOwnedKeys" in window, (
+            "the command preview builds its body without `withoutLauncherOwnedKeys`, "
+            "so it can show a `--port`/`--host` the launch request will not send:\n"
+            f"{window.strip()[-600:]}"
+        )
+
+    # An explicit port override is only reachable through the helper's `keep`
+    # option, and only `port` may be kept. This is what keeps "advanced override"
+    # from becoming a back door for `host` or `api_key`.
+    keeps = re.findall(r"keep:\s*\[([^\]]*)\]", page)
+    assert keeps, (
+        "the advanced port override must go through "
+        "`withoutLauncherOwnedKeys(values, { keep: ['port'] })`"
+    )
+    for value in keeps:
+        assert value.replace('"', "'").strip() == "'port'", (
+            "only `port` may be kept as a single-launch override; keeping anything "
+            f"else widens the listener identity: keep: [{value}]"
+        )
+    assert re.search(r"const remembered\s*=\s*withoutLauncherOwnedKeys\(\s*values\s*\)", page), (
+        "the per-model remembered payload must not keep any launcher-owned key "
+        "(`PUT /api/models/defaults` refuses them)"
+    )
+    assert "options?: { keep?: readonly string[] }" in deps, (
+        "the `keep` option must be an explicit allow-list on the helper"
+    )
+
+
+def test_the_launch_handoff_carries_the_created_instance_and_seeds_the_list():
+    """The chat page must bind to the instance a launch just returned.
+
+    Bug report: *"启动后不自动选中模型与地址"* — the user launched a model and the
+    chat page selected a different instance (or none), so the model and endpoint
+    looked "lost". Three mechanisms combined:
+
+    * the launch sites handed over only an id, which cannot supply a model path
+      while the chat page's instance list is still the pre-launch cache;
+    * `ParamsPage` invalidated `['chats']` but not `['chat', 'instances']`, and the
+      instances query has a ~1.5 s `staleTime`, so mounting the chat page could
+      serve the old list without refetching;
+    * `ModelsPage` did not touch the instance list at all;
+    * `ChatPage` only preferred the handoff id when the list already contained it,
+      so a stale conversation binding (or `instanceList[0]`) won the race.
+
+    Like the launcher-owned-keys gate above, this asserts **the call sites**, not the
+    pure selector: `ui/tests/instanceSelection.test.ts` covers the precedence rules,
+    and these lines are what make the data those rules need actually available.
+    """
+    params_page = (UI_SRC / "features" / "params" / "ParamsPage.tsx").read_text(
+        encoding="utf-8"
+    )
+    models_page = (UI_SRC / "features" / "models" / "ModelsPage.tsx").read_text(
+        encoding="utf-8"
+    )
+    chat_page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(
+        encoding="utf-8"
+    )
+
+    for name, source in (("ParamsPage", params_page), ("ModelsPage", models_page)):
+        assert "requestChatInstance(instance)" in source, (
+            f"{name} passes only an instance id to the chat handoff; the whole "
+            "create response is needed so the chat page can show the model/address "
+            "before the instance list refreshes"
+        )
+        assert "rememberLaunchedInstance(client, instance)" in source, (
+            f"{name} does not seed the chat-instance query with the launch "
+            "response; a pre-launch cached list can then win the race and the new "
+            "instance is never selected"
+        )
+
+    assert "selectChatInstance(" in chat_page, (
+        "ChatPage must resolve its instance through `selectChatInstance`, which "
+        "lets a launch target outrank a stale conversation binding while the list "
+        "catches up"
+    )
+    assert "chatInstanceId" not in chat_page, (
+        "ChatPage still reads the removed id-only handoff slot; the slot now "
+        "carries the launch response"
+    )
+    assert "state.takeChatInstance()" not in chat_page, (
+        "the chat handoff must be consumed in an effect, never during render: "
+        "StrictMode renders twice and the first pass would clear the slot the "
+        "second pass needs"
+    )
+    assert "takeChatInstance()" in chat_page, (
+        "ChatPage never consumes the chat handoff, so a launch would be applied "
+        "again on every mount"
+    )
 
 
 def test_browser_specs_do_not_pick_the_last_match_of_an_accessible_name():
@@ -2188,4 +2414,642 @@ def test_the_conversation_detail_load_checks_its_request_generation():
     )
 
 
+def test_the_pi_integration_is_gone_from_every_layer():
+    """pi was removed as a whole on 2026-12-08 — no surface, no backend, no config.
+
+    History, because each stage had a different reason and the next reader will ask:
+
+    1. 2026-12-06: pi was *marked* deprecated but kept, and this test asserted the
+       marking plus a checklist of the three behaviours the native loop lacked.
+    2. 2026-12-07: the panel stopped being mounted (two Agent runtimes in one pane),
+       so only the frontend surface was asserted absent while the backend stayed.
+    3. 2026-12-08: the backend went too. `pi_enabled` had become a switch that wrote
+       to `config.json` and changed nothing, ten `/api/agent/pi/*` routes had zero
+       callers in `ui/src`, and the shutdown hook was the only remaining consumer.
+
+    The direction of this test is now the opposite of what it asserted at stage 2:
+    it used to require AGENTS.md to *name* the checklist; it now requires the whole
+    integration to be absent, because the checklist's precondition (a deliverable
+    capability) no longer applies once the code is gone.
+    """
+    page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
+    # Match the *code*, not the word: ChatPage's comment explains what was removed
+    # (and must, or the next reader re-adds it), so a bare substring check would fail
+    # on a correct file — the same trap this repo hit twice already.
+    assert "import { PiSessionPanel }" not in page, (
+        "the pi panel is imported again; that puts a second transcript with a "
+        "different runtime into the same pane"
+    )
+    assert "<PiSessionPanel" not in page, "the pi panel is rendered again"
+    assert "config.data?.pi_enabled" not in page, (
+        "ChatPage branches on pi_enabled; nothing should read a removed integration"
+    )
+
+    sheet = (UI_SRC / "features" / "settings" / "SettingsSheet.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "PiTab" not in sheet, "the pi settings tab is back"
+    assert "'pi'" not in sheet, "the pi tab id is still in the settings tab union"
+
+    # Backend: the modules, the routes, the shutdown hook and the config keys.
+    backend = REPO_ROOT / "backend"
+    for gone in ("core/agent_pi_service.py", "core/agent_pi_protocol.py"):
+        assert not (backend / gone).exists(), (
+            f"{gone} still exists; the pi integration was removed as a whole"
+        )
+
+    agent_source = (backend / "api" / "agent.py").read_text(encoding="utf-8")
+    assert "/api/agent/pi/" not in agent_source, (
+        "a /api/agent/pi route is registered again; nothing in ui/src calls it"
+    )
+
+    lifecycle = (backend / "api" / "lifecycle.py").read_text(encoding="utf-8")
+    assert "agent_pi_service" not in lifecycle, (
+        "the shutdown hook still imports the removed pi service"
+    )
+
+    config_source = (backend / "config.py").read_text(encoding="utf-8")
+    assert '"pi_enabled"' not in config_source, (
+        "pi_enabled is back in DEFAULT_CONFIG; it was a switch with no reader"
+    )
+    for key in ("pi_executable_path", "pi_agent_dir", "pi_tools",
+                "pi_max_sessions", "pi_restart_limit"):
+        assert f'"{key}"' not in config_source, f"{key} is back in the config"
+
+    # AGENTS.md must still record the decision, or it gets re-proposed.
+    agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    # `"pi" in agents.lower()` would be **tautological** — `pi` is a substring of
+    # `api`, which appears dozens of times. Measured 2026-12-08: replacing every
+    # standalone `pi` token with `XX` still passed. Match the removal statement
+    # instead, which is the fact the reader needs.
+    assert "pi 集成已整条移除" in agents or "pi 已整条移除" in agents, (
+        "AGENTS.md no longer states that pi was removed end to end; the next agent "
+        "will read the remaining mentions as a live integration"
+    )
+
+    # **The client surface too.** The first version of this test checked
+    # ChatPage/SettingsSheet and the backend but not `lib/agent/client.ts`, where
+    # `followPiSession` (a builder for a route that no longer exists) and seven
+    # `Pi*` types survived with zero callers. `test_every_client_method_has_a_caller`
+    # could not see them: it only walks `export const XxxApi = {…}` namespaces and a
+    # bare `export function` is outside its scope.
+    client = (UI_SRC / "lib" / "agent" / "client.ts").read_text(encoding="utf-8")
+    for gone in ("followPiSession", "PiEnvironment", "PiSessionSnapshot",
+                 "PiProvisionResult", "StartPiSessionInput", "PiPromptInput"):
+        assert gone not in client, (
+            f"{gone} is back in lib/agent/client.ts; the pi integration was removed "
+            "end to end, so this is a client for a 404"
+        )
+    api_barrel = (UI_SRC / "lib" / "api" / "index.ts").read_text(encoding="utf-8")
+    assert "from '@/lib/agent/client'" not in api_barrel, (
+        "the API barrel still re-exports pi types from the agent client"
+    )
+
+
+def test_a_project_conversation_takes_the_agent_path_and_an_ungrouped_one_does_not():
+    """The mode switch has to be one predicate, applied at the one send site.
+
+    The product is two things at once: a chatbox and an Agent workbench. The rule is
+    "a conversation inside a project **with a working folder** runs the server-side
+    loop; everything else stays on the lightweight chat path".
+
+    Three ways this can rot, and the gate is written to catch each:
+    - the predicate is inlined at the call site instead of imported (then a second
+      call site is free to disagree),
+    - the branch exists but `startProjectRun` never reaches the run route,
+    - or the chat path stops being reachable at all (a one-sided test passes when
+      **every** conversation became an Agent run).
+    """
+    project_run = (UI_SRC / "features" / "chat" / "projectRun.ts").read_text(
+        encoding="utf-8"
+    )
+    # The predicate: project **and** folder. `working_folder: null` is documented as
+    # "grouping only, no file access", so a project without one has nothing for the
+    # workbench loop to do.
+    assert "export function runsAsAgent" in project_run, "the mode predicate is gone"
+    assert "projectId" in project_run and "toolRoot" in project_run, (
+        "the predicate must consider both halves; either alone changes the product's "
+        "behaviour for a whole class of conversations"
+    )
+
+    page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
+    assert "runsAsAgent({" in page, (
+        "ChatPage does not call the predicate, so the branch was inlined or removed"
+    )
+    # The branch must come **after** the user turn is persisted: a run that starts
+    # before the question is stored would lose it if the run failed to start.
+    send_at = page.index("if (runsAsAgent(")
+    persist_at = page.index("chatsApi.appendMessage(conversationId", 0)
+    assert persist_at < send_at, (
+        "the Agent branch runs before the user turn is persisted; a failed start "
+        "would then lose the question"
+    )
+    # And the chat path must still be there — a gate that only checks "the Agent path
+    # exists" would pass if every conversation became a run.
+    after = page[send_at:]
+    assert "return streamTurn(" in after, (
+        "the chat path is unreachable from `send`; every conversation would now run "
+        "the 24-turn Agent loop, which is the opposite of the intended split"
+    )
+
+
+def test_the_capabilities_users_asked_for_are_reachable_from_the_sidebar():
+    """Three things existed but had no way in; acceptance reported each as missing.
+
+    Measured 2026-12-05 on a deployed build, quoted from the acceptance notes:
+
+    - "左侧侧栏的知识库功能键丢失，只能通过设置页面才能回到知识库管理界面"
+    - "左侧侧栏应补充语音模型对话的进入窗口"
+    - "聊天框应添加如 Unsloth Studio 的语音输入功能键"
+
+    None of these was a missing implementation. `KnowledgePage.tsx` existed and was
+    routable; the Voice settings tab existed; the microphone existed but **rendered
+    only when a speech engine was configured**, so on a fresh install it was absent
+    and the user concluded the feature did not exist. A capability nobody can find is
+    a capability that does not exist — and every unit test passed while it was
+    unreachable, because none of them asked "can the user get here?".
+
+    This asserts the three entry points, in the direction that can rot.
+    """
+    navigation = (UI_SRC / "app" / "navigation.ts").read_text(encoding="utf-8")
+    assert "'knowledge'" in navigation, (
+        "the sidebar model no longer lists knowledge; the page exists but is "
+        "reachable only through Settings, which is how it was reported as missing"
+    )
+
+    sidebar = (UI_SRC / "app" / "Sidebar.tsx").read_text(encoding="utf-8")
+    # 2026-12-07：语音整条移除，所以侧栏的语音入口与麦克风也必须消失。
+    # 反向断言在这里同样重要：留着入口等于给用户一个点开就空的分区。
+    assert 'data-testid="nav-voice"' not in sidebar, (
+        "the sidebar still has a voice entry, but the Voice tab was removed"
+    )
+    assert "openSettings('voice')" not in sidebar
+
+    composer = (UI_SRC / "components" / "chat" / "Composer.tsx").read_text(encoding="utf-8")
+    assert 'data-testid="composer-mic"' not in composer, (
+        "the composer still renders a microphone; speech input no longer exists"
+    )
+    # 注：Composer 里保留了一句说明"麦克风与 onRequestSpeechSetup 引导一起消失"，
+    # 所以断言要落在**代码形态**上（属性/测试 id），不能匹配那个词本身。
+    assert "onRequestSpeechSetup={" not in composer
+    assert "onToggleDictation={" not in composer
+
+
+def test_the_multi_engine_channel_is_gone_from_every_layer():
+    """2026-12-07 产品收窄：只做 llama.cpp，多引擎通道整体移除。
+
+    这条是**反向**断言，且刻意逐层检查。"删掉一个能力"最容易发生的形态是只删
+    界面：设置页的引擎区不见了，但 `POST /api/engines/*` 还在、`engines.json`
+    还在被读、会话里还留着一个永远不会被使用的 `engine_id` 列。那时用户看不到
+    入口，却会在日志与备份里看到这套正在腐烂的东西。
+
+    正反两侧都断言，是因为只测"删掉了"分不清"入口消失了"和"整个能力没了"：
+    llama.cpp 的路径（`runtimes` + `ProcessManager`）必须仍然存在。
+    """
+    backend = REPO_ROOT / "backend"
+    for gone in (
+        "core/engine_registry.py",
+        "core/engine_client.py",
+        "core/tts_service.py",
+        "api/engines.py",
+        "api/tts.py",
+    ):
+        assert not (backend / gone).exists(), (
+            f"{gone} still exists; the multi-engine / voice channel was supposed to be "
+            "removed as a whole, not just hidden from the UI"
+        )
+    for gone in (
+        "features/settings/tabs/VoiceTab.tsx",
+        "features/settings/tabs/SystemTabEngines.tsx",
+        "features/chat/useSpeechInput.ts",
+        "features/chat/useSpeechOutput.ts",
+    ):
+        assert not (UI_SRC / gone).exists(), f"{gone} still exists"
+
+    # The routes themselves must be unregistered, not merely unreferenced.
+    main_source = (backend / "main.py").read_text(encoding="utf-8")
+    for router in ("engines_api", "tts_api"):
+        assert router not in main_source, (
+            f"{router} is still mounted; a live /api/engines or /api/speech route "
+            "behind no UI is dead surface that will rot"
+        )
+
+    # And the capability that stayed must still be wired: llama.cpp instances.
+    assert "instances_api.router" in main_source
+    assert (backend / "core" / "runtime_registry.py").exists()
+    assert (backend / "core" / "process_manager.py").exists()
+
+    # **Residue, not just deleted files.** The checks above catch a module or a
+    # router that came back. They said nothing about the places where the removed
+    # channel survived as *data*: a per-conversation `engine_id`, a request body
+    # field, or a URL builder that would 404. Measured 2026-12-08: all three were
+    # still present after the "removal", and each was a different kind of damage —
+    # `engine_id` could be written into `params_json` and would survive exports and
+    # backups as a binding no code reads; the `ChatTarget` engine branch built a
+    # URL for a route that no longer exists, so the failure would read as "the model
+    # is down".
+    #
+    # **Scan stripped code, not raw text.** The docstrings in this repo explain what
+    # was removed (and must, or the next reader re-adds it), so a substring check on
+    # the raw file fails on a correct implementation — the same trap this project hit
+    # twice already (§2.37, §2.50).
+    def _code(source: str) -> str:
+        # **Reuse `_strip_comments`, which is the string-aware-ish version.**
+        #
+        # The local first version here was `re.sub(r"//[^\n]*", "", source)`, and
+        # it deleted the rest of *any* line containing `//` — including inside a
+        # string literal. Measured 2026-12-08:
+        #
+        #     const base = "http://127.0.0.1:8080"; body.engine_id = 1;
+        #     -> 'const base = "http:\n'      (engine_id invisible)
+        #
+        # Since the removed code WAS a URL builder for a loopback backend, the most
+        # natural re-introduction (`'http://127.0.0.1:' + port + '/api/engines/'`)
+        # was exactly the shape the stripper ate. `_strip_comments` guards the
+        # scheme with `(?<![:"'])` so `://` survives.
+        return _strip_comments(source)
+
+    store_source = (backend / "core" / "chat_store.py").read_text(encoding="utf-8")
+    assert '"engine_id",' not in store_source, (
+        "engine_id is back in chat_store's PARAM_KEYS; a client can persist a "
+        "binding no code reads, and it will ride along in exports"
+    )
+
+    api_code = _code((UI_SRC / "lib" / "api" / "index.ts").read_text(encoding="utf-8"))
+    # Both spellings: the absolute form and the bare path. A builder split across
+    # a base URL and a path (`base + '/api/engines/'`) is exactly how the removed
+    # code looked, and checking only the absolute one leaves the short form as a
+    # way back in.
+    assert "/api/engines/" not in api_code, (
+        "the frontend builds an /api/engines URL again; that route is gone, so the "
+        "call fails in a way that looks like the model died"
+    )
+    assert "api/engines/" not in api_code.replace("/api/engines/", ""), (
+        "the frontend references the removed engines path in another spelling"
+    )
+    assert "kind: 'engine'" not in api_code, "the engine variant of ChatTarget is back"
+
+    agent_code = _code((UI_SRC / "lib" / "agent" / "client.ts").read_text(encoding="utf-8"))
+    assert "engine_id" not in agent_code, (
+        "the agent client still sends engine_id; /api/agent/runs accepts instance_id only"
+    )
+    assert "engineId" not in agent_code, (
+        "StartRunInput still offers an engineId the route cannot honour"
+    )
+
+
+def test_the_all_wallpaper_scope_cannot_hide_the_picture_in_a_conversation():
+    """`wallpaper_scope: "all"` + conversation visibility 0 is a contradiction.
+
+    This is where the two halves meet: the backend default/migration and the
+    renderer's multiplication. A test on either side alone can pass while the pair is
+    still broken — the default was `0` while `App.tsx` correctly applied `min(...)`,
+    and the result was "the wallpaper disappears when I open a chat".
+
+    Both directions are asserted so neither half can drift back.
+    """
+    import config as backend_config
+
+    default = backend_config.DEFAULT_CONFIG
+    assert default["wallpaper_conversation_visibility"] > 0, (
+        "the shipped default is 0 again; paired with scope=all that paints nothing "
+        "on the chat page, which is where every conversation happens"
+    )
+    assert default["wallpaper_scope"] == "all"
+
+    app = (UI_SRC / "app" / "App.tsx").read_text(encoding="utf-8")
+    # The scope decision must come before the conversation alpha, or a scope filter
+    # could be defeated by the multiplication (or vice versa).
+    assert app.index("scopeShowsPicture") < app.index("const effective"), (
+        "the scope filter and the conversation alpha are in the wrong order"
+    )
+    assert "Math.min(visibility, Number.isFinite(conversationVisibility)" in app, (
+        "the conversation alpha must stay a min() of the two, not a replacement"
+    )
+
+
+def test_an_agent_reply_reaches_the_transcript_not_just_the_live_buffer():
+    """A finished run turn must be appended to `messages`, not only to `runLive`.
+
+    2026-12-06 user report: "in a project conversation the reply disappears; leave
+    and come back and it is there, ask again and it disappears again."
+
+    The mechanism was exactly that shape. `onAssistant` wrote the text into the
+    `runLive` buffer, and `onEnd` then cleared that buffer — so the bubble existed
+    only while the run was live. `loadConversation` re-read the row the loop had
+    persisted, which is why navigating away and back "restored" it: the data was
+    never lost, the render path dropped it.
+
+    The assertion is on the **call site**: `onAssistant` must call `setMessages`
+    with an `assistant` role. Merely mentioning `setMessages` elsewhere in the file
+    is not enough (AGENTS §2.22/§2.59 — a gate that greps for a symbol can pass on
+    dead code).
+    """
+    page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
+    start = page.index("onAssistant: (content, reasoning) => {")
+    end = page.index("onApprovalRequested:", start)
+    body = page[start:end]
+    assert "setMessages" in body, (
+        "onAssistant does not append the finished turn to `messages`; the reply will "
+        "vanish when onEnd clears runLive"
+    )
+    assert "role: 'assistant'" in body, (
+        "onAssistant must append an assistant row to the transcript"
+    )
+    # And the buffer must be cleared so the streamed copy is not rendered twice.
+    assert "setRunLive({ content: '', reasoning: '' })" in body, (
+        "the live buffer must be cleared after the row is appended, or the reply "
+        "renders twice"
+    )
+
+
+def test_the_speech_config_keys_are_gone_from_the_config_and_the_client():
+    """2026-12-07：语音与多引擎一起移除，配置层与客户端都不得残留。
+
+    与 `test_the_multi_engine_channel_is_gone_from_every_layer` 互补：那条看文件
+    与路由是否消失，这条看**配置契约**是否还承诺一个已经不存在的能力。
+
+    为什么值得单独钉：`speech_*` 键一旦留在 `DEFAULT_CONFIG` 里，`GET
+    /api/system/config` 就会继续回传它们，设置页的 `AppConfig` 类型也会继续声明
+    它们，于是"语言/朗读/连续对话"看起来仍是可用设置，改完之后没有任何效果。
+    这正是 §2.45 记录的那类"有开关、无实现"缺陷。
+    """
+    config_source = (REPO_ROOT / "backend" / "config.py").read_text(encoding="utf-8")
+    for stale in ('"speech_engine_id"', '"speech_tts_enabled"', '"speech_language"',
+                  '"tts_gpt_sovits_root"'):
+        assert stale not in config_source, (
+            f"{stale} is still a config key; the voice feature it configures is gone"
+        )
+
+    client = (UI_SRC / "lib" / "api" / "index.ts").read_text(encoding="utf-8")
+    for stale in ("speechApi", "ttsApi", "enginesApi"):
+        assert stale not in client, (
+            f"{stale} is still exported by the API client; nothing implements it now"
+        )
+
+
+def test_saving_the_settings_form_registers_the_server_path_and_refreshes_the_list():
+    """A saved `llama_server_path` must reach the Runtimes screen without a re-entry.
+
+    2026-12-06 user report: "after entering the llama-server path in Settings →
+    General, System & engines is out of sync and I have to register it again."
+
+    The backend half is pinned in `test_api_integration` / `test_runtime_path_sync`
+    (save registers the profile, `probe=False`). This is the frontend half: the
+    save must invalidate the runtimes queries, or the Runtimes screen keeps its
+    cached "no runtimes registered yet" and the user concludes they must register.
+    """
+    form = (UI_SRC / "features" / "settings" / "useConfigForm.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "queryKey: ['runtimes']" in form, (
+        "saving the config does not refresh the runtimes list; the Runtimes screen "
+        "will still show the pre-save value"
+    )
+    assert "queryKey: ['runtimes', 'preferences']" in form, (
+        "the default-runtime preference is not refreshed either"
+    )
+    assert "systemRuntimeRegistered" in form, (
+        "nothing tells the user the path was registered (and that its build details "
+        "await a probe), so 'Not probed' reads like a bug"
+    )
+
+
+def _ts_set_members(source: str, name: str) -> set[str] | None:
+    """Members of `const NAME = new Set(['a', 'b'])`, or None if absent.
+
+    Parsed rather than substring-matched: the earlier version asserted the literal
+    line `const CONTRACT_TOOLS = new Set([`, which any reformat defeats, and it
+    compared a hardcoded tuple instead of the two files' actual contents. Adding a
+    member to the backend set only left the gate green (measured 2026-12-08).
+    """
+    match = re.search(
+        rf"const\s+{re.escape(name)}\s*=\s*new\s+Set\(\s*\[(.*?)\]\s*\)", source, re.S
+    )
+    if match is None:
+        return None
+    return set(re.findall(r"['\"]([^'\"]+)['\"]", match.group(1)))
+
+
+def _py_frozenset_members(source: str, name: str) -> set[str] | None:
+    """Members of `NAME = frozenset({"a", "b"})`, or None if absent.
+
+    Only the *assignment* is read, never the docstring: the previous version's
+    `assert f'"{member}"' in backend` was satisfied by prose that mentions the
+    tool name, which is not the same claim as "the set contains it".
+    """
+    match = re.search(
+        rf"^{re.escape(name)}\s*(?::[^=\n]+)?=\s*frozenset\(\s*\{{(.*?)\}}\s*\)",
+        source,
+        re.M | re.S,
+    )
+    if match is None:
+        return None
+    return set(re.findall(r"['\"]([^'\"]+)['\"]", match.group(1)))
+
+
+def test_the_approval_decision_is_the_same_on_both_sides():
+    """The consent dial exists twice; the *sets* must match exactly, both ways.
+
+    `backend/core/tool_permissions.py` is the authority and
+    `ui/src/features/chat/permissions.ts` mirrors it so the chat page can decide
+    whether to render an approval card. The catalogue test above keeps the tool
+    *names* in sync; this keeps the *policy sets* in sync.
+
+    Measured 2026-12-08: the backend's `CONTRACT_TOOLS` (`plan_write` must stop at
+    `request`) had no counterpart in the mirror, so chat rendered no card while the
+    server-side loop would have stopped.
+
+    **Members are parsed, not matched as a literal line.** The first version
+    asserted the exact line `if (CONTRACT_TOOLS.has(options.tool)) return level ===
+    'request';` and a hardcoded `("plan_write",)`. Adding a second member to the
+    backend set alone therefore stayed green — the same defect, one word away.
+    Comparing the two *sets* closes that, and survives reformatting.
+    """
+    backend = (REPO_ROOT / "backend" / "core" / "tool_permissions.py").read_text(
+        encoding="utf-8"
+    )
+    frontend = (UI_SRC / "features" / "chat" / "permissions.ts").read_text(
+        encoding="utf-8"
+    )
+
+    for name in ("NETWORK_TOOLS", "CONTRACT_TOOLS"):
+        backend_members = _py_frozenset_members(backend, name)
+        frontend_members = _ts_set_members(frontend, name)
+        assert backend_members is not None, f"{name} disappeared from tool_permissions.py"
+        assert frontend_members is not None, (
+            f"{name} has no mirror in features/chat/permissions.ts; the chat page "
+            "will render the wrong approval cards"
+        )
+        assert backend_members == frontend_members, (
+            f"{name} drifted: backend-only={sorted(backend_members - frontend_members)}, "
+            f"frontend-only={sorted(frontend_members - backend_members)}"
+        )
+
+    # The contract branch must precede the read branch, or a tool that touches
+    # nothing returns `false` before anyone consults it. Positional, not textual:
+    # reformatting must not be able to satisfy this while behaviour changes.
+    contract_at = frontend.find("CONTRACT_TOOLS.has(")
+    read_at = frontend.find("if (!options.isWrite) return false;")
+    assert contract_at != -1, "the frontend no longer consults CONTRACT_TOOLS"
+    assert read_at != -1, "the read short-circuit is gone; this gate is stale"
+    assert contract_at < read_at, (
+        "the contract-tool check must run BEFORE `if (!options.isWrite) return "
+        "false`, or plan_write never asks at `request`"
+    )
+
+
+def test_no_call_site_guesses_the_risk_level():
+    """`requiresApproval` must receive the backend's risk, never a literal.
+
+    This is the gate the previous version of this file lacked, and its absence is
+    why a real defect survived a green suite: both chat call sites passed
+    `risk: 'write'` unconditionally. Measured 2026-12-08 — the backend grades
+    `run_command(["python","x.py"])` as **high** and `delegate` asks for it, while
+    the page computed "no approval needed" and executed it, then showed the card as
+    "auto-executed". A `delegate` user was promised "ask me about the risky ones"
+    and got silence on exactly those.
+
+    `risk: 'high'` is allowed as the **fail-closed** default for the auto-run loop,
+    which runs before any server preview exists: an unclassified call must behave
+    like a risky one. `'write'`, `'normal'` and `'command'` are refusals — they
+    assert a classification the caller cannot know.
+
+    Source-level because the defect lives at the call site, not in the pure
+    function: `permissions.test.ts` already proves `requiresApproval` is correct,
+    and it was correct the whole time.
+    """
+    allowed_literals = {"high"}
+    offenders: list[str] = []
+    for path in UI_SRC.rglob("*.tsx"):
+        source = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"requiresApproval\(", source):
+            depth, index = 1, match.end()
+            while index < len(source) and depth > 0:
+                if source[index] == "(":
+                    depth += 1
+                elif source[index] == ")":
+                    depth -= 1
+                index += 1
+            call = source[match.end() : index]
+            line = source[: match.start()].count("\n") + 1
+            for literal in re.findall(r"risk:\s*['\"]([^'\"]+)['\"]", call):
+                if literal not in allowed_literals:
+                    offenders.append(f"{path.relative_to(REPO_ROOT)}:{line} risk: '{literal}'")
+    assert not offenders, (
+        "these call sites hardcode a risk level instead of using the backend's "
+        f"classification: {offenders}. Pass `plan.risk` (server preview) or the "
+        "fail-closed 'high' — never a guess."
+    )
+
+
+def test_the_documented_tool_count_matches_the_code():
+    """A number in prose drifts silently; a name set does not.
+
+    The catalogue test above reconciles the two *name tables*, so adding or
+    renaming a tool turns it red. It says nothing about the **counts written in
+    documentation**, and those rotted unnoticed: on 2026-12-08
+    `AGENTS.md`, `docs/ARCHITECTURE.md` and `docs/AGENT_WORKBENCH.md` all said
+    "16 tools" while `agent_declarations.tool_declarations()` returned **19**.
+
+    This is §2.34's blind spot in its purest form: every path, module and command
+    in those documents was real, so the prose passed every existing check, and the
+    only wrong token was the number a reader would use to size the surface.
+
+    Pins the static count only. The conditional extras (`web_search`/`web_fetch`
+    behind the egress gate, `mcp_resource_*` behind `mcp_enabled`) are declared
+    separately per request and are described in prose rather than counted, so they
+    cannot be asserted as a single number here.
+    """
+    import sys
+
+    backend_dir = REPO_ROOT / "backend"
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+    from core import agent_declarations  # noqa: E402
+
+    static = len(agent_declarations.tool_declarations())
+    assert static == 19, (
+        f"the static catalogue is now {static} tools; update the count everywhere "
+        "this gate names — it exists because those documents drifted from 16 to 19 "
+        "unnoticed, and because a previous version of this assertion accepted "
+        "'219 tools' as a match for '19 tools'"
+    )
+
+    # **Every count claim must agree, not just one of them.** The first version
+    # asserted `"19 tools" in text or "19 个内置" in text`, which is satisfied by:
+    #   - a superstring in the same file ("219 tools", "2019 个内置"), and
+    #   - one correct sentence plus one wrong one, which is exactly what happened:
+    #     `AGENTS.md` carried both "19 个内置" and "内置 16 个工具" while the gate
+    #     stayed green, and `README.md` / `README.en.md` were not read at all.
+    #
+    # So every `\d+ tools` / `\d+ 个…内置` / `\d+ in the current static catalogue`
+    # occurrence in the files that describe the surface is collected and required
+    # to equal `static`. A hit that is not about the static catalogue belongs in a
+    # different sentence, not in a different number.
+    claim_patterns = (
+        re.compile(r"(?<![\d.])(\d+)\s+(?:builtin\s+)?tools\b"),
+        # Chinese puts the number either side of the classifier: `19 个内置` and
+        # `静态目录 19 个`. The first version only matched the former, so
+        # `README.md`'s `静态目录 16 个` was invisible to the gate — measured by
+        # re-introducing the 16 and watching the test stay green.
+        re.compile(r"(?<![\d.])(\d+)\s*个(?:静态)?内置"),
+        re.compile(r"(?:静态目录|内置工具)\D{0,6}?(\d+)\s*个"),
+        re.compile(r"(?<![\d.])(\d+)\s+in the current static catalogue"),
+        re.compile(r"(?<![\d.])(\d+)\s*个工具"),
+    )
+    checked: list[str] = []
+    mismatches: list[str] = []
+    for path in (
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "README.en.md",
+        REPO_ROOT / "docs" / "ARCHITECTURE.md",
+        REPO_ROOT / "docs" / "AGENT_WORKBENCH.md",
+    ):
+        text = path.read_text(encoding="utf-8")
+        for pattern in claim_patterns:
+            for number in pattern.findall(text):
+                checked.append(f"{path.relative_to(REPO_ROOT)}: {number}")
+                if int(number) != static:
+                    mismatches.append(f"{path.relative_to(REPO_ROOT)} says {number}")
+
+    assert checked, (
+        "no tool-count claim was found in any document; the scan is broken, not the docs"
+    )
+    assert not mismatches, (
+        f"the static catalogue has {static} tools but: {sorted(set(mismatches))}. "
+        "Every count in these five documents must agree — a reader who sees two "
+        "different numbers cannot tell which is current."
+    )
+
+
+def test_the_readiness_probe_uses_a_fresh_nonce_per_attempt():
+    """The challenge must be single-use, i.e. generated inside the polling loop.
+
+    Third-party audit F8 (2026-12-08): `wait_backend_ready`'s own docstring says
+    "外壳每次探测生成一个新的 256 位 nonce", but the generator sat *outside* the
+    `while` loop — every 500 ms attempt reused one nonce, so a recorded
+    `(nonce, proof)` pair could answer a later poll in the same startup window.
+
+    Asserted structurally because the function needs a real child process to run,
+    and this repo has no Rust-side source-scanning precedent to copy. The property
+    is positional: the generator call must appear between the `while` and its end.
+    """
+    source = (REPO_ROOT / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+    start = source.index("fn wait_backend_ready(")
+    end = source.index("\n}", start)
+    body = source[start:end]
+
+    loop_at = body.index("while start.elapsed() < timeout")
+    nonce_at = body.index("random_session_secret()", loop_at) if "random_session_secret()" in body[loop_at:] else -1
+    assert nonce_at > loop_at, (
+        "the readiness nonce is generated before the polling loop; every attempt "
+        "would share one challenge, which is a replay surface the docstring denies"
+    )
+    # And the digest must be derived from that per-attempt nonce, not a stale one.
+    proof_at = body.index("readiness_proof(", nonce_at)
+    assert proof_at > nonce_at, (
+        "readiness_proof is computed from a nonce generated elsewhere"
+    )
 

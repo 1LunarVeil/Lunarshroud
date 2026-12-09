@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { detectLocale, setLocale as persistLocale, type Locale } from '@/lib/i18n';
+import { systemApi } from '@/lib/api';
 
 /**
  * UI state that is not server data.
@@ -149,6 +150,14 @@ interface UiState {
    * what a keyboard user presses.
    */
   modelPickerOpen: boolean;
+  /**
+   * The Ctrl+K command palette.
+   *
+   * Store-backed so the shell's shortcut dispatcher can toggle it; the palette
+   * used to own the keydown listener itself, which made the binding a second
+   * hardcoded copy next to the settings page.
+   */
+  commandPaletteOpen: boolean;
   /** 'config' = how this conversation generates, 'integrations' = what the model can use. */
   chatRightView: 'config' | 'integrations';
   /**
@@ -174,6 +183,16 @@ interface UiState {
 
   navigate: (page: PageId) => void;
   setThemePreference: (preference: ThemePreference) => void;
+  /**
+   * Seed the theme from `GET /api/system/config` on startup.
+   *
+   * The backend key existed since the first release and nothing read or wrote it.
+   * A machine with no stored local preference adopts the backend value (so a
+   * theme follows the user between machines, like the layout widths); a machine
+   * that *has* dragged its own theme keeps it, which is what makes this
+   * non-destructive and keeps the old local behaviour as the fallback.
+   */
+  hydrateThemeFromConfig: (theme: unknown) => void;
   syncResolvedTheme: () => void;
   setLocale: (locale: Locale) => void;
   setSidebarWidth: (width: number) => void;
@@ -186,6 +205,7 @@ interface UiState {
     navOrder?: string[];
   }) => void;
   setSettingsOpen: (open: boolean) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
   setModelPickerOpen: (open: boolean) => void;
   openSettings: (tab?: string) => void;
   setChatRightView: (view: 'config' | 'integrations') => void;
@@ -204,6 +224,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   inspectorOpen: readBool(STORAGE.inspectorOpen, false),
   settingsOpen: false,
   settingsTab: 'general',
+  commandPaletteOpen: false,
   modelPickerOpen: false,
   chatRightView: (() => {
     try {
@@ -235,6 +256,19 @@ export const useUiStore = create<UiState>((set, get) => ({
   setThemePreference: (preference) => {
     write(STORAGE.theme, preference);
     set({ themePreference: preference, resolvedTheme: resolveTheme(preference) });
+    // Persist to the backend as well: the key is the cross-machine truth, the
+    // localStorage copy is what paints before the fetch resolves. A failed write
+    // must not undo the local switch — the user's click already happened.
+    void systemApi.updateConfig({ theme: preference }).catch(() => undefined);
+  },
+
+  hydrateThemeFromConfig: (theme) => {
+    if (hasStored(STORAGE.theme)) return;
+    if (theme !== 'light' && theme !== 'dark' && theme !== 'system') return;
+    // Not mirrored into localStorage, for the same reason as the layout widths:
+    // keeping the key absent lets the backend stay authoritative until the user
+    // actually chooses a theme on this machine.
+    set({ themePreference: theme, resolvedTheme: resolveTheme(theme) });
   },
 
   /** Called by the media-query listener when the OS preference changes. */
@@ -322,6 +356,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   setSettingsOpen: (open) => set({ settingsOpen: open }),
+  setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
   setModelPickerOpen: (open) => set({ modelPickerOpen: open }),
 
   openSettings: (tab) => set(tab ? { settingsOpen: true, settingsTab: tab } : { settingsOpen: true }),

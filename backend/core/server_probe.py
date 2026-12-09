@@ -589,6 +589,9 @@ def _run(exe: str, args: list[str], timeout: float) -> str:
     """
     process = subprocess.Popen(  # noqa: S603 - 参数来自本地配置，非用户输入拼接
         [exe, *args],
+        # 探测对象可能是包装脚本：不继承启动器的 stdin，免得一个等输入的
+        # 脚本卡在 `pause` / `set /p` 上（stdin 永远不会有数据）。
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         # 子进程的 CWD 设成 exe 自己的目录：继承后端的 CWD 会让 DLL 搜索序里
@@ -608,7 +611,17 @@ def _run(exe: str, args: list[str], timeout: float) -> str:
         try:
             stdout, stderr = process.communicate(timeout=5)
         except subprocess.TimeoutExpired:
-            # 树已杀还收不到 EOF（理论上不该发生）：封掉管道，绝不无限等
+            # 树已杀还收不到 EOF：先确保进程真的死了并回收句柄（否则留下一个
+            # 既没 wait 也没人管的 Popen，句柄随每次探测泄漏），再封掉管道。
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
             stdout, stderr = b"", b""
             for stream in (process.stdout, process.stderr):
                 if stream is not None:

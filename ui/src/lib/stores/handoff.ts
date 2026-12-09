@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { Instance } from '@/lib/api/types';
 
 /**
  * Cross-page handoff state.
@@ -15,8 +16,14 @@ import { create } from 'zustand';
 interface HandoffState {
   /** Model the parameter editor should open with. */
   modelPath: string | null;
-  /** Instance the chat page should switch to. */
-  chatInstanceId: string | null;
+  /**
+   * Instance the chat page should switch to.
+   *
+   * The **whole launch response**, not just its id: the chat page has to show the
+   * model path and address even while its instance list is still the pre-launch
+   * cache (the list query has a 1.5 s staleTime and is not refetched by navigation).
+   */
+  chatInstance: Instance | null;
   /** Ask the chat page to start a new conversation. */
   newChat: boolean;
   /** Instance the logs view should select. */
@@ -24,8 +31,8 @@ interface HandoffState {
 
   requestModel: (path: string) => void;
   takeModel: () => string | null;
-  requestChatInstance: (id: string) => void;
-  takeChatInstance: () => string | null;
+  requestChatInstance: (instance: Instance) => void;
+  takeChatInstance: () => Instance | null;
   requestNewChat: () => void;
   takeNewChat: () => boolean;
   requestLogs: (id: string) => void;
@@ -34,7 +41,7 @@ interface HandoffState {
 
 export const useHandoffStore = create<HandoffState>((set, get) => ({
   modelPath: null,
-  chatInstanceId: null,
+  chatInstance: null,
   newChat: false,
   logsInstanceId: null,
 
@@ -45,10 +52,10 @@ export const useHandoffStore = create<HandoffState>((set, get) => ({
     return value;
   },
 
-  requestChatInstance: (id) => set({ chatInstanceId: id }),
+  requestChatInstance: (instance) => set({ chatInstance: instance }),
   takeChatInstance: () => {
-    const value = get().chatInstanceId;
-    if (value !== null) set({ chatInstanceId: null });
+    const value = get().chatInstance;
+    if (value !== null) set({ chatInstance: null });
     return value;
   },
 

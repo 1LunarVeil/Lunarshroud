@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Citation, ChatToolCall } from '@/lib/api/types';
 import { streamChatCompletion } from '@/lib/api';
 import {
@@ -12,7 +12,7 @@ import {
 import { buildMessagePayloadContent, type AttachmentKind } from '@/lib/ported/attachments';
 import { CHAT_TOOLS_NEEDING_ROOT, chatToolDeclarations } from '@/lib/ported/chatTools';
 import { thinkingTemplateArgs } from '@/features/chat/settings';
-import { decodeKnowledgeNotes, decodeSources } from '@/features/chat/streamHeaders';
+import { decodeContextNotes, decodeKnowledgeNotes, decodeSources } from '@/features/chat/streamHeaders';
 import { knowledgeRequestFields } from '@/features/chat/knowledgeSelection';
 import { chatApi } from '@/lib/api';
 
@@ -52,6 +52,8 @@ export interface StreamOutcome {
   knowledgeNotes: string[];
   knowledge: 'hit' | 'miss' | null;
   droppedTurns: number;
+  /** Why the sent history was trimmed (`X-LunarShroud-Context-Note`); `[]` usually. */
+  contextNotes: string[];
   stopped: boolean;
   error: string | null;
   /** True when reasoning consumed the whole completion budget and content is empty. */
@@ -98,7 +100,11 @@ export interface StreamRequest {
   /** Offer write/command tools for this turn (conversation-level opt-in). */
   /** Offer `web_search` / `web_fetch`. Requires the backend setting as well. */
   webSearchEnabled?: boolean;
-  webSearchConfigured?: boolean;
+  /**
+   * 后端报告的联网搜索可用性（`/api/system/config` 的 `web_search_available`）。
+   * 判定来自 `core.web_fetch.gate_reason()`；本模块不自行推断端点。
+   */
+  webSearchAvailable?: boolean;
   /**
    * The conversation's tool allow-list (`params.enabled_tools`).
    * `null`/absent = no restriction; `[]` = declare no tools at all.
@@ -134,6 +140,21 @@ export function useChatStream() {
   const [elapsed, setElapsed] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
   const stopRequested = useRef(false);
+
+  /*
+    **A stream belongs to the page that started it.** This is a hook, not a store,
+    precisely so navigating away ends it; without a cleanup the fetch, its reader and
+    the per-frame render loop kept running off-screen for the rest of the session
+    (the user saw a reply continue after leaving chat, and the request held the
+    connection). The in-flight `run` sees the abort in its read loop, takes the
+    `stopRequested` branch, and still resolves its `finally`.
+  */
+  useEffect(() => {
+    return () => {
+      stopRequested.current = true;
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const stop = useCallback(() => {
     stopRequested.current = true;
@@ -179,7 +200,7 @@ export function useChatStream() {
         declaredTools: request.declaredTools,
         toolRoot: request.toolRoot,
         webSearchEnabled: request.webSearchEnabled,
-        webSearchConfigured: request.webSearchConfigured,
+        webSearchAvailable: request.webSearchAvailable,
         enabledTools: request.enabledTools ?? null,
       });
       const body: Record<string, unknown> = {
@@ -242,6 +263,7 @@ export function useChatStream() {
       let knowledgeNotes: string[] = [];
       let knowledge: 'hit' | 'miss' | null = null;
       let droppedTurns = 0;
+      let contextNotes: string[] = [];
 
       // One render per frame instead of one per token.
       let frame: number | null = null;
@@ -262,9 +284,13 @@ export function useChatStream() {
       };
 
       try {
-        const response = await streamChatCompletion(request.instanceId, body, {
-          signal: controller.signal,
-        });
+        const response = await streamChatCompletion(
+          request.instanceId,
+          body,
+          {
+            signal: controller.signal,
+          },
+        );
 
         citations = decodeSources(response.headers.get('x-lunarshroud-sources'));
         /*
@@ -281,6 +307,9 @@ export function useChatStream() {
         knowledge = knowledgeHeader === 'hit' || knowledgeHeader === 'miss' ? knowledgeHeader : null;
         const dropped = Number(response.headers.get('x-lunarshroud-dropped-turns') ?? 0);
         droppedTurns = Number.isFinite(dropped) ? dropped : 0;
+        contextNotes = decodeContextNotes(
+          response.headers.get('x-lunarshroud-context-note'),
+        );
 
         const reader = response.body?.getReader();
         if (!reader) throw new Error('response has no body');
@@ -360,6 +389,7 @@ export function useChatStream() {
         knowledgeNotes,
         knowledge,
         droppedTurns,
+        contextNotes,
         stopped: stopRequested.current,
         error: errorMessage,
         thinkingExhausted,
@@ -408,7 +438,15 @@ export function useChatStream() {
             ? { enabled_mcp_servers: options.enabledMcpServers }
             : {}),
         });
-        return { ok: result.ok, content: String(result.result ?? result.error ?? '') };
+        const raw = result.result ?? result.error ?? '';
+        // Structured results are JSON-serialised, not `String()`-ed: the latter
+        // produced the literal "[object Object]" and handed the model nothing
+        // usable. The backend caps the serialised text at `tool_output_max_chars`,
+        // so this is also the bounded value that goes back into the transcript.
+        return {
+          ok: result.ok,
+          content: typeof raw === 'string' ? raw : JSON.stringify(raw),
+        };
       } catch (error) {
         return {
           ok: false as const,

@@ -84,6 +84,14 @@ const APPEARANCE_KEYS = [
   // exports a theme at 120% expects the import to land at 120%. `test_the_
   // appearance_profile_exports_only_real_config_keys` proves the key is real.
   'ui_scale',
+  // Density and code rendering are part of "how the interface looks" too. The
+  // code defaults travel with a theme profile so an imported profile reproduces
+  // the transcript, not just the chrome around it.
+  'ui_density',
+  'code_theme',
+  'code_line_numbers',
+  'code_wrap',
+  'code_ligatures',
 ] as const;
 
 function pickAppearance(config: Partial<AppConfig>): Record<string, unknown> {
@@ -617,6 +625,72 @@ export function AppearanceTab() {
         </p>
       </fieldset>
 
+      {/*
+        Density and code rendering. `ui_density` is a second, narrower axis than
+        `ui_scale`: scale changes the size of everything, density only tightens the
+        spacing/control tokens (`tokens.css`), so type size stays where the user
+        put it. Code options are seeded into every block by `App`; the per-block
+        wrap button still overrides them for that one block.
+      */}
+      <fieldset className="flex flex-col gap-3">
+        <legend className="mb-1 text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
+          {translate('settings.density')}
+        </legend>
+        <Field
+          label={translate('settings.densityMode')}
+          hint={translate('settings.densityHelp')}
+          htmlFor="settings-ui-density"
+        >
+          <select
+            id="settings-ui-density"
+            data-testid="ui-density"
+            value={String(draft.ui_density ?? 'comfortable')}
+            onChange={(event) => patch({ ui_density: event.target.value as AppConfig['ui_density'] })}
+            className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-sm)] outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+          >
+            <option value="comfortable">{translate('settings.densityComfortable')}</option>
+            <option value="compact">{translate('settings.densityCompact')}</option>
+          </select>
+        </Field>
+
+        <Field
+          label={translate('settings.codeTheme')}
+          hint={translate('settings.codeThemeHelp')}
+          htmlFor="settings-code-theme"
+        >
+          <select
+            id="settings-code-theme"
+            data-testid="code-theme"
+            value={String(draft.code_theme ?? 'auto')}
+            onChange={(event) => patch({ code_theme: event.target.value as AppConfig['code_theme'] })}
+            className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-sm)] outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+          >
+            <option value="auto">{translate('settings.codeThemeAuto')}</option>
+            <option value="light">{translate('settings.codeThemeLight')}</option>
+            <option value="dark">{translate('settings.codeThemeDark')}</option>
+          </select>
+        </Field>
+
+        <Switch
+          checked={draft.code_line_numbers === true}
+          onCheckedChange={(next) => patch({ code_line_numbers: next })}
+          label={translate('settings.codeLineNumbers')}
+          description={translate('settings.codeLineNumbersHelp')}
+        />
+        <Switch
+          checked={draft.code_wrap === true}
+          onCheckedChange={(next) => patch({ code_wrap: next })}
+          label={translate('settings.codeWrap')}
+          description={translate('settings.codeWrapHelp')}
+        />
+        <Switch
+          checked={draft.code_ligatures !== false}
+          onCheckedChange={(next) => patch({ code_ligatures: next })}
+          label={translate('settings.codeLigatures')}
+          description={translate('settings.codeLigaturesHelp')}
+        />
+      </fieldset>
+
       <section className="flex flex-col gap-4 border-t border-[var(--border)] pt-5">
         <SectionHeader title={translate('settings.identityTitle')} />
         <div className="grid gap-4 sm:grid-cols-2">
@@ -667,7 +741,7 @@ export function AppearanceTab() {
         <WallpaperField
           image={draft.chat_background_image}
           visibility={Number(draft.wallpaper_visibility ?? 70)}
-          conversationVisibility={Number(draft.wallpaper_conversation_visibility ?? 0)}
+          conversationVisibility={Number(draft.wallpaper_conversation_visibility ?? 70)}
           blur={Number(draft.chat_background_blur ?? 0)}
           fit={String(draft.wallpaper_fit ?? 'cover')}
           position={String(draft.wallpaper_position ?? 'center')}

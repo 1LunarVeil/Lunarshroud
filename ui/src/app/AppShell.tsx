@@ -8,6 +8,7 @@ import { useInstanceStore } from '@/lib/stores/instances';
 import { useHandoffStore } from '@/lib/stores/handoff';
 import { localizeBackendError, translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
+import { useShortcutBindings, formatBinding } from '@/lib/shortcuts';
 import { Sidebar } from '@/app/Sidebar';
 import { Toolbar } from '@/app/Toolbar';
 import { StatusBar } from '@/app/StatusBar';
@@ -63,6 +64,16 @@ export function AppShell() {
   const storeWidth = useUiStore((state) => state.sidebarWidth);
   const setWidth = useUiStore((state) => state.setSidebarWidth);
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
+  /**
+   * The remappable global chords, read from the backend catalogue.
+   *
+   * One listener for the whole shell: the command palette, the sidebar and the
+   * model picker used to register their own hardcoded handlers, which is how the
+   * Shortcuts tab could advertise a key nothing listened for. `matches` closes
+   * over the stored values, so saving a new binding changes behaviour without a
+   * reload.
+   */
+  const { bindings: shortcutBindings, matches: matchesShortcut } = useShortcutBindings();
 
   /**
    * Width bounds come from the backend that *enforces* them.
@@ -141,6 +152,16 @@ export function AppShell() {
    * On pointer-up, not on every move: a write per pointermove would issue dozens
    * of PUTs per second. A failure here is **not** cosmetic — it is the difference
    * between "your layout comes back next launch" and "it silently didn't save".
+   *
+   * **The payload is rounded at this call site because the backend stores integer
+   * pixels.** `validate_config` rejects a fractional `chat_sidebar_width`
+   * ("must be an integer"), while both sources of the value are fractional: the
+   * drag computes `clientX / currentScale()`, and a `localStorage` value written
+   * by an older build can be fractional too (measured in the 2.2.1 portable
+   * profile: 264.7249450683594). Rounding only in the drag handler would still
+   * fail on the very first click of the resize handle — pointerdown+pointerup
+   * with no pointermove persists the legacy store value as-is, and the whole
+   * settings write came back 400.
    */
   const saveWidth = useMutation({
     mutationFn: (body: { chat_sidebar_width: number }) => systemApi.updateConfig(body),
@@ -158,12 +179,18 @@ export function AppShell() {
        * in **CSS** px, while the width we store is logical (rendered size ÷
        * scale). Using `clientX` directly at 140% would set a logical width 1.4×
        * the pointer distance and the edge would run away from the cursor.
+       *
+       * Rounded so the value the settings tab shows, the value mirrored into
+       * `localStorage`, and the value persisted on pointer-up all speak the same
+       * integer-pixel unit the backend validates.
        */
-      setWidth(clampToLimits(event.clientX / currentScale()));
+      setWidth(Math.round(clampToLimits(event.clientX / currentScale())));
     };
     const onUp = () => {
       if (dragging.current) {
-        saveWidth.mutate({ chat_sidebar_width: useUiStore.getState().sidebarWidth });
+        saveWidth.mutate({
+          chat_sidebar_width: Math.round(useUiStore.getState().sidebarWidth),
+        });
       }
       dragging.current = false;
       document.body.style.cursor = '';
@@ -180,22 +207,37 @@ export function AppShell() {
   }, [setWidth, saveWidth, limits.data]);
 
   /**
-   * Ctrl/Cmd+B toggles the sidebar.
+   * Global shortcuts, one dispatcher.
    *
-   * The Shortcuts tab has listed this since the setting existed; nothing listened
-   * for it. Shell-level because it must work from every page and inside the
-   * parameter editor (where there is a modal, but the shortcut is not a form key).
+   * The keys are not literals here: each branch asks `matchesShortcut`, which
+   * compares against the value the backend stored. The order is the catalogue
+   * order, and a conflict is refused at save time, so two branches cannot both
+   * claim one chord.
    */
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
-      if (event.key.toLowerCase() !== 'b') return;
-      event.preventDefault();
-      useUiStore.getState().setSidebarCollapsed(!useUiStore.getState().sidebarCollapsed);
+      if (event.repeat) return;
+      if (matchesShortcut('command_palette', event)) {
+        event.preventDefault();
+        const store = useUiStore.getState();
+        store.setCommandPaletteOpen(!store.commandPaletteOpen);
+        return;
+      }
+      if (matchesShortcut('toggle_sidebar', event)) {
+        event.preventDefault();
+        const store = useUiStore.getState();
+        store.setSidebarCollapsed(!store.sidebarCollapsed);
+        return;
+      }
+      if (matchesShortcut('model_picker', event)) {
+        event.preventDefault();
+        const store = useUiStore.getState();
+        store.setModelPickerOpen(!store.modelPickerOpen);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [matchesShortcut]);
 
   /*
     The shell's ground is `--shell-ground`, not `--canvas` directly.
@@ -214,12 +256,16 @@ export function AppShell() {
       <Toolbar />
       <div className="flex min-h-0 min-w-0 flex-1">
         {collapsed ? (
-          <div className="flex w-[var(--sidebar-rail-w)] shrink-0 flex-col items-center border-e border-[var(--border)] bg-[var(--panel)] pt-2">
+          <div className="material-backdrop flex w-[var(--sidebar-rail-w)] shrink-0 flex-col items-center bg-[var(--panel)] pt-2">
             <button
               type="button"
               onClick={() => setCollapsed(false)}
               aria-label={translate('sidebar.expand')}
-              title={`${translate('sidebar.expand')} · Ctrl+B`}
+              title={
+                shortcutBindings.toggle_sidebar
+                  ? `${translate('sidebar.expand')} · ${formatBinding(shortcutBindings.toggle_sidebar)}`
+                  : translate('sidebar.expand')
+              }
               className={cn(
                 'grid size-8 place-items-center rounded-[var(--radius-sm)] text-[length:var(--text-sm)] text-[var(--text-secondary)]',
                 'hover:bg-[var(--hover)] hover:text-[var(--text)]',
@@ -269,10 +315,10 @@ export function AppShell() {
                 // range exactly as a drag would; `width` is already clamped.
                 if (event.key === 'ArrowLeft') {
                   event.preventDefault();
-                  setWidth(clampToLimits(width - 16));
+                  setWidth(Math.round(clampToLimits(width - 16)));
                 } else if (event.key === 'ArrowRight') {
                   event.preventDefault();
-                  setWidth(clampToLimits(width + 16));
+                  setWidth(Math.round(clampToLimits(width + 16)));
                 }
               }}
               className={cn(
@@ -299,25 +345,32 @@ export function AppShell() {
         )}
 
         {/*
-          **The chat surface rounds its own corners; nothing is lifted off the page.**
+          **The content pane is the window's own surface, rounded at the seam.**
 
-          An earlier revision wrapped every page in a bordered, shadowed card with an
-          8px inset. That was the wrong reading of "give the chat box rounded
-          corners": it detached the content into a floating panel and painted an
-          opaque `--chat-well` card over the wallpaper, so the picture showed only in
-          the 8px gutter around it — a grey overlay with the image peeking out.
-          (Measured 2026-11-29, from the user's own screenshot.)
+          The user asked for a curved left edge on the chat area ("聊天框的左侧是否
+          可以引入弧度设计") and then rejected what was built: "**并非添加有圆弧设计的
+          蒙版，而是直接将原生的界面边角改成圆弧设计**". That distinction is the whole
+          point of this markup, so both halves are spelled out.
 
-          What was asked for is a **rounded chat surface**, so the radius belongs to
-          the surfaces themselves:
-          - the transcript/composer area rounds its top-left and bottom-left corners,
-            where it meets the sidebar (`--radius-pane`);
-          - no border, no shadow, no inset — the pane is the page, not a card on it;
-          - the ground stays transparent while a wallpaper is on so the picture is
-            visible **through** the chat area, which is what `wallpaper_visibility`
-            and `wallpaper_conversation_visibility` are for.
+          Rejected: an **inset, floating card** — `m-1.5` plus a border and a drop
+          shadow. It rounds the corners, but it also lifts the transcript off the
+          window and puts a lit rim around it, which reads as a veil laid over the
+          page. Two earlier revisions went further in the same wrong direction (an
+          opaque plate, then no card at all); the measurements are in the review log.
+
+          Kept: the **pane is flush** with the sidebar and the window edges, and the
+          curve is applied to the pane's own start-side corners. There is no inset,
+          no shadow and no rim, so what the user sees is the interface itself having
+          a rounded corner rather than a card sitting on top of it. `rounded-s-*` is
+          the logical property, so it follows the writing direction instead of
+          assuming LTR. The 1px start border stays as the seam between the panel
+          column and the content — it is a divider, not a frame.
+
+          `.material-pane` still supplies a translucent token tint, so the wallpaper
+          reads through the pane continuously from the sidebar. The arc is a shape,
+          never a veil.
         */}
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <main className="material-pane relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-s-[var(--radius-pane)] border-s border-[var(--material-edge)]">
           <PageHost />
         </main>
       </div>
@@ -330,9 +383,10 @@ export function AppShell() {
 }
 
 /**
- * Ctrl+L model picker, mounted once for the whole window.
+ * The model picker dialog, mounted once for the whole window.
  *
- * Selecting a model writes the handoff slot and navigates to the parameter page,
+ * Its opening chord is dispatched by the shell's single shortcut listener above;
+ * selecting a model writes the handoff slot and navigates to the parameter page,
  * which is where a model actually gets launched.
  */
 function ModelPicker() {
@@ -340,17 +394,6 @@ function ModelPicker() {
   const setOpen = useUiStore((state) => state.setModelPickerOpen);
   const navigate = useUiStore((state) => state.navigate);
   const requestModel = useHandoffStore((state) => state.requestModel);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'l') {
-        event.preventDefault();
-        useUiStore.getState().setModelPickerOpen(!useUiStore.getState().modelPickerOpen);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
 
   return (
     <ModelPickerDialog

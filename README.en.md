@@ -5,21 +5,30 @@
 LunarShroud is an **all-in-one AI workbench and local model launcher for
 Windows** (AI 全能工作台兼本地模型启动器), with full agent and AI chatbot
 capabilities: bring your own llama.cpp build and GGUF models. No account, no
-network access, all data stays on the machine. Built with Tauri, FastAPI and
-React 19 + TypeScript. It ships a native streaming Chat, an agent workbench
-with per-call approval (16 built-in tools, MCP servers and local tool packs),
+telemetry, and data and inference stay on the machine by default; web search
+ships on and every outbound call is approved individually. Built with Tauri, FastAPI and
+React 19 + TypeScript. It ships a native streaming Chat with agent tools in the
+conversation (built-in tools, MCP servers and local tool packs; per-call approval),
 a composer that doubles as the per-conversation capability control surface
-(tools / web search / knowledge base pills, plus a tool-permission dial), parameter editing
+(four pills: permission / tools / web search / knowledge base), parameter editing
 (including "remember settings for this model"), multi-instance management, live logs, resource monitoring, launch
 history, a local knowledge base / RAG, a local OpenAI-compatible API server,
-external engines (vLLM / SGLang), local backup and a tray lifecycle.
+local backup and a tray lifecycle.
 
-> Current version: `2.1.1`. The **only release channel is the portable zip**
-> (`LunarShroud-2.1.1-portable-x64.zip`, unzip and run); no installer ships, and
-> none is built. Artifacts are **not code-signed**; verify the SHA-256 from
-> the release page before running. See [docs/RELEASE.md](docs/RELEASE.md).
+Inference has **exactly one path: llama.cpp / llama-server** (product narrowing,
+2026-12-07). The multi-engine registry and voice (STT/TTS) were removed as a whole;
+see [docs/ENGINES.md](docs/ENGINES.md) for the reasoning and what replaced them.
+
+> Current version: `2.2.1`. This round is a **continuing adjustment** (defect
+> fixes, repository sweep, UI and capability restoration): **no new portable zip
+> was published**. The most recently *published* portable package is still `2.1.1`
+> (`LunarShroud-2.1.1-portable-x64.zip`, unzip and run). While the version is
+> still settling, a locally built `2.2.1` zip is a verification artifact, not a
+> release. No installer ships, and none is built. Published artifacts are **not
+> code-signed**; verify the SHA-256 from the release page before running. See
+> [docs/RELEASE.md](docs/RELEASE.md).
 >
-> Positioning: `2.1.1` means **feature-complete and usable daily**, not an
+> Positioning: `2.2.1` means **feature-complete and usable daily**, not an
 > unqualified "production-grade stable". The **8-hour soak and the
 > multi-hardware matrix are not done** (a 4-hour real-model soak passed), and
 > the unsigned package still triggers SmartScreen's unknown-publisher prompt.
@@ -45,23 +54,31 @@ external engines (vLLM / SGLang), local backup and a tray lifecycle.
 - **Model library:** GGUF capability probing (native context, MTP, mmproj), VRAM
   estimation, companion-file detection, and an optional `model.yaml` /
   `manifest.json` editor.
-- **Presets:** import, export, clone, compare, and launch history.
+- **Per-model remembered settings:** each model's launch parameters come back next
+  time. (The preset feature was removed on 2026-11-29; launch history remains.)
 - **Native Chat:** local conversations (`chats.db`), SSE streaming,
   stop/regenerate, message editing and branching, context usage, local text
   attachments, conversation search, Markdown export; the WebUI
   is available as a fallback.
+- **How a reply is drawn:** thinking and tool calls fold into one collapsible run
+  instead of one full-width card per call; a knowledge-base search shows the
+  document name, page and section, a command shows its arguments and output, a web
+  result shows its title and host. Prose supports Markdown tables (copy / export
+  CSV), KaTeX formulas, Shiki syntax highlighting, and ` ```mermaid ` flow and
+  sequence diagrams — loaded on demand, so a conversation with no diagram never
+  downloads the renderer.
 - **One-click stop** next to the model capsule in the title bar — no need to
-  switch to the dashboard.
+  switch to the observability page.
 - **Local API gateway:** an OpenAI-compatible server on its own port with an
   on/off switch, port and Bearer key, origin allow-listing, and live request
   logs you can export.
 - **17 settings sections**, in four groups with a search box: **Personal**
-  (Profile / General / Appearance / Chat / Voice / Shortcuts), **Connections** (Local API
+  (Profile / General / Appearance / Chat / Shortcuts), **Connections** (Local API
   server / Server & ports / System & engines), **Capabilities** (Knowledge base /
-  Scheduled tasks / Usage), **Data & diagnostics** (Security / Data / Developer /
-  About). System & engines covers live CPU/memory/VRAM and data-directory size,
-  llama-server runtime registration and probing, and the external engine
-  registry.
+  Web search / Tools & MCP / Scheduled tasks / Usage), **Data & diagnostics**
+  (Security / Data / Developer / About). System & engines covers live
+  CPU/memory/VRAM and data-directory size, plus llama-server runtime
+  registration, probing and device enumeration.
 - **Chat inspector** on the right: instance, knowledge base, system prompt,
   thinking mode, sampling, tool folder (also authorizable from the composer's tools
   icon), plus per-conversation web search and memory toggles.
@@ -74,16 +91,20 @@ external engines (vLLM / SGLang), local backup and a tray lifecycle.
   means search works), while a user-supplied loopback endpoint bypasses it.
   `web_fetch` reads one URL's text under the same gate and refuses link-local /
   cloud-metadata addresses.
-- **Agent tools + MCP + tool packs.** 16 built-in tools (file read/write,
-  directory search, shell-free commands, persistent memory notes) all resolve
-  inside the authorized folder; MCP servers (stdio / SSE / streamableHttp) and
-  the local tool directory (`DATA_DIR/tools`) are off by default and configured
+- **Agent tools + MCP + tool packs.** The built-in tool set (19 in the current
+  static catalogue, and expanding) — file read/write,
+  directory search, shell-free commands, persistent memory notes — all resolves
+  inside the authorized folder and is available by default. MCP servers
+  (stdio / SSE / streamableHttp) and the local tool
+  directory (`DATA_DIR/tools`) are off by default and configured
   entirely by you; MCP calls always grade as highest-risk and ask every time.
   See [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md).
-- **The composer is the control surface.** Three pills above the chat input
-  (tools / web search / knowledge base) plus a tool-permission dial manage what
+- **The composer is the control surface.** Four pills above the chat input
+  (permission / tools / web search / knowledge base) manage what
   this conversation may reach — the same conversation record the inspector
-  writes. The tools pill also owns the authorized-folder picker, next to the
+  writes. The web-search pill is always shown; when unavailable it renders
+  `aria-disabled` with the backend's reason and opens the settings on click.
+  The tools pill also owns the authorized-folder picker, next to the
   filesystem tools it unlocks. A live status strip reports in-flight tool calls,
   and approval cards offer "always allow this tool for this session" (static
   built-ins only).
@@ -109,9 +130,15 @@ external engines (vLLM / SGLang), local backup and a tray lifecycle.
   working directory or `PATH`.
 - Model paths and static file paths are normalized and checked against directory
   boundaries; config and per-model defaults are written atomically.
-- API keys are never written to history, logs or API responses. Because
-  `llama-server` takes command-line arguments, a runtime key can still be seen
-  by other users with the same privileges via the process command line.
+- **API keys and credentials** are not written to history or logs; `GET` and
+  `PUT /api/system/config` blank both the gateway's `api_server_key` and the
+  web-search `web_search_api_key` before replying, and the web-search side reports
+  `web_search_key_configured` as a boolean. The local API gateway **refuses to
+  start** while `api_server_key` is empty (there is no unauthenticated mode);
+  generate or set a key on the Local API page. Clearing either credential uses a
+  dedicated route (`DELETE /api/api-server/key`, `DELETE /api/system/web-search/key`).
+  Because `llama-server` takes command-line arguments, a runtime key can still be
+  seen by other users with the same privileges via the process command line.
 
 Full threat model: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). Vulnerability
 reporting: [SECURITY.md](SECURITY.md).
@@ -203,15 +230,15 @@ Pop-Location
 cargo test --manifest-path src-tauri\Cargo.toml --locked
 ```
 
-Baseline at the 2026-11-05 working tree: **929 Python tests (928 passed, 1
-skipped)**, 117 frontend unit tests, all JavaScript syntax checks passing, and
-**84.75%** product-code coverage (gate ≥ 75%). A clean checkout has no
-prebuilt llama.cpp packages under `study/`, so the 6 multi-backend cases that
-need them skip (**922 passed, 7 skipped**); that is expected. The Rust suite is
-**23 passed,
-0 failed**, but `CARGO_TARGET_DIR` must point at a short path outside the
-repository: under the default `src-tauri/target/` the `ring` C compile fails on
-a path-location issue, unrelated to the MSVC install, the SDK or the source.
+Test results are **not** frozen here: the single source is the CI job `test` in
+`.github/workflows/ci.yml` (its run output covers backend, UI unit, browser and
+Rust). The gate is always **0 failures + coverage ≥ 75%**. Likewise the mirror file
+count comes only from `python tools/check_release_mirror.py`. A clean checkout has no
+prebuilt llama.cpp packages under `study/`, so the multi-backend cases that
+need them skip; that is expected. The Rust suite must point `CARGO_TARGET_DIR` at
+a short path outside the repository: under the default `src-tauri/target/` the
+`ring` C compile fails on a path-location issue, unrelated to the MSVC install,
+the SDK or the source.
 Test counts grow with regressions — the gate is always **0 failures + coverage
 ≥ 75%**, measured by actually running it. Tests do not replace real-model and
 long-duration stress runs.
@@ -317,7 +344,7 @@ Documentation map: [docs/README.md](docs/README.md).
 - Launch history keeps the most recent records per `history_max_records`;
   exceeding it trims the oldest diagnostic records without touching chats.
 - A 4-hour real-model soak passed; the **8-hour soak and the multi-hardware
-  matrix are not done**, so `2.1.1` does not claim "production-grade stable".
+  matrix are not done**, so `2.2.1` does not claim "production-grade stable".
   Both are disclosed before release.
 
 ## Contributing and license
@@ -340,8 +367,11 @@ reproduced before being accepted — that rule is written down in `AGENTS.md` §
 ("verification discipline"), and it is why `CHANGELOG.md` marks entries as
 *measured*.
 
-The code itself makes no networked inference calls at runtime: no account, no
-telemetry, no network access.
+The code makes no cloud inference calls at runtime: no account, no telemetry, no
+automatic upload, and by default it talks only to the loopback backend and
+`llama-server`. Web search (on by default and usable out of the box), `web_fetch`,
+the MCP servers you configure, and the opt-in model downloader
+are the only outbound channels; search and fetch are approved per call.
 
 ### Frontend aesthetics
 

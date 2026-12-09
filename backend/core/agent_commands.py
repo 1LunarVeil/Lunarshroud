@@ -356,6 +356,29 @@ def _workdir(root: Any, cwd: Any, *, confined: bool = True) -> Path:
     return candidate
 
 
+def assert_executable_image(path: Any, *, error: type[Exception] = AgentToolError) -> None:
+    """Public wrapper: refuse an image Windows would route through an interpreter.
+
+    **Why this exists as a public function** (2026-12-08 security audit): the guard
+    below was private to `run_command`, so the two *other* spawn paths — MCP stdio
+    servers (`mcp_client._resolve_command`) and tool packs
+    (`tools_dir._resolve_command`) — accepted a `.bat` / `.cmd` launcher. Measured:
+    a batch whose body only echoes `%1` created a file from a payload embedded in
+    its **argument**, because `CreateProcess` hands `.bat` to `cmd.exe`, which
+    expands `%1` / `%VAR%` in argv. That defeats the "the model cannot supply argv"
+    property those channels rely on: the model supplies nothing, but the *user's
+    configured* arguments become shell syntax.
+
+    `error` lets each caller raise its own exception type so the message reaches
+    the right surface (tool result vs registry validation error) without the three
+    channels growing three different tables of forbidden suffixes.
+    """
+    try:
+        _reject_forbidden_image(Path(str(path)))
+    except AgentToolError as failure:
+        raise error(str(failure)) from None
+
+
 def _reject_forbidden_image(path: Path) -> None:
     """Refuse an image Windows would run through an interpreter.
 
@@ -397,15 +420,29 @@ def _reject_forbidden_image(path: Path) -> None:
             )
 
 
-def resolve_program(name: str, workdir: Path) -> str:
+def resolve_program(
+    name: str, workdir: Path, *, confined: bool = True, root: Path | None = None
+) -> str:
     """Resolve ``argv[0]`` to an absolute path, or refuse.
 
-    * **Absolute** — returned as-is; the user approved this exact program.
+    * **Absolute** — returned as-is unless ``confined`` **and** ``root`` are given,
+      in which case it must sit inside ``root``.
     * **Relative with a separator** — resolved against the **child** working directory and
       re-validated against the root. Measured: ``..\\evil.exe`` resolved against the
       launcher's directory and escaped the root.
     * **Bare name** — through `which_on_path`, which refuses relative ``PATH`` entries and
-      never counts the CWD (AGENTS §2.1).
+      never counts the CWD (AGENTS §2.1). The resolved absolute path is **not**
+      root-checked: System32 is outside any authorized folder and every system tool the
+      launcher legitimately runs lives there.
+
+    **Why ``confined`` is opt-in rather than always-on** (third-party audit 2.2,
+    2026-12-08): the absolute branch used to ``return candidate`` at *every* level, so
+    at `auto` the model could run `C:\\Windows\\System32\\cmd.exe` with no prompt and no
+    confinement. But `request`/`delegate` are not the same problem — they show the full
+    argv on an approval card, and running `python -c …` or a repo-local script outside
+    the folder is a normal workflow the user explicitly approves. So the caller passes
+    ``confined=True`` only for the level that does **not** ask (`auto`); see
+    `run_command`'s call site. `full` never confines.
     """
     candidate = str(name).strip()
     if not candidate:
@@ -422,6 +459,17 @@ def resolve_program(name: str, workdir: Path) -> str:
 
     is_absolute = Path(candidate).is_absolute() or (len(candidate) > 1 and candidate[1] == ":")
     if is_absolute:
+        if confined and root is not None:
+            try:
+                Path(candidate).resolve(strict=False).relative_to(root)
+            except (ValueError, OSError, RuntimeError) as error:
+                raise AgentToolError(
+                    "the program is outside the authorized folder: "
+                    + candidate
+                    + ". At the `auto` level nothing asks, so only programs inside "
+                    "the folder may run; use `request`/`delegate` to approve this "
+                    "explicitly, or `full` to lift the restriction."
+                ) from error
         _reject_forbidden_image(Path(candidate))
         return candidate
 
@@ -453,6 +501,11 @@ class _BoundedReader(threading.Thread):
     A separate thread because waiting for pipe EOF would let a grandchild that holds the
     handle pin the caller; reading incrementally means a command emitting gigabytes never
     allocates more than the budget.
+
+    **本线程独占管道的关闭权**（与 process_manager._read_stdout、mcp_client._LineReader
+    同一纪律）：``close()`` 要拿该文件的 IO 锁，而本线程在阻塞读时正握着它 ——
+    调用线程去 close 会一直等到 EOF，而 EOF 恰恰永远不来（孙进程仍握着继承的管道），
+    于是这一次工具调用连同它的工作线程一起挂死。EOF/被杀时由 finally 自己收尾。
     """
 
     def __init__(self, stream: Any, limit: int) -> None:
@@ -478,6 +531,13 @@ class _BoundedReader(threading.Thread):
         except (OSError, ValueError):
             # The pipe was closed by a kill; expected.
             pass
+        finally:
+            # 只能由读线程关闭（见类文档）。关闭已关闭的流是 no-op，调用方据此
+            # 判断"管道已被本线程收走"。
+            try:
+                self._stream.close()
+            except (OSError, ValueError):
+                pass
 
     def snapshot(self) -> tuple[bytes, bool]:
         with self._lock:
@@ -492,8 +552,16 @@ def run_command(
     cancel: Any | None = None,
     *,
     confined: bool = True,
+    program_confined: bool | None = None,
 ) -> dict[str, Any]:
     """Run one program inside the authorized root, without a shell.
+
+    ``program_confined`` governs the **executable** separately from ``confined``
+    (which governs the working directory). It defaults to **False**: a direct
+    `run_command` call is a caller that has decided to run this program, and the
+    pre-existing contract was "an absolute program is used as-is". Only
+    `agent_tools.run` passes True, and only for `auto` — the one level that shows
+    the user no approval card (audit 2.2, 2026-12-08).
 
     ``argv`` must already be a list. Accepting a string and splitting it here would
     reintroduce the shell's quoting rules, and on Windows ``shlex`` also mangles the
@@ -511,7 +579,17 @@ def run_command(
         raise AgentToolError("argv elements must not be empty")
 
     workdir = _workdir(root, cwd, confined=confined)
-    program = resolve_program(argv[0], workdir)
+    # `root` is passed so the absolute-program check compares against the
+    # authorized folder rather than merely resolving the name (audit 2.2). The
+    # flag is separate from `confined` on purpose: an approved card may name a
+    # program outside the folder, but `auto` shows no card at all.
+    program_scope = False if program_confined is None else program_confined
+    program = resolve_program(
+        argv[0],
+        workdir,
+        confined=program_scope,
+        root=chat_tools._normalize_root(root) if program_scope else None,
+    )
     command = [program, *argv[1:]]
 
     budget = MAX_COMMAND_SECONDS
@@ -577,12 +655,15 @@ def run_command(
     stdout_bytes, out_truncated = out_reader.snapshot()
     stderr_bytes, err_truncated = err_reader.snapshot()
 
-    for stream in (process.stdout, process.stderr):
-        try:
-            if stream is not None:
+    # 只关闭"读线程已退出"的管道：读线程还活着说明 EOF 尚未到来（孙进程可能
+    # 仍握着句柄），此时任何别的线程 close 都会与它互等 —— 那正是要避免的挂死。
+    # 正常情况下 _BoundedReader 已在 finally 里关好，这里只兜底线程未能启动的情形。
+    for reader, stream in ((out_reader, process.stdout), (err_reader, process.stderr)):
+        if stream is not None and not reader.is_alive():
+            try:
                 stream.close()
-        except OSError:
-            pass
+            except OSError:
+                pass
 
     stdout = stdout_bytes.decode("utf-8", "replace")
     stderr = stderr_bytes.decode("utf-8", "replace")

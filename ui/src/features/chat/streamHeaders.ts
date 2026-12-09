@@ -80,3 +80,14 @@ export function decodeKnowledgeNotes(header: string | null): string[] {
   }
   return cleaned;
 }
+
+/**
+ * `X-LunarShroud-Context-Note` → why the sent history was trimmed.
+ *
+ * The backend only writes this header when the reason is actionable (currently:
+ * history was truncated and no compression model is configured). An absent
+ * header is the normal case and yields `[]`.
+ */
+export function decodeContextNotes(header: string | null): string[] {
+  return decodeKnowledgeNotes(header);
+}

@@ -350,31 +350,45 @@ def test_core_module_logs_reach_the_file_handler(monkeypatch, tmp_path):
     log_dir = tmp_path / "logs"
     backend_main.configure_file_logging(log_dir)
     try:
-        # 三个代表性模块：core（DB）、core（索引）、以及非 core 前缀的 presets
-        for name, message in (
+        # 三个代表性模块：core（DB）、core（索引）、以及非 core 前缀的 presets，
+        # 外加 `main.LOGGER` 本身——它就是 2026-12-08 发现双写的那一个。
+        cases = (
             ("core.chat_store", "MARKER-chat-store-warning"),
             ("core.knowledge_indexer", "MARKER-indexer-warning"),
             ("lunarshroud.presets", "MARKER-presets-warning"),
-        ):
+            ("lunarshroud.backend", "MARKER-main-logger-warning"),
+            ("uvicorn.error", "MARKER-uvicorn-warning"),
+        )
+        for name, message in cases:
             logging.getLogger(name).warning(message)
 
-        for handler in logging.getLogger(backend_main.LOGGER_ROOT_NAME).handlers:
-            handler.flush()
+        # The single sink now lives on the Python root, not on `lunarshroud`.
+        for handler in logging.getLogger().handlers:
+            if getattr(handler, "_lunarshroud_managed", False):
+                handler.flush()
 
         text = (log_dir / "backend.log").read_text(encoding="utf-8")
-        for _name, message in (
-            ("core.chat_store", "MARKER-chat-store-warning"),
-            ("core.knowledge_indexer", "MARKER-indexer-warning"),
-            ("lunarshroud.presets", "MARKER-presets-warning"),
-        ):
+        for _name, message in cases:
             assert message in text, f"{message} never reached backend.log; got:\n{text[:500]}"
+
+        # **Exactly once.** The handler used to be attached to both `lunarshroud`
+        # and the Python root with propagation on, so every `main.LOGGER` line was
+        # written twice (measured 2026-12-08: `'probe\nprobe\n'`). Asserting only
+        # "the message appears" cannot see that, which is why it survived.
+        lines = [line for line in text.splitlines() if line]
+        for _name, message in cases:
+            occurrences = sum(1 for line in lines if message in line)
+            assert occurrences == 1, (
+                f"{message} was written {occurrences} times; the log has two sinks "
+                f"again. backend.log:\n{text[:800]}"
+            )
     finally:
         # 清理：把本测试装的 handler 摘掉，避免污染后续用例的日志断言。
-        root = logging.getLogger(backend_main.LOGGER_ROOT_NAME)
-        for handler in list(root.handlers):
-            if getattr(handler, "_lunarshroud_managed", False):
-                root.removeHandler(handler)
-                handler.close()
+        for logger in (logging.getLogger(), logging.getLogger(backend_main.LOGGER_ROOT_NAME)):
+            for handler in list(logger.handlers):
+                if getattr(handler, "_lunarshroud_managed", False):
+                    logger.removeHandler(handler)
+                    handler.close()
 
 
 def test_startup_log_does_not_include_session_id(monkeypatch, tmp_path, caplog):
@@ -399,7 +413,9 @@ def test_startup_log_does_not_include_session_id(monkeypatch, tmp_path, caplog):
         backend_config, "get_config", lambda: dict(backend_config.DEFAULT_CONFIG)
     )
     monkeypatch.setattr(backend_main, "_warm_server_probe", lambda: None)
-    # configure_file_logging sets propagate=False; keep the record visible to caplog.
+    # `configure_file_logging` is replaced by a no-op so caplog keeps the record;
+    # the real wiring now sends everything to the Python root (one sink), so
+    # `propagate` stays True and there is nothing here to fight.
     monkeypatch.setattr(
         backend_main, "configure_file_logging", lambda _path: backend_main.LOGGER
     )

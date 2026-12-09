@@ -1,8 +1,12 @@
 # Sanitization Report
 
-Last reviewed: 2026-11-03 (Asia/Shanghai), release `1.0.0`.
+Last reviewed: 2026-11-03 (Asia/Shanghai), release `1.0.0` — a historical snapshot.
 
-This report describes the **current** public-source mirror. Earlier sections of
+> **Historical document.** This report was written for the `1.0.0` tree and is
+> retained for provenance; it does not describe the current version, which is
+> `2.2.1`.
+
+This report describes the public-source mirror **as of that review**. Earlier sections of
 this file described snapshots with 86 and 131 files and, at one point, built-in
 preset templates; those snapshots are historical and no longer describe the
 tree.
@@ -13,12 +17,16 @@ tree.
   working directory. `tools/check_release_mirror.py` is the gate and the only
   supported way to refresh it (`--apply`), and it is fail-closed: missing,
   drifted, stale, forbidden and privacy-unscanned files all fail the check.
-- At this revision the mirror contains 244 source and documentation files. It
-  contains no executables, installers, archives, logs, databases, coverage
+- The mirror file count is **not restated here**: the only authoritative number is
+  the output of `python tools/check_release_mirror.py` (the gate that also enforces
+  byte equality and runs the privacy scan). A hardcoded count in a document goes
+  stale the next time a file is added. The mirror contains no executables,
+  installers, archives, logs, databases, coverage
   artifacts, virtual environments, screenshots, build outputs or runtime data.
-- `data/` is excluded as an entire directory: `config.json`, `history.db` (and
-  its `-wal`/`-shm` sidecars), `logs/` and `presets/`. No preset ships with the
-  launcher; presets are created by the user.
+- `data/` is excluded as an entire directory: `config.json`, `history.db`, `chats.db`,
+  `knowledge.db`, their `-wal`/`-shm` sidecars and `logs/`. (`presets/` is no longer
+  written — the preset feature was removed on 2026-11-29; an old directory, if
+  present, is leftover user data and is excluded with the rest of `data/`.)
 - Internal audit documents, maintainer-local history, AI coding-tool state and
   ignore files are deliberately excluded; the reasons live in
   `CURATED_EXCLUDES` in the gate, not in this document.

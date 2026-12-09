@@ -4,6 +4,10 @@ The management surface lives on the launcher app (session token required, enforc
 the global middleware). Tool execution happens inside the run's worker thread; these
 routes never execute anything themselves.
 
+The `pi` integration that used to live here (ten routes under the agent prefix, driving
+an external child process over stdio) was removed on 2026-12-08 — see AGENTS §4 for the
+three-stage history and why nothing in `ui/src` called it any more.
+
 Event streaming is **cursor-based**: `GET /api/agent/runs/{id}/events?after=<seq>`
 replays from the cursor and then follows the run. That single path serves both a live
 subscription and a reconnect after a dropped connection, so a client that lost its
@@ -45,6 +49,53 @@ def _run_or_404(run_id: str):
     return run
 
 
+async def _with_project_context(
+    system_prompt: str,
+    body: dict,
+    turns: list,
+    conversation_id: str,
+) -> str:
+    """Merge knowledge / memory / skill / global prompt into one system string.
+
+    The four injectors live in `api/chat.py` and operate on OpenAI-shaped
+    `payload["messages"]`. Rather than copy them (which is how the two paths drift),
+    this converts the transcript in, runs them **in the same order the proxy uses**,
+    then lifts the single leading system message back out.
+
+    Order matters and is the proxy's: global → skill → memory → knowledge →
+    the conversation's own prompt. Later, more specific text wins on conflict.
+
+    A failure to retrieve is **not** swallowed: `_inject_knowledge_context` raises the
+    product's documented errors (missing 404 / empty 409 / misconfigured 400 /
+    service 502), and answering without the base the user bound would be worse than
+    failing. Memory and skill failures are tolerated by their own injectors.
+    """
+    from api import chat as chat_api
+
+    messages = [turn.to_message() for turn in turns]
+    payload: dict = {"messages": messages}
+
+    # The conversation's own prompt travels as `system_prompt` today; put it in the
+    # payload so every injector prepends *ahead* of it, which is the proxy's order.
+    if system_prompt:
+        payload["messages"] = [
+            {"role": "system", "content": system_prompt},
+            *messages,
+        ]
+
+    await chat_api._inject_skill_context(payload, body, payload["messages"])
+    await chat_api._inject_memory_context(payload, body)
+    await chat_api._inject_knowledge_context(payload, body)
+    chat_api._inject_global_system_prompt(payload)
+
+    # Lift the merged system message back out. Injectors guarantee at most one
+    # leading system turn, so the first element is it when anything was injected.
+    head = payload["messages"][0] if payload["messages"] else None
+    if isinstance(head, dict) and head.get("role") == "system":
+        return str(head.get("content") or "")
+    return system_prompt
+
+
 @router.post("/api/agent/runs")
 async def api_start_agent_run(body: dict):
     """Start a run and return its id immediately.
@@ -61,6 +112,34 @@ async def api_start_agent_run(body: dict):
     root = body.get("root")
     if not isinstance(conversation_id, str) or not conversation_id:
         raise HTTPException(400, "conversation_id is required")
+
+    # **The conversation is checked first, before the model source.**
+    #
+    # Measured 2026-12-06 on a packaged build: a request with an unknown conversation
+    # *and* an unknown engine answered "engine not found". Both are 404, so a client
+    # cannot tell which id was wrong, and the user's first instinct (check the engine)
+    # is wrong. Ordering the checks so the earliest precondition wins gives the
+    # actionable message.
+    #
+    # It also has to happen before `start_run`: the route persists turns into
+    # `chats.db`, and a missing row would make every `append_message` fail (logged, not
+    # fatal — the run would finish with no history at all).
+    #
+    # `get_conversation` raises `KeyError` for a missing id rather than returning None.
+    try:
+        main.chat_store.get_conversation(conversation_id)
+    except KeyError:
+        raise HTTPException(404, "conversation not found") from None
+    except Exception:  # noqa: BLE001 - storage unavailable is a 503, not a 500
+        raise HTTPException(503, "the conversation store is unavailable") from None
+
+    # **A run targets a running local llama-server instance.**
+    #
+    # 2026-12-07 product narrowing: the multi-engine channel is gone. An Agent run
+    # could also point at a registered OpenAI-compatible engine (`EngineTarget`), but
+    # that meant one streaming path serving two protocols, two failure vocabularies
+    # and two sources of truth for the API key. The decision is to make llama.cpp
+    # alone solid, so this is the **only** model source again: a running instance.
     if not isinstance(instance_id, str) or not instance_id:
         raise HTTPException(400, "instance_id is required")
     if not isinstance(root, str) or not root.strip():
@@ -92,6 +171,29 @@ async def api_start_agent_run(body: dict):
     params = params if isinstance(params, dict) else {}
     system_prompt = body.get("system_prompt")
     system_prompt = system_prompt if isinstance(system_prompt, str) else ""
+
+    # **The project-mode injections run before the loop starts** (2026-12-06).
+    #
+    # A chat inside a project is the "Agent workbench" half of the product: it gets
+    # the long-running loop, the plan, the sub-agent budget. But the loop assembles
+    # its own request (`agent_turn.request_body`) and had no knowledge of the four
+    # context sources the proxy path injects — knowledge retrieval, persistent
+    # memory, the active skill, and the global system prompt. Running a project chat
+    # through the loop without them would have silently answered **without the
+    # knowledge base the user bound**, which reads as "the model got dumber" rather
+    # than as a missing feature.
+    #
+    # The injectors are `api/chat.py`'s, reused rather than copied: they encode the
+    # ordering (global → skill → memory → knowledge → conversation's own prompt) and
+    # the "exactly one leading system message" rule that chat templates depend on.
+    # A second implementation here is how the two paths would drift.
+    #
+    # They operate on OpenAI-shaped `payload["messages"]`, so the transcript is
+    # converted in and the merged system message is lifted back out: the loop takes
+    # `system_prompt` separately and re-attaches it per turn.
+    system_prompt = await _with_project_context(
+        system_prompt, body, turns, conversation_id
+    )
 
     # Per-run override of the configured consent level. `normalize` inside
     # `start_run` raises on an unknown value rather than coercing it — a typo must
@@ -130,6 +232,7 @@ async def api_start_agent_run(body: dict):
             permission_level=requested_level,
             mcp_server_ids=mcp_server_ids,
             include_tool_packs=include_tool_packs,
+            persist=True,
         )
     except tool_permissions.UnknownLevel as error:
         raise HTTPException(400, str(error)) from error
@@ -137,6 +240,32 @@ async def api_start_agent_run(body: dict):
         raise HTTPException(400, str(error)) from error
 
     return {"run_id": run.state.id, "status": run.state.status}
+
+
+@router.get("/api/agent/runs")
+async def api_list_agent_runs(conversation_id: str | None = None, active_only: bool = True):
+    """Which runs exist, so a page can **re-attach after a reload**.
+
+    Without this route `activeRunId` lived only in React state, so refreshing the page
+    lost every trace of a live run: the loop kept executing, spending the model's time
+    and the run's 900 s budget, while the UI showed nothing and offered no way to stop
+    it. The P5 audit (2026-12-06) called this the single largest capability gap
+    between the native loop and the pi integration it is meant to replace.
+
+    Summaries only — `as_snapshot` carries up to 400 events per run, and shipping that
+    to answer "is anything running?" would be megabytes for a five-line answer.
+
+    `active_only` defaults to **true**: the retained-but-finished tail is diagnostic
+    history, not something a page attaches to.
+    """
+    from core import agent_registry
+
+    runs = agent_registry.list_runs()
+    if conversation_id:
+        runs = [run for run in runs if run.state.conversation_id == conversation_id]
+    if active_only:
+        runs = [run for run in runs if not run.finished()]
+    return {"runs": [run.state.summary() for run in runs]}
 
 
 @router.get("/api/agent/runs/{run_id}")
@@ -229,20 +358,34 @@ async def api_agent_tools():
 
     Returned from the same declaration table the model is offered, so the UI cannot
     list a capability the loop does not have (or omit one it does).
+
+    **`requires_approval` is asked of the authority, not recomputed here.** The
+    earlier version derived it as `name in (WRITE_TOOLS | COMMAND_TOOLS)`, which
+    silently disagreed with the dial for `plan_write`: that tool is not a write, so
+    the catalogue said "no approval", while `tool_permissions.requires_approval`
+    rightly stops it at `request` (it is a `CONTRACT_TOOLS` member). A catalogue
+    that contradicts the gate it describes is the exact failure the docstring above
+    promises cannot happen. The dial is evaluated at `request` because that is the
+    strictest level — a consumer asking "could this ever need consent?" gets the
+    answer for the level where consent is most likely.
     """
-    from core import agent_declarations, agent_tools
+    from core import agent_declarations, agent_tools, tool_permissions
 
     declarations = agent_declarations.tool_declarations()
-    return {
-        "tools": [
+    catalogue = []
+    for entry in declarations:
+        name = entry["function"]["name"]
+        risk = agent_tools.RISK_LEVELS.get(name, "normal")
+        is_write = name in (agent_tools.WRITE_TOOLS | agent_tools.COMMAND_TOOLS)
+        catalogue.append(
             {
-                "name": entry["function"]["name"],
+                "name": name,
                 "description": entry["function"]["description"],
                 "parameters": entry["function"]["parameters"],
-                "risk": agent_tools.RISK_LEVELS.get(entry["function"]["name"], "normal"),
-                "requires_approval": entry["function"]["name"]
-                in (agent_tools.WRITE_TOOLS | agent_tools.COMMAND_TOOLS),
+                "risk": risk,
+                "requires_approval": tool_permissions.requires_approval(
+                    "request", tool=name, risk=risk, is_write=is_write
+                ),
             }
-            for entry in declarations
-        ]
-    }
+        )
+    return {"tools": catalogue}

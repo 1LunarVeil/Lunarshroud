@@ -1,7 +1,7 @@
 {
   "name": "lunarshroud-ui",
   "private": true,
-  "version": "2.1.1",
+  "version": "2.2.1",
   "type": "module",
   "description": "LunarShroud desktop UI. Built into ui/dist and embedded by the Tauri shell; also served by the FastAPI backend in source mode.",
   "license": "MIT",
@@ -38,6 +38,7 @@
     "cmdk": "1.1.1",
     "katex": "0.19.1",
     "lucide-react": "1.77.0",
+    "mermaid": "^11.17.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "10.1.0",

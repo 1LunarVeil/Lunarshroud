@@ -28,12 +28,77 @@ if str(BACKEND_DIR) not in sys.path:
 # 仍可在用例内 monkeypatch 覆盖。
 import config as _config  # noqa: E402
 
-_SESSION_DATA = Path(tempfile.mkdtemp(prefix="lunarshroud-tests-"))
+
+def _test_temp_root() -> Path:
+    """会话级临时根目录，**绝不落进仓库树**。
+
+    为什么需要这一段：`tempfile.mkdtemp()` 在 Windows 上会沿 `%TEMP%`/`%TMP%`
+    → 系统临时目录 → `c:\temp` 的候选列表找一个**可写的**目录，全部失败时
+    静默退到**当前工作目录**。2026-12-09 实测到了最后一条分支：用户临时目录对
+    测试进程不可写（`PermissionError [Errno 13]`），于是 pytest 的 `tmp_path`
+    与这里的 `mkdtemp` 全部落进 `<repo>/pytest-of-<user>/pytest-N/` —— 实测
+    2040 个文件、31 MB，其中有伪造的 `config.json.corrupt`、`history.db-wal` 和
+    本机绝对路径。发布镜像门禁随即报 1177 处"缺失" + 116 处隐私命中。
+
+    所以先显式找仓库外的可写目录；全部不可写时落到**仓库内的固定点**并
+    在会话结束时删掉 —— 宁可留一个明确命名的目录，也不要一堆
+    `pytest-of-<user>`。`LUNARSHROUD_TEST_TEMP` 可以覆盖，方便 CI 指到别处。
+
+    **候选列表里不得出现本机绝对路径。** 第一版写了一个 `D:\\...` 的字面量，
+    发布镜像门禁当场以 `[workdir]` 隐私命中拒绝同步 —— 它是公开源码。这里只
+    用环境变量和相对路径推导。
+    """
+    import os
+
+    override = os.environ.get("LUNARSHROUD_TEST_TEMP")
+    candidates = [Path(override)] if override else []
+
+    # 兄弟目录（`<parent-of-repo>`）在开发机上通常可写，且不在仓库树内；
+    # 名字固定，方便人工识别与清理。
+    candidates.append(BACKEND_DIR.parent.parent / ".pytest-temp")
+    # 系统临时目录 —— 本机实测不可写，但在正常机器上应当是首选。
+    candidates.append(Path(tempfile.gettempdir()) / "lunarshroud-tests")
+    # 最后兜底：仓库内固定点。会在会话结束时删掉，且已在 .gitignore 里。
+    candidates.append(BACKEND_DIR.parent / ".pytest-temp")
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write-probe"
+            probe.write_text("x", encoding="utf-8")
+            probe.unlink()
+            return candidate
+        except OSError:
+            continue
+    raise RuntimeError(
+        "no writable test temp directory; set LUNARSHROUD_TEST_TEMP to one"
+    )
+
+
+_TEST_TEMP_ROOT = _test_temp_root()
+# `tempfile` 在第一次调用时把结果缓存在模块级 `tempdir` 里；不覆盖它，
+# `tempfile.gettempdir()` 仍会返回上面那个不可写的 `%TEMP%`。
+tempfile.tempdir = str(_TEST_TEMP_ROOT)
+
+_SESSION_DATA = Path(
+    tempfile.mkdtemp(prefix="lunarshroud-tests-", dir=str(_TEST_TEMP_ROOT))
+)
 _config.DATA_DIR = _SESSION_DATA
 _config.HISTORY_DB = _SESSION_DATA / "history.db"
 _config.CHATS_DB = _SESSION_DATA / "chats.db"
 _config.KNOWLEDGE_DB = _SESSION_DATA / "knowledge.db"
 _config.CONFIG_FILE = _SESSION_DATA / "config.json"
+
+
+def pytest_configure(config) -> None:
+    """把 pytest 自己的 `tmp_path` 根目录也指到仓库外。
+
+    `tmp_path` 用的是 `basetemp`（默认 `tempfile.gettempdir()/pytest-of-<user>`），
+    与上面的 `_SESSION_DATA` 是两套。2026-12-09 实测：只改 `_SESSION_DATA`
+    时 `pytest-of-<user>/` 仍然落在仓库根。这里在 `basetemp` 尚未被用户显式
+    指定时补上默认值；`--basetemp=...` 仍然优先。
+    """
+    if not getattr(config.option, "basetemp", None):
+        config.option.basetemp = str(_TEST_TEMP_ROOT / "pytest-of-user")
 
 
 def pytest_sessionfinish(session, exitstatus) -> None:

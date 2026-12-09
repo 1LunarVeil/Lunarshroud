@@ -340,6 +340,46 @@ def test_gpu_monitor_degrades_when_nvidia_smi_is_unavailable(monkeypatch):
     assert monitor.get_gpu_processes() == []
 
 
+def test_runtime_for_launch_errors_name_the_id_path_and_action(tmp_path, monkeypatch):
+    """失效运行环境的报错必须可执行：id + 路径 + 建议动作。
+
+    用户截图里只有一句 ``runtime executable is missing: rt_a851be9f6a8a`` 加一个
+    "重试"按钮 —— 重试同一份坏配置只会再失败一次。错误文本本身要说明"去重新定位
+    或移除这个构建"。
+    """
+    import main
+    from fastapi import HTTPException
+
+    exe = tmp_path / "gone" / "llama-server.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"fake")
+    exe.unlink()  # 注册后 exe 被移动/删除
+    profile = {
+        "id": "rt_missing",
+        "display_name": "Broken build",
+        "status": "ok",
+        "executable_path": str(exe),
+    }
+    monkeypatch.setattr(main.runtime_registry, "get_runtime_preferences", lambda: {"defaults": {}})
+    monkeypatch.setattr(main.runtime_registry, "get_runtime_profile", lambda rid: profile if rid == "rt_missing" else None)
+
+    with pytest.raises(HTTPException) as missing:
+        main._runtime_for_launch("rt_missing")
+    assert missing.value.status_code == 400
+    detail = str(missing.value.detail)
+    assert "rt_missing" in detail
+    assert str(exe) in detail
+    assert "re-locate" in detail
+
+    broken = {**profile, "status": "probe_failed"}
+    monkeypatch.setattr(main.runtime_registry, "get_runtime_profile", lambda rid: broken if rid == "rt_missing" else None)
+    with pytest.raises(HTTPException) as probe_failed:
+        main._runtime_for_launch("rt_missing")
+    assert probe_failed.value.status_code == 400
+    assert "runtime probe failed" in str(probe_failed.value.detail)
+    assert "re-locate" in str(probe_failed.value.detail)
+
+
 def test_instance_lifecycle_is_written_to_the_log(
     monkeypatch, tmp_path, caplog, stub_launch_probe
 ):

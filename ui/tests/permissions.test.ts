@@ -75,6 +75,20 @@ describe('requiresApproval', () => {
       ).toBe(true);
     }
   });
+
+  it('asks about contract tools at request, and only there', () => {
+    // `plan_write` touches nothing, so `isWrite` is false and the read branch
+    // would return false — but a plan is a **contract**: at `request` the user
+    // asked to see what the agent intends before it acts. The backend encoded
+    // this as `tool_permissions.CONTRACT_TOOLS` (2026-12-06); the mirror here was
+    // missing it, so the chat page rendered no approval card while the server-side
+    // loop would have stopped. AGENTS §2.37: the two sides must agree.
+    const plan = { isWrite: false, risk: 'normal', tool: 'plan_write' };
+    expect(requiresApproval('request', plan)).toBe(true);
+    for (const level of ['delegate', 'auto', 'full'] as const) {
+      expect(requiresApproval(level, plan)).toBe(false);
+    }
+  });
 });
 
 describe('chatToolDeclarations without a folder', () => {
@@ -85,7 +99,7 @@ describe('chatToolDeclarations without a folder', () => {
     const declarations = chatToolDeclarations({
       toolRoot: '',
       webSearchEnabled: true,
-      webSearchConfigured: true,
+      webSearchAvailable: true,
     });
     const names = declarations.map((item) => item.function.name);
     expect(names).toContain('web_search');
@@ -96,20 +110,40 @@ describe('chatToolDeclarations without a folder', () => {
     expect(names).not.toContain('run_command');
   });
 
-  it('declares nothing without a folder when the network gate is closed', () => {
+  it('declares only the rootless built-ins when the network gate is closed', () => {
+    // The folder gate no longer empties the table: rootless tools (thinking,
+    // memory, knowledge base) take no path and stay declared. What the network
+    // gate closes is `web_search`/`web_fetch`, and what the folder gate closes is
+    // every filesystem/command tool.
     const declarations = chatToolDeclarations({
       toolRoot: '',
       webSearchEnabled: false,
-      webSearchConfigured: true,
+      webSearchAvailable: true,
     });
-    expect(declarations).toEqual([]);
+    const names = declarations.map((item) => item.function.name);
+    expect(names).toEqual([
+      'sequential_thinking',
+      // Planning is rootless (2026-12-06): a plan is what read-only exploration
+      // produces, and it touches nothing on disk.
+      'plan_write',
+      'memory_read_notes',
+      'memory_add_note',
+      'memory_remove_note',
+      'kb_list',
+      'kb_search',
+      'kb_read',
+      'kb_manage',
+    ]);
+    expect(names).not.toContain('web_search');
+    expect(names).not.toContain('web_fetch');
+    expect(names).not.toContain('read_file');
   });
 
   it('declares everything when a folder is set', () => {
     const declarations = chatToolDeclarations({
       toolRoot: 'D:/work',
       webSearchEnabled: true,
-      webSearchConfigured: true,
+      webSearchAvailable: true,
     });
     const names = declarations.map((item) => item.function.name);
     expect(names).toContain('write_file');

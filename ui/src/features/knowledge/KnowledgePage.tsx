@@ -182,7 +182,7 @@ export function KnowledgePage() {
             />
           ) : detail.isPending ? (
             <LoadingState />
-          ) : detail.isError ? (
+          ) : detail.isError && !detail.data ? (
             <ErrorState message={localizeBackendError(detail.error instanceof Error ? detail.error.message : detail.error)} />
           ) : (
             <div className="flex max-w-[56rem] flex-col gap-4">

@@ -144,8 +144,8 @@ def scrub_sensitive_params(params: dict[str, Any]) -> dict[str, Any]:
 
     按键名清空 ``api_key`` 还不够：密钥同样可能被写进 ``extra_args`` 这类
     自由文本（``--api-key=xxx``），而那份文本会原样进入 history.db 的
-    params_json 与预设 JSON，并经 ``/api/presets/{id}/export`` 作为附件外发。
-    所以对所有字符串值再跑一遍内容级脱敏。
+    params_json 与按模型记忆的设置文件（``data/model-defaults/``），再随用户
+    数据备份一起外发。所以对所有字符串值再跑一遍内容级脱敏。
 
     **MCP 服务器配置是第三条路径。** ``mcp_servers_json`` 是一段 JSON 字符串，
     里面的 ``env`` 子对象常常就装着真实密钥。实测（2026-11-27）本函数把它原样

@@ -102,6 +102,28 @@ def test_system_params_and_command_endpoints(api_client):
     assert oversized.status_code == 413
 
 
+def test_build_command_preview_is_truthful_about_the_port(api_client):
+    """预览不能凭空出现一条不会生效的 ``--port``。
+
+    ``param_builder`` 对缺失键回退 schema 默认值（``port: 8080``），于是"启动器
+    自动分配"的请求在预览里仍然显示 ``--port 8080``（用户报的"锁定 8080"）。
+    预览改口为：缺省 = 不写 ``--port``；显式传端口才写出同一个值。
+    """
+    automatic = api_client.post(
+        "/api/params/build-command",
+        json={"params": {"model": r"D:\preview-model.gguf"}},
+    )
+    assert automatic.status_code == 200
+    assert "--port" not in automatic.json()["command"]
+
+    explicit = api_client.post(
+        "/api/params/build-command",
+        json={"params": {"model": r"D:\preview-model.gguf", "port": 19000}},
+    )
+    assert explicit.status_code == 200
+    assert "--port 19000" in explicit.json()["command"]
+
+
 def test_chunked_request_body_is_capped(api_client):
     """无 Content-Length 的分块请求不能绕过请求体大小上限。"""
 
@@ -639,8 +661,22 @@ def test_saving_the_server_path_mirrors_the_registry_default(api_client, monkeyp
     assert runtime_registry.get_runtime_preferences()["defaults"]["gguf"] == second_profile["id"]
 
 
-def test_saving_an_unregistered_server_path_still_saves_config(api_client, monkeypatch, tmp_path):
-    """未注册路径：配置照常保存，不因注册表同步失败而报错。"""
+def test_saving_an_unregistered_server_path_registers_it_without_failing_the_save(
+    api_client, monkeypatch, tmp_path
+):
+    """未注册路径：配置照常保存，**并且**在同一次请求里登记进运行环境注册表。
+
+    2026-12-06 用户报告："设置里常规部分登记了 llama-server 路径后系统与引擎不
+    同步，还得重复登记。"
+
+    旧断言（`defaults == {}`）把"不同步"当成了正确行为：配置写进去了，运行环境
+    页仍是"还没有登记任何运行环境"，用户只好在第二个界面把同一条路径再录一遍。
+    现在方向反过来——保存即登记（`probe=False`，不起子进程），探测推迟到运行
+    环境页的「探测」按钮。
+
+    这条测试仍然守着原来的底线：**同步失败不能让保存失败**。路径哪怕不可执行，
+    配置本身也必须是 200。
+    """
     from core import runtime_registry
 
     monkeypatch.setattr(runtime_registry._config, "DATA_DIR", tmp_path / "runtime2")
@@ -650,9 +686,18 @@ def test_saving_an_unregistered_server_path_still_saves_config(api_client, monke
 
     response = api_client.put("/api/system/config", json={"llama_server_path": str(stray)})
 
-    assert response.status_code == 200
+    assert response.status_code == 200, "a registry sync failure must not fail the save"
     assert response.json()["llama_server_path"] == str(stray)
-    assert runtime_registry.get_runtime_preferences()["defaults"] == {}
+
+    defaults = runtime_registry.get_runtime_preferences()["defaults"]
+    assert defaults.get("gguf"), (
+        "saving the path must make it the registry default, or the Runtimes screen "
+        "still shows an empty list and the user re-enters the same path"
+    )
+    profiles = runtime_registry.list_runtime_profiles()
+    assert [profile["id"] for profile in profiles] == [defaults["gguf"]]
+    # The save must stay instant: registering from a settings write does not probe.
+    assert profiles[0]["probe"]["probed"] is False
 
 
 def test_capabilities_survive_a_broken_default_runtime(api_client, monkeypatch):

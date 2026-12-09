@@ -57,6 +57,32 @@ export interface AgentRunSnapshot {
   events: AgentEvent[];
 }
 
+/**
+ * One run's identity and progress, **without** the event log.
+ *
+ * What the "which runs are live?" listing returns. `AgentRunSnapshot` carries up to
+ * 400 events per run; listing with that shape would ship megabytes to answer a
+ * question whose answer is a few lines each.
+ */
+export interface AgentRunSummary {
+  id: string;
+  conversation_id: string;
+  status: 'running' | 'done' | 'failed' | 'cancelled';
+  error: string | null;
+  turns: number;
+  tool_calls: number;
+  started_at: number;
+  /** The sequence number of the newest event, for resuming `followRun`. */
+  last_seq: number;
+  plan: {
+    goal: string;
+    steps: string[];
+    status: string[];
+    done: number;
+    total: number;
+  } | null;
+}
+
 export interface AgentToolInfo {
   name: string;
   description: string;
@@ -69,6 +95,13 @@ export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny';
 
 export interface StartRunInput {
   conversationId: string;
+  /**
+   * The spawned llama-server instance this run talks to.
+   *
+   * **There is no second model source.** Until 2026-12-07 an optional `engineId`
+   * let a run target a registered OpenAI-compatible server; that channel was
+   * removed (AGENTS §2.38) and the route now refuses anything but `instance_id`.
+   */
   instanceId: string;
   root: string;
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
@@ -77,12 +110,21 @@ export interface StartRunInput {
   /**
    * MCP servers bound to this run. **Omit** (not `[]`) to keep the request
    * identical to the pre-MCP shape — the backend treats absent and `[]` the same,
-   * but "absent when unused" is the compatibility contract `runOptions.ts`
-   * encodes and its unit test asserts.
+   * but "absent when unused" is the compatibility contract this interface
+   * encodes.
    */
   mcpServerIds?: string[];
   /** Merge the enabled tool-directory packs into this run's declarations. */
   includeToolPacks?: boolean;
+  /**
+   * Per-run consent level. The backend validates it against the four-tier closed
+   * set and refuses an unknown value rather than coercing, so a typo can never
+   * grant more than the user asked for.
+   *
+   * Absent means "use the configured level". Sent by project-mode conversations so
+   * the run inherits the page's current dial.
+   */
+  permissionLevel?: string;
 }
 
 export const agentApi = {
@@ -103,10 +145,27 @@ export const agentApi = {
       body.mcp_server_ids = input.mcpServerIds;
     }
     if (input.includeToolPacks === true) body.include_tool_packs = true;
+    if (input.permissionLevel) body.permission_level = input.permissionLevel;
     return apiPost<{ run_id: string; status: string }>('/api/agent/runs', body);
   },
 
   snapshot: (runId: string) => apiGet<AgentRunSnapshot>(`/api/agent/runs/${encodeURIComponent(runId)}`),
+
+  /**
+   * Which runs exist, so the page can re-attach after a reload.
+   *
+   * Without this, `activeRunId` lived only in React state: a refresh lost every trace
+   * of a live run while the loop kept executing and spending its 900 s budget, with no
+   * way to stop it. `activeOnly` defaults to true — the finished tail is diagnostic
+   * history, not something a page attaches to.
+   */
+  list: (options: { conversationId?: string; activeOnly?: boolean } = {}) => {
+    const query = new URLSearchParams();
+    if (options.conversationId) query.set('conversation_id', options.conversationId);
+    if (options.activeOnly === false) query.set('active_only', 'false');
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return apiGet<{ runs: AgentRunSummary[] }>(`/api/agent/runs${suffix}`);
+  },
 
   approve: (runId: string, approvalId: string, decision: ApprovalDecision) =>
     apiPost<{ resolved: boolean; decision: string }>(
@@ -118,8 +177,21 @@ export const agentApi = {
     apiPost<{ cancelled: boolean }>(`/api/agent/runs/${encodeURIComponent(runId)}/cancel`, {}),
 };
 
+
+/*
+  `piApi` was removed on 2026-12-07 together with the pi surface.
+
+  Its only consumer was `PiSessionPanel`, which stopped being mounted when the
+  product settled on one Agent runtime. Leaving the client behind would fail the
+  "every client method has a caller or a written reason" gate — and rightly so: a
+  method with no caller is a maintenance cost with no user.
+
+  The backend routes (`/api/agent/pi/*`) are deliberately still there; retiring
+  them is a separate change (see `AGENTS.md` §4).
+*/
+
 /**
- * Follow a run's event stream.
+ * Follow an event stream.
  *
  * Cursor-based replay: `after` is the last sequence number seen, so a dropped
  * connection resumes with no gap and no duplicate. The server ends the stream with
@@ -135,9 +207,12 @@ export const agentApi = {
  * **Reconnect.** A transport failure used to return the error and stop, leaving
  * `after` replay unreachable — the docstring promised resume and the code had none.
  * It now retries a bounded number of times with backoff, resuming from `cursor`.
+ *
+ * Both the native run stream and the pi session stream use this one reader, so
+ * the two cannot drift on reconnect or terminal-frame semantics.
  */
-export function followRun(
-  runId: string,
+function followEventStream(
+  eventsPath: string,
   handlers: {
     onEvent: (event: AgentEvent) => void;
     onEnd?: (status: string) => void;
@@ -153,7 +228,7 @@ export function followRun(
   const RETRY_DELAYS_MS = [300, 900, 2000] as const;
 
   const readStream = async (base: string, token: string): Promise<'ended' | 'retry' | 'stop'> => {
-    const path = `/api/agent/runs/${encodeURIComponent(runId)}/events?after=${cursor}`;
+    const path = `${eventsPath}?after=${cursor}`;
     const response = await fetch(`${base}${path}`, {
       headers: {
         Accept: 'text/event-stream',
@@ -234,3 +309,21 @@ export function followRun(
 
   return () => controller.abort();
 }
+
+/** Follow one native agent run (unchanged public entry point). */
+export function followRun(
+  runId: string,
+  handlers: {
+    onEvent: (event: AgentEvent) => void;
+    onEnd?: (status: string) => void;
+    onTransportError?: (message: string) => void;
+  },
+  options: { after?: number; signal?: AbortSignal; baseUrl?: string; token?: string } = {},
+): () => void {
+  return followEventStream(
+    `/api/agent/runs/${encodeURIComponent(runId)}/events`,
+    handlers,
+    options,
+  );
+}
+

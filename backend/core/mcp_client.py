@@ -58,7 +58,7 @@ from typing import Any
 import config as _config
 import httpx
 
-from core import agent_kill
+from core import agent_commands, agent_kill
 from core.agent_commands import minimal_child_env
 from core.server_probe import which_on_path
 
@@ -136,6 +136,13 @@ def _resolve_command(raw: Any) -> str:
     if os.path.isabs(text):
         if not os.path.isfile(text):
             raise McpError("the MCP server command does not exist: " + text)
+        # **A `.bat` / `.cmd` launcher hands argv to `cmd.exe`.** `CreateProcess`
+        # routes those images through the shell, so `%1` / `%VAR%` in the arguments
+        # this registry configured are expanded — measured 2026-12-08: a batch that
+        # only echoes `%1` created a file from a payload carried in its argument.
+        # The MCP channel's premise is "arguments are data", so a shell image must
+        # be refused exactly as `run_command` refuses it (one shared table).
+        agent_commands.assert_executable_image(text, error=McpError)
         return text
     resolved = which_on_path(text)
     if resolved is None:
@@ -144,6 +151,9 @@ def _resolve_command(raw: Any) -> str:
             + text
             + " by bare name: it is not on PATH. Pass an absolute path to the program."
         )
+    # The bare-name branch resolves to an absolute path above; re-check the image
+    # there too, or `mcp-server.cmd` on PATH would bypass the guard.
+    agent_commands.assert_executable_image(resolved, error=McpError)
     return resolved
 
 
@@ -547,6 +557,18 @@ def list_stdio_tools(server: Any, timeout: float | None = None) -> list[dict[str
     return _tools_from_result(reply.get("result"))
 
 
+def list_stdio_resources(server: Any, timeout: float | None = None) -> list[dict[str, Any]]:
+    reply = call_stdio(server, "resources/list", {}, timeout)
+    return _resources_from_result(reply.get("result"))
+
+
+def read_stdio_resource(
+    server: Any, uri: str, timeout: float | None = None
+) -> dict[str, Any]:
+    reply = call_stdio(server, "resources/read", {"uri": uri}, timeout)
+    return _resource_from_result(reply.get("result"))
+
+
 def _tools_from_result(result: Any) -> list[dict[str, Any]]:
     if not isinstance(result, dict):
         raise McpProtocolError("the tools/list response has no result object")
@@ -567,6 +589,74 @@ def _tools_from_result(result: Any) -> list[dict[str, Any]]:
             raise McpProtocolError("the tools list contains an entry that is not an object")
         parsed.append(tool)
     return parsed
+
+
+def _resources_from_result(result: Any) -> list[dict[str, Any]]:
+    if not isinstance(result, dict):
+        raise McpProtocolError("the resources/list response has no result object")
+    resources = result.get("resources")
+    if not isinstance(resources, list):
+        # A server that does not implement the resources capability may answer
+        # with an empty/absent list instead of an error. Reporting "no resources"
+        # is honest there; inventing tool-shaped entries would not be.
+        if resources is None:
+            return []
+        raise McpProtocolError("the resources/list result does not contain a resources list")
+    if len(resources) > MAX_TOOLS:
+        raise McpError(
+            "the server advertised "
+            + str(len(resources))
+            + " resources, above the listing budget; refusing to list them"
+        )
+    parsed: list[dict[str, Any]] = []
+    for resource in resources:
+        if not isinstance(resource, dict):
+            raise McpProtocolError("the resources list contains an entry that is not an object")
+        parsed.append(resource)
+    return parsed
+
+
+def _resource_from_result(result: Any) -> dict[str, Any]:
+    """Normalize one `resources/read` result.
+
+    Text contents are concatenated; a binary (`blob`) content is **not** decoded
+    into the model's context — the caller receives `binary: true` and a byte
+    estimate instead, because base64 of a multi-megabyte file is not something a
+    tool result should carry.
+    """
+    if not isinstance(result, dict):
+        raise McpProtocolError("the resources/read response has no result object")
+    contents = result.get("contents")
+    if not isinstance(contents, list):
+        raise McpProtocolError("the resources/read result does not contain a contents list")
+    texts: list[str] = []
+    mime_type = ""
+    uri = ""
+    binary = False
+    blob_bytes = 0
+    for entry in contents:
+        if not isinstance(entry, dict):
+            continue
+        if not uri:
+            uri = str(entry.get("uri") or "")
+        if not mime_type:
+            mime_type = str(entry.get("mimeType") or "")
+        text = entry.get("text")
+        if isinstance(text, str):
+            texts.append(text)
+            continue
+        if isinstance(entry.get("blob"), str):
+            binary = True
+            # base64 length ≈ 4/3 of the byte length; report the estimate, never
+            # the payload itself.
+            blob_bytes += (len(entry["blob"]) // 4) * 3
+    return {
+        "uri": uri,
+        "mime_type": mime_type,
+        "text": "\n".join(texts),
+        "binary": binary,
+        "binary_bytes": blob_bytes,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -789,6 +879,18 @@ def list_http_tools(server: Any, timeout: float | None = None) -> list[dict[str,
     return _tools_from_result(reply.get("result"))
 
 
+def list_http_resources(server: Any, timeout: float | None = None) -> list[dict[str, Any]]:
+    reply = call_http(server, "resources/list", {}, timeout)
+    return _resources_from_result(reply.get("result"))
+
+
+def read_http_resource(
+    server: Any, uri: str, timeout: float | None = None
+) -> dict[str, Any]:
+    reply = call_http(server, "resources/read", {"uri": uri}, timeout)
+    return _resource_from_result(reply.get("result"))
+
+
 # --------------------------------------------------------------------------
 # Public dispatch surface.
 # --------------------------------------------------------------------------
@@ -818,6 +920,80 @@ def initialize_and_list(server: Any, timeout: float | None = None) -> list[dict[
         raise
     except Exception as error:  # noqa: BLE001 - see _report_only
         raise _report_only(error, "the MCP server could not be contacted") from error
+
+
+def list_resources(server: Any, timeout: float | None = None) -> list[dict[str, Any]]:
+    """List one server's published resources (the MCP `resources` capability)."""
+    try:
+        kind = str(getattr(server, "type", ""))
+        if kind == TYPE_STDIO:
+            return list_stdio_resources(server, timeout)
+        if kind in (TYPE_SSE, TYPE_STREAMABLE_HTTP):
+            return list_http_resources(server, timeout)
+        raise McpError("unknown MCP server type: " + (kind or "(empty)"))
+    except McpError:
+        raise
+    except Exception as error:  # noqa: BLE001 - see _report_only
+        raise _report_only(error, "the MCP server's resources could not be listed") from error
+
+
+def read_resource(server: Any, uri: Any, timeout: float | None = None) -> dict[str, Any]:
+    """Read one resource by uri; returns the normalized `resources/read` content."""
+    text = str(uri or "").strip()
+    if not text:
+        raise McpError("a resource uri is required")
+    try:
+        kind = str(getattr(server, "type", ""))
+        if kind == TYPE_STDIO:
+            return read_stdio_resource(server, text, timeout)
+        if kind in (TYPE_SSE, TYPE_STREAMABLE_HTTP):
+            return read_http_resource(server, text, timeout)
+        raise McpError("unknown MCP server type: " + (kind or "(empty)"))
+    except McpError:
+        raise
+    except Exception as error:  # noqa: BLE001 - see _report_only
+        raise _report_only(error, "the MCP resource could not be read") from error
+
+
+def resolve_launch(server: Any) -> dict[str, Any]:
+    """Resolve how this server would actually be launched — **without spawning**.
+
+    The reference app makes the launch plan explicit (``mcpStdioLaunch`` /
+    ``mcpLaunch``): the stored ``command`` may be a bare name, and the page should
+    be able to show the absolute program, the full argv, the working directory
+    and the environment **keys** it will receive. Never raises; a resolution
+    failure is part of the report, because this feeds a display surface.
+    """
+    kind = str(getattr(server, "type", ""))
+    report: dict[str, Any] = {
+        "type": kind,
+        "command": str(getattr(server, "command", "") or ""),
+        "args": [str(arg) for arg in (getattr(server, "args", None) or [])],
+        "cwd": "",
+        "env_keys": [str(key) for key in (getattr(server, "env", None) or {})],
+        "resolved_command": None,
+        "error": None,
+    }
+    if kind == TYPE_STDIO:
+        try:
+            report["cwd"] = str(_workdir())
+        except OSError as error:
+            report["error"] = "the working directory is not available: " + str(error)
+            return report
+        try:
+            report["resolved_command"] = _resolve_command(report["command"])
+        except McpError as error:
+            report["error"] = str(error)
+        return report
+    if kind in (TYPE_SSE, TYPE_STREAMABLE_HTTP):
+        try:
+            report["url"] = _validated_url(server)
+        except McpError as error:
+            report["url"] = str(getattr(server, "url", "") or "")
+            report["error"] = str(error)
+        return report
+    report["error"] = "unknown MCP server type: " + (kind or "(empty)")
+    return report
 
 
 def call_tool(server: Any, tool_name: Any, arguments: Any, timeout: float | None = None) -> dict[str, Any]:

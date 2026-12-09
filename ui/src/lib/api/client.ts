@@ -448,7 +448,19 @@ export function watchSocket(path: string, handlers: SocketHandlers): SocketWatch
     }
     if (closed) return;
 
-    const sock = token ? new WebSocket(url, ['lunarshroud', token]) : new WebSocket(url);
+    /*
+      `new WebSocket` throws (rather than reporting through `onerror`) when the URL
+      or a subprotocol is invalid. `open` is async and launched with `void`, so an
+      escaping throw became an unhandled rejection and the watcher silently stopped
+      reconnecting. A failed construction is just another failed attempt.
+    */
+    let sock: WebSocket;
+    try {
+      sock = token ? new WebSocket(url, ['lunarshroud', token]) : new WebSocket(url);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
     socket = sock;
 
     sock.onopen = () => {

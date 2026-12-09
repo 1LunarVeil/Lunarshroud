@@ -13,6 +13,7 @@ import {
   toggledEnabledMcpServers,
   toggledEnabledTools,
 } from '@/features/chat/toolSelection';
+import { ROOTLESS_TOOL_NAMES } from '@/lib/ported/chatTools';
 
 /**
  * The composer's pill row: the chat input becomes the first-class surface for
@@ -59,7 +60,7 @@ function PillShell({
   label,
   tip,
   active = false,
-  disabled = false,
+  unavailable = false,
   open = false,
   hasPopup = false,
   buttonRef,
@@ -70,7 +71,13 @@ function PillShell({
   label: string;
   tip: string;
   active?: boolean;
-  disabled?: boolean;
+  /**
+   * Rendered as `aria-disabled` rather than the native attribute: an unavailable
+   * web-search pill must stay clickable so its click can explain the reason and
+   * jump to the matching Settings tab. A native `disabled` button swallows the
+   * click, which is exactly how the "go configure it" affordance silently died.
+   */
+  unavailable?: boolean;
   open?: boolean;
   hasPopup?: boolean;
   /** Popover anchors need the button node: the dismiss-on-outside-click check. */
@@ -84,7 +91,7 @@ function PillShell({
       ref={buttonRef}
       data-testid={testId}
       onClick={onClick}
-      disabled={disabled}
+      aria-disabled={unavailable || undefined}
       aria-pressed={hasPopup ? undefined : active}
       aria-expanded={hasPopup ? open : undefined}
       aria-haspopup={hasPopup ? 'true' : undefined}
@@ -95,7 +102,7 @@ function PillShell({
         active
           ? 'text-[var(--accent-text)]'
           : 'text-[var(--text-tertiary)] hover:text-[var(--text)]',
-        disabled && 'text-[var(--text-quaternary)] hover:bg-transparent hover:text-[var(--text-quaternary)]',
+        unavailable && 'text-[var(--text-quaternary)] hover:bg-transparent hover:text-[var(--text-quaternary)]',
       )}
     >
       {children}
@@ -291,7 +298,8 @@ function ToolsPopoverBody({
         />
         {builtins.map((tool) => {
           const writeOrCommand = tool.risk === 'write' || tool.risk === 'command';
-          const needsRootButNone = writeOrCommand && !hasRoot;
+          const needsRootButNone =
+            writeOrCommand && !hasRoot && !ROOTLESS_TOOL_NAMES.has(tool.name);
           const disabled = !tool.available || needsRootButNone;
           const hint = !tool.available
             ? (tool.unavailable_reason ?? '')
@@ -415,9 +423,15 @@ export interface ComposerPillsProps {
   /** Authorize / revoke the folder the filesystem tools resolve against. */
   onChooseToolRoot: () => void | Promise<void>;
   onClearToolRoot: () => void | Promise<void>;
-  /** Global `web_search_enabled`. False renders the icon disabled, never hidden. */
-  webSearchGateOpen: boolean;
-  webSearchConfigured: boolean;
+  /**
+   * 联网搜索可用性，**由后端判定**（`/api/system/config` 的
+   * `web_search_available`，来自 `core.web_fetch.gate_reason()`）。全局开关关闭、
+   * 服务商缺端点（searxng/custom）或缺密钥（tavily）时均为 false；默认的
+   * wikipedia 免端点，因此端点为空也可以为 true。
+   */
+  webSearchAvailable: boolean;
+  /** 不可用时后端给出的可读原因；可用时为 null。直接作为图标 tooltip。 */
+  webSearchUnavailableReason: string | null;
   /**
    * The consent dial (`agent_tool_permission`), shown and changeable here.
    *
@@ -440,8 +454,8 @@ export function ComposerPills({
   toolRoot,
   onChooseToolRoot,
   onClearToolRoot,
-  webSearchGateOpen,
-  webSearchConfigured,
+  webSearchAvailable,
+  webSearchUnavailableReason,
   permissionLevel,
   onSetPermissionLevel,
 }: ComposerPillsProps) {
@@ -642,7 +656,6 @@ export function ComposerPills({
           tip={translate('chat.pillToolsTip')}
           hasPopup
           open={toolsOpen}
-          disabled={false}
           active={toolsOpen || hasAnyToolRestriction(params)}
           buttonRef={toolsButtonRef}
           onClick={() => setOpenPill(toolsOpen ? null : 'tools')}
@@ -665,27 +678,31 @@ export function ComposerPills({
         Web search is **always shown** (2026-11-28). It used to render only when
         the global gate could pass, so a user who had never opened Settings saw
         three icons and no way to discover that search existed. Now the icon is
-        present in all states: enabled (toggles), unconfigured (disabled with a
-        tooltip and a click that jumps to the endpoint setting), or globally off
-        (same, pointing at the switch). Hiding a capability is not the same as
-        explaining why it is unavailable.
+        present in all states: enabled (toggles), or unavailable (dimmed, with the
+        **backend's** reason as the tooltip and a click that opens the search
+        settings). 可用性判定只来自 `web_search_available`，不再用端点是否非空
+        推断（默认服务商 wikipedia 免端点）。Hiding a capability is not the same
+        as explaining why it is unavailable.
       */}
       <PillShell
         testId="pill-web-search"
         label={translate('chat.pillWebSearch')}
         tip={
-          noInstance
-            ? translate('chat.pillNeedsInstance')
-            : webSearchGateOpen && webSearchConfigured
-              ? translate('chat.pillWebSearchTip')
-              : webSearchGateOpen
-                ? translate('chat.pillWebSearchUnconfigured')
-                : translate('chat.pillWebSearchDisabled')
+          // Availability first: when the backend says search cannot run, that is
+          // the reason the user must act on — "start an instance first" would be
+          // false advice, because the pill stays unusable after one is running.
+          !webSearchAvailable
+            ? webSearchUnavailableReason ?? translate('chat.pillWebSearchDisabled')
+            : noInstance
+              ? translate('chat.pillNeedsInstance')
+              : translate('chat.pillWebSearchTip')
         }
-        disabled={inert || !webSearchGateOpen || !webSearchConfigured}
-        active={webSearchOn && webSearchGateOpen && webSearchConfigured}
+        unavailable={inert || !webSearchAvailable}
+        active={webSearchOn && webSearchAvailable}
         onClick={() => {
-          if (!webSearchGateOpen || !webSearchConfigured) {
+          if (!webSearchAvailable) {
+            // 不可用时点击跳到设置里的搜索分区（provider / 端点 / 密钥 / 总开关
+            // 都在 System 分区的联网搜索小节）。
             openSettings('system');
             return;
           }
@@ -706,7 +723,6 @@ export function ComposerPills({
           tip={translate('chat.pillKnowledgeTip')}
           hasPopup
           open={knowledgeOpen}
-          disabled={false}
           active={knowledgeBaseIds.length > 0}
           buttonRef={knowledgeButtonRef}
           onClick={() => setOpenPill(knowledgeOpen ? null : 'knowledge')}

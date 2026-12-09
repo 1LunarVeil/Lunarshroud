@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   BookOpenText,
   Check,
@@ -6,12 +6,12 @@ import {
   Code2,
   Cpu,
   Download,
+  Globe,
   HardDrive,
   Info,
   Keyboard,
   Laptop,
   MessageSquare,
-  Mic,
   Moon,
   Search,
   Server,
@@ -24,8 +24,8 @@ import {
 import { toast } from 'sonner';
 import { useUiStore } from '@/lib/stores/ui';
 import { translate } from '@/lib/i18n';
-import { apiServerApi, computerUseApi } from '@/lib/api';
-import { cn } from '@/lib/utils';
+import { apiServerApi, computerUseApi, systemApi } from '@/lib/api';
+import { cn, generateApiKey } from '@/lib/utils';
 import { Dialog, DialogContent } from '@/components/ui/Dialog';
 import { Button } from '@/components/ui/Button';
 import { Badge, LoadingState, SectionHeader } from '@/components/ui/Feedback';
@@ -33,17 +33,26 @@ import { Field, Input, PathInput, Switch } from '@/components/ui/Input';
 import { useConfigForm, SaveRow } from '@/features/settings/useConfigForm';
 import { AppearanceTab } from '@/features/settings/tabs/AppearanceTab';
 import { ChatSettingsTab } from '@/features/settings/tabs/ChatSettingsTab';
-import { VoiceTab } from '@/features/settings/tabs/VoiceTab';
 import { SystemTab } from '@/features/settings/tabs/SystemTab';
 import { ScheduledTasksTab } from '@/features/settings/tabs/ScheduledTasksTab';
 import { ToolsPage } from '@/features/tools/ToolsPage';
 import { UsageTab } from '@/features/settings/tabs/UsageTab';
 import { DataTab } from '@/features/settings/tabs/DataTab';
 import { DiagnosticsTab } from '@/features/settings/tabs/DiagnosticsTab';
+import { WebSearchTab } from '@/features/settings/tabs/WebSearchTab';
 import { ComputerUsePanel } from '@/features/settings/tabs/ComputerUsePanel';
 import { AboutTab } from '@/features/settings/tabs/AboutTab';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { localizeBackendError } from '@/lib/i18n';
+import type { AppConfig } from '@/lib/api/types';
+import {
+  bindingFromEvent,
+  findShortcutConflict,
+  formatBinding,
+  isModifierKey,
+  shortcutValues,
+  useShortcutBindings,
+} from '@/lib/shortcuts';
 
 /**
  * Settings sheet.
@@ -58,15 +67,11 @@ import { localizeBackendError } from '@/lib/i18n';
  * behind it would be a stub, and a stub in a settings page reads as a broken
  * feature.
  *
- * This comment used to claim that voice, browser and computer control were
- * "deliberately absent rather than rendered disabled" because the backend had
- * them. That stopped being true and the comment did not: voice lives in the Chat
- * section (engine + TTS switches), computer use is the Security tab's live panel
- * below, and the built-in browser is a product decision recorded in AGENTS §4 —
- * not a missing backend. A stale comment costs the next reader a wrong belief
- * about the product, which is the failure mode §2.34 describes.
+ * 2026-12-07：语音分区（`voice`）随语音功能整体移除，所以这里不再有
+ * speech/tts/stt 的入口。电脑操作仍是安全分区的实时面板，内置浏览器仍是不做的
+ * 产品决定（AGENTS §4）——这两条没有变。
  *
- * **Grouped, searchable.** Eleven flat entries is already more than anyone scans
+ * **Grouped, searchable.** Eighteen flat entries is already more than anyone scans
  * by eye, and the list was ordered by the order the features happened to be
  * built. The four groups encode *intent* ("who am I", "what am I connected to",
  * "what can it do", "where is my data"), and the search box filters both the
@@ -78,12 +83,12 @@ type SettingsTab =
   | 'general'
   | 'appearance'
   | 'chat'
-  | 'voice'
   | 'shortcuts'
   | 'serving'
   | 'ports'
   | 'system'
   | 'knowledge'
+  | 'search'
   | 'tools'
   | 'scheduled'
   | 'usage'
@@ -111,44 +116,51 @@ const TAB_GROUPS: TabGroup[] = [
     key: 'personal',
     labelKey: 'settings.groupPersonal',
     items: [
-      { id: 'profile', labelKey: 'settings.catProfile', icon: User, keywords: ['name', 'avatar', '昵称', '头像'] },
-      { id: 'general', labelKey: 'settings.catGeneral', icon: SettingsIcon, keywords: ['llama-server', 'model dir', '路径'] },
-      { id: 'appearance', labelKey: 'settings.catAppearance', icon: Sun, keywords: ['theme', 'accent', 'font', 'wallpaper', '主题', '强调色', '壁纸'] },
-      { id: 'chat', labelKey: 'settings.catChat', icon: MessageSquare, keywords: ['reasoning', 'send key', '思考', '发送'] },
+      { id: 'profile', labelKey: 'settings.catProfile', icon: User, keywords: ['name', 'avatar', 'identity', '昵称', '头像', '身份'] },
+      { id: 'general', labelKey: 'settings.catGeneral', icon: SettingsIcon, keywords: ['llama-server', 'model dir', 'tray', 'download', 'guardrail', '路径', '模型目录', '托盘', '下载', '校验'] },
+      { id: 'appearance', labelKey: 'settings.catAppearance', icon: Sun, keywords: ['theme', 'accent', 'font', 'wallpaper', 'contrast', 'ui scale', 'sidebar', 'panel', 'identity', '主题', '强调色', '壁纸', '字体', '对比度', '缩放', '侧栏', '身份'] },
+      { id: 'chat', labelKey: 'settings.catChat', icon: MessageSquare, keywords: ['reasoning', 'send key', 'queue', 'auto scroll', 'paste', 'draft', 'stats', 'width', 'composer', 'timeout', 'log', 'memory', 'skill', '思考', '发送', '排队', '滚动', '粘贴', '草稿', '统计', '宽度', '输入框', '超时', '日志', '记忆', '技能'] },
       // Voice has its own section (2026-11-29): it was buried at the bottom of the
       // Chat tab between startup timeouts and log retention, and it has two halves
       // with different prerequisites (engine vs. system TTS).
-      { id: 'voice', labelKey: 'settings.catVoice', icon: Mic, keywords: ['speech', 'tts', 'stt', 'voice', '语音', '朗读', '麦克风'] },
-      { id: 'shortcuts', labelKey: 'settings.catShortcuts', icon: Keyboard, keywords: ['keyboard', 'hotkey', '快捷键'] },
+      { id: 'shortcuts', labelKey: 'settings.catShortcuts', icon: Keyboard, keywords: ['keyboard', 'hotkey', 'send key', '快捷键', '热键'] },
     ],
   },
   {
     key: 'connections',
     labelKey: 'settings.groupConnections',
     items: [
-      { id: 'serving', labelKey: 'settings.catApiServer', icon: Code2, keywords: ['openai', 'api', 'gateway', '网关'] },
-      { id: 'ports', labelKey: 'settings.catServer', icon: Server, keywords: ['port', 'listening', '端口'] },
-      { id: 'system', labelKey: 'settings.catSystem', icon: Cpu, keywords: ['runtime', 'engine', 'gpu', '硬件', '引擎'] },
+      { id: 'serving', labelKey: 'settings.catApiServer', icon: Code2, keywords: ['openai', 'api', 'gateway', 'key', 'cors', '网关', '密钥', '跨域'] },
+      { id: 'ports', labelKey: 'settings.catServer', icon: Server, keywords: ['port', 'listening', 'host', 'instance', '端口', '监听', '自动分配'] },
+      { id: 'system', labelKey: 'settings.catSystem', icon: Cpu, keywords: ['runtime', 'engine', 'gpu', 'hardware', 'storage', 'monitor', '硬件', '引擎', '运行时', '显存', '存储', '监控'] },
     ],
   },
   {
     key: 'capabilities',
     labelKey: 'settings.groupCapabilities',
     items: [
-      { id: 'knowledge', labelKey: 'settings.catKnowledge', icon: BookOpenText, keywords: ['rag', 'embedding', 'ocr', '知识库'] },
+      { id: 'knowledge', labelKey: 'settings.catKnowledge', icon: BookOpenText, keywords: ['rag', 'embedding', 'rerank', 'ocr', 'document', '向量', '嵌入', '重排', '文档', '知识库'] },
+      /*
+        Search used to be the last block of the System tab — three screens below
+        the GPU meters, the data directory and the runtime registry. It is a chat
+        capability, not a hardware fact, so it gets its own entry here.
+      */
+      { id: 'search', labelKey: 'settings.catWebSearch', icon: Globe, keywords: ['web', 'search', 'tavily', 'duckduckgo', 'searxng', 'wikipedia', '联网', '搜索', '联网搜索'] },
+      // pi is an external *process*, not a model runtime: its tab lives beside the
+      // tools it can call and reports its own live state.
       { id: 'tools', labelKey: 'settings.catTools', icon: Wrench, keywords: ['mcp', 'tool', 'pack', '工具', '工具包'] },
-      { id: 'scheduled', labelKey: 'settings.catScheduled', icon: Clock, keywords: ['cron', 'task', '定时'] },
-      { id: 'usage', labelKey: 'settings.catUsage', icon: Info, keywords: ['tokens', 'statistics', '用量'] },
+      { id: 'scheduled', labelKey: 'settings.catScheduled', icon: Clock, keywords: ['cron', 'task', 'automation', '定时', '自动化'] },
+      { id: 'usage', labelKey: 'settings.catUsage', icon: Info, keywords: ['tokens', 'statistics', 'speed', '用量', '统计', '速度', '请求'] },
     ],
   },
   {
     key: 'data',
     labelKey: 'settings.groupData',
     items: [
-      { id: 'security', labelKey: 'settings.catSecurity', icon: ShieldCheck, keywords: ['approval', 'tool', 'sandbox', '审批', '安全'] },
-      { id: 'data', labelKey: 'settings.catData', icon: HardDrive, keywords: ['backup', 'migrate', '备份', '迁移'] },
-      { id: 'diagnostics', labelKey: 'settings.catDeveloper', icon: Cpu, keywords: ['paths', 'storage', 'debug', '路径'] },
-      { id: 'about', labelKey: 'settings.catAbout', icon: Info, keywords: ['version', '版本'] },
+      { id: 'security', labelKey: 'settings.catSecurity', icon: ShieldCheck, keywords: ['approval', 'tool', 'sandbox', 'computer', 'privacy', '审批', '安全', '沙箱', '电脑操作', '隐私', '权限'] },
+      { id: 'data', labelKey: 'settings.catData', icon: HardDrive, keywords: ['backup', 'restore', 'migrate', 'purge', '备份', '恢复', '迁移', '清理'] },
+      { id: 'diagnostics', labelKey: 'settings.catDeveloper', icon: Cpu, keywords: ['paths', 'storage', 'debug', 'logs', 'bundle', 'python', '路径', '日志', '诊断', '存储'] },
+      { id: 'about', labelKey: 'settings.catAbout', icon: Info, keywords: ['version', 'build', 'platform', '版本', '构建'] },
     ],
   },
 ];
@@ -249,12 +261,12 @@ export function SettingsSheet() {
               {tab === 'general' ? <GeneralTab /> : null}
               {tab === 'appearance' ? <AppearanceTab /> : null}
               {tab === 'chat' ? <ChatSettingsTab /> : null}
-              {tab === 'voice' ? <VoiceTab /> : null}
               {tab === 'shortcuts' ? <ShortcutsTab /> : null}
               {tab === 'system' ? <SystemTab /> : null}
               {tab === 'ports' ? <PortsTab /> : null}
               {tab === 'serving' ? <ServingTab /> : null}
               {tab === 'knowledge' ? <KnowledgeTab /> : null}
+              {tab === 'search' ? <WebSearchTab /> : null}
               {/*
                 Tools moved out of the sidebar (2026-11-28). The page component
                 itself is reused, not copied: a second tool-management surface is
@@ -466,22 +478,92 @@ function ProfileTab() {
 }
 
 /**
- * Shortcut reference.
+ * Shortcut reference **and editor**.
  *
- * **Read-only on purpose.** Only `chat_send_key` is actually configurable today;
- * listing the rest as toggles would promise an editor that does not exist. The
- * send-key control is live because it is backed by a real config key.
+ * The catalogue comes from `GET /api/system/config` (`shortcuts`), which is the
+ * same list the shell and the parameter editor match against. Nothing here
+ * describes a binding the handlers do not read: that mismatch — a printed
+ * `Ctrl + ,` with no listener — is why the tab used to be read-only.
+ *
+ * Rebinding records the next chord in the capture phase, so the shell's global
+ * dispatcher cannot fire while the user is choosing a key. A bare key is
+ * rejected (it would hijack typing), and a chord already used by another action
+ * is refused with the other action's name instead of silently overwriting it.
  */
+const SHORTCUT_LABEL_KEYS: Record<string, string> = {
+  command_palette: 'settings.shortcutPalette',
+  toggle_sidebar: 'settings.shortcutSidebar',
+  model_picker: 'settings.shortcutModelPicker',
+  launch_params: 'settings.shortcutLaunchParams',
+};
+
+function shortcutLabel(action: string): string {
+  return translate(SHORTCUT_LABEL_KEYS[action] ?? action);
+}
+
 function ShortcutsTab() {
   const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { catalog } = useShortcutBindings();
+  const [recording, setRecording] = useState<string | null>(null);
+  const [error, setError] = useState<{ action: string; message: string } | null>(null);
+
+  const values = useMemo(
+    () => (draft ? shortcutValues(catalog, draft) : {}),
+    [catalog, draft],
+  );
+
+  /*
+    Capture phase, not bubble: the shell listens on `window` too, and the chord
+    being recorded must not toggle the command palette underneath the dialog.
+    Escape cancels without changing anything; modifier-only presses are ignored
+    until the user adds the actual key.
+  */
+  useEffect(() => {
+    if (!recording) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        setRecording(null);
+        setError(null);
+        return;
+      }
+      if (isModifierKey(event.key)) return;
+      const binding = bindingFromEvent(event);
+      if (!binding) {
+        setError({ action: recording, message: translate('settings.shortcutInvalid') });
+        return;
+      }
+      const entry = catalog.find((row) => row.action === recording);
+      if (!entry) {
+        setRecording(null);
+        return;
+      }
+      const other = findShortcutConflict(catalog, values, entry.config_key, binding);
+      if (other) {
+        setError({
+          action: recording,
+          message: translate('settings.shortcutConflict', {
+            action: shortcutLabel(other.action),
+          }),
+        });
+        return;
+      }
+      patch({ [entry.config_key]: binding } as Partial<AppConfig>);
+      setError(null);
+      setRecording(null);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [recording, catalog, values, patch]);
+
   if (config.isPending || !draft) return <LoadingState label={translate('settings.loading')} />;
 
-  const rows: Array<{ keys: string; labelKey: string }> = [
-    { keys: 'Ctrl / Cmd + K', labelKey: 'settings.shortcutPalette' },
-    { keys: 'Ctrl / Cmd + ,', labelKey: 'settings.shortcutSettings' },
-    { keys: 'Ctrl / Cmd + B', labelKey: 'settings.shortcutSidebar' },
-    { keys: 'Esc', labelKey: 'settings.shortcutClose' },
-  ];
+  const allAtDefault =
+    catalog.length > 0 &&
+    catalog.every(
+      (entry) => (values[entry.config_key] ?? entry.default) === entry.default,
+    );
 
   return (
     <div className="flex flex-col gap-5">
@@ -522,22 +604,106 @@ function ShortcutsTab() {
           })}
         </div>
       </Field>
-      <div>
-        <p className="mb-2 text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
-          {translate('settings.shortcutFixed')}
-        </p>
-        <dl className="grid gap-1.5 text-[length:var(--text-xs)] sm:grid-cols-[auto_1fr] sm:gap-x-4">
-          {rows.map((row) => (
-            <div key={row.keys} className="contents">
-              <dt>
-                <kbd className="rounded-[var(--radius-xs)] border border-[var(--border-control)] bg-[var(--surface-sunken)] px-1.5 py-0.5 font-mono text-[length:var(--text-2xs)]">
-                  {row.keys}
-                </kbd>
-              </dt>
-              <dd className="text-[var(--text-secondary)]">{translate(row.labelKey)}</dd>
+
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
+            {translate('settings.shortcutGlobal')}
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-testid="shortcut-reset-all"
+            disabled={allAtDefault}
+            onClick={() => {
+              const changes: Record<string, string> = {};
+              for (const entry of catalog) changes[entry.config_key] = entry.default;
+              patch(changes as Partial<AppConfig>);
+              setError(null);
+            }}
+          >
+            {translate('settings.shortcutResetAll')}
+          </Button>
+        </div>
+        {catalog.map((entry) => {
+          const current = values[entry.config_key] ?? entry.default;
+          const conflict = findShortcutConflict(
+            catalog,
+            values,
+            entry.config_key,
+            current,
+          );
+          const problem =
+            error?.action === entry.action
+              ? error.message
+              : conflict
+                ? translate('settings.shortcutConflict', {
+                    action: shortcutLabel(conflict.action),
+                  })
+                : null;
+          return (
+            <div
+              key={entry.action}
+              className="rounded-[var(--radius-md)] border border-[var(--border)] p-2.5"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="min-w-0 flex-1 text-[length:var(--text-xs)]">
+                  {shortcutLabel(entry.action)}
+                </span>
+                {recording === entry.action ? (
+                  <span
+                    aria-live="polite"
+                    className="rounded-[var(--radius-xs)] bg-[var(--accent-subtle)] px-1.5 py-0.5 text-[length:var(--text-2xs)] text-[var(--accent-text)]"
+                  >
+                    {translate('settings.shortcutRecording')}
+                  </span>
+                ) : (
+                  <kbd
+                    data-testid={`shortcut-binding-${entry.action}`}
+                    className="rounded-[var(--radius-xs)] border border-[var(--border-control)] bg-[var(--surface-sunken)] px-1.5 py-0.5 font-mono text-[length:var(--text-2xs)]"
+                  >
+                    {formatBinding(current)}
+                  </kbd>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  data-testid={`shortcut-rebind-${entry.action}`}
+                  disabled={recording !== null && recording !== entry.action}
+                  onClick={() => {
+                    setRecording(entry.action);
+                    setError(null);
+                  }}
+                >
+                  {translate('settings.shortcutChange')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-testid={`shortcut-reset-${entry.action}`}
+                  disabled={current === entry.default}
+                  onClick={() => {
+                    patch({ [entry.config_key]: entry.default } as Partial<AppConfig>);
+                    setError(null);
+                  }}
+                >
+                  {translate('settings.shortcutReset')}
+                </Button>
+              </div>
+              {problem ? (
+                <p
+                  role="alert"
+                  className="mt-1.5 text-[length:var(--text-2xs)] text-[var(--danger)]"
+                >
+                  {problem}
+                </p>
+              ) : null}
             </div>
-          ))}
-        </dl>
+          );
+        })}
       </div>
       <SaveRow onSave={() => void save()} saving={saving} dirty={dirty} />
     </div>
@@ -698,6 +864,37 @@ function SecurityTab() {
           ) : null}
           {draft.computer_use_enabled ? (
             <>
+              {/*
+                The captured screen. Backend validation is 0–15 and the routes read
+                this key for both the screenshot and the input injection that is
+                approved against it; the request body no longer overrides it, so the
+                value here is the only source.
+              */}
+              <Field
+                label={translate('settings.computerMonitor')}
+                hint={translate('settings.computerMonitorHelp')}
+                htmlFor="settings-computer-monitor"
+              >
+                <Input
+                  id="settings-computer-monitor"
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={15}
+                  step={1}
+                  value={String(draft.computer_use_monitor ?? 0)}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    if (raw === '') return;
+                    const next = Number.parseInt(raw, 10);
+                    // Same bound `validate_config` enforces; an out-of-range value
+                    // is never written into the draft, so Save cannot 400 on it.
+                    if (Number.isInteger(next) && next >= 0 && next <= 15) {
+                      patch({ computer_use_monitor: next });
+                    }
+                  }}
+                />
+              </Field>
               <Field
                 label={translate('settings.computerAllowed')}
                 hint={translate('settings.computerAllowedHelp')}
@@ -782,21 +979,57 @@ function SecurityTab() {
 /**
  * Knowledge-base defaults.
  *
- * This is a **pointer, not a duplicate**: the edit surface lives on the knowledge
- * page, where each base's documents are. Repeating nine fields here would be a
- * second copy of the same form, which is how the two drift apart.
+ * Per-base editing stays on the knowledge page (a pointer, not a duplicate).
+ * The two fields here are **global fallbacks**: a base that leaves its own
+ * `embedding_model` / `rerank_model` empty uses these, and the base's own value
+ * always wins. They are not written back into any base, so there is still only
+ * one place a given base's model is stored.
  */
 function KnowledgeTab() {
   const navigate = useUiStore((state) => state.navigate);
+  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  if (config.isPending || !draft) {
+    return <SectionHeader title={translate('settings.catKnowledge')} />;
+  }
   return (
     <div className="flex flex-col gap-5">
       <SectionHeader
         title={translate('settings.catKnowledge')}
         description={translate('settings.knowledgeTabSubtitle')}
       />
-      <Button variant="secondary" onClick={() => navigate('knowledge')}>
+      <Button variant="secondary" className="self-start" onClick={() => navigate('knowledge')}>
         {translate('settings.knowledgeOpen')}
       </Button>
+      <SectionHeader title={translate('settings.knowledgeDefaultsTitle')} />
+      <Field
+        label={translate('settings.embeddingDefault')}
+        hint={translate('settings.embeddingDefaultHelp')}
+        htmlFor="settings-embedding-default"
+      >
+        <Input
+          id="settings-embedding-default"
+          data-testid="embedding-default"
+          className="font-mono"
+          maxLength={4096}
+          value={draft.embedding_model}
+          onChange={(event) => patch({ embedding_model: event.target.value })}
+        />
+      </Field>
+      <Field
+        label={translate('settings.rerankDefault')}
+        hint={translate('settings.rerankDefaultHelp')}
+        htmlFor="settings-rerank-default"
+      >
+        <Input
+          id="settings-rerank-default"
+          data-testid="rerank-default"
+          className="font-mono"
+          maxLength={4096}
+          value={draft.rerank_model}
+          onChange={(event) => patch({ rerank_model: event.target.value })}
+        />
+      </Field>
+      <SaveRow onSave={() => void save()} saving={saving} dirty={dirty} />
     </div>
   );
 }
@@ -875,14 +1108,38 @@ function PortsTab() {  const { draft, patch, save, saving, dirty, config } = use
 }
 
 function ServingTab() {
-  const { draft, patch, setDraft, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm();
   const client = useQueryClient();
-  const clearKey = useMutation({
-    mutationFn: () => apiServerApi.clearKey(),
+  const [draftKey, setDraftKey] = useState('');
+  // Same source of truth as `ServingPage`: the key itself is redacted everywhere,
+  // so "is it set" comes from the status route, not from the config draft.
+  const status = useQuery({
+    queryKey: ['api-server', 'status'],
+    queryFn: apiServerApi.status,
+    refetchInterval: 5_000,
+  });
+  const keyConfigured = Boolean(status.data?.key_configured);
+
+  const applyKey = useMutation({
+    mutationFn: async (next: string) => {
+      await systemApi.updateConfig({ api_server_key: next });
+      await apiServerApi.restart();
+    },
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: ['system', 'config'] });
       void client.invalidateQueries({ queryKey: ['api-server'] });
-      setDraft(null);
+      toast.success(translate('settings.saved'));
+    },
+    onError: (error) =>
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
+  });
+
+  const clearKey = useMutation({
+    mutationFn: () => apiServerApi.clearKey(),
+    onSuccess: () => {
+      setDraftKey('');
+      void client.invalidateQueries({ queryKey: ['system', 'config'] });
+      void client.invalidateQueries({ queryKey: ['api-server'] });
       toast.success(translate('settings.apiServerKeyCleared'));
     },
     onError: (error) =>
@@ -913,30 +1170,77 @@ function ServingTab() {
             onChange={(event) => patch({ api_server_port: Number(event.target.value) })}
           />
         </Field>
-        <Field label={translate('settings.apiServerKey')} hint={translate('settings.apiServerKeyHelp')}>
-          <Input
-            type="password"
-            autoComplete="new-password"
-            value={draft.api_server_key}
-            onChange={(event) => patch({ api_server_key: event.target.value })}
-            placeholder={translate('settings.apiServerKeyPh')}
-          />
+        <Field label={translate('apiServer.key')} hint={translate('apiServer.keyKeepHint')}>
+          <div className="flex flex-col gap-2">
+            <p
+              className="text-[length:var(--text-xs)] text-[var(--text-secondary)]"
+              data-testid="settings-api-server-key-state"
+            >
+              {keyConfigured
+                ? translate('apiServer.keySet')
+                : translate('apiServer.keyUnset')}
+            </p>
+            {!keyConfigured ? (
+              <p className="text-[length:var(--text-2xs)] text-[var(--warning)]">
+                {translate('apiServer.keyRequired')}
+              </p>
+            ) : null}
+            <Input
+              id="settings-api-key"
+              type="password"
+              autoComplete="new-password"
+              value={draftKey}
+              onChange={(event) => setDraftKey(event.target.value)}
+              placeholder={
+                keyConfigured ? translate('apiServer.keyKeepHint') : translate('apiServer.keyRequired')
+              }
+              trailing={
+                draftKey ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    loading={applyKey.isPending}
+                    onClick={() => {
+                      applyKey.mutate(draftKey);
+                      setDraftKey('');
+                    }}
+                  >
+                    {translate('apiServer.save')}
+                  </Button>
+                ) : undefined
+              }
+            />
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                data-testid="settings-api-key-generate"
+                loading={applyKey.isPending}
+                onClick={() => {
+                  // A gateway with an empty key refuses to start, so generating one
+                  // and applying it in the same click keeps the switch honest.
+                  const next = generateApiKey();
+                  setDraftKey(next);
+                  applyKey.mutate(next);
+                }}
+              >
+                {translate('apiServer.keyGenerate')}
+              </Button>
+              {keyConfigured ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="dangerGhost"
+                  loading={clearKey.isPending}
+                  onClick={() => clearKey.mutate()}
+                >
+                  {translate('settings.apiServerClearKey')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
         </Field>
-      </div>
-      {/*
-        Clearing the key has its own route on purpose: an empty string in the PUT
-        body means "keep the current key" (the GET never returns it), so the only
-        way to actually remove it must not be a save.
-      */}
-      <div className="flex justify-end">
-        <Button
-          variant="dangerGhost"
-          size="sm"
-          loading={clearKey.isPending}
-          onClick={() => clearKey.mutate()}
-        >
-          {translate('settings.apiServerClearKey')}
-        </Button>
       </div>
       <Field
         label={translate('settings.apiServerCors')}

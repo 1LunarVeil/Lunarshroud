@@ -740,8 +740,15 @@ function ConversationGroups({
   onRemove: (conversation: Conversation) => void;
   onAssign: (conversation: Conversation, projectId: string | null) => Promise<void>;
 }) {
-  const pinned = conversations.filter((item) => item.pinned);
-  const rest = conversations.filter((item) => !item.pinned);
+  // Pinned conversations are pinned **within the list they belong to**, so a
+  // pinned project chat must not surface here. Projects get their own rows above
+  // (see the note below); this list is the plain-chat surface only.
+  const knownProjects = new Set(projects.map((item) => item.id));
+  const outsideProjects = conversations.filter(
+    (item) => !item.project_id || !knownProjects.has(item.project_id),
+  );
+  const pinned = outsideProjects.filter((item) => item.pinned);
+  const rest = outsideProjects.filter((item) => !item.pinned);
   // Which row has its controls revealed. Only that row renders the project select;
   // see the note at the select for why a permanently-rendered hidden control is a
   // keyboard trap rather than a shortcut.
@@ -822,27 +829,31 @@ function ConversationGroups({
   if (pinned.length) {
     groups.push({ key: '__pinned', title: translate('chat.pinnedGroup'), items: pinned });
   }
-  // **Every** project gets a section, even with no conversations in it.
-  //
-  // The old rule ("only when it has members") made a freshly created project
-  // invisible: the dialog closed with a "project created" toast and the sidebar
-  // showed nothing new, so the only way to find it again was to create a chat and
-  // assign it. An empty section is also where the per-project "+" lives.
-  for (const project of projects) {
-    const items = rest.filter((item) => item.project_id === project.id);
-    groups.push({ key: project.id, title: project.name, items });
-  }
-  // Anything whose project was deleted (or never set) still has to be reachable.
-  const known = new Set(projects.map((item) => item.id));
-  const loose = rest.filter((item) => !item.project_id || !known.has(item.project_id));
-  const hasNamedGroups = groups.length > pinned.length || pinned.length > 0 || projects.length > 0;
-  if (loose.length) {
-    // Only label the loose section when there is something to contrast it with.
-    groups.push({
-      key: '__ungrouped',
-      title: hasNamedGroups ? translate('chat.projectUngrouped') : null,
-      items: loose,
-    });
+  /*
+    **A project's conversations live under the project, not in this list.**
+
+    Reported 2026-12-07: "项目在上栏，但还是在下栏对话栏下打开" — the sidebar had two
+    navigation surfaces showing the same rows. The Projects section above is the
+    entry point (create, rename, delete, open), and this section *also* rendered a
+    block per project, so every project conversation appeared twice.
+
+    Worse than duplication, it blurred the distinction this product now rests on
+    (`AGENTS.md` §4): a conversation inside a project is an **Agent** session with
+    tools and file access; one outside is a plain chat. Two copies of the same row
+    in two sections made that difference invisible.
+
+    So the split is by ownership: this list shows **only** conversations with no
+    project. Moving one into a project makes it leave this list and appear under
+    that project — which is the clearest possible feedback that the move happened.
+
+    Conversations whose project no longer exists are still listed here: their
+    `project_id` points at nothing, so no project row can ever show them, and losing
+    them silently would be worse than a slightly odd grouping.
+  */
+  if (rest.length) {
+    // No title: this section *is* "the chats that are not in a project", and a
+    // heading over the only list on screen is noise.
+    groups.push({ key: '__ungrouped', title: null, items: rest });
   }
 
   const renderRow = (conversation: Conversation) => (

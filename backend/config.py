@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from core.atomic_json import atomic_write_json, cleanup_orphan_tmp_files
+from core.shortcuts import DEFAULT_SHORTCUTS
 
 LOGGER = logging.getLogger("lunarshroud.backend.config")
 
@@ -156,6 +157,48 @@ def _portable_data_dir(app_dir: Path) -> Path | None:
     return None
 
 
+class DataDirError(RuntimeError):
+    """``LUNARSHROUD_DATA_DIR`` was set but cannot be used.
+
+    Frozen mode has a fallback chain (§2.47): a packaged install must come up
+    even when %APPDATA% is unusable. Source mode is the opposite — the repository
+    checkout is the default, so an unusable override is a broken explicit
+    instruction. Raising a readable error here is what stops a verification run
+    from silently writing into the developer's real ``<repo>/data``.
+    """
+
+
+def _source_data_dir() -> Path:
+    """``<repo>/data``, unless ``LUNARSHROUD_DATA_DIR`` names a usable directory.
+
+    The variable used to work only in packed mode, so a source-mode verification
+    run had no way to redirect storage and wrote into the real ``data/``. Here it
+    is honoured as an override, subject to the same "explicit intent only" rule
+    as §2.47:
+
+    * unset → ``<repo>/data``, byte-identical to the old behaviour;
+    * relative or unwritable → :class:`DataDirError` instead of a silent fallback
+      (falling back is exactly the failure that polluted real data);
+    * ``data-location.txt`` / ``portable.txt`` are **not** consulted. §2.47 scopes
+      them to the frozen layout, and a source checkout always has ``<repo>/data``,
+      so "the directory exists" must never become an opt-in.
+    """
+    override = os.environ.get(ENV_DATA_DIR, "").strip()
+    if not override:
+        return PROJECT_ROOT / "data"
+    candidate = Path(override)
+    if not candidate.is_absolute():
+        raise DataDirError(
+            f"{ENV_DATA_DIR} must be an absolute path, got {override!r}"
+        )
+    if not _dir_is_writable(candidate):
+        raise DataDirError(
+            f"{ENV_DATA_DIR} must point at a writable directory, got {candidate}"
+        )
+    LOGGER.info("data directory overridden to %s", candidate)
+    return candidate
+
+
 def _frozen_data_dir() -> Path:
     """选一个真正可写的用户数据目录，而不是盲目信任 %APPDATA%。
 
@@ -252,7 +295,7 @@ else:
         FRONTEND_DIR = Path(_env_frontend).expanduser().resolve()
     else:
         FRONTEND_DIR = PROJECT_ROOT / "ui" / "dist"
-    DATA_DIR = PROJECT_ROOT / "data"
+    DATA_DIR = _source_data_dir()
 
 # 数据子目录（运行时自动创建）
 HISTORY_DB = DATA_DIR / "history.db"
@@ -289,6 +332,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "health_check_interval_ms": 500,
     # 日志环形缓冲区大小（行数）
     "log_buffer_lines": 5000,
+    # 实例日志保留天数：启动时与设置页「清理过期日志」只删除
+    # ``data/logs/instances`` 下超过该天数的日志文件。0 = 永久保留。
+    # 只作用于 logs 目录里的实例日志，绝不触碰配置、数据库或用户资料。
+    "log_retention_days": 30,
     # 资源监控采集间隔（秒）
     "monitor_interval_seconds": 5,
     # 资源监控历史保留时长（秒）
@@ -302,6 +349,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "launch_guardrail": "warn",
     # 主题：light / dark / system
     "theme": "dark",
+    # 界面密度：comfortable（默认）/ compact。compact 只收紧 --space-* 与
+    # 控件高度令牌，不改字号与颜色 —— 密度是"同样的字排得更紧"，不是缩小界面。
+    "ui_density": "comfortable",
+    # 代码块外观。`code_theme` 是闭集：auto 跟随主题，light / dark 显式指定；
+    # 只影响 Shiki 的着色主题，不改变页面主题。
+    "code_theme": "auto",
+    # 行号、自动换行、连字。换行仍可在每个代码块上临时切换，这里是默认值。
+    "code_line_numbers": False,
+    "code_wrap": False,
+    "code_ligatures": True,
     # 关闭窗口时隐藏到托盘（托盘不可用时外壳会忽略）；默认关闭保持旧行为
     "close_to_tray": False,
     # 原生 Chat 里"模型思考过程"面板的默认开合：
@@ -316,6 +373,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 存在后端而不是 localStorage：换机器后习惯不该丢（与侧栏宽度同一理由）。
     # 中文/日文输入法合成期间的 Enter 一律不发送，两种取值都如此。
     "chat_send_key": "enter",
+    # ---------- 全局快捷键（2.2.1） ----------
+    #
+    # 除 "输入框发送键"（chat_send_key）之外的全局热键。取值是**
+    # `core.shortcuts` 定义的规范写法**（如 `mod+shift+k`）：`mod` = Windows/
+    # Linux 的 Ctrl、macOS 的 Cmd，与旧处理里 `ctrlKey || metaKey` 的语义一致。
+    # 每个组合必须含 mod 或 alt，否则一个裸字母会在所有输入框里抢按键。
+    #
+    # 这四个键由后端校验、由前端窗口级处理函数读取（`ui/src/lib/shortcuts.ts`
+    # 根据 GET 下发的目录匹配），设置页只负责编辑 —— 只有一份绑定表。
+    "shortcut_command_palette": DEFAULT_SHORTCUTS["shortcut_command_palette"],
+    "shortcut_toggle_sidebar": DEFAULT_SHORTCUTS["shortcut_toggle_sidebar"],
+    "shortcut_model_picker": DEFAULT_SHORTCUTS["shortcut_model_picker"],
+    "shortcut_launch_params": DEFAULT_SHORTCUTS["shortcut_launch_params"],
     # 每条回复下方的统计行（tokens · tok/s · 耗时）何时显示：
     #   always  始终显示（默认）
     #   never   不显示
@@ -354,6 +424,43 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "chat_width": "default",
     # 输入框在页面中的位置：bottom（默认）/ top。
     "chat_composer_position": "bottom",
+    # ---------- 2.2.1 新增：聊天侧全局设置（对标 Unsloth / Cherry Studio） ----------
+    #
+    # 全局系统提示：每轮对话都由**后端**把它并进首个 system 消息，顺序是
+    # 「全局 → 技能/记忆/知识等后端注入 → 会话自己的提示」，所以越靠后越具体、
+    # 越晚出现的内容越能覆盖前面的泛化指令。前端不再自行拼一份全局提示，
+    # 否则同一段文本会有两个来源。空串 = 不注入。
+    "global_system_prompt": "",
+    # 每轮最多发送多少条历史消息（含 system 与最后一条用户消息）；0 = 不限。
+    # 这是**消息条数**的硬上限，与下面的 token 预算各管一层：条数上限在
+    # 计数之前生效，避免 500 条历史先被逐条分词再裁掉。
+    "context_max_messages": 0,
+    # 裁剪时预留的上下文预算百分比：0 = 用满预算；50 = 历史最多占用预算的一半，
+    # 其余留给回复与模板开销。只在超预算时生效，正常对话不会被额外裁剪。
+    "context_truncate_percent": 0,
+    # 上下文压缩：用**当前实例上的本地模型**（同一个 llama-server）把较早的轮次
+    # 总结成一条 system 消息，从而把"丢了什么"从裁剪变成"保留了要点"。
+    #
+    # 取值语义（2026-12-07 修订）：
+    # - `"auto"`（默认）：用当前实例正在服务的那个模型。压缩本来就发生在**这个
+    #   实例**上，所以"用哪个模型"唯一正确的答案就是它自己的——要求用户再填一个
+    #   名字，等于让一个默认可用的能力在默认状态下永不生效。
+    # - 具体模型名：显式指定（同一实例上可能加载了多个模型别名）。
+    # - 空串：关闭，只做裁剪。
+    #
+    # 仍然不内置任何摘要模型、不发起外部请求：压缩是一个发往同一个 llama-server
+    # 的普通 completion。
+    "context_compress_model": "auto",
+    # 历史占用超过预算的这个百分比时触发压缩（1–100）。压缩失败或无可用模型
+    # 时降级为普通裁剪，并在响应头里说明原因。
+    "context_compress_threshold": 80,
+    # 首个流式 token 的等待上限（毫秒）；0 = 不设上限。
+    # 触发时返回可读的 504，而不是让界面永远停在"正在生成"。
+    "first_token_timeout_ms": 120000,
+    # 单个工具结果最多交给模型多少字符（命令 / 工具包 / MCP 统一生效）；
+    # 0 = 不限。**进程输出的采集上限仍是 agent_commands.MAX_COMMAND_OUTPUT_BYTES
+    # （字节）**，这里只约束"模型能看到多少"，不改变子进程的读写边界。
+    "tool_output_max_chars": 20000,
     # 强调色预设名（`data-accent` 属性的取值）。**闭集而不是取色器**：
     # `--accent` 同时用作填充色（上面压白/黑字）和页面上的文字色，两种用途需要
     # 不同的明度（现有蓝色是填充 #2c5fd6、文字 #1f4fc0），一个自由色值无法同时
@@ -421,7 +528,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wallpaper_visibility": 70,
     # 对话中的可见度：进入一段有消息的对话后壁纸淡到多少。0 = 对话里不显示
     # （阅读优先），100 = 与首页一样。这是"渐隐至背景"之外的第二层控制。
-    "wallpaper_conversation_visibility": 0,
+    #
+    # **出厂默认不是 0**（2026-12-06）。默认 `0` 与 `wallpaper_scope: "all"`
+    # 自相矛盾：前者说"对话里不画图"，后者说"每个页面都画"。用户实际撞了两次，
+    # 而且报成了两个不同的问题——点联网搜索 pìll、启动模型进对话，壁纸都"消失"。
+    # 两个操作都只是进入对话态而已。现在默认取主可见度：想隐藏的人把主可见度
+    # 调 0 或选 `scope: "new-chat"`，这两个都是界面上读得出来的决定。
+    "wallpaper_conversation_visibility": 70,
     # 模糊半径（px）。
     "chat_background_blur": 0,
     # 渐隐至背景：用遮罩把图片顶部与底部淡出，而不是盖一层灰度。
@@ -472,6 +585,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 超时短一点：搜索是对话中的一步，卡 30 秒的体验比"这次没搜到"更差。
     "web_search_max_results": 5,
     "web_search_timeout_seconds": 10,
+    # ---------- 知识库全局默认模型（可选） ----------
+    #
+    # 知识库自己没有配置 embedding_model / rerank_model 时，检索与索引回落到
+    # 这里的全局默认值。单一真相：库内的值永远优先；这两个键只是"库没填时
+    # 用哪个"，不会反向写入任何知识库记录。
+    "embedding_model": "",
+    "rerank_model": "",
     # ---------- 可选 MCP 服务器（默认关闭） ----------
     #
     # 注册表与客户端核心在 core/mcp_registry.py + core/mcp_client.py；
@@ -494,26 +614,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 单次下载的字节上限。32 GiB 比任何个人机能加载的 GGUF 都大，但小到
     # 误配的源无法在摘要校验之前把磁盘写满。
     "model_download_max_bytes": 32 * 1024 * 1024 * 1024,
-    # ---------- 语音（可选） ----------
+    # 首次运行引导是否已被用户关掉。
     #
-    # 语音转写交给一个**用户已经在自己跑**的 OpenAI 兼容服务（whisper.cpp server、
-    # faster-whisper-server 都是这个形态）。启动器不内置 whisper：它是另一个
-    # 二进制、另一套 API，而本地跑它的每个方案都要 torch/CUDA 轮子 —— 那会把
-    # 40 MB 便携包变成数 GB（AGENTS §4）。
-    #
-    # 所以这里是"选哪个已登记引擎"而不是"填模型路径"。空串 = 语音输入不可用，
-    # 按钮不出现（与 web_search 同一条理由：不可用的控件不渲染）。
-    "speech_engine_id": "",
-    # 识别语言。空串 = 交给引擎自动判断；显式填 "zh" 能显著减少短句的中英误判。
-    "speech_language": "",
-    # 朗读（TTS）：走 WebView2 的 system speech，不引入云服务、不下载语音模型。
-    "speech_tts_enabled": False,
-    # 朗读音色与语速。空串 = 系统默认；语速 0.5–2.0，与 Web Speech API 的取值一致。
-    "speech_tts_voice": "",
-    "speech_tts_rate": 1.0,
-    # 新回复完成后自动朗读一次。默认关闭：突然出声是打扰，而"忘了我开过朗读"
-    # 是用户最难归因的一类行为（每来一条回复都说话）。
-    "speech_tts_auto": False,
+    # 引导本身不写进这里 —— 这个键只记录"用户按过隐藏/知道了"。把它做成配置项
+    # 而不是 localStorage：否则换机器、清缓存、或者在打包态换一个 webview2-data
+    # 目录，引导就又在老用户面前弹一次；反过来 localStorage 在源码通道与打包
+    # 通道是两个来源，同一个决定会各记一份（AGENTS §2.52 的同一类问题）。
+    "onboarding_dismissed": False,
     # ---------- 电脑操作（默认关闭；本产品最高危的能力） ----------
     #
     # 屏幕捕获 + 鼠标键盘注入。关闭时所有相关路由直接 403，UI 不渲染面板。
@@ -581,6 +688,14 @@ WALLPAPER_POSITIONS = frozenset(
     {"center", "top", "bottom", "left", "right", "top left", "top right", "bottom left", "bottom right"}
 )
 WALLPAPER_SCOPES = frozenset({"all", "new-chat", "conversation"})
+
+# 界面密度与代码块主题的闭集。与前端设置页的选项一一对应；多一个取值意味着
+# 界面选得到、CSS 没有对应块，用户会看到"设置生效了但外观没变"。
+UI_DENSITIES = frozenset({"comfortable", "compact"})
+CODE_THEMES = frozenset({"auto", "light", "dark"})
+# 日志保留天数区间：0 = 永久保留；10 年上限足够覆盖任何真实归档，同时挡住
+# 一个手写的天文数字让清理逻辑变成死代码。
+LOG_RETENTION_DAYS_RANGE = (0, 3650)
 
 # 宽度范围与默认值。**这里是唯一真相**：UI 不再硬编码，而是启动时从
 # `GET /api/system/layout-limits` 取（见 `api/system.py::api_layout_limits`）。
@@ -875,6 +990,16 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         isinstance(candidate.get("persist_instance_logs"), bool),
         "persist_instance_logs must be a boolean",
     )
+    # 日志保留天数：0 = 永久保留。只影响实例日志文件的清理，不改变日志内容。
+    retention_days = candidate.get("log_retention_days")
+    retention_low, retention_high = LOG_RETENTION_DAYS_RANGE
+    check(
+        "log_retention_days",
+        _is_integer(retention_days)
+        and retention_low <= retention_days <= retention_high,
+        f"log_retention_days must be an integer between {retention_low} and "
+        f"{retention_high} (0 keeps logs forever)",
+    )
     check(
         "launch_guardrail",
         _is_one_of(candidate.get("launch_guardrail"), {"off", "warn", "strict"}),
@@ -896,6 +1021,18 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         _is_one_of(candidate.get("theme"), {"light", "dark", "system"}),
         "theme must be 'light', 'dark' or 'system'",
     )
+    check(
+        "ui_density",
+        _is_one_of(candidate.get("ui_density"), UI_DENSITIES),
+        "ui_density must be one of: " + ", ".join(sorted(UI_DENSITIES)),
+    )
+    check(
+        "code_theme",
+        _is_one_of(candidate.get("code_theme"), CODE_THEMES),
+        "code_theme must be one of: " + ", ".join(sorted(CODE_THEMES)),
+    )
+    for key in ("code_line_numbers", "code_wrap", "code_ligatures"):
+        check(key, isinstance(candidate.get(key), bool), f"{key} must be a boolean")
     check(
         "close_to_tray",
         isinstance(candidate.get("close_to_tray"), bool),
@@ -950,6 +1087,50 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         _is_one_of(candidate.get("chat_send_key"), {"enter", "ctrl-enter"}),
         "chat_send_key must be 'enter' or 'ctrl-enter'",
     )
+    # 全局快捷键：逐个解析成规范写法，再检查彼此冲突（见 core.shortcuts）。
+    #
+    # 解析失败用 reject()：repair=True 时回落默认值（旧 config.json 里一个手写
+    # 错的组合不能让后端起不来），正常保存时返回可读错误而不是静默接受一个
+    # 前端永远匹配不到的值。冲突同样在保存时拒绝：两个动作绑同一个组合时，
+    # 用户按下去只会命中先注册的那个，另一个看起来"改了但没生效"。
+    from core.shortcuts import SHORTCUTS, ShortcutError, normalize_binding
+
+    shortcut_bindings: dict[str, str | None] = {}
+    for shortcut in SHORTCUTS:
+        key = shortcut.config_key
+        try:
+            canonical = normalize_binding(candidate.get(key))
+        except ShortcutError as error:
+            reject(key, f"{key}: {error}")
+            shortcut_bindings[key] = (
+                normalize_binding(DEFAULT_SHORTCUTS[key]) if repair else None
+            )
+            continue
+        candidate[key] = canonical
+        shortcut_bindings[key] = canonical
+
+    seen_bindings: dict[str, str] = {}
+    shortcut_conflicts: list[str] = []
+    for shortcut in SHORTCUTS:
+        key = shortcut.config_key
+        binding = shortcut_bindings.get(key)
+        if binding is None:
+            continue
+        other = seen_bindings.get(binding)
+        if other is not None:
+            shortcut_conflicts.append(
+                f"{key} conflicts with {other}: both use {binding}"
+            )
+        else:
+            seen_bindings[binding] = key
+    if shortcut_conflicts:
+        if repair:
+            # 冲突无法只修一侧而不改变用户显式保存的另一个值；启动路径整体
+            # 回到出厂组合，保证"能启动且每个动作都能触发"。
+            for shortcut in SHORTCUTS:
+                candidate[shortcut.config_key] = DEFAULT_SHORTCUTS[shortcut.config_key]
+        else:
+            errors.extend(shortcut_conflicts)
     check(
         "chat_show_stats",
         _is_one_of(candidate.get("chat_show_stats"), {"always", "never"}),
@@ -1004,6 +1185,40 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         _is_one_of(candidate.get("chat_composer_position"), {"bottom", "top"}),
         "chat_composer_position must be 'bottom' or 'top'",
     )
+    # ---------- 聊天侧全局设置（2.2.1） ----------
+    # 全局系统提示允许换行（它本来就是一整段指令），但拒绝 NUL：控制字符会被
+    # 写进每一轮 prompt 与日志，而 NUL 在多数下游会被静默截断或报错。
+    global_prompt = candidate.get("global_system_prompt", "")
+    if not isinstance(global_prompt, str):
+        reject("global_system_prompt", "global_system_prompt must be a string")
+    elif len(global_prompt) > 20_000:
+        reject("global_system_prompt", "global_system_prompt must be at most 20000 characters")
+    elif "\x00" in global_prompt:
+        reject("global_system_prompt", "global_system_prompt must not contain NUL")
+    # 消息条数上限不得超过传输层单次请求的形状上限（chat_proxy.CHAT_MAX_MESSAGES），
+    # 否则配置会允许一个请求本身就构造不出来的值。
+    for key, low, high in (
+        ("context_max_messages", 0, 500),
+        # 90 是上限：留 10% 给回复是"还能答"的最低线，再高就只是把输入饿死。
+        ("context_truncate_percent", 0, 90),
+        ("context_compress_threshold", 1, 100),
+        # 10 分钟：本地大模型冷启动 + 长 prompt 预填充的极端情况下限。
+        ("first_token_timeout_ms", 0, 600_000),
+        # 与 chat_store 单条消息上限（200,000 字符）对齐，再大就等于没有上限。
+        ("tool_output_max_chars", 0, 200_000),
+    ):
+        value = candidate.get(key)
+        if isinstance(value, bool) or not _is_integer(value):
+            reject(key, f"{key} must be an integer")
+        elif not (low <= value <= high):
+            reject(key, f"{key} must be within {low}-{high}")
+    compress_model = candidate.get("context_compress_model", "")
+    if not isinstance(compress_model, str):
+        reject("context_compress_model", "context_compress_model must be a string")
+    elif len(compress_model) > 256:
+        reject("context_compress_model", "context_compress_model must be at most 256 characters")
+    elif any(ord(ch) < 0x20 for ch in compress_model):
+        reject("context_compress_model", "context_compress_model must not contain control characters")
     check(
         "accent_preset",
         _is_one_of(
@@ -1167,6 +1382,17 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         isinstance(candidate.get("mcp_enabled"), bool),
         "mcp_enabled must be a boolean",
     )
+    # 知识库全局默认模型：空串 = 不提供默认值。路径合法性留给运行时
+    # （knowledge_services 会给出"文件不存在"的可读错误）；这里只挡住控制字符，
+    # 因为它们会进入日志、导出与子进程参数。
+    for key in ("embedding_model", "rerank_model"):
+        value = candidate.get(key, "")
+        if not isinstance(value, str):
+            reject(key, f"{key} must be a string")
+        elif len(value) > 4096:
+            reject(key, f"{key} must be at most 4096 characters")
+        elif any(ord(ch) < 0x20 for ch in value):
+            reject(key, f"{key} must not contain control characters")
     # 可选模型下载器。开关是布尔；目录是字符串且不得含控制字符（它会被拼进
     # 路径）；上限是整数且必须在 1 MiB 与 32 GiB 之间 —— 允许 0 会让每次下载
     # 立刻失败，而放开上限就失去了"摘要校验之前不能写满磁盘"这条保护。
@@ -1174,6 +1400,11 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         "model_download_enabled",
         isinstance(candidate.get("model_download_enabled"), bool),
         "model_download_enabled must be a boolean",
+    )
+    check(
+        "onboarding_dismissed",
+        isinstance(candidate.get("onboarding_dismissed", False), bool),
+        "onboarding_dismissed must be a boolean",
     )
     download_dir = candidate.get("model_download_dir", "")
     if not isinstance(download_dir, str):
@@ -1190,41 +1421,9 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
             "model_download_max_bytes",
             "model_download_max_bytes must be within 1 MiB and 32 GiB",
         )
-    # 语音：引擎 id 与音色都是不透明字符串（引擎是否存在、音色是否可用由运行时
-    # 判断，配置层不该假装知道），但必须拒绝控制字符 —— 它们会被写进日志与导出。
-    for key, limit in (("speech_engine_id", 200), ("speech_tts_voice", 200)):
-        value = candidate.get(key, "")
-        if not isinstance(value, str):
-            reject(key, f"{key} must be a string")
-        elif len(value) > limit:
-            reject(key, f"{key} must be at most {limit} characters")
-        elif any(ch in value for ch in ("\x00", "\r", "\n")):
-            reject(key, f"{key} must not contain control characters")
-    language = candidate.get("speech_language", "")
-    if not isinstance(language, str):
-        reject("speech_language", "speech_language must be a string")
-    elif len(language) > 20:
-        reject("speech_language", "speech_language must be at most 20 characters")
-    check(
-        "speech_tts_enabled",
-        isinstance(candidate.get("speech_tts_enabled"), bool),
-        "speech_tts_enabled must be a boolean",
-    )
-    check(
-        "speech_tts_auto",
-        isinstance(candidate.get("speech_tts_auto"), bool),
-        "speech_tts_auto must be a boolean",
-    )
-    tts_rate = candidate.get("speech_tts_rate", 1.0)
-    # 0.1–10.0 is the Web Speech API's own accepted range; outside it the browser
-    # silently ignores the value, which would look like the setting did nothing.
-    check(
-        "speech_tts_rate",
-        isinstance(tts_rate, (int, float))
-        and not isinstance(tts_rate, bool)
-        and 0.1 <= float(tts_rate) <= 10.0,
-        "speech_tts_rate must be a number within 0.1-10.0",
-    )
+    # 语音（STT/TTS）与多引擎在 2026-12-07 整体移除：`speech_*` 与 `tts_gpt_sovits_*`
+    # 不再是配置项。旧 config.json 里残留的这些键会被 `update_config` 当成未知项
+    # 忽略（不是 400），所以升级不会让用户卡在"保存失败"上。
     # 电脑操作：开关是布尔；两个名单都是字符串数组，逐项过 normalize 规则。
     # 名单的合法性在这里校验而不是只在运行时，因为一份坏名单会让"我批准过
     # 记事本"变成"什么都没批准"，而用户看不到差异。
@@ -1418,47 +1617,75 @@ def _apply_one_time_default_updates(cfg: dict[str, Any]) -> dict[str, Any]:
       file. A user who turns search back off afterwards stays off.
     - Only touches keys whose old default was a product mistake, never arbitrary
       preferences.
-    - The wallpaper pair is handled as a **pair**, because the old values are
-      self-contradictory: `wallpaper_scope: "conversation"` with
-      `wallpaper_conversation_visibility: 0` means "show the picture only in
-      conversations, at zero opacity" — i.e. never. Anyone who deliberately wants
-      the picture hidden sets the master visibility to 0, which is still honoured.
+    - **Each marker is a separate step**, not one boolean. A file that already
+      carries `[1]` must still receive a later correction: gating every future fix
+      behind the first marker would ship it to new installs only and leave every
+      existing user on the broken value — the exact failure this function exists to
+      prevent. Adding a correction therefore means adding a **new** marker.
+
+    Marker history:
+
+    - `1` (2026-11-30) — `web_search_enabled: false` → `true`; a
+      `scope: "conversation"` + visibility 0 pair adopted the master visibility.
+    - `2` (2026-12-06) — `scope: "all"` + visibility 0 also adopted the master
+      visibility. The shipped default was that contradictory pair, so this is not a
+      hypothetical: users reported it as "the wallpaper disappears when I search"
+      and, separately, "when I launch a model". Both just open a conversation.
+      `scope: "new-chat"` is left alone — hiding the picture there is what that
+      scope says.
     """
     applied = cfg.get("_default_migrations")
-    applied_list = applied if isinstance(applied, list) else []
-    marker = 1
-    if marker in applied_list:
-        return cfg
+    applied_list = [m for m in applied if isinstance(m, int)] if isinstance(applied, list) else []
 
     from copy import deepcopy
 
     updated = deepcopy(cfg)
     notes: list[str] = []
 
-    # Search shipped disabled and unusable (it also required a hand-configured
-    # endpoint). It is the in-app switch that now expresses the user's intent.
-    if updated.get("web_search_enabled") is False:
-        updated["web_search_enabled"] = True
-        notes.append("web_search_enabled: false -> true (search now ships usable)")
+    if 1 not in applied_list:
+        # Search shipped disabled and unusable (it also required a hand-configured
+        # endpoint). It is the in-app switch that now expresses the user's intent.
+        if updated.get("web_search_enabled") is False:
+            updated["web_search_enabled"] = True
+            notes.append("web_search_enabled: false -> true (search now ships usable)")
 
-    # An image with `scope: conversation` but zero conversation visibility shows
-    # nothing anywhere.
-    scope = str(updated.get("wallpaper_scope") or "")
-    conversation_visibility = updated.get("wallpaper_conversation_visibility")
-    if (
-        updated.get("chat_background_image")
-        and scope == "conversation"
-        and conversation_visibility == 0
-    ):
-        updated["wallpaper_conversation_visibility"] = updated.get(
-            "wallpaper_visibility", DEFAULT_CONFIG["wallpaper_visibility"]
-        )
-        notes.append(
-            "wallpaper_conversation_visibility: 0 -> master visibility "
-            "(scope was 'conversation', so the picture could never appear)"
-        )
+        # An image with `scope: conversation` but zero conversation visibility shows
+        # nothing anywhere.
+        scope = str(updated.get("wallpaper_scope") or "")
+        if (
+            updated.get("chat_background_image")
+            and scope == "conversation"
+            and updated.get("wallpaper_conversation_visibility") == 0
+        ):
+            updated["wallpaper_conversation_visibility"] = updated.get(
+                "wallpaper_visibility", DEFAULT_CONFIG["wallpaper_visibility"]
+            )
+            notes.append(
+                "wallpaper_conversation_visibility: 0 -> master visibility "
+                "(scope was 'conversation', so the picture could never appear)"
+            )
 
-    updated["_default_migrations"] = [*applied_list, marker]
+    if 2 not in applied_list:
+        # `scope: "all"` is a promise about *pages*; the conversation slider is only
+        # a strength. A stored 0 therefore must not silently cancel the promise —
+        # and the shipped default was exactly that pair, so real files carry it.
+        # `new-chat` is deliberately excluded: "hide it in conversations" is the
+        # whole meaning of that scope.
+        scope = str(updated.get("wallpaper_scope") or "")
+        if (
+            updated.get("chat_background_image")
+            and scope == "all"
+            and updated.get("wallpaper_conversation_visibility") == 0
+        ):
+            updated["wallpaper_conversation_visibility"] = updated.get(
+                "wallpaper_visibility", DEFAULT_CONFIG["wallpaper_visibility"]
+            )
+            notes.append(
+                "wallpaper_conversation_visibility: 0 -> master visibility "
+                "(scope was 'all', so the shipped pair contradicted itself)"
+            )
+
+    updated["_default_migrations"] = [*applied_list, *[m for m in (1, 2) if m not in applied_list]]
     if notes:
         LOGGER.info(
             "applied one-time default updates (%s): %s", CONFIG_FILE, "; ".join(notes)

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { BookOpen, Cpu, Sliders, Sparkles, Wrench } from 'lucide-react';
-import { chatsApi, knowledgeApi, skillsApi, systemApi } from '@/lib/api';
+import { chatsApi, knowledgeApi, skillsApi } from '@/lib/api';
 import { pickPath } from '@/lib/api/client';
 import type { Conversation, Instance } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
@@ -38,6 +38,7 @@ export function ChatInspector({
   onClose,
   onSaved,
   width = 0,
+  webSearchAvailable = false,
 }: {
   conversation: Conversation | null;
   instances: Instance[];
@@ -47,6 +48,12 @@ export function ChatInspector({
   /** Pixels; 0 means "use the CSS default". */
   width?: number;
   onSaved: (settings: ResolvedChatSettings) => void;
+  /**
+   * 联网搜索可用性由**后端**判定（`/api/system/config` 的
+   * `web_search_available`，来自 `core.web_fetch.gate_reason()`）。
+   * 不传时为 false：不可用的控件不渲染，与 composer 图标同一份真相。
+   */
+  webSearchAvailable?: boolean;
 }) {
   const resolved = useMemo(() => resolveChatSettings(conversation), [conversation]);
   const [draft, setDraft] = useState(() => ({ ...resolved }));
@@ -67,13 +74,8 @@ export function ChatInspector({
 
   const knowledge = useQuery({ queryKey: ['knowledge'], queryFn: knowledgeApi.list, staleTime: 30_000 });
   const bases = knowledge.data?.bases ?? [];
-  const config = useQuery({ queryKey: ['system', 'config'], queryFn: systemApi.getConfig, staleTime: 30_000 });
   const skillsQuery = useQuery({ queryKey: ['skills'], queryFn: () => skillsApi.list(), staleTime: 30_000 });
   const skills = skillsQuery.data?.skills ?? [];
-  const webSearchAvailable = Boolean(
-    config.data?.web_search_enabled && String(config.data?.web_search_endpoint ?? '').trim(),
-  );
-
   const patchParams = (changes: Record<string, unknown>) =>
     setDraft((current) => ({ ...current, params: { ...current.params, ...changes } }));
 
@@ -214,6 +216,8 @@ export function ChatInspector({
                 ))}
               </select>
             </Field>
+
+            {/* 多引擎通道 2026-12-07 移除：会话的模型来源只有正在运行的实例。 */}
 
             <Field label={<IconLabel icon={<BookOpen size={12} />} text={translate('nav.knowledge')} />}>
               {/*
@@ -477,10 +481,10 @@ function IntegrationsView({
       </label>
 
       {/*
-        Web search: shown only when the backend has it enabled and an endpoint is
-        configured, because a toggle that cannot work is worse than no toggle. The
-        confirm dialog states that the query leaves the machine — that is the one
-        place in this app where it does.
+        Web search: shown only when the backend reports it available
+        (`/api/system/config` 的 `web_search_available`，判定来自
+        `web_fetch.gate_reason()`），因为一个按不动的开关比没有开关更糟。
+        确认对话框说明查询会离开本机 —— 这是本应用唯一一处会这样做的操作。
       */}
       {webSearchAvailable ? (
         <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] p-2">

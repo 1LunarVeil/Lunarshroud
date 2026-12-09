@@ -41,6 +41,34 @@ def _document(store, base, name, chunks, vectors):
     return document
 
 
+def _article_document(store, base, name, article_chunks):
+    """Index a document whose chunks carry real `heading` values.
+
+    `_document` hard-codes `heading: None`, which is why no existing test could
+    exercise the article filter — the filter reads exactly that column. Each entry
+    is `(text, heading)`; ordinals follow list order.
+    """
+    document = store.upsert_document(
+        base["id"], path=f"D:/docs/{name}", display_name=name, kind="text",
+        size_bytes=10, mtime=1.0, sha256=name, status="indexing",
+    )
+    store.replace_chunks(
+        base["id"],
+        document["id"],
+        [
+            {
+                "text": text, "page": index + 1, "heading": heading,
+                "char_start": 0, "char_end": len(text), "token_estimate": 2,
+            }
+            for index, (text, heading) in enumerate(article_chunks)
+        ],
+        # Orthogonal vectors: the semantic arm must NOT be the reason the gold
+        # chunk is found, or the test would pass with the filter removed.
+        np.eye(len(article_chunks), 2, dtype=np.float32),
+    )
+    return document
+
+
 def test_vector_and_fts_hits_are_fused(store, monkeypatch):
     base = _base(store)
     _document(
@@ -212,6 +240,10 @@ def test_one_document_cannot_flood_the_shortlist(store):
         knowledge_store.search_vectors(base["id"], np.asarray([1.0, 0.0], dtype=np.float32), limit=30),
         knowledge_store.search_fts(base["id"], "个人信息", limit=30),
         min_score=0.0,
+        # This test is about `_diversify`, so the fusion-stage decay is off: with it
+        # on, fusion reorders the list first and the flood never reaches the cap, so
+        # the test would pass without exercising the thing it names.
+        document_decay=0.0,
     )
     before = knowledge_retrieval._diversify(fused, limit=6, max_per_document=99)
     after = knowledge_retrieval._diversify(fused, limit=6, max_per_document=2)
@@ -319,6 +351,164 @@ def _chunk_set(store, base, name, texts, vectors, pages=None):
         np.asarray(vectors, dtype=np.float32),
     )
     return document
+
+
+def test_a_named_article_is_found_even_when_the_embedding_arm_cannot(store, monkeypatch):
+    """`个人信息保护法 第十七条` must return article 17 first, not rank 31.
+
+    Measured on the 377-chunk legal corpus (2026-12-07): the gold chunk sits past
+    **rank 100** in pure vector search — a 0.6B model reads an article number as
+    noise — and rank 31 after fusion. A/B on the real index: with the filter the
+    question moves 3 → 1 and the other twenty questions are unchanged.
+
+    The fixture is built so the filter is the **only** way to succeed: the gold
+    chunk's vector is orthogonal to the query, so neither the semantic arm nor the
+    reranker can prefer it. If someone removes `_article_pinned_chunks` from
+    `_rank_with_vector`, this test finds nothing at all rather than finding it
+    "somewhere in the top ten" — the failure is unambiguous.
+    """
+    base = _base(store, rerank_enabled=False)
+    _article_document(
+        store,
+        base,
+        "个人信息保护法.pdf",
+        [
+            ("第一条 为了保护个人信息权益，规范个人信息处理活动。", "第一条"),
+            ("第十七条 个人信息处理者在处理个人信息前，应当以显著方式告知。", "第十七条"),
+            ("第二十四条 个人信息处理者利用个人信息进行自动化决策。", "第二十四条"),
+        ],
+    )
+    # A decoy that the semantic arm *will* like: its vector is the query direction.
+    _document(
+        store,
+        base,
+        "干扰文档.pdf",
+        [("无关内容", 1)],
+        [[1.0, 0.0]],
+    )
+    monkeypatch.setattr(
+        llama_services, "embed_texts",
+        lambda url, texts, **kwargs: np.asarray([[1.0, 0.0]], dtype=np.float32),
+    )
+
+    ranked = knowledge_retrieval._rank_with_vector(
+        base["id"], base, "个人信息保护法 第十七条",
+        np.asarray([1.0, 0.0], dtype=np.float32),
+        limit=None,
+        rerank_url=None,
+    )
+    assert ranked, "the filter returned nothing at all"
+    assert ranked[0]["heading"] == "第十七条", (
+        "the named article is not first; the filter either did not run or the "
+        f"decoy outranked it: {[item['heading'] for item in ranked[:3]]}"
+    )
+    assert ranked[0].get("pinned") is True
+
+
+def test_the_article_filter_never_hijacks_an_ordinary_question(store, monkeypatch):
+    """A question with no article number must go through normal retrieval.
+
+    The filter is a shortcut for a narrow query shape. Firing it on ordinary
+    questions would look like an improvement ("we found something!") while
+    silently collapsing retrieval to a single document's chunks.
+    """
+    base = _base(store, rerank_enabled=False)
+    _article_document(
+        store,
+        base,
+        "个人信息保护法.pdf",
+        [("第十七条 告知义务。", "第十七条")],
+    )
+    # The decoy is the semantically correct answer *and* carries no article
+    # heading, so anything that puts the statute first is coming from the filter.
+    _document(store, base, "其他.pdf", [("告知义务的说明", 1)], [[0.0, 1.0]])
+    monkeypatch.setattr(
+        llama_services, "embed_texts",
+        lambda url, texts, **kwargs: np.asarray([[0.0, 1.0]], dtype=np.float32),
+    )
+
+    assert knowledge_retrieval._article_pinned_chunks(
+        base["id"], "处理个人信息前应当告知什么？"
+    ) == [], "an ordinary question triggered the article filter"
+
+    ranked = knowledge_retrieval._rank_with_vector(
+        base["id"], base, "处理个人信息前应当告知什么？",
+        np.asarray([0.0, 1.0], dtype=np.float32),
+        limit=None,
+        rerank_url=None,
+    )
+    assert ranked[0]["display_name"] == "其他.pdf", (
+        "normal retrieval was overridden by the article filter"
+    )
+
+
+def test_the_document_decay_only_applies_when_nothing_else_reorders(store, monkeypatch):
+    """The per-document decay must be off whenever reranking is on.
+
+    Measured on the 377-chunk legal corpus (2026-12-07): the decay raised MRR
+    0.612 → 0.641 and hit@3 14/21 → 16/21 **without** reranking, but with reranking
+    enabled it *lowered* MRR 0.865 → 0.857 while hit@1/hit@3 stayed identical.
+
+    Two mechanisms correcting the same bias means one of them is double-counting: the
+    reranker already reads every candidate against the query, so pre-discounting
+    repeated documents suppresses evidence it would have weighed correctly.
+
+    That is a *behavioural* claim about a branch, so it is asserted where the branch
+    is: the same inputs through `_fuse` must produce one order with `document_decay=0`
+    and a different one with the default. If someone "simplifies" the gate away, this
+    goes red even though every ranking test still passes.
+    """
+    base = _base(store)
+    big = store.upsert_document(
+        base["id"], path="D:/docs/big.txt", display_name="big.txt", kind="text",
+        size_bytes=10, mtime=1.0, sha256="big", status="indexing",
+    )
+    small = store.upsert_document(
+        base["id"], path="D:/docs/small.txt", display_name="small.txt", kind="text",
+        size_bytes=10, mtime=1.0, sha256="small", status="indexing",
+    )
+    store.replace_chunks(
+        base["id"], big["id"],
+        [
+            {"text": f"条款 {index}", "page": index, "heading": None,
+             "char_start": 0, "char_end": 6, "token_estimate": 2}
+            for index in range(6)
+        ],
+        np.tile(np.asarray([1.0, 0.0], dtype=np.float32), (6, 1)),
+    )
+    store.replace_chunks(
+        base["id"], small["id"],
+        [{"text": "少数派条款", "page": 1, "heading": None,
+          "char_start": 0, "char_end": 6, "token_estimate": 2}],
+        np.asarray([[0.95, 0.05]], dtype=np.float32),
+    )
+    vector_hits = knowledge_store.search_vectors(
+        base["id"], np.asarray([1.0, 0.0], dtype=np.float32), limit=30
+    )
+    fts_hits: list[dict] = []
+    flat = knowledge_retrieval._fuse(
+        vector_hits, fts_hits, min_score=0.0, document_decay=0.0
+    )
+    decayed = knowledge_retrieval._fuse(
+        vector_hits, fts_hits, min_score=0.0,
+        document_decay=knowledge_retrieval.DOCUMENT_CONTRIBUTION_DECAY,
+    )
+    flat_names = [item["display_name"] for item in flat]
+    decayed_names = [item["display_name"] for item in decayed]
+    assert flat_names != decayed_names, (
+        "the decay changed nothing, so this test cannot distinguish the gated branch "
+        "from an unconditional one"
+    )
+    # And the gate itself: reranking on ⇒ decay 0.
+    source = (
+        knowledge_retrieval.__file__
+    )
+    with open(source, encoding="utf-8") as handle:
+        text = handle.read()
+    assert '0.0 if base.get("rerank_enabled")' in text, (
+        "the decay is no longer gated on `rerank_enabled`; with reranking on it "
+        "double-counts the correction and lowers MRR"
+    )
 
 
 def test_search_many_dedupes_and_reranks_by_score(store, monkeypatch):

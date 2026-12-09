@@ -8,7 +8,7 @@
 
 /* Expose the token layer to Tailwind's utility generator. Every value below is
    an alias of a token in tokens.css — no new colour, spacing or radius literals
-   may appear here, because `test_design_tokens.py` scans this file too. */
+   may appear here, because `test_ui_tokens.py` scans this file too. */
 @theme inline {
   --color-canvas: var(--canvas);
   --color-panel: var(--panel);
@@ -162,7 +162,16 @@
     */
     z-index: 0;
     pointer-events: none;
-    background-image: var(--wallpaper-image, none);
+    /*
+      **Two background *layers*, one picture** (2026-12-05).
+
+      The first layer is a translucent wash (`--wallpaper-gradient`, a token), the
+      second is the user's one image. This is a *gradient treatment*, not a second
+      wallpaper: the picture is painted once, and the wash only adds the light the
+      reference apps put under their composer. A single `background-size` applies to
+      both layers, so `wallpaper_fit` still governs the picture's scaling.
+    */
+    background-image: var(--wallpaper-gradient, none), var(--wallpaper-image, none);
     background-size: var(--wallpaper-fit, cover);
     background-position: var(--wallpaper-position, center);
     background-repeat: var(--wallpaper-repeat, no-repeat);
@@ -179,8 +188,15 @@
       bleached — if it is worth having, it belongs to a setting.
     */
     filter: blur(var(--wallpaper-blur, 0px));
-    /* Blur leaves soft transparent edges; the slight scale keeps them off-screen. */
-    transform: scale(1.04);
+    /*
+      **Scaling policy, in one place** (2026-12-05). Blur leaves soft transparent
+      edges, and the home screen sits at a light 1.04 while an open conversation is
+      pulled to 1.08 — a slightly tighter crop that, together with the stronger
+      bottom wash, makes "same picture, two states" visibly true. The factor is a
+      token chosen by `wallpaperPresentation()`, so the difference is explainable
+      rather than incidental.
+    */
+    transform: scale(var(--wallpaper-scale, 1.04));
     opacity: var(--wallpaper-opacity, 0);
     /*
       **Fade is a mask, not a grey overlay.**
@@ -199,17 +215,21 @@
     -webkit-mask-image: var(--wallpaper-mask, none);
     transition:
       opacity 180ms ease,
-      filter 180ms ease;
+      filter 180ms ease,
+      transform 180ms ease;
   }
 
   /*
      There is deliberately **no `body::after` veil any more**.
 
+     The home/conversation wash lives on the *same* `body::before` element, as the
+     first of its two background layers — still one picture, still one layer node.
      Readability over a wallpaper is carried by three things that already exist and
      are tested: the panels' translucency (derived from the same visibility number
      in `App.tsx`), the opaque `--surface` behind message bubbles and the composer,
-     and the transcript's own scrim. A fourth, unconditional gradient was the layer
-     that made the picture look washed out, and it could not be turned off.
+     and the transcript's own scrim. A second, unconditional pseudo-element gradient
+     was the layer that made the picture look washed out, and it could not be turned
+     off.
   */
 
   /* Numeric columns, counters and timings line up only with tabular figures. */
@@ -345,6 +365,31 @@
 }
 
 @layer components {
+  /* ---------- macOS materials ----------
+     A pane of translucent glass. `.material-pane` is the content card: a token
+     tint plus a lit rim, deliberately **without** a backdrop blur so the wallpaper
+     stays sharp (blurring the picture under the transcript is how a wallpaper stops
+     looking like a photograph and starts looking like grey mud). `.material-backdrop`
+     adds the frost to the chrome — the sidebar and the collapsed rail — where text
+     must stay readable over whatever is behind it.
+
+     These are plain classes because a backdrop filter combined with a token
+     background is three declarations that would otherwise be copied (and drift)
+     at every pane. No literal colour or px appears here: both come from tokens. */
+  .material-pane {
+    background-color: var(--material-well);
+    border-color: var(--material-edge);
+  }
+
+  /* Backdrop frost — for chrome whose own background is the derived `--panel` mix,
+     so the visibility slider keeps moving its alpha. `--material-panel` is the
+     default tint when a caller has no more specific background utility. */
+  .material-backdrop {
+    background-color: var(--material-panel);
+    -webkit-backdrop-filter: blur(var(--material-blur)) saturate(1.06);
+    backdrop-filter: blur(var(--material-blur)) saturate(1.06);
+  }
+
   /* ---------- Colour roles that must follow the theme ----------
      **Why these are plain classes, not Tailwind utilities.**
 
@@ -354,7 +399,7 @@
      dark mode — measured 1.01:1, caught by the axe gate, invisible to every unit
      test. Any colour that changes between themes must be applied through a class
      whose declaration is `var(--token)` in the *emitted* CSS.
-     `test_design_tokens.py` asserts these pairings stay in this file. */
+     `test_ui_tokens.py` asserts these pairings stay in this file. */
   .fill-primary {
     background-color: var(--primary-fill);
     color: var(--on-primary);
@@ -555,6 +600,38 @@
     white-space: inherit;
   }
 
+  /* Ligatures (`code_ligatures`): off means turn off both the OpenType liga and
+     the contextual alternates, which is what actually removes `=>`/`!=` glyph
+     substitution in the shipped monospace faces. */
+  .code-block[data-ligatures='false'] pre,
+  .code-block[data-ligatures='false'] pre code {
+    font-variant-ligatures: none;
+    font-feature-settings: 'liga' 0, 'calt' 0;
+  }
+
+  /* Line numbers (`code_line_numbers`). Shiki emits one `<span class="line">`
+     per source line, so a CSS counter is enough: no second copy of the code, no
+     extra DOM, and copy still yields the code without the numbers. */
+  .code-block[data-line-numbers='true'] pre code {
+    counter-reset: code-line;
+  }
+
+  .code-block[data-line-numbers='true'] pre code .line {
+    display: inline-block;
+    width: 100%;
+  }
+
+  .code-block[data-line-numbers='true'] pre code .line::before {
+    counter-increment: code-line;
+    content: counter(code-line);
+    display: inline-block;
+    width: 2.5ch;
+    margin-inline-end: 1ch;
+    color: var(--code-gutter);
+    text-align: end;
+    user-select: none;
+  }
+
   /* Shiki emits inline colours; the wrapper only needs to keep the ground. */
   .code-block .shiki,
   .code-block .shiki span {
@@ -567,6 +644,49 @@
     color: var(--trace-ink);
     font-size: var(--text-sm);
     line-height: var(--leading-relaxed);
+  }
+
+  /* ---------- Live thinking shimmer (2026-12-09) ----------
+     A run that is still working says so by sweeping a highlight across its header
+     label, instead of the static "思考了 1s" that only made sense after the fact.
+     Two rules, because the effect must not survive `prefers-reduced-motion`:
+     the animation lives behind a media query that the token layer already
+     neutralises for duration, and an explicit `animation: none` here is the
+     belt-and-braces for browsers that ignore duration overrides.
+
+     The gradient is built from tokens only — no literal colour — so both themes
+     and every accent preset inherit it. */
+  .shimmer-text {
+    background-image: linear-gradient(
+      90deg,
+      var(--text-tertiary) 0%,
+      var(--text) 45%,
+      var(--text-tertiary) 90%
+    );
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: trace-shimmer 1.6s linear infinite;
+  }
+
+  @keyframes trace-shimmer {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: -120% 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .shimmer-text {
+      animation: none;
+      /* Fall back to plain readable text: `color: transparent` with no animation
+         would leave an invisible label. */
+      background-image: none;
+      color: var(--text-secondary);
+    }
   }
 
   /* ---------- Divider ---------- */

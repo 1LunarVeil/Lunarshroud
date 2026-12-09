@@ -43,6 +43,7 @@ Frontend (`ui/`, all MIT or Apache-2.0):
 | `@radix-ui/react-*` | MIT | dialog, menu, tooltip, tabs primitives |
 | `react-markdown`, `remark-gfm`, `remark-math`, `rehype-sanitize`, `rehype-katex`, KaTeX | MIT | model output rendering and sanitization |
 | shiki | MIT | syntax highlighting |
+| mermaid | MIT | renders ```` ```mermaid ```` fences as diagrams; loaded lazily, so a conversation with no diagram never downloads it |
 | `lucide-react` | ISC | icons |
 | sonner | MIT | toasts |
 | `cmdk` | MIT | command palette |

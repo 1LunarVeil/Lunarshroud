@@ -24,8 +24,12 @@ class FakeDriver:
         self.process = process
         self.pointer_pos = (500, 500)
         self.injected: list[dict] = []
+        # Every monitor index the route asked the driver to capture. The route has
+        # exactly one source for it (config), and these tests assert that.
+        self.captured_monitors: list[int] = []
 
     def capture(self, monitor: int):
+        self.captured_monitors.append(monitor)
         return {
             "width": 1920,
             "height": 1080,
@@ -131,6 +135,48 @@ def test_capture_refuses_a_process_off_the_allow_list():
         asyncio.run(api.api_computer_capture({}))
     assert getattr(caught.value, "status_code", None) == 403
     assert "allow-list" in str(getattr(caught.value, "detail", ""))
+
+
+def test_capture_uses_the_configured_monitor_and_ignores_a_request_override():
+    """One setting, one read: the settings value decides which screen is captured.
+
+    The route used to let a request body override `computer_use_monitor`, so the
+    Settings page could show screen 1 while a caller captured screen 0. The
+    request's `monitor` is now ignored; the config key is authoritative.
+    """
+    _set_config(
+        computer_use_enabled=True,
+        computer_use_allowed_apps=["notepad.exe"],
+        computer_use_blocked_apps=[],
+        computer_use_monitor=2,
+    )
+    driver = FakeDriver()
+    api.configure_driver(driver)
+    import asyncio
+
+    asyncio.run(api.api_computer_capture({"monitor": 7}))
+    assert driver.captured_monitors == [2]
+
+
+def test_an_action_captures_the_configured_monitor():
+    """Input injection reads the same monitor as the screenshot it is based on."""
+    _set_config(
+        computer_use_enabled=True,
+        computer_use_allowed_apps=["notepad.exe"],
+        computer_use_blocked_apps=[],
+        computer_use_monitor=3,
+    )
+    driver = FakeDriver()
+    api.configure_driver(driver)
+    import asyncio
+
+    asyncio.run(
+        api.api_computer_act(
+            {"action": {"kind": "click", "x": 10, "y": 10}, "approved": True}
+        )
+    )
+    assert driver.captured_monitors == [3]
+    assert driver.injected == [{"kind": "click", "x": 10, "y": 10}]
 
 
 def test_an_action_without_approved_is_refused():

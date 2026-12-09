@@ -328,3 +328,40 @@ def test_the_state_file_write_is_atomic_json(data_dir):
     assert json.loads(text)["enabled"]["atomic"] is True
     leftovers = [p for p in data_dir.iterdir() if p.name.startswith(".tools-state") and p.suffix == ".tmp"]
     assert leftovers == []
+
+
+def test_a_batch_launcher_is_refused_by_the_pack_resolver(tmp_path):
+    """A `.bat`/`.cmd` command must not be runnable through a pack.
+
+    Measured 2026-12-08 (security audit): `CreateProcess` hands `.bat` to `cmd.exe`,
+    so the manifest's `args` become **shell syntax** — a batch whose body only
+    echoes `%1` created a file from a payload embedded in its argument. The pack
+    contract is "command and args are fixed by the manifest, the model supplies
+    neither", and shell expansion silently breaks that.
+
+    The guard is shared with `run_command` (`agent_commands.assert_executable_image`)
+    so the three spawn channels cannot drift into three different suffix tables.
+    """
+    batch = tmp_path / "run.bat"
+    batch.write_text("@echo off\necho %1\n", encoding="utf-8")
+
+    with pytest.raises(tools_dir.ToolPackError) as caught:
+        tools_dir._resolve_command(str(batch))
+    assert "cmd.exe" in str(caught.value), (
+        f"the refusal must say why, got: {caught.value}"
+    )
+
+
+def test_a_powershell_launcher_is_still_accepted(tmp_path):
+    """The guard must not become "refuse every script".
+
+    `powershell` is the shipped `folder-inventory` pack's command, and PowerShell
+    does not expand `%VAR%` in its argv the way `cmd.exe` does — so a `.ps1` command
+    is a legitimate pack. A suite that only asserted the refusal could not tell
+    "the batch guard works" from "scripts are banned".
+    """
+    script = tmp_path / "run.ps1"
+    script.write_text("Write-Output hi\n", encoding="utf-8")
+
+    assert tools_dir._resolve_command(str(script)) == str(script)
+

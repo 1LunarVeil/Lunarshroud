@@ -92,3 +92,37 @@ describe('the launch body never carries launcher-owned parameters', () => {
     expect(body).toEqual({ ctx_size: 16384 });
   });
 });
+
+/**
+ * The advanced single-launch port override.
+ *
+ * Default behaviour stays "no port in the request" (covered above). When the user
+ * types a port, exactly that one key survives — `host`, `api_key`, `log_file` and
+ * the rest of the listener identity must still be stripped, otherwise "override
+ * the port" quietly becomes "let the form move the listener".
+ */
+describe('the advanced port override keeps only `port`', () => {
+  const VALUES: Record<string, unknown> = {
+    port: 8080,
+    host: '127.0.0.1',
+    api_key: 'secret',
+    cors_origins: 'localhost',
+    log_file: 'server.log',
+    ctx_size: 4096,
+  };
+
+  it('keeps the explicit port and drops every other launcher-owned key', () => {
+    const body = withoutLauncherOwnedKeys(VALUES, { keep: ['port'] });
+
+    expect(body.port).toBe(8080);
+    for (const key of ['host', 'api_key', 'cors_origins', 'log_file']) {
+      expect(body, `${key} must stay out of the request`).not.toHaveProperty(key);
+    }
+    expect(body.ctx_size).toBe(4096);
+  });
+
+  it('leaves the launcher on auto-allocate when no override is passed', () => {
+    const body = withoutLauncherOwnedKeys(VALUES, undefined);
+    expect(Number(body.port ?? 0)).toBe(0);
+  });
+});

@@ -372,7 +372,7 @@ class KnowledgeIndexer:
         base = knowledge_store.get_base(base_id)
         if base is None:
             return
-        embedding_model = str(base.get("embedding_model") or "")
+        embedding_model = knowledge_store.effective_embedding_model(base)
         if not embedding_model:
             self._mark_staged(base_id, staged)
             knowledge_store.set_base_status(
@@ -579,11 +579,53 @@ class KnowledgeIndexer:
                 f"({MAX_CHUNKS_PER_KB}); remove documents or use fewer, larger files"
             )
 
+        # **Embed each chunk with its context attached, not just its body.**
+        #
+        # Measured problem this fixes (Anthropic's contextual-retrieval report,
+        # 2024, and the reason it is the first thing to fix before touching chunk
+        # size): a chunk of a few hundred tokens often does not say what it is
+        # about — which document, which section, which period. A passage reading
+        # "the limit is 4,000 yuan" is unretrievable unless the text around it says
+        # what the limit applies to, yet that surrounding text was **not** embedded.
+        # Their measurement: adding ~50–100 tokens of situating context per chunk cut
+        # top-20 retrieval failures by 35%.
+        #
+        # We already store the situating facts (`heading`, `page`, the file name), so
+        # the context can be prepended deterministically, with no extra model call —
+        # which matters here because the launcher must keep working offline with a
+        # single embedding model resident.
+        #
+        # The stored `chunk.text` is **not** modified: retrieval returns exactly the
+        # source text, and the header exists only to place the vector in the right
+        # neighbourhood. Prepending to the stored text would put words in the
+        # document's mouth and leak into citations.
+        # `display_name` is the column the store actually has; `path` is the fallback
+        # for rows written before that column existed. Taking the basename keeps the
+        # header short — the embedding budget is per chunk, and a full absolute path
+        # would spend it on the same directory prefix on every single chunk.
+        document_name = str(doc.get("display_name") or doc.get("path") or "").rsplit("\\", 1)[-1]
+        document_name = document_name.rsplit("/", 1)[-1]
+
+        def embedding_input(chunk: knowledge_extract.Chunk) -> str:
+            header: list[str] = []
+            if document_name:
+                header.append(document_name)
+            if chunk.heading:
+                header.append(str(chunk.heading))
+            if chunk.page:
+                header.append(f"page {chunk.page}")
+            if not header:
+                return chunk.text
+            return f"[{' · '.join(header)}]\n{chunk.text}"
+
         vectors: list[np.ndarray] = []
         for start in range(0, len(chunks), EMBED_BATCH_SIZE):
             if self._is_cancelled(base_id):
                 raise IndexCancelled("indexing cancelled")
-            batch = [chunk.text for chunk in chunks[start:start + EMBED_BATCH_SIZE]]
+            batch = [
+                embedding_input(chunk)
+                for chunk in chunks[start:start + EMBED_BATCH_SIZE]
+            ]
             matrix = llama_services.embed_texts(embedding.base_url, batch)
             if matrix.shape[0] != len(batch) or matrix.shape[1] == 0:
                 raise ValueError("embedding service returned an unexpected batch shape")

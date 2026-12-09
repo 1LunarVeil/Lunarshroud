@@ -39,6 +39,100 @@ _MIN_REPLY_RESERVE_TOKENS = 256
 # 裁剪时的最大重试次数。按比例一次估不准就二分式收敛，不该在这里无限循环。
 _MAX_TRIM_PASSES = 8
 
+# 压缩时原样保留的最近消息条数（通常 = 最近两轮问答）。更早的轮次才会被总结，
+# 既保证模型看得到当前问题，也避免"把用户刚问的那句话也摘要掉"。
+_COMPRESS_KEEP_RECENT = 4
+
+
+def limit_messages(
+    messages: Sequence[dict[str, Any]], max_messages: int
+) -> tuple[list[dict[str, Any]], int]:
+    """按**条数**截断历史，保留开头 system 与最后一条消息。
+
+    条数上限与 token 预算各管一层：这里先做一次廉价裁剪，避免把 500 条历史
+    逐条送去 /tokenize 之后才发现大半都要丢。``max_messages <= 0`` = 不限。
+
+    最后一条消息（用户刚问的问题）永远保留；即使 ``max_messages`` 小到只放得下
+    一条，也保留它而不是 system —— 吞掉输入比丢掉角色说明更糟。开头 system 在
+    还有位置时才保留，且保持在最前，所以裁剪后仍然是"一条 system + 最近若干轮"。
+    """
+    kept_source = list(messages)
+    if max_messages <= 0 or len(kept_source) <= max_messages:
+        return kept_source, 0
+
+    result: list[dict[str, Any]] = []
+    pool = list(kept_source[:-1])
+    if max_messages >= 2 and pool and pool[0].get("role") == "system":
+        result.append(pool.pop(0))
+    room = max_messages - len(result) - 1
+    if room > 0 and pool:
+        result.extend(pool[-room:])
+    result.append(kept_source[-1])
+    return result, len(kept_source) - len(result)
+
+
+def split_for_compression(
+    messages: Sequence[dict[str, Any]], keep_recent: int = _COMPRESS_KEEP_RECENT
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """拆成 ``(开头 system, 待总结的较早消息, 原样保留的最近消息)``。
+
+    开头 system（全局提示 / 会话提示 / 技能与记忆注入）不参与总结：它是指令，
+    不是对话内容，交给摘要模型改写只会丢约束。没有可总结的较早消息时返回
+    ``None``，调用方据此跳过压缩。
+    """
+    body = list(messages)
+    leading: list[dict[str, Any]] = []
+    if body and body[0].get("role") == "system":
+        leading = [body.pop(0)]
+    if keep_recent < 1:
+        keep_recent = 1
+    if len(body) <= keep_recent:
+        return None
+    older = body[:-keep_recent]
+    recent = body[-keep_recent:]
+    if not older:
+        return None
+    return leading, older, recent
+
+
+async def compress_messages(
+    messages: Sequence[dict[str, Any]],
+    summarize: Callable[[list[dict[str, Any]]], Awaitable[str]],
+    keep_recent: int = _COMPRESS_KEEP_RECENT,
+) -> list[dict[str, Any]] | None:
+    """把较早的轮次换成一条摘要 system 消息。
+
+    ``summarize`` 是注入的 async 回调（真实实现是同一个 llama-server 的
+    ``/v1/chat/completions``）。注入而不是内部直连，理由与
+    ``fit_messages_to_context`` 相同：这条策略必须在**发送之前**被单测钉住，
+    而真实推理没法放进单测。
+
+    摘要并进已有 system 消息而不是再插一条：chat template 期望一条前导
+    system，第二条 system 只会在部分模板里被渲染成普通文本。没有 system 时
+    摘要自己成为第一条。``summarize`` 抛错或返回空串都返回 ``None``，由调用方
+    降级为普通裁剪。
+    """
+    split = split_for_compression(messages, keep_recent)
+    if split is None:
+        return None
+    leading, older, recent = split
+    summary = await summarize(older)
+    if not isinstance(summary, str) or not summary.strip():
+        return None
+    notice = (
+        "Summary of the earlier conversation (compressed to stay within the "
+        "context window):\n" + summary.strip()
+    )
+    if leading and isinstance(leading[0].get("content"), str):
+        merged = list(leading)
+        merged[0] = {
+            "role": "system",
+            "content": f"{leading[0]['content']}\n\n{notice}",
+        }
+        return merged + recent
+    return [{"role": "system", "content": notice}, *recent]
+
+
 
 def context_size_of(instance: Any) -> int:
     """实例的上下文窗口（token）。取不到或非法时返回 0，表示"不要猜"。"""

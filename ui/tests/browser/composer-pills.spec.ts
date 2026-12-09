@@ -15,9 +15,10 @@ import { boot, collectEvidence, goTo } from './helpers';
  * names would only be true where every tool is available.
  *
  * Two phases, split by what the environment can reach:
- * - Always: pills render; the web-search pill follows the global config gate
- *   (hidden off, appearing after a config PUT — restored afterwards); the status
- *   strip is absent while idle.
+ * - Always: pills render; the web-search pill follows the **backend-reported**
+ *   availability (`/api/system/config` 的 `web_search_available`，判定来自
+ *   `web_fetch.gate_reason()`), never an endpoint check; the status strip is
+ *   absent while idle.
  * - Interaction: the tools popover lists the real catalog's builtins and
  *   toggling a row PATCHes the conversation (asserted by reading
  *   `GET /api/chats/{id}` back, not by reading the UI text); the agent pill
@@ -243,11 +244,20 @@ test('the pill row renders and follows the web-search config gate', async ({ pag
   await expect(page.getByTestId('pill-web-search')).toBeVisible();
 
   const config = await page.evaluate(async () => {
-    return (await (await fetch('/api/system/config')).json()) as { web_search_enabled: boolean };
+    return (await (await fetch('/api/system/config')).json()) as {
+      web_search_available: boolean;
+      web_search_unavailable_reason: string | null;
+    };
   });
   const searchPill = page.getByTestId('pill-web-search');
-  if (!config.web_search_enabled) {
-    await expect(searchPill).toBeDisabled();
+  if (!config.web_search_available) {
+    // 可用性以后端为唯一真相：不可用时图标仍在，标记为 aria-disabled 并给出原因。
+    await expect(searchPill).toHaveAttribute('aria-disabled', 'true');
+    if (config.web_search_unavailable_reason) {
+      await expect(searchPill).toHaveAttribute('title', config.web_search_unavailable_reason);
+    }
+  } else {
+    await expect(searchPill).toBeEnabled();
   }
 
   // No tool is running while the page is idle: the strip must not exist.
@@ -278,6 +288,90 @@ test('the pill row renders and follows the web-search config gate', async ({ pag
   });
 
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors)).toEqual([]);
+});
+
+test('the web-search pill follows backend availability, not the endpoint', async ({ page }) => {
+  /*
+    用户复现的缺陷（2026-12）：设置里已开启联网搜索，聊天框图标却点不动。原因在
+    前端用「`web_search_endpoint` 非空」判断可用性，而默认服务商 wikipedia 免端点，
+    后端门禁（`core.web_fetch.gate_reason()`）判为可用 —— 图标被永久禁用。
+
+    这里钉两件事：
+    1. wikipedia + 空端点 → 后端 `web_search_available === true` → 图标可点，
+       且点击真的把 `params.web_search` 写成 true（调用点门禁，不只是纯函数）。
+    2. searxng + 空端点 → 后端判为不可用 → 图标 `aria-disabled`，tooltip 是
+       后端返回的原因，点击跳转设置而不是切换参数。
+  */
+  const evidence = collectEvidence(page);
+  await boot(page, evidence);
+  await goTo(page, 'chat');
+
+  const readConfig = () =>
+    page.evaluate(async () => {
+      return (await (await fetch('/api/system/config')).json()) as {
+        web_search_enabled: boolean;
+        web_search_provider: string;
+        web_search_endpoint: string;
+        web_search_available: boolean;
+        web_search_unavailable_reason: string | null;
+      };
+    });
+  const writeConfig = (body: Record<string, unknown>) =>
+    page.evaluate(async (next) => {
+      await fetch('/api/system/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+    }, body);
+
+  const original = await readConfig();
+  try {
+    // 默认服务商 wikipedia：不需要端点也不应该需要。
+    await writeConfig({ web_search_enabled: true, web_search_provider: 'wikipedia', web_search_endpoint: '' });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByTestId('nav-chat').waitFor();
+
+    const available = await readConfig();
+    expect(available.web_search_available, 'wikipedia needs no endpoint').toBe(true);
+    expect(available.web_search_endpoint).toBe('');
+    const searchPill = page.getByTestId('pill-web-search');
+    await expect(searchPill).toBeEnabled();
+    await expect(searchPill).not.toHaveAttribute('aria-disabled', 'true');
+
+    // 点一下必须真正写入 params.web_search（图标不是装饰）。
+    const conversationId = await createConversation(page, 'pill-spec web search');
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByTestId('nav-chat').waitFor();
+    await page.getByRole('button', { name: 'pill-spec web search' }).first().click();
+    await page.getByTestId('composer-pills').waitFor();
+    await page.getByTestId('pill-web-search').click();
+    await expect
+      .poll(async () => (await readConversation(page, conversationId)).params.web_search)
+      .toBe(true);
+
+    // 需要端点的服务商：后端判为不可用，原因下发到 tooltip。
+    await writeConfig({ web_search_enabled: true, web_search_provider: 'searxng', web_search_endpoint: '' });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByTestId('nav-chat').waitFor();
+
+    const blocked = await readConfig();
+    expect(blocked.web_search_available).toBe(false);
+    expect(blocked.web_search_unavailable_reason).toBeTruthy();
+    await expect(page.getByTestId('pill-web-search')).toHaveAttribute('aria-disabled', 'true');
+    await expect(page.getByTestId('pill-web-search')).toHaveAttribute(
+      'title',
+      String(blocked.web_search_unavailable_reason),
+    );
+
+    expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors)).toEqual([]);
+  } finally {
+    await writeConfig({
+      web_search_enabled: original.web_search_enabled,
+      web_search_provider: original.web_search_provider,
+      web_search_endpoint: original.web_search_endpoint,
+    });
+  }
 });
 
 test('the tools pill popover lists the real catalog and writes enabled_tools', async ({ page }) => {
@@ -431,14 +525,14 @@ test('every pill is clickable in a brand-new chat, before the first message', as
   const searchState = await page.evaluate(() => {
     const pill = document.querySelector('[data-testid="pill-web-search"]') as HTMLButtonElement | null;
     return {
-      disabled: pill?.disabled ?? null,
+      unavailable: pill?.getAttribute('aria-disabled') === 'true',
       reason: pill?.getAttribute('title') ?? '',
     };
   });
-  // Either it is enabled (gate open in this environment) or it is disabled **with a
-  // reason** — never silently inert.
+  // Either it is available (gate open in this environment) or it is unavailable
+  // **with a reason** — never silently inert.
   expect(
-    searchState.disabled === false || searchState.reason.length > 0,
+    searchState.unavailable === false || searchState.reason.length > 0,
     'the web-search pill is disabled without telling the user why',
   ).toBe(true);
 

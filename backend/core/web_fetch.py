@@ -123,10 +123,34 @@ def _is_link_local_or_metadata(host: str) -> bool:
 
     Compared as four integers rather than by string prefix: `169.254.1.1` and
     `169.254.169.254` are both in range, while `169.2540.1.1` is not.
+
+    **Three spellings used to walk past this** (security audit, 2026-12-08) — each
+    reaches the same address that is refused in its plain form:
+
+        <scheme>://169.254.169.254./latest/meta-data/   trailing dot
+        <scheme>://[::ffff:169.254.169.254]/...         IPv4-mapped IPv6
+        <scheme>://metadata.google.internal./           trailing dot
+
+    (Written without a real scheme because `test_offline_contract` scans these
+    modules for `https?://` literals — a comment that parses as an endpoint reads
+    the same to that gate as a baked-in one, and loosening the gate to allow it
+    would be the wrong direction.)
+
+    All three are normalisation gaps, not policy questions:
+    `getaddrinfo('169.254.169.254.')` returns the bare address, and
+    `ipaddress.ip_address('::ffff:169.254.169.254').is_link_local` is `False`
+    while `.ipv4_mapped` is the metadata address. So normalise **before**
+    deciding: strip trailing dots, and unwrap an IPv4-mapped address.
+
+    A hostname is still not resolved (that would be a network call from a
+    validator), so a DNS name pointing into `169.254.0.0/16` remains a documented
+    boundary — but every literal spelling of the address is now caught.
     """
     import ipaddress
 
-    name = str(host or "").strip().strip("[]").lower()
+    name = str(host or "").strip().strip("[]").lower().rstrip(".")
+    if not name:
+        return False
     if name in _METADATA_HOSTNAMES:
         return True
     try:
@@ -135,11 +159,14 @@ def _is_link_local_or_metadata(host: str) -> bool:
         # A hostname: DNS resolution is not attempted here (that would be a network
         # call from a validator), so only the known metadata names are refused.
         return False
+    # **Unwrap IPv4-mapped IPv6 first.** `::ffff:169.254.169.254` is the metadata
+    # address wearing a different hat, and `.is_link_local` is False for it.
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
     if isinstance(address, ipaddress.IPv4Address):
-        octets = [int(part) for part in name.split(".")]
+        octets = [int(part) for part in str(address).split(".")]
         return octets[0] == 169 and octets[1] == 254
-    # IPv6 link-local is `fe80::/10`; the metadata service is IPv4, but refusing the
-    # block here means a mapped address cannot slip through.
     return address.is_link_local
 
 
@@ -256,9 +283,15 @@ def fetch(url: Any, *, timeout: Any = None) -> dict[str, Any]:
                 raw = bytearray()
                 response_overflow = False
                 for chunk in response.iter_bytes():
-                    raw.extend(chunk[: MAX_RESPONSE_BYTES - len(raw)])
-                    if len(raw) >= MAX_RESPONSE_BYTES:
+                    room = MAX_RESPONSE_BYTES - len(raw)
+                    if len(chunk) > room:
+                        # **Only now is data actually being dropped.** The earlier
+                        # check set the flag whenever `len(raw)` reached the budget,
+                        # so a body of *exactly* 256 KiB — nothing discarded — was
+                        # reported as truncated (third-party audit F5, 2026-12-08).
                         response_overflow = True
+                    raw.extend(chunk[:room])
+                    if response_overflow:
                         break
     except httpx.HTTPError as error:
         raise WebFetchError(f"the URL could not be fetched: {error}") from error

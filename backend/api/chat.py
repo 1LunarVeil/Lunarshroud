@@ -174,17 +174,6 @@ async def _inject_knowledge_context(
     headers["X-LunarShroud-Knowledge"] = "hit"
     headers["X-LunarShroud-Sources"] = _knowledge_sources_header(result.sources)
     return headers
-    if result.warnings:
-        headers["X-LunarShroud-Knowledge-Notes"] = _knowledge_notes_header(
-            result.warnings
-        )
-    if not result.hit:
-        headers["X-LunarShroud-Knowledge"] = "miss"
-        return headers
-    _merge_system_context(payload, result.context)
-    headers["X-LunarShroud-Knowledge"] = "hit"
-    headers["X-LunarShroud-Sources"] = _knowledge_sources_header(result.sources)
-    return headers
 
 
 def _knowledge_notes_header(notes: list[str]) -> str:
@@ -227,6 +216,56 @@ def _merge_system_context(payload: dict[str, Any], context: str) -> None:
         }
     else:
         messages.insert(0, {"role": "system", "content": context})
+
+
+def _inject_global_system_prompt(payload: dict[str, Any]) -> bool:
+    """Prepend the user's global system prompt to **every** turn.
+
+    This is the single authority for the global prompt: the page never sends it,
+    so there is no second copy that could drift. It is applied **last** among the
+    backend injections because :func:`_merge_system_context` prepends, which
+    makes the final order predictable:
+
+    ``global → skill → memory → knowledge → the conversation's own prompt``
+
+    Everything after the global prompt is more specific and therefore wins where
+    the two disagree. A conversation prompt still stays last, so it remains the
+    most specific instruction. Returns whether anything was injected.
+    """
+    from config import get_config
+
+    prompt = str(get_config().get("global_system_prompt") or "").strip()
+    if not prompt:
+        return False
+    _merge_system_context(payload, prompt)
+    return True
+
+
+def _context_note_header(dropped: int, cfg: dict[str, Any]) -> dict[str, str]:
+    """State **why** history was trimmed, when that reason is actionable.
+
+    Truncation is the floor of context management, not a silent failure. When
+    no compression model is configured, the user should be told that the content
+    was dropped because compression is off — otherwise "the model forgot our
+    earlier conversation" has no visible cause.
+    """
+    if dropped <= 0:
+        return {}
+    if str(cfg.get("context_compress_model") or "").strip():
+        return {}
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(
+            {"notes": ["no-compression-model"]}, separators=(",", ":")
+        ).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    return {"X-LunarShroud-Context-Note": encoded}
+
+
+def _first_token_timeout_ms(cfg: dict[str, Any]) -> int:
+    value = cfg.get("first_token_timeout_ms", 0)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(0, min(600_000, value))
 
 
 async def _inject_memory_context(payload: dict[str, Any], body: dict[str, Any]) -> bool:
@@ -309,6 +348,46 @@ async def _inject_skill_context(
     return skill
 
 
+async def _conversation_skill_allow_list(conversation_id: Any) -> list[str] | None:
+    """The active skill's tool allow-list for this conversation, or `None`.
+
+    Server-authoritative on purpose (merged audit 2.3): the chat execute endpoint
+    used to read `allowed_tools` from the request body, and the frontend never sent
+    it, so the check never ran. Deriving it here means the same conversation that
+    had its declarations narrowed by a skill also has its *executions* narrowed —
+    a client cannot widen that by omitting a field.
+
+    `None` means "no skill, no restriction"; `[]` means "this skill allows no
+    tools". Those are different answers and must not be collapsed.
+    """
+    if not isinstance(conversation_id, str) or not conversation_id:
+        return None
+    from core import chat_store
+    from core import skills as skills_module
+
+    try:
+        conversation = await asyncio.to_thread(
+            chat_store.get_conversation, conversation_id
+        )
+    except (KeyError, ValueError):
+        return None
+    except Exception:  # noqa: BLE001 - a broken store must not change authorisation
+        return None
+    params = conversation.get("params")
+    skill_id = params.get("skill_id") if isinstance(params, dict) else None
+    if not isinstance(skill_id, str) or not skill_id:
+        return None
+    try:
+        skill = await asyncio.to_thread(chat_store.get_skill, skill_id)
+    except (KeyError, ValueError):
+        return None
+    except Exception:  # noqa: BLE001 - same reasoning
+        return None
+    if skill is None:
+        return None
+    return skills_module.allowed_tools(skill)
+
+
 def _permission_level_from(body: dict) -> str:
     """The consent level for one chat tool call, or a 400 for an unknown value.
 
@@ -381,8 +460,26 @@ def _tool_execution_envelope(payload: Any) -> dict[str, Any]:
     """
     if isinstance(payload, dict) and isinstance(payload.get("ok"), bool):
         # Already an envelope (e.g. a pack tool that reports its own status).
-        return payload
-    return {"ok": True, "result": payload}
+        # Still cap it: the envelope shape is exactly where a 64 KB command output
+        # or an unbounded MCP response would otherwise reach the model.
+        from core import tool_output
+
+        limit = tool_output.configured_limit()
+        if payload.get("ok"):
+            return {
+                **payload,
+                "result": tool_output.cap_tool_result(payload.get("result"), limit),
+            }
+        return {
+            **payload,
+            "error": tool_output.truncate(str(payload.get("error") or ""), limit),
+        }
+    from core import tool_output
+
+    return {
+        "ok": True,
+        "result": tool_output.cap_tool_result(payload, tool_output.configured_limit()),
+    }
 
 
 @router.post("/api/chat/tools/execute")
@@ -426,6 +523,33 @@ async def api_execute_chat_tool(body: dict):
         raise HTTPException(400, "arguments must be an object")
 
     tool = str(name or "").strip()
+
+    # **Skill allow-list first, before any category branch.** (Third-party audit F3,
+    # 2026-12-08.) This check used to sit after the `web_search` / `mcp__` /
+    # `tool_` fast-return branches, so an active skill that forbade `web_fetch` or
+    # `mcp__srv__tool` still let those names execute when the model echoed one from
+    # an earlier turn.
+    #
+    # **The allow-list is resolved on the server, from the conversation.** The
+    # merged audit (2.3) found that the frontend never sends `allowed_tools` at all
+    # (`executeTool`'s body type has no such field, and `grep` for it in `ui/src`
+    # only finds the skill *editor*), so `body.get("allowed_tools")` was always
+    # `None` and the check below was dead code. Accepting it from the body would also
+    # be trusting the client with the authorisation decision. So: if the caller sends
+    # `allowed_tools` explicitly, honour it as a **narrowing** request (an external
+    # client may want a tighter scope than the conversation's), and otherwise derive
+    # it from the conversation's pinned skill.
+    allowed = body.get("allowed_tools")
+    if allowed is None:
+        allowed = await _conversation_skill_allow_list(body.get("conversation_id"))
+    if allowed is not None:
+        if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
+            raise HTTPException(400, "allowed_tools must be a list of strings")
+        if tool not in allowed:
+            raise HTTPException(
+                400, f"tool {tool!r} is not enabled by the active skill"
+            )
+
     if tool == "web_search":
         # Search is the one tool whose availability depends on runtime config, not
         # on the dispatch table. It is refused here as well as at declaration time:
@@ -504,7 +628,37 @@ async def api_execute_chat_tool(body: dict):
                 )
         try:
             mcp_payload = await asyncio.to_thread(
-                mcp_tools.execute_mcp_tool, tool, arguments or {}
+                mcp_tools.execute_mcp_tool,
+                tool,
+                arguments or {},
+                bound_server_ids=binding if binding is not None else None,
+            )
+            return _tool_execution_envelope(mcp_payload)
+        except mcp_tools.McpToolError as error:
+            raise HTTPException(400, str(error)) from error
+
+    from core import mcp_tools
+
+    if mcp_tools.is_resource_tool(tool):
+        # MCP 资源：与工具同一全局门禁、同一绑定复检，只是名字固定。
+        # `server_id` 由模型在参数里给出（来自 mcp_resource_list），绑定复检在
+        # execute_mcp_tool 里按 bound_server_ids 完成。
+        from config import get_config
+
+        cfg = get_config()
+        if not cfg.get("mcp_enabled"):
+            raise HTTPException(400, "MCP is not enabled in settings")
+        binding = body.get("enabled_mcp_servers")
+        if binding is not None and (
+            not isinstance(binding, list) or not all(isinstance(item, str) for item in binding)
+        ):
+            raise HTTPException(400, "enabled_mcp_servers must be a list of strings")
+        try:
+            mcp_payload = await asyncio.to_thread(
+                mcp_tools.execute_mcp_tool,
+                tool,
+                arguments or {},
+                bound_server_ids=binding if binding is not None else None,
             )
             return _tool_execution_envelope(mcp_payload)
         except mcp_tools.McpToolError as error:
@@ -519,17 +673,8 @@ async def api_execute_chat_tool(body: dict):
         # 未知工具一律拒绝（不猜、不降级）。这条先于执行，避免把未知名字
         # 传进派发表再由下游抛出不可读的 KeyError。
         raise HTTPException(400, f"tool {tool!r} is not allowed to run")
-    # A skill narrows what the model was offered. The executor must apply the same
-    # narrowing: a model can echo a tool name from a turn before the skill was
-    # active, and "the declaration list changed" is not an authorisation.
-    allowed = body.get("allowed_tools")
-    if allowed is not None:
-        if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
-            raise HTTPException(400, "allowed_tools must be a list of strings")
-        if tool not in allowed:
-            raise HTTPException(
-                400, f"tool {tool!r} is not enabled by the active skill"
-            )
+    # The skill allow-list is enforced at the top of this route (see above), so it
+    # covers the static, network, MCP and tool-pack branches alike.
     from core import tool_permissions
 
     level = _permission_level_from(body)
@@ -621,6 +766,9 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
         if mcp_tools.mcp_enabled_for(body, get_config()):
             bound = [str(item) for item in (body.get("enabled_mcp_servers") or [])]
             mcp_declarations = await asyncio.to_thread(mcp_tools.mcp_tool_declarations, bound)
+            # 资源是 MCP 协议的另一半，与工具同一门禁、同一绑定；名字固定
+            # （mcp_resource_list / mcp_resource_read），所以直接并列追加。
+            mcp_declarations = list(mcp_declarations) + mcp_tools.mcp_resource_declarations()
             if mcp_declarations and isinstance(payload.get("tools"), list):
                 existing_names = {
                     declaration.get("function", {}).get("name")
@@ -634,6 +782,12 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
                 ]
                 if additions:
                     payload["tools"] = list(payload["tools"]) + additions
+    # 全局系统提示由后端统一并入：前端只发送**会话自己的** system 提示，
+    # 全局提示永远不经过页面，因此不存在两份可能漂移的真相。
+    _inject_global_system_prompt(payload)
+    from config import get_config
+
+    cfg = get_config()
     # 按模型真实上下文窗口（token）准入，必要时丢掉最旧的轮次。裁剪发生在转发
     # 之前，所以请求体自然落回字节上限之内——字节那道墙从此只做传输层护栏，
     # 不再抢先把一条中文长对话用一句 "request body too large" 打发掉。
@@ -648,9 +802,22 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
             502, f"llama-server returned HTTP {upstream.status_code}: {detail}"
         )
 
+    # 首个 token 的等待上限。在读第一块之前设界，超时仍能返回可读的 504；
+    # 若已在流中途，则由客户端自己的取消/断开处理。
+    try:
+        stream, first_chunk = await main._read_first_chat_chunk(
+            upstream, _first_token_timeout_ms(cfg)
+        )
+    except BaseException:
+        await upstream.aclose()
+        await client.aclose()
+        raise
+
     async def relay():
         try:
-            async for chunk in upstream.aiter_raw():
+            if first_chunk:
+                yield first_chunk
+            async for chunk in stream:
                 if chunk:
                     yield chunk
         finally:
@@ -667,6 +834,7 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
         # 前端据此提示"为放进上下文丢了 N 轮最早的消息"。丢了东西必须说出来——
         # 静默丢内容正是这一串问题（413/截断）的共同根。
         headers["X-LunarShroud-Dropped-Turns"] = str(dropped_turns)
+        headers.update(_context_note_header(dropped_turns, cfg))
     return StreamingResponse(
         relay(),
         media_type="text/event-stream",

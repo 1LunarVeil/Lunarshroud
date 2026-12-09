@@ -23,7 +23,7 @@
 （实例管理 + 日志 WS）/ ``runtimes`` / ``models`` / ``params`` /
 ``history`` / ``chats``（会话 CRUD）/ ``chat``（SSE 代理）/ ``streams``（推送 WS）/
 ``knowledge`` / ``memory`` / ``projects`` / ``agent`` / ``skills`` /
-``scheduled`` / ``computer_use`` / ``engines`` / ``gateway``（OpenAI 兼容网关）/
+``scheduled`` / ``computer_use`` / ``gateway``（OpenAI 兼容网关）/
 ``api_server_admin`` / ``usage`` / ``backups`` / ``tools``（工具目录：内置/MCP/工具包）。
 
 装配层：``middleware``（认证/体积/缓存与安全头/CORS，**注册顺序是安全属性**）、
@@ -39,7 +39,6 @@ __all__ = [
     "chat",
     "chats",
     "computer_use",
-    "engines",
     "gateway",
     "history",
     "instances",

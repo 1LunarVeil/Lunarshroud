@@ -94,7 +94,13 @@ def _search_plan(name: str, args: dict[str, Any], base: Path) -> dict[str, Any]:
     }
 
 
-def _command_plan(args: dict[str, Any], base: Path, *, confined: bool = True) -> dict[str, Any]:
+def _command_plan(
+    args: dict[str, Any],
+    base: Path,
+    *,
+    confined: bool = True,
+    permission_level: str = "request",
+) -> dict[str, Any]:
     argv = args.get("argv")
     if not isinstance(argv, list) or not argv:
         raise PreviewError("argv must be a non-empty list of strings")
@@ -128,6 +134,20 @@ def _command_plan(args: dict[str, Any], base: Path, *, confined: bool = True) ->
         if not verdict.get("ok"):
             raise PreviewError(str(verdict.get("reason") or "cwd rejected"))
         workdir = str(verdict.get("path") or base)
+
+    # The program itself is confined too — but only where nothing is shown. An
+    # approved card at `request`/`delegate` displays the full argv, so a program
+    # outside the folder is a deliberate, visible choice; `auto` shows no card, and
+    # that is the level audit 2.2 found running `cmd.exe` unconfined. Sharing
+    # `resolve_program` keeps the card and the executor on one rule.
+    program_confined = confined and permission_level == "auto"
+    if program_confined:
+        try:
+            agent_commands.resolve_program(
+                argv[0], Path(workdir), confined=True, root=base
+            )
+        except agent_commands.AgentToolError as error:
+            raise PreviewError(str(error)) from error
 
     return {
         "ok": True,
@@ -262,6 +282,62 @@ def _sequential_thinking_plan(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _plan_write_plan(args: dict[str, Any]) -> dict[str, Any]:
+    """Preview for `plan_write`: show the plan the user is being asked to accept.
+
+    **This branch was missing** (found 2026-12-08), and its absence made plan mode
+    unreachable: `describe` raised "tool is not available" for a tool that IS
+    declared, `agent_batch` skips any call whose preview is not `ok`, so
+    `plan_write` was refused before it could ever record a plan. The contract,
+    the `plan` event, `state.set_plan` and the UI card were all implemented and
+    all dead. A test that only reconciled *declarations* could not see it —
+    `test_every_declared_tool_can_actually_run` checks `available_tools()`, not
+    `describe()`, and `describe()` is the gate the loop actually consults.
+
+    The validation deliberately mirrors `agent_tools._plan_write` rule for rule
+    (non-empty list, bounded count, concrete steps). A preview that accepts what
+    the handler rejects produces a card for a call that then fails; a preview that
+    rejects what the handler accepts makes the tool unreachable, which is the
+    defect this function exists to fix. `test_plan_write_preview_and_handler_
+    agree` pins the two together.
+
+    `risk` is `normal`: recording a plan touches nothing. What stops at `request`
+    is the *consent* question, which is `tool_permissions.CONTRACT_TOOLS`'s job —
+    orthogonal to risk.
+    """
+    from core.agent_tools import MAX_PLAN_STEP_CHARS, MAX_PLAN_STEPS
+
+    raw_steps = args.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise PreviewError("steps must be a non-empty list")
+    if len(raw_steps) > MAX_PLAN_STEPS:
+        raise PreviewError(f"a plan may have at most {MAX_PLAN_STEPS} steps")
+    steps: list[str] = []
+    for index, item in enumerate(raw_steps):
+        if not isinstance(item, str) or not item.strip():
+            raise PreviewError(f"step {index + 1} must be a non-empty string")
+        text = item.strip()
+        if len(text) > MAX_PLAN_STEP_CHARS:
+            raise PreviewError(
+                f"step {index + 1} is longer than {MAX_PLAN_STEP_CHARS} characters"
+            )
+        steps.append(text)
+    goal = args.get("goal")
+    if goal is not None and not isinstance(goal, str):
+        raise PreviewError("goal must be a string when provided")
+
+    heading = str(goal or "").strip() or steps[0]
+    summary = f"{len(steps)} 步：{heading}"[:PREVIEW_CHARS]
+    return {
+        "ok": True,
+        "summary": summary,
+        "risk": "normal",
+        "goal": str(goal or "").strip()[:MAX_PLAN_STEP_CHARS],
+        "steps": steps,
+        "total_steps": len(steps),
+    }
+
+
 def _memory_plan(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """记忆工具的预览：用户批准的是"模型写进我记忆里的那句话"。
 
@@ -293,6 +369,107 @@ def _memory_plan(name: str, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _knowledge_plan(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """知识库工具的预览。
+
+    读工具（list/search/read）没有副作用；``kb_manage`` 会改知识库数据，卡片
+    必须写出**具体动作与目标**（新建的库名、导入的绝对路径、要删的文档 id），
+    这样"逐次批准"才有内容可判。预览不打开数据库、不启动嵌入服务。
+    """
+    if name == "kb_list":
+        base_id = str(args.get("base_id") or "").strip()
+        return {
+            "ok": True,
+            "summary": ("列出知识库文档：" + base_id) if base_id else "列出本地知识库",
+            "risk": "normal",
+            "base_id": base_id,
+        }
+    if name == "kb_search":
+        query = str(args.get("query") or "").strip()
+        if not query:
+            raise PreviewError("query must not be empty")
+        return {
+            "ok": True,
+            "summary": "知识库检索：" + query[:PREVIEW_CHARS],
+            "risk": "normal",
+            "query": query[:500],
+            "semantic": bool(args.get("semantic", False)),
+        }
+    if name == "kb_read":
+        base_id = str(args.get("base_id") or "").strip()
+        target = str(args.get("document_id") or args.get("path") or "").strip()
+        if not base_id:
+            raise PreviewError("base_id is required")
+        if not target:
+            raise PreviewError("document_id or path is required")
+        return {
+            "ok": True,
+            "summary": "读取知识库文档：" + base_id + " / " + target[:PREVIEW_CHARS],
+            "risk": "normal",
+            "base_id": base_id,
+        }
+    action = str(args.get("action") or "").strip()
+    if action == "create":
+        name_value = str(args.get("name") or "").strip()
+        if not name_value:
+            raise PreviewError("name is required for action=create")
+        summary = "新建知识库：" + name_value
+    elif action == "add":
+        paths = args.get("paths")
+        if not isinstance(paths, list) or not paths:
+            raise PreviewError("paths must be a non-empty list")
+        summary = "导入到知识库 " + str(args.get("base_id") or "") + "：" + "、".join(
+            str(item) for item in paths[:5]
+        )
+    elif action == "delete":
+        ids = args.get("document_ids")
+        if not isinstance(ids, list) or not ids:
+            raise PreviewError("document_ids must be a non-empty list")
+        summary = "删除知识库文档：" + "、".join(str(item) for item in ids[:5])
+    elif action == "refresh":
+        summary = "重建知识库索引：" + str(args.get("base_id") or "")
+    else:
+        raise PreviewError("action must be one of: add, create, delete, refresh")
+    return {
+        "ok": True,
+        "summary": summary,
+        "risk": "write",
+        "action": action,
+        "base_id": str(args.get("base_id") or ""),
+    }
+
+
+def _resource_plan(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """MCP 资源的预览：服务器、uri（list 则列出范围），风险恒 `high`。
+
+    与 `_mcp_plan` 一样只读参数，不连服务器——批准卡不能因为渲染而 spawn。
+    """
+    from core import mcp_tools
+
+    if name == mcp_tools.RESOURCE_LIST_TOOL:
+        requested = args.get("server_ids")
+        scope = "、".join(str(item) for item in requested) if isinstance(requested, list) else "本次运行绑定的服务器"
+        return {
+            "ok": True,
+            "summary": "列出 MCP 资源：" + scope,
+            "risk": "high",
+            "scope": scope,
+        }
+    server_id = str(args.get("server_id") or "").strip()
+    uri = str(args.get("uri") or "").strip()
+    if not server_id:
+        raise PreviewError("server_id is required")
+    if not uri:
+        raise PreviewError("uri is required")
+    return {
+        "ok": True,
+        "summary": "读取 MCP 资源：" + server_id + " · " + uri[:PREVIEW_CHARS],
+        "risk": "high",
+        "server": server_id,
+        "uri": uri[:500],
+    }
+
+
 def _mcp_plan(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """MCP 工具的预览：服务器、真实工具名、参数 JSON——**只读缓存，不起进程**。
 
@@ -314,15 +491,28 @@ def _mcp_plan(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if resolved is None:
         summary = f"{name} {arguments_json}".strip()
         server_label = name
+        mcp_tool = ""
     else:
         server_label = resolved["server"]
-        summary = f"{resolved['server']} · {resolved['tool']} {arguments_json}".strip()
+        mcp_tool = str(resolved.get("tool") or "")
+        summary = f"{server_label} · {mcp_tool} {arguments_json}".strip()
     return {
         "ok": True,
         "summary": summary,
         "risk": "high",
         "server": server_label,
-        "arguments": arguments_json,
+        # **Both fields are required by `agent_approvals.approval_scope`** (audit
+        # 2.1, 2026-12-08). It builds the session allowance from `mcp=<server>/<tool>`
+        # plus the `arguments` dict; this preview used to emit neither — `arguments`
+        # was a truncated *string* and `mcp_tool` was absent — so every tool on one
+        # server shared the scope `mcp=<server>/`, and one "allow for this session"
+        # click covered all of them.
+        "mcp_tool": mcp_tool,
+        # Truncated string for the card, full dict for the scope. `_truncate` on the
+        # dict side would change the key per argument length, which is worse than a
+        # long key.
+        "arguments": dict(args) if isinstance(args, dict) else {},
+        "arguments_preview": arguments_json,
     }
 
 
@@ -381,10 +571,16 @@ def describe(
             plan = _web_fetch_plan(args)
         elif name == "sequential_thinking":
             plan = _sequential_thinking_plan(args)
+        elif name == "plan_write":
+            plan = _plan_write_plan(args)
         elif name in ("memory_read_notes", "memory_add_note", "memory_remove_note"):
             plan = _memory_plan(name, args)
+        elif name in ("kb_list", "kb_search", "kb_read", "kb_manage"):
+            plan = _knowledge_plan(name, args)
         elif name.startswith("mcp__"):
             plan = _mcp_plan(name, args)
+        elif name in ("mcp_resource_list", "mcp_resource_read"):
+            plan = _resource_plan(name, args)
         elif name.startswith("tool_"):
             plan = _pack_plan(name, args)
         else:
@@ -400,7 +596,9 @@ def describe(
             elif name == "move_path":
                 plan = _move_path_plan(args, base)
             elif name == "run_command":
-                plan = _command_plan(args, base, confined=confined)
+                plan = _command_plan(
+                    args, base, confined=confined, permission_level=permission_level
+                )
             else:
                 raise PreviewError("tool is not available")
     except PreviewError as error:

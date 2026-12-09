@@ -1,0 +1,11 @@
+{
+  "name": "bundle-folder",
+  "description": "把本工具包目录里的文件打包成 bundle.tar.gz（Windows 10+ 自带 tar）。把要打包的文件放进这个目录后调用；命令与参数固定，不接受模型传参。",
+  "command": "tar",
+  "args": [
+    "-czf",
+    "bundle.tar.gz",
+    "--exclude=bundle.tar.gz",
+    "."
+  ]
+}

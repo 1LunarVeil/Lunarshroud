@@ -343,6 +343,244 @@ def test_the_provider_user_agent_is_a_contactable_identifier():
 
 
 # ---------------------------------------------------------------------------
+# 可用性边界（2026-12 Task 1.1）：后端是唯一真相。
+# ---------------------------------------------------------------------------
+
+
+def _config_response(monkeypatch, **overrides):
+    """直接调用 `GET /api/system/config` 的处理器，返回 (配置, 响应体)。
+
+    用 monkeypatch 替换 `api.system.get_config`（模块级导入，patch `config`
+    模块的函数打不到它），避免依赖 TestClient 的鉴权与磁盘配置。
+    """
+    import asyncio
+
+    import config as backend_config
+    from api import system as system_api
+
+    candidate = dict(backend_config.DEFAULT_CONFIG)
+    candidate.update(overrides)
+    monkeypatch.setattr(system_api, "get_config", lambda: candidate)
+    body = asyncio.run(system_api.api_get_config())
+    return candidate, body
+
+
+def test_the_config_endpoint_reports_the_web_search_gate(monkeypatch):
+    """`web_search_available` / `web_search_unavailable_reason` == `gate_reason()`.
+
+    前端曾用「端点是否非空」判断图标可用性，而默认服务商 wikipedia 免端点，
+    于是搜索完全可用、图标却永久禁用。响应里的两个派生字段必须与
+    `core.web_fetch.gate_reason()` 逐字一致 —— 判定只有一份。
+    """
+    from core import web_fetch
+
+    # 默认（wikipedia）：免端点免密钥，可用。
+    _, body = _config_response(monkeypatch)
+    assert body["web_search_available"] is True
+    assert body["web_search_unavailable_reason"] is None
+
+    cases = {
+        "wikipedia keeps working with an empty endpoint": {},
+        "searxng needs an endpoint": {
+            "web_search_provider": "searxng",
+            "web_search_endpoint": "",
+        },
+        "tavily needs a key": {
+            "web_search_provider": "tavily",
+            "web_search_api_key": "",
+        },
+        "the global switch is off": {"web_search_enabled": False},
+    }
+    for label, overrides in cases.items():
+        candidate, response = _config_response(monkeypatch, **overrides)
+        expected = web_fetch.gate_reason(candidate)
+        assert response["web_search_available"] is (expected is None), label
+        assert response["web_search_unavailable_reason"] == expected, label
+
+    # 三个不可用分支各自给出可执行的原因。
+    _, blocked = _config_response(
+        monkeypatch, web_search_provider="searxng", web_search_endpoint=""
+    )
+    assert blocked["web_search_available"] is False
+    assert "端点" in blocked["web_search_unavailable_reason"]
+
+    _, blocked = _config_response(
+        monkeypatch, web_search_provider="tavily", web_search_api_key=""
+    )
+    assert blocked["web_search_available"] is False
+    assert "API Key" in blocked["web_search_unavailable_reason"]
+
+    _, blocked = _config_response(monkeypatch, web_search_enabled=False)
+    assert blocked["web_search_available"] is False
+    assert blocked["web_search_unavailable_reason"]
+
+
+def test_the_config_endpoint_still_redacts_the_gateway_key(monkeypatch):
+    """派生字段不得破坏网关密钥脱敏（`api_server_key` 永远为空串）。"""
+    _, body = _config_response(monkeypatch, api_server_key="gateway-secret")
+    assert body["api_server_key"] == ""
+    assert "gateway-secret" not in json.dumps(body)
+    assert "web_search_available" in body
+
+
+def test_the_config_endpoint_redacts_the_web_search_key(monkeypatch):
+    """联网搜索密钥同样不得回传（2026-12-04 审计 finding 2 / AGENTS §2.40）。
+
+    README 早就承诺"API 密钥不出现在 API 响应"，但这条端点只清空了
+    `api_server_key`，`web_search_api_key` 仍以明文进了 WebView 的 JS 内存。
+    现在值被清空，只保留 `web_search_key_configured` 布尔。
+    """
+    secret = "tvly-" + "s" * 24
+    _, body = _config_response(monkeypatch, web_search_api_key=secret)
+    assert body["web_search_api_key"] == ""
+    assert secret not in json.dumps(body)
+    assert body["web_search_key_configured"] is True
+
+    # 未配置与已配置必须可区分，否则页面无法显示状态。
+    _, empty = _config_response(monkeypatch)
+    assert empty["web_search_key_configured"] is False
+
+
+def test_putting_an_empty_web_search_key_keeps_the_stored_one(monkeypatch):
+    """空串 = 保持不变；输入新值才能替换。
+
+    设置页把 GET 的脱敏响应整份播种进草稿再 PUT 回来，所以"空串"若被当成
+    "清空"，改个别的设置就会静默删掉用户已配置的搜索密钥。清除必须走
+    `DELETE /api/system/web-search/key`。
+    """
+    import asyncio
+
+    import config as backend_config
+    from api import system as system_api
+
+    captured: dict[str, object] = {}
+
+    def fake_update(updates):
+        captured["updates"] = dict(updates)
+        merged = dict(backend_config.DEFAULT_CONFIG)
+        merged.update(updates)
+        return merged
+
+    monkeypatch.setattr(system_api, "update_config", fake_update)
+
+    asyncio.run(
+        system_api.api_update_config(
+            {"theme": "dark", "web_search_api_key": "", "web_search_key_configured": True}
+        )
+    )
+    updates = captured["updates"]
+    assert "web_search_api_key" not in updates
+    assert "web_search_key_configured" not in updates
+    assert updates["theme"] == "dark"
+
+    asyncio.run(system_api.api_update_config({"web_search_api_key": "tvly-new"}))
+    assert captured["updates"]["web_search_api_key"] == "tvly-new"
+
+
+def test_the_web_search_key_has_its_own_clear_route(monkeypatch):
+    """清除是一个独立动作，不能依附在任何"保存设置"的路径上。"""
+    import asyncio
+
+    import config as backend_config
+    from api import system as system_api
+
+    captured: dict[str, object] = {}
+
+    def fake_update(updates):
+        captured["updates"] = dict(updates)
+        merged = dict(backend_config.DEFAULT_CONFIG)
+        merged.update(updates)
+        return merged
+
+    monkeypatch.setattr(system_api, "update_config", fake_update)
+    result = asyncio.run(system_api.api_web_search_key_delete())
+    assert result == {"cleared": True, "web_search_key_configured": False}
+    assert captured["updates"] == {"web_search_api_key": ""}
+
+
+def test_saving_the_settings_form_back_ignores_the_derived_fields(monkeypatch):
+    """设置页把 GET 整份响应 PUT 回来：派生字段必须被忽略而不是 400。
+
+    `update_config` 对未知键直接拒绝；`useConfigForm.save` 提交的是整份草稿，
+    所以派生字段若不在这里剔除，"改个端口后保存"会立刻失败。
+
+    这里喂进去的是 **`GET /api/system/config` 的真实响应**（含 `shortcuts`、
+    `web_search_key_configured` 等四个派生字段），而不是手工挑的两个：只测
+    手写字段会让"新增派生字段时忘了加进 `DERIVED_CONFIG_FIELDS`"重新变成
+    线上 400 —— 2026-12 那次部署冒烟的同一个形状。
+    """
+    import asyncio
+
+    import config as backend_config
+    from api import system as system_api
+
+    captured: dict[str, object] = {}
+
+    def fake_update(updates):
+        captured["updates"] = dict(updates)
+        merged = dict(backend_config.DEFAULT_CONFIG)
+        merged.update(updates)
+        return merged
+
+    monkeypatch.setattr(system_api, "update_config", fake_update)
+    # 整份草稿里必然有 `llama_server_path`，它会触发注册表镜像；本测试只关心
+    # 键的剔除，钉住镜像为 no-op，免得写到真实的 model-defaults。
+    monkeypatch.setattr(
+        system_api.runtime_registry,
+        "sync_config_path_to_default_preference",
+        lambda _path: None,
+    )
+    candidate = dict(backend_config.DEFAULT_CONFIG)
+    monkeypatch.setattr(system_api, "get_config", lambda: candidate)
+    body = asyncio.run(system_api.api_get_config())
+    assert set(system_api.DERIVED_CONFIG_FIELDS) <= set(body)
+    body["theme"] = "dark"
+    asyncio.run(system_api.api_update_config(body))
+
+    updates = captured["updates"]
+    assert not (set(updates) & set(system_api.DERIVED_CONFIG_FIELDS))
+    assert updates["theme"] == "dark"
+    # 空串的两条凭据按"保持不变"剔除，其余真实配置键必须原样送达。
+    assert "api_server_key" not in updates
+    assert "web_search_api_key" not in updates
+    for key, value in candidate.items():
+        if key in {"api_server_key", "web_search_api_key", "theme"}:
+            continue
+        assert updates[key] == value, key
+
+
+def test_the_chat_page_reads_web_search_availability_from_the_backend():
+    """调用点门禁：聊天链路不得再用端点非空推断可用性。
+
+    纯函数（`chatToolDeclarations`）测试只证明"传对参数时行为正确"，不证明
+    调用点传的参数来自后端。这里对源码钉住调用点：
+    - `ChatPage` 读 `web_search_available`，且不再出现 `web_search_endpoint`；
+    - 发送请求仍同时要求全局开关与会话的 `params.web_search === true`；
+    - `ChatInspector` / `useChatStream` / `chatTools` 都不再引用端点。
+    """
+    from pathlib import Path
+
+    ui_src = Path(__file__).resolve().parents[2] / "ui" / "src"
+    chat_page = (ui_src / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
+    assert "web_search_available" in chat_page
+    assert "web_search_endpoint" not in chat_page
+    assert "settings.params.web_search === true" in chat_page, (
+        "the send path must still AND the global flag with the per-conversation checkbox"
+    )
+    assert "webSearchAvailable," in chat_page, "the stream request lost the availability flag"
+
+    for relative in (
+        "features/chat/ChatInspector.tsx",
+        "features/chat/useChatStream.ts",
+        "lib/ported/chatTools.ts",
+    ):
+        source = (ui_src / relative).read_text(encoding="utf-8")
+        assert "web_search_endpoint" not in source, (
+            f"{relative} still infers web-search availability from the endpoint"
+        )
+
+
+# ---------------------------------------------------------------------------
 # web_fetch: the second egress. Its URL comes from the *model*, so the validator
 # is the boundary — not a convenience check.
 # ---------------------------------------------------------------------------
@@ -369,6 +607,15 @@ def test_fetch_refuses_cloud_metadata_and_link_local_addresses():
         "http://169.254.255.255/",
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://[fe80::1]/",
+        # **Normalisation variants of the same addresses** (security audit,
+        # 2026-12-08). Each reached the metadata service through a guard that
+        # compared the *literal* string: `getaddrinfo` strips the trailing dot, and
+        # `ipaddress` reports `::ffff:169.254.169.254` as non-link-local while its
+        # `.ipv4_mapped` is the metadata address.
+        "http://169.254.169.254./latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://metadata.google.internal./",
+        "http://METADATA.GOOGLE.INTERNAL/",
     ):
         with pytest.raises(web_fetch.WebFetchError, match="metadata|link-local"):
             web_fetch.validate_url(refused)
@@ -377,6 +624,9 @@ def test_fetch_refuses_cloud_metadata_and_link_local_addresses():
         "http://127.0.0.1:8080/docs",  # loopback stays: local doc servers are real
         "https://example.com/page?q=1",
         "http://10.0.0.5:9000/",  # a private LAN address is not link-local
+        # A trailing dot on a *public* host must stay legal — the fix strips dots to
+        # find the address; it must not refuse every dotted hostname.
+        "https://example.com./page",
     ):
         assert web_fetch.validate_url(accepted) == accepted
 

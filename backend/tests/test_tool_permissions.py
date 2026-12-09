@@ -101,6 +101,69 @@ class TestTierDecisions:
 class TestGuardsAreNotPartOfTheDial:
     """Four boundaries that must hold at every level, `full` included."""
 
+    def test_a_plan_stops_for_the_user_at_request_but_not_above_it(self):
+        """Plan mode is a contract, so `request` must stop for it.
+
+        `plan_write` touches nothing, so it is not a write tool — and leaving it as a
+        plain read made the feature a formality: the model could publish a plan and
+        start executing in the same turn, which is exactly the "did seven things I did
+        not ask for" behaviour plan mode was added to prevent.
+
+        Only `request` stops. `delegate`/`auto`/`full` are the user saying "don't ask
+        me about the how", and a plan is part of the how — interrupting every plan
+        revision there would train users to click through the card.
+
+        Both directions asserted: the guard exists where it should, and it does not
+        leak into the permissive levels (a rule that stopped everywhere would pass a
+        one-sided test while making `auto` unusable).
+        """
+        assert tp.requires_approval(
+            "request", tool="plan_write", risk="normal", is_write=False
+        ), "plan_write must stop at `request`; otherwise plan mode is advisory only"
+        for level in ("delegate", "auto", "full"):
+            assert not tp.requires_approval(
+                level, tool="plan_write", risk="normal", is_write=False
+            ), level
+        # The closed set is explicit, not a prefix rule.
+        assert tp.CONTRACT_TOOLS == frozenset({"plan_write"})
+
+    def test_network_tools_ask_at_every_level(self):
+        """Egress is its own consent dimension, so no level can switch it off.
+
+        `web_search` / `web_fetch` are the product's only outbound channel
+        (AGENTS §2.48). A standing grant makes "where did my query go"
+        unexplainable: approve one search and the model can send arbitrary text to a
+        third party from then on without another word.
+
+        The frontend enforced this from the start
+        (`ui/src/features/chat/permissions.ts`), but **this module had no such
+        concept** — so the server-side loop, which is where the chat page is meant to
+        move, would have answered `False` for both tools at `auto` and `full`. That
+        asymmetry was invisible while the loop had no UI caller; wiring it up would
+        have quietly loosened egress approval and looked like a refactor.
+
+        Both directions are asserted: every level asks for the pair, and the same
+        call with an ordinary read tool still returns False — a guard that answered
+        True for everything would also pass a one-sided test.
+        """
+        for level in tp.LEVELS:
+            for tool in ("web_search", "web_fetch"):
+                assert tp.requires_approval(
+                    level, tool=tool, risk="normal", is_write=False
+                ), (level, tool)
+        # Not a blanket True: a read tool with no write stays unauthorised at every
+        # level, including the permissive ones.
+        for level in tp.LEVELS:
+            assert not tp.requires_approval(
+                level, tool="read_file", risk="normal", is_write=False
+            ), level
+        # And the closed set is the pair, not a prefix rule: a tool merely named
+        # like them must not inherit the exception.
+        assert tp.NETWORK_TOOLS == frozenset({"web_search", "web_fetch"})
+        assert not tp.requires_approval(
+            "full", tool="web_search_log", risk="normal", is_write=False
+        )
+
     def test_unc_paths_are_refused_even_at_full(self, tmp_path):
         """A share is an outbound connection, not "elsewhere on this disk".
 
@@ -512,6 +575,72 @@ class TestPreviewAndExecutionAgree:
         executed = agent_commands._workdir(str(root), str(outside), confined=False)
         assert plan.get("ok") is True, plan
         assert plan["cwd"] == str(executed)
+
+
+class TestFullLiftsEverySinglePathTool:
+    """`full` is defined as "anywhere the account can reach" — for every path tool.
+
+    Measured 2026-12-08 (security audit): the rebase in `agent_tools.run` only
+    covered `read_file`/`write_file`/`edit_file`, so at `full` these five still
+    answered "path escapes the authorized root":
+
+        list_directory, get_file_info, file_glob_search, grep_search,
+        create_directory
+
+    Fail-closed rather than exploitable — but a user who picked `full` to
+    reorganise a folder got a model that could read and write individual files
+    anywhere while being unable to list, search or create anything.
+
+    Both directions again: the confined levels must STILL refuse, or this suite
+    would not notice the fix turning `auto` into `full`.
+    """
+
+    TOOLS: dict[str, dict[str, object]] = {
+        "read_file": {"path": "TARGET_FILE"},
+        "list_directory": {"path": "TARGET_DIR"},
+        "get_file_info": {"path": "TARGET_FILE"},
+        "file_glob_search": {"path": "TARGET_DIR", "pattern": "*.txt"},
+        "grep_search": {"path": "TARGET_DIR", "query": "payload"},
+        "create_directory": {"path": "TARGET_NEW_DIR"},
+    }
+
+    def _paths(self, tmp_path):
+        root = tmp_path / "authorized"
+        root.mkdir()
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        (outside / "f.txt").write_text("payload", encoding="utf-8")
+        replacements = {
+            "TARGET_FILE": str(outside / "f.txt"),
+            "TARGET_DIR": str(outside),
+            "TARGET_NEW_DIR": str(outside / "created"),
+        }
+        return root, replacements
+
+    def _args(self, replacements):
+        return {
+            tool: {key: replacements.get(str(value), value) for key, value in args.items()}
+            for tool, args in self.TOOLS.items()
+        }
+
+    def test_full_reaches_every_one(self, tmp_path):
+        from core import agent_tools
+
+        root, replacements = self._paths(tmp_path)
+        for tool, args in self._args(replacements).items():
+            result = agent_tools.run(tool, args, str(root), "full")
+            assert isinstance(result, dict), f"{tool} returned {type(result)}"
+
+    def test_confined_levels_still_refuse_every_one(self, tmp_path):
+        from core import agent_tools
+
+        root, replacements = self._paths(tmp_path)
+        for tool, args in self._args(replacements).items():
+            with pytest.raises(agent_tools.AgentToolError) as caught:
+                agent_tools.run(tool, args, str(root), "auto")
+            assert "outside-root" in str(caught.value) or "escapes" in str(caught.value), (
+                f"{tool} at auto must refuse with a readable reason, got: {caught.value}"
+            )
 
 
 class TestHardlinksAreRefusedOnEveryRead:

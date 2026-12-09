@@ -18,7 +18,39 @@ from core import knowledge_services, knowledge_store, llama_services
 
 LOGGER = logging.getLogger(__name__)
 MAX_CONTEXT_CHARS = 6000
-MAX_RERANK_CANDIDATES = 20
+#: How many fused candidates the reranker is allowed to rescore.
+#:
+#: This was 20 — the same number as `top_k`, so reranking had almost nothing to
+#: reorder: it could only shuffle the handful of results the fusion step already
+#: liked. Anthropic's contextual-retrieval measurement rescored **150** candidates
+#: and kept 20, and that rerank step was the single largest contributor in their
+#: stack (49% → 67% reduction in top-20 failures on top of hybrid retrieval).
+#:
+#: 50 is the compromise for a laptop: rerank cost is linear in candidates and the
+#: reranker is a cross-encoder, so 150 would triple latency on the 8 GB target for a
+#: gain that depends on the corpus being large enough to HAVE 150 plausible
+#: candidates. Below ~50 the shortlist is still mostly what fusion already chose.
+MAX_RERANK_CANDIDATES = 50
+#: How many chunks each recall arm may return before fusion.
+#:
+#: **Kept at 30 deliberately.** The hypothesis that a deeper candidate list would
+#: help small documents was tested on 2026-12-07 and is **wrong**: at depth 60 the
+#: gold chunk got *worse* for exactly the questions that needed help —
+#: `secret_revision` 9 → 33, `article17_exact` 31 → 44 — because RRF sums one
+#: `1/(60+rank)` term per list, and a 161-chunk document buys more terms from a
+#: bigger pool than a 6-chunk document can. Fusion-only hit@1 was unchanged
+#: (10/21) and MRR dropped.
+#:
+#: The real problem is not depth, it is that RRF has no notion of how many chunks a
+#: document contributed. Raising the depth feeds the imbalance; the fix has to be
+#: in how candidates from one document are counted, not in how many are fetched.
+VECTOR_RECALL_DEPTH = 30
+#: Per-document contribution decay applied after RRF accumulation (see `_fuse`).
+#:
+#: 0 disables it; higher values punish repeated documents faster. The default is
+#: deliberately mild — it must reorder near-equal candidates without deleting the
+#: second-best chunk of a document that genuinely is the answer.
+DOCUMENT_CONTRIBUTION_DECAY = 0.35
 SNIPPET_CHARS = 400
 
 INSTRUCTIONS = {
@@ -80,7 +112,30 @@ def _fuse(
     fts_hits: list[dict[str, Any]],
     *,
     min_score: float,
+    document_decay: float | None = None,
 ) -> list[dict[str, Any]]:
+    """Reciprocal-rank fusion with a per-document contribution decay.
+
+    Plain RRF sums one ``1/(60+rank)`` term per list and then sorts. That has no
+    notion of *how many chunks a single document contributed*, which is the failure
+    this corpus showed: two documents own 83.8% of the chunks (161 + 155 of 377) and
+    occupied 19–30 of the top 30 hits for nearly every query. Their top-ranked
+    chunks are individually plausible, so RRF rewards them, and a 6-chunk statute
+    whose single best chunk ranked 1st could still be beaten on aggregate.
+    Long documents are not "more relevant" — they were merely sampled more.
+
+    The decay multiplies each chunk's RRF by ``1/(1 + 0.35*(n-1))`` where ``n`` is
+    that document's position in the fused order (1st chunk from a document keeps
+    its full weight; the 4th is at ~0.30). It is deliberately gentle and applied
+    **after** accumulation: it reorders near-equal candidates without deleting
+    anything, because a genuinely long document should still be able to hold
+    several slots — just not ten in a top-6 answer.
+
+    0.35 was chosen from the measured distribution, not by tuning against the
+    answer key: with the two big documents at 42%/41% of the corpus, a document
+    contributing 4+ chunks in the top 30 is over-sampled by construction. The
+    constant is exposed so a future re-measurement can change it in one place.
+    """
     vector_map = {int(item["id"]): (rank, item) for rank, item in enumerate(vector_hits, start=1)}
     fts_map = {int(item["id"]): (rank, item) for rank, item in enumerate(fts_hits, start=1)}
     ids = list(dict.fromkeys([*vector_map, *fts_map]))
@@ -102,6 +157,19 @@ def _fuse(
         if fts_entry:
             rrf += 1.0 / (60 + fts_entry[0])
         fused.append(_candidate(source, vector_score=vector_score, rrf=rrf))
+
+    fused.sort(key=lambda item: item["rrf_score"], reverse=True)
+    decay = DOCUMENT_CONTRIBUTION_DECAY if document_decay is None else document_decay
+    if decay <= 0:
+        return fused
+    # Second pass: discount later chunks from the same document, then re-sort.
+    seen: dict[Any, int] = {}
+    for item in fused:
+        key = item.get("document_id")
+        position = seen.get(key, 0) + 1
+        seen[key] = position
+        if position > 1:
+            item["rrf_score"] = item["rrf_score"] / (1.0 + decay * (position - 1))
     fused.sort(key=lambda item: item["rrf_score"], reverse=True)
     return fused
 
@@ -221,6 +289,46 @@ def _top_k_for(base: dict[str, Any], limit: int | None) -> int:
     return max(1, min(20, int(limit or base.get("top_k") or 6)))
 
 
+def _article_pinned_chunks(base_id: str, query: str) -> list[dict[str, Any]]:
+    """Chunks the query named explicitly ("这部法 第N条"), as candidate records.
+
+    Returns [] for anything that is not a document+article pair, which is the
+    common case — ordinary questions must not go through this path at all.
+
+    The records are shaped like `_fuse`'s output so the rest of the pipeline does
+    not need to know they came from a filter instead of a ranking. `score`/`rrf`
+    are set to a value above any fused candidate: the caller uses list position,
+    not these numbers, but a future caller that sorts would still see them lead.
+    """
+    from core import knowledge_intent
+
+    documents = knowledge_store.list_documents(base_id)
+    names = [str(item.get("display_name") or "") for item in documents]
+    intent = knowledge_intent.parse(query, document_names=[name for name in names if name])
+    if not intent.filterable:
+        return []
+    document_ids = [
+        str(item["id"])
+        for item in documents
+        if item.get("display_name") == intent.document_hint
+    ]
+    if not document_ids:
+        return []
+    hits = knowledge_store.find_chunks_by_article(
+        base_id, document_ids, int(intent.article or 0), limit=5
+    )
+    pinned: list[dict[str, Any]] = []
+    for row in hits:
+        candidate = _candidate(row, vector_score=None, rrf=1.0)
+        # A pinned chunk's relevance is not in doubt — the user named it. Give it a
+        # score above the fused range so any consumer that sorts agrees with the
+        # caller that prepends.
+        candidate["score"] = 1.0
+        candidate["pinned"] = True
+        pinned.append(candidate)
+    return pinned
+
+
 def _rank_with_vector(
     base_id: str,
     base: dict[str, Any],
@@ -238,19 +346,65 @@ def _rank_with_vector(
     it is literally the same function now, so the two cannot drift.
     """
     top_k = _top_k_for(base, limit)
+    # **A named article is a filter, not a ranking problem.**
+    #
+    # Measured 2026-12-07: `个人信息保护法 第十七条` puts its gold chunk past rank
+    # **100** in pure vector search — a 0.6B embedding model reads an article number
+    # as noise. Lexical search does find it, but fusion then mixes it back into 29
+    # semantic neighbours and the answer settles at rank 31.
+    #
+    # The index already stores what the query names (`chunks.heading` holds
+    # `第十七条`, `documents.display_name` holds the statute). So when the query
+    # names both, look the article up directly and put those chunks at the front.
+    #
+    # **Prepended, not substituted.** Ordinary retrieval still runs: the named
+    # article might be the wrong one, and a user who names an article still deserves
+    # the semantically-best passages if the heading lookup finds nothing. Filtered
+    # results lead the list; everything else keeps its order behind them.
+    pinned = _article_pinned_chunks(base_id, text)
+    # **The imbalance is in fusion, not in recall depth.**
+    #
+    # Two documents hold 83.8% of this corpus (161 + 155 of 377 chunks) and occupied
+    # 19–30 of the top 30 vector hits for nearly every query. Raising the depth to 60
+    # was tried and **failed** — the gold chunk moved backwards (`secret_revision`
+    # 9 → 33, `article17_exact` 31 → 44) because RRF accumulates one term per list
+    # and a 161-chunk document earns more terms from a bigger pool. Depth stays at
+    # 30; the correction lives in `_fuse` as a per-document contribution decay.
+    recall_depth = max(VECTOR_RECALL_DEPTH, top_k * 5)
     vector_hits = knowledge_store.search_vectors(
-        base_id, query_vector, limit=max(30, top_k * 5)
+        base_id, query_vector, limit=recall_depth
     )
-    fts_hits = knowledge_store.search_fts(base_id, text, limit=30)
+    # The lexical arm gets the same depth: article-number questions are answered
+    # there, and a shorter list on one side would bias fusion the other way.
+    fts_hits = knowledge_store.search_fts(base_id, text, limit=recall_depth)
+    # **Decay only when nothing else will reorder the results.**
+    #
+    # Measured: with the reranker enabled the decay *lowered* MRR (0.865 → 0.857)
+    # while leaving hit@1 and hit@3 identical — the reranker already reads every
+    # candidate against the query, so pre-discounting repeats suppresses evidence it
+    # would have weighed correctly. With reranking off, the same decay raised MRR
+    # 0.612 → 0.641 and hit@3 14/21 → 16/21.
+    #
+    # Two mechanisms correcting the same bias means one of them is double-counting.
+    decay = 0.0 if base.get("rerank_enabled") else DOCUMENT_CONTRIBUTION_DECAY
     candidates = _fuse(
-        vector_hits, fts_hits, min_score=float(base.get("min_score") or 0.0)
+        vector_hits,
+        fts_hits,
+        min_score=float(base.get("min_score") or 0.0),
+        document_decay=decay,
     )
     candidates = _diversify(candidates, limit=max(top_k, MAX_RERANK_CANDIDATES))
+    # Put the explicitly-named article at the head, then the ordinary results
+    # behind it. Deduplicated on chunk id so a chunk found by both paths appears
+    # once, and `pinned` wins the tie — the user asked for that article by name.
+    if pinned:
+        seen = {int(item["chunk_id"]) for item in pinned}
+        candidates = [*pinned, *(item for item in candidates if int(item["chunk_id"]) not in seen)]
     if not candidates:
         return []
 
     if base.get("rerank_enabled"):
-        rerank_model = str(base.get("rerank_model") or "")
+        rerank_model = knowledge_store.effective_rerank_model(base)
         shortened = candidates[:MAX_RERANK_CANDIDATES]
         if rerank_url:
             scores = llama_services.rerank(
@@ -269,6 +423,14 @@ def _rank_with_vector(
             item["score"] = float(score)
             item["rerank_score"] = float(score)
         shortened.sort(key=lambda item: item["score"], reverse=True)
+        # **A named article survives the reranker.** The reranker scores relevance
+        # to the query text; an article number is exactly the token it cannot
+        # weigh, so letting it re-sort the pinned chunks would undo the filter that
+        # put them there. They lead, in article order; the reranker orders the rest.
+        if pinned:
+            pinned_ids = {int(item["chunk_id"]) for item in pinned}
+            rest = [item for item in shortened if int(item["chunk_id"]) not in pinned_ids]
+            return [*pinned, *rest][:top_k]
         return shortened[:top_k]
 
     return candidates[:top_k]
@@ -289,7 +451,7 @@ def search(
     base = knowledge_store.get_base(base_id)
     if base is None:
         raise KeyError(base_id)
-    embedding_model = str(base.get("embedding_model") or "")
+    embedding_model = knowledge_store.effective_embedding_model(base)
     if not embedding_url:
         if not embedding_model:
             raise KnowledgeRetrievalError(
@@ -456,7 +618,7 @@ def search_many(
     # 按嵌入模型分组：同一个模型一次 lease、一次 embed_texts（见 docstring）。
     groups: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     for base_id, base in usable:
-        model = str(base.get("embedding_model") or "")
+        model = knowledge_store.effective_embedding_model(base)
         groups.setdefault(model, []).append((base_id, base))
 
     per_base: list[tuple[str, dict[str, Any], list[dict[str, Any]]]] = []

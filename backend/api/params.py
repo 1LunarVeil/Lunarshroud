@@ -80,6 +80,14 @@ async def api_build_command(body: dict):
     params = body.get("params", {})
     if not isinstance(params, dict):
         raise HTTPException(400, "params must be an object")
+    # 预览口径必须与真实启动一致：缺省 `port` 表示"由启动器自动分配"。
+    # `param_builder` 对缺失键回退 schema 默认值（`port: 8080`），会让预览凭空
+    # 出现一条**不会生效**的 `--port 8080`（用户报的"锁定 8080"问题）。`0` 是
+    # `port` 声明过的 omit_values 哨兵，明确表示不写这个 flag；显式传入的端口
+    # 原样保留，预览与启动体一致。
+    preview_params = dict(params)
+    if preview_params.get("port") in (None, ""):
+        preview_params["port"] = 0
     _, _, runtime_path = _resolve_launch(body.get("runtime_id"))
     cfg = get_config()
     configured = runtime_path or cfg["llama_server_path"]
@@ -91,14 +99,14 @@ async def api_build_command(body: dict):
     # 与启动路径 _validate_start 用的是同一份校验、同一类错误返回。
     # cached_only：预览是高频路径，绝不为了校验起子进程跑 --help。
     probe = probe_server_cached_only(resolved) if resolved else None
-    validate_param_values(params, probe=probe)
+    validate_param_values(preview_params, probe=probe)
     # 预览显示实际会执行的路径；未选运行时则仍显示用户配置的写法，
     # 真正启动时 _validate_start 会解析成绝对路径。
-    argv = build_argv(params, configured)
+    argv = build_argv(preview_params, configured)
     return {
         "argv": redact_argv(argv),
         "command": build_command_string(argv),
         # 本机构建不支持、因而被丢弃的参数。命令行里没有、也不报错是最糟的
         # 结果（用户以为自己勾的开关生效了），所以必须由前端显式提示。
-        "suppressed": suppressed_params(params, resolved) if resolved else [],
+        "suppressed": suppressed_params(preview_params, resolved) if resolved else [],
     }

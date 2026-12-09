@@ -52,8 +52,30 @@ class RunProgress:
             return False
 
         self.state.emit("turn_started", turn=self.state.turns)
+
+        # Publish text as it arrives, so a consumer of this event stream renders
+        # the same thing the browser's SSE parser does. Without it the loop could
+        # only offer "one complete message per turn", and moving the chat page onto
+        # this loop would have traded streaming for a stall-then-dump.
+        #
+        # The callback runs on this worker thread, and `emit` takes the state lock,
+        # so an event cannot be published after a terminal one from another thread.
+        def on_delta(kind: str, text: str) -> None:
+            self.state.emit("assistant_delta", kind=kind, text=text)
+
+        # A retry the user cannot see is indistinguishable from a hang, so each one
+        # is an event. Only the real transport retries: with the test seam (`client=`)
+        # `request_reply` returns directly and this wrapper never loops.
+        def on_retry(attempt: int, delay: float, error: BaseException) -> None:
+            self.state.emit(
+                "turn_retry",
+                attempt=attempt,
+                delay_seconds=delay,
+                reason=str(error)[:300],
+            )
+
         try:
-            reply = agent_turn.request_reply(
+            reply = agent_turn.request_reply_with_retry(
                 self.state.instance_id,
                 self.state.transcript,
                 self.state.params,
@@ -64,6 +86,10 @@ class RunProgress:
                 # 中途改设置不会把用户开局没看到的服务器注入声明表。
                 mcp_server_ids=self.state.mcp_server_ids,
                 include_packs=self.state.include_tool_packs,
+                # `client` (the test seam) returns a whole reply and never streams,
+                # so the callback simply never fires there.
+                on_delta=on_delta,
+                on_retry=on_retry,
             )
         except agent_turn.TurnError as error:
             self.fail(str(error))
@@ -77,8 +103,14 @@ class RunProgress:
             content=reply["content"],
             reasoning=reply["reasoning"],
         )
-        self.state.add_turns(
-            assistant_turn(reply["content"], reply["reasoning"], reply["tool_calls"])
+        # `record` writes both halves in one place: the transcript the model sees
+        # next turn, and (when `state.persist`) the row the user sees in the
+        # conversation. Splitting them is how a run becomes invisible after it ends.
+        self.state.record(
+            assistant_turn(reply["content"], reply["reasoning"], reply["tool_calls"]),
+            role="assistant",
+            content=reply["content"] or "",
+            reasoning=reply["reasoning"] or "",
         )
 
         if not reply["tool_calls"]:

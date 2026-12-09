@@ -14,8 +14,9 @@ process". They keep the app open for hours, run several instances at once, and w
 VRAM while chatting.
 
 **The main screen's job.** Chat. Users come here to read long model output and to
-accumulate conversations as assets. The dashboard, logs and knowledge base are *support
-surfaces*, an order of magnitude less frequent than chat.
+accumulate conversations as assets. The observability page (instances, logs,
+resources), the model library and the knowledge base are *support surfaces*, an
+order of magnitude less frequent than chat.
 
 **Density.** Tight. Desktop tool: 14px body, 12px metadata, a 4px spacing step.
 
@@ -55,12 +56,22 @@ Three tiers, separated by **lightness** rather than by borders:
 
 | Role | Light | Dark |
 |---|---|---|
-| canvas — the window ground | `#F2F2F5` | `#111113` |
-| panel — sidebar, inspector, status bar | `#FBFBFD` | `#18181B` |
-| surface — conversation area, popovers, cards | `#FFFFFF` | `#1F1F23` |
+| canvas — the window ground | `#f0efec` | `#111110` |
+| panel — sidebar, inspector, status bar | `#faf9f7` | `#191917` |
+| surface — conversation area, popovers, cards | `#ffffff` | `#202020` |
+| surface-sunken — recessed blocks inside a surface | `#e9e7e3` | `#0d0d0c` |
+
+The ladder is **warm** (a trace of yellow in every neutral), not the cool grey this table
+used to record. Those hexes are the declaration in `tokens.css`; that file is the source
+of truth, and `backend/tests/test_ui_tokens.py` fails if the contrast between any of them
+and the text ramp drops below WCAG AA.
+
+`surface-sunken` exists because a block inside a surface needed somewhere to sit without
+an outline — thinking/tool runs, citation lists, skeleton placeholders. It is **not** a
+licence for card-on-card nesting, which was 1.0's "every component gets a box" look.
 
 1.0 had only two tiers, so a card inside a panel had nowhere to sit and had to be
-outlined — which is where the "every component gets a box" look came from.
+outlined — which is where that look came from.
 
 ## 4. Colour
 

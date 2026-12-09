@@ -59,7 +59,8 @@ NVIDIA 用户还需要 CUDA 运行库：安装 NVIDIA 官网的 CUDA Toolkit 运
 
 ### 5. 第一次启动
 
-- 模型库 → 选中模型 → **直接启动**；或仪表盘 → **启动新实例**。
+- 模型库 → 选中模型 → **直接启动**；或打开参数编辑器 → **启动**（历史记录与
+  实例状态在可观测页查看）。
 - 启动前会跑一次**启动前检查**：缺路径、模型不是 GGUF、嵌入模型没开嵌入端点、
   显存不足、端口被占用等问题会直接列出。错误项会阻止启动；警告项可以选择
   「仍然启动」。
@@ -116,21 +117,25 @@ NVIDIA 用户还需要 CUDA 运行库：安装 NVIDIA 官网的 CUDA Toolkit 运
 
 ## 日志与数据在哪
 
-- 安装版：`%APPDATA%\LunarShroud\`
-  - `config.json`、`history.db`
+- **便携版**：解压目录旁边的 `data\`（由包内的 `portable.txt` 决定）。如果包内
+  没有该标记，冻结运行时会回退到 `%APPDATA%\LunarShroud\`。
+- **源码运行**：仓库下的 `data\`。
+- 数据目录内含 `config.json`、`history.db`、`chats.db`、`knowledge.db`、
+  `model-defaults\`、`logs\`。
   - `logs\backend.log`（后端/实例生命周期）
-  - `logs\launcher.log`（外壳监管与重启记录）
-- 源码运行：仓库下的 `data\`。
+  - `logs\instances\*.log`（按实例落盘的日志，可关闭）
+- 外壳监管日志 `launcher.log`：优先 `%APPDATA%\LunarShroud\logs\launcher.log`，
+  不可写时退到启动器可执行文件旁的 `logs\launcher.log`。
 
 反馈问题时请附上 `backend.log` 的最后几十行。启动器已经把 Windows 异常退出码
 翻译和最后一条致命日志写进实例卡片、历史详情与日志页。
 
 ### 备份与恢复用户数据
 
-`config.json`、`history.db`、`chats.db`（聊天、附件、提示词）和 `model-defaults\`
-都在 `%APPDATA%\LunarShroud\`。可以在 **设置 → 数据备份** 创建、验证和恢复
-本机备份（恢复在下次启动应用）；也可以关闭启动器后复制整个目录，或使用随
-仓库提供的工具（需要 Windows PowerShell 5.1 或更新版本）：
+`config.json`、`history.db`、`chats.db`（聊天、附件、提示词）、`knowledge.db` 和
+`model-defaults\` 都在上面所说的数据目录里。可以在 **设置 → 数据备份** 创建、
+验证和恢复本机备份（恢复在下次启动应用）；也可以关闭启动器后复制整个目录，或
+使用随仓库提供的工具（需要 Windows PowerShell 5.1 或更新版本）：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\Backup-UserData.ps1

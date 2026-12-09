@@ -414,30 +414,77 @@ def extract_file(
 
 _LEGAL_MARKER_RE = re.compile(r"第[一二三四五六七八九十百千零〇\d]+(?:章|节|条)")
 
+#: Horizontal whitespace that may sit between a line start and a marker. `\n`
+#: is deliberately **not** included: it is the terminator we are looking for.
+_LEADING_SPACE = " \t\r\u3000"
+
+
+def _line_start_index(text: str, index: int) -> bool:
+    """Whether ``index`` is the first non-space character on its line."""
+    if index <= 0:
+        return True
+    back = index - 1
+    while back >= 0 and text[back] in _LEADING_SPACE:
+        back -= 1
+    return back < 0 or text[back] == "\n"
+
+
+def _is_chapter(marker: str) -> bool:
+    """A chapter/section marker rather than an article marker."""
+    return not marker.endswith("条")
+
 
 def _article_label(text: str, start: int, end: int) -> str:
-    """The chapter or article occupying most of this chunk, for citation headings.
+    """The chapter or article *in force* for this window, for citation headings.
 
-    Measured on the legal KB: splitting chunks *on* article boundaries hurt the
-    no-rerank path (hybrid hit@1 52% -> 35%) because small article chunks dilute
-    both arms, while keeping windowed chunks and only *labelling* them gives the
-    same citation clarity for free. "Most of the chunk" matters: a window that
-    begins mid-article and only brushes into the next one must still be
-    attributed to the article it is mostly made of.
+    **A marker only starts an article when it is at a line start.** That single
+    rule is what separates "this paragraph is 第五十九条" from "this paragraph
+    cites 第三十四条": the first sits at the start of a line, the second is inline.
+    Measured on the real corpus (2026-12-08), the earlier "most overlap wins"
+    rule labelled `第五十九条　网络运营者违反本法第三十四条规定的…` as
+    **第三十四条** — the citation, not the article — and then `carried_heading`
+    propagated that wrong label to every following continuation paragraph of the
+    same article. Six wrong labels in `网络数据安全管理条例.docx`, two in
+    `保守国家秘密法`; a confidently wrong citation is worse than no label.
+
+    Splitting chunks *on* article boundaries was measured to hurt retrieval
+    (hybrid hit@1 52% -> 35%, small chunks dilute both arms), so the windows stay
+    as they are; only the *label* is decided here.
+
+    Returns "" when the window contains no line-start marker of its own — the
+    caller then carries the heading from the previous section, which is exactly
+    the DOCX case (one section per paragraph, continuations carry no marker).
     """
     markers = list(_LEGAL_MARKER_RE.finditer(text))
     if not markers:
         return ""
+    # **Cross-references are not article headers.** An article starts at a line
+    # start; an inline `第X条` is a citation. Measured on the real corpus
+    # (2026-12-08): `第五十九条　网络运营者违反本法第三十四条规定的…` was labelled
+    # 第三十四条 because the older rule let every marker compete on span, and
+    # `carried_heading` then propagated that wrong label down the whole article —
+    # six wrong labels in 网络数据安全管理条例.docx, two in 保守国家秘密法.
+    #
+    # So the span rule is kept (it is what makes a window that opens mid-article
+    # report the article it is mostly made of, which `find_chunks_by_article`
+    # depends on — dropping it made ALL windows report the first article), but only
+    # line-start markers are eligible.
     bounds = [m.start() for m in markers] + [len(text)]
     best_label = ""
     best_overlap = 0
     if markers[0].start() > start:
         # The chunk opens inside an article that began in an earlier chunk.
-        preceding = [m for m in markers if m.start() < start]
+        preceding = [
+            m
+            for m in markers
+            if m.start() < start and _line_start_index(text, m.start())
+        ]
         if preceding:
             best_label = preceding[-1].group(0)
             best_overlap = min(end, markers[0].start()) - start
     for index, marker in enumerate(markers):
+        if not _line_start_index(text, marker.start()):
+            continue
         overlap = min(end, bounds[index + 1]) - max(start, bounds[index])
         if overlap > best_overlap:
             best_label = marker.group(0)
@@ -480,7 +527,30 @@ def chunk_sections(
     #: overlap (up to 50%) while making O(n) chunks impossible.
     min_advance = max(1, size // 2)
     chunks: list[Chunk] = []
+    #: The article/chapter most recently seen across consecutive sections.
+    #:
+    #: **Sections are not always whole articles.** `_docx_paragraphs` emits one
+    #: section per paragraph, so an article whose body is written as several
+    #: paragraphs (第X条, then several 款) continues into later sections that carry
+    #: no marker of their own. Measured on the real legal KB (2026-12-08): every
+    #: unlabelled chunk in the two DOCX documents had `char_start == 0`, proving it
+    #: was a whole paragraph section rather than a window — 87/161 and 77/155 of
+    #: those documents were unreachable by the article-number filter
+    #: (`find_chunks_by_article` keys on `heading`).
+    #:
+    #: Carrying the label across sections fixes that without touching the window
+    #: logic. Two deliberate limits:
+    #:   - it does **not** look ahead: a preamble before 第一条 stays unlabelled,
+    #:     and a section is never attributed to an article it merely precedes;
+    #:   - it resets on a **page change**. `_extract_pdf` emits one section per
+    #:     page, and a page break is a real discontinuity: carrying 第十六条 from
+    #:     page 4 onto page 5 would label unrelated text with a stale article.
+    carried_heading: str | None = None
+    carried_page: int | None = None
     for section in sections:
+        if section.page != carried_page:
+            carried_heading = None
+            carried_page = section.page
         text = re.sub(r"\n{3,}", "\n\n", section.text or "").strip()
         if not text:
             continue
@@ -494,11 +564,15 @@ def chunk_sections(
                     end = start + split_at
             piece = text[start:end].strip()
             if piece:
+                local = _article_label(text, start, end)
+                if local:
+                    carried_heading = local
+                heading = local or (section.heading or "") or carried_heading
                 chunks.append(
                     Chunk(
                         text=piece,
                         page=section.page,
-                        heading=_article_label(text, start, end) or section.heading,
+                        heading=heading,
                         char_start=start,
                         char_end=end,
                         token_estimate=max(1, (len(piece) + 2) // 3),

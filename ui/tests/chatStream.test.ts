@@ -9,7 +9,7 @@ import {
   planReasoningUpdate,
   reasoningPanelOpen,
 } from '@/lib/ported/chatStream';
-import { decodeKnowledgeNotes, decodeSources } from '@/features/chat/streamHeaders';
+import { decodeContextNotes, decodeKnowledgeNotes, decodeSources } from '@/features/chat/streamHeaders';
 import { knowledgeRequestFields } from '@/features/chat/knowledgeSelection';
 
 /**
@@ -375,5 +375,18 @@ describe('decodeKnowledgeNotes', () => {
   it('returns [] when the payload has no notes array', () => {
     expect(decodeKnowledgeNotes(encodeHeader({ notes: 'one' }))).toEqual([]);
     expect(decodeKnowledgeNotes('garbage')).toEqual([]);
+  });
+});
+
+describe('decodeContextNotes', () => {
+  it('reads the reason history was trimmed', () => {
+    const header = encodeHeader({ notes: ['no-compression-model'] });
+    expect(decodeContextNotes(header)).toEqual(['no-compression-model']);
+  });
+
+  it('an absent header is the normal case', () => {
+    expect(decodeContextNotes(null)).toEqual([]);
+    expect(decodeContextNotes('')).toEqual([]);
+    expect(decodeContextNotes('garbage')).toEqual([]);
   });
 });

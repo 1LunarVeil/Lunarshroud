@@ -1,10 +1,12 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { CodeAppearanceContext, type CodeAppearance } from '@/lib/codeAppearance';
 import { useUiStore, resolveTheme } from '@/lib/stores/ui';
 import { useInstanceFeed } from '@/lib/stores/instances';
 import { systemApi } from '@/lib/api';
 import { translate } from '@/lib/i18n';
 import { AppShell } from '@/app/AppShell';
+import { WALLPAPER_FADE_MASK, wallpaperBackgroundSize, wallpaperPresentation } from '@/lib/utils';
 
 /**
  * App root: owns the global effects that must exist exactly once.
@@ -56,6 +58,27 @@ export function App() {
     const preset = config.data?.accent_preset;
     if (preset) document.documentElement.dataset.accent = preset;
   }, [config.data?.accent_preset]);
+
+  /**
+   * Theme from the backend, as a seed only (local storage always wins).
+   * See `hydrateThemeFromConfig` for why this cannot overwrite a local choice.
+   */
+  const hydrateTheme = useUiStore((state) => state.hydrateThemeFromConfig);
+  useEffect(() => {
+    if (config.data) hydrateTheme(config.data.theme);
+  }, [config.data, hydrateTheme]);
+
+  /**
+   * UI density: `compact` narrows the token-driven spacing/control scale.
+   * An attribute (not a class) so `tokens.css` owns the values; an unknown value
+   * simply matches no rule and leaves the comfortable defaults in place.
+   */
+  useEffect(() => {
+    const density = config.data?.ui_density;
+    if (density === 'comfortable' || density === 'compact') {
+      document.documentElement.dataset.density = density;
+    }
+  }, [config.data?.ui_density]);
 
   // Seed layout widths (and the sidebar order) from backend config where this
   // machine has no stored value. The keys exist for "move to another machine and
@@ -266,6 +289,8 @@ export function App() {
       bodyStyle.removeProperty('--wallpaper-position');
       bodyStyle.removeProperty('--wallpaper-repeat');
       bodyStyle.removeProperty('--wallpaper-mask');
+      bodyStyle.removeProperty('--wallpaper-gradient');
+      bodyStyle.removeProperty('--wallpaper-scale');
       rootStyle.removeProperty('--panel');
       rootStyle.removeProperty('--chat-well');
       rootStyle.removeProperty('--shell-ground');
@@ -287,18 +312,40 @@ export function App() {
       applied where the picture is painted. `0` means "no wallpaper once a
       conversation is open" (the picture is not painted at all), `100` means "as
       visible as on the home screen".
+
+      **The shipped default of `0` was itself the defect** (2026-12-06): paired with
+      `wallpaper_scope: all` it promised "every page" and then painted nothing once a
+      conversation opened. Users met it as two separate bugs — clicking the web-search
+      pill and launching a model each start a conversation. The default and the
+      one-time migration in `backend/config.py` fix that; the slider keeps its
+      documented meaning, so `0` still hides the picture for anyone who sets it.
     */
+    // The fallback mirrors `DEFAULT_CONFIG` (70, not 0): these `??` values are what
+    // the layer does while the config is still loading, and a stale/absent field must
+    // not paint the picture differently from the shipped default.
     const conversationVisibility = Number(
-      config.data?.wallpaper_conversation_visibility ?? 0,
+      config.data?.wallpaper_conversation_visibility ?? 70,
     );
     const inConversationNow = route === 'chat' && chatInConversation;
     const effective = inConversationNow
       ? Math.min(visibility, Number.isFinite(conversationVisibility) ? conversationVisibility : 0)
       : visibility;
+    /*
+      **Home and conversation read differently, from one policy** (2026-12-05).
+
+      `wallpaperPresentation` is the single decision point: the home screen gets a
+      light bottom wash and a gentle 1.04 crop, a conversation gets a stronger wash
+      and a 1.08 crop. Both are still the same image and the same `body::before`
+      layer — this only changes how it reads, which is what the reference apps do
+      and what "同一张壁纸在首页与对话页表现不同且可解释" asks for.
+    */
+    const presentation = wallpaperPresentation(inConversationNow);
     bodyStyle.setProperty('--wallpaper-image', `url("${image}")`);
+    bodyStyle.setProperty('--wallpaper-gradient', presentation.gradient);
+    bodyStyle.setProperty('--wallpaper-scale', presentation.scale);
     bodyStyle.setProperty('--wallpaper-opacity', String(Math.min(1, Math.max(0, effective / 100))));
     bodyStyle.setProperty('--wallpaper-blur', `${Number.isFinite(blur) ? blur : 0}px`);
-    bodyStyle.setProperty('--wallpaper-fit', wallpaperSize(fit));
+    bodyStyle.setProperty('--wallpaper-fit', wallpaperBackgroundSize(fit));
     bodyStyle.setProperty('--wallpaper-position', String(config.data?.wallpaper_position ?? 'center'));
     bodyStyle.setProperty('--wallpaper-repeat', fit === 'tile' ? 'repeat' : 'no-repeat');
     // `fade` is a **mask**, so the picture dissolves into the ground rather than
@@ -306,30 +353,38 @@ export function App() {
     // which is half of the "flat film" look.
     bodyStyle.setProperty(
       '--wallpaper-mask',
-      config.data?.wallpaper_fade === false
-        ? 'none'
-        : 'linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)',
+      config.data?.wallpaper_fade === false ? 'none' : WALLPAPER_FADE_MASK,
     );
     // Let the fixed layer show through the body ground and the shell.
     bodyStyle.setProperty('--wallpaper-background', 'transparent');
     rootStyle.setProperty('--shell-ground', 'transparent');
 
     /*
-      **Only the chrome is veiled; the chat surface itself is cleared.**
+      **Translucency, never an opaque coat, over the picture.**
 
-      Mixing `--chat-well` produced the "opaque overlay" the user reported: the chat
-      pane painted a ~half-opaque canvas over the picture, so the wallpaper was only
-      visible in the ring around it. The chat area must show the picture; what keeps
-      text readable there is the transcript's own scrim (`ChatThread`), driven by
-      `wallpaper_conversation_visibility` — one surface, one number.
+      The chat surface itself stays `transparent` here so it cannot stack a second
+      veil over the picture. The rounded glass the user sees is the shell's
+      `.material-pane` (`--material-well`), which is a *token mix* of the canvas —
+      deliberately translucent, never fully opaque, so the wallpaper reads through
+      the card's shape rather than being painted over by it.
 
-      `--panel` (sidebar, toolbar, inspector) keeps a proportional veil so labels stay
-      readable, and `--surface` stays fully opaque: message bubbles and the composer
-      are where reading happens over a busy photo.
+      `--panel` (sidebar, toolbar, inspector) keeps a proportional veil so labels
+      stay readable, and `--surface` stays fully opaque: message bubbles and the
+      composer are where reading happens over a busy photo. `wallpaper_fade` is the
+      mask on the image itself, not a gradient laid on top.
     */
     rootStyle.setProperty('--chat-well', 'transparent');
-    const computed = getComputedStyle(document.documentElement);
-    const panelBase = computed.getPropertyValue('--panel').trim();
+    /*
+      Derive the panel veil from the **theme's own** `--panel`, not from the value a
+      previous run left inline. Reading the computed property while our mix is still
+      set fed each run the previous mix, so every route or theme change made the
+      sidebar a little more opaque — on a long session the picture disappeared
+      behind it. Dropping the override first makes the number idempotent.
+    */
+    rootStyle.removeProperty('--panel');
+    const panelBase = getComputedStyle(document.documentElement)
+      .getPropertyValue('--panel')
+      .trim();
     if (panelBase) {
       const percent = Math.round(50 + (visibility / 100) * 30);
       rootStyle.setProperty(
@@ -392,8 +447,35 @@ export function App() {
   const storageBroken = storage.data?.writable === false;
   const storageReasons = (storage.data?.reasons ?? []).join('; ');
 
+  // Resolved once, next to the theme effect: `code_theme: 'auto'` has to follow
+  // the *resolved* theme, and computing it per code block would duplicate that
+  // rule in every transcript.
+  const codeThemeSetting = config.data?.code_theme;
+  const codeAppearance = useMemo<CodeAppearance>(
+    () => ({
+      theme:
+        codeThemeSetting === 'light'
+          ? 'light'
+          : codeThemeSetting === 'dark'
+            ? 'dark'
+            : resolvedTheme,
+      lineNumbers: config.data?.code_line_numbers === true,
+      wrap: config.data?.code_wrap === true,
+      // `!== false` (not `=== true`): ligatures are on by default, and a config
+      // that predates the key must keep today's rendering.
+      ligatures: config.data?.code_ligatures !== false,
+    }),
+    [
+      codeThemeSetting,
+      config.data?.code_line_numbers,
+      config.data?.code_wrap,
+      config.data?.code_ligatures,
+      resolvedTheme,
+    ],
+  );
+
   return (
-    <>
+    <CodeAppearanceContext.Provider value={codeAppearance}>
       {storageBroken ? (
         <div
           role="alert"
@@ -404,30 +486,8 @@ export function App() {
         </div>
       ) : null}
       <AppShell />
-    </>
+    </CodeAppearanceContext.Provider>
   );
-}
-
-/**
- * `wallpaper_fit` → the CSS `background-size` value.
- *
- * `fill` and `center` are not `background-size` keywords: "fill" is `100% 100%`
- * and "center" means "keep the natural size, don't repeat" (`auto` + no-repeat,
- * positioned by `wallpaper_position`). Mapping them here keeps the stored value
- * readable instead of storing CSS syntax in the config file.
- */
-function wallpaperSize(fit: string): string {
-  switch (fit) {
-    case 'contain':
-      return 'contain';
-    case 'fill':
-      return '100% 100%';
-    case 'tile':
-    case 'center':
-      return 'auto';
-    default:
-      return 'cover';
-  }
 }
 
 export { resolveTheme };

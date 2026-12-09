@@ -1,7 +1,12 @@
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { toast } from 'sonner';
 import { backupsApi, systemApi } from '@/lib/api';
-import { translate } from '@/lib/i18n';
-import { cn } from '@/lib/utils';
+import { downloadFile, openPath } from '@/lib/api/client';
+import { translate, localizeBackendError } from '@/lib/i18n';
+import { cn, formatBytes } from '@/lib/utils';
+import type { CacheClearResult, LogCleanupResult } from '@/lib/api/types';
+import { Button } from '@/components/ui/Button';
 import { LoadingState, SectionHeader } from '@/components/ui/Feedback';
 
 /**
@@ -17,10 +22,93 @@ export function DiagnosticsTab() {
   const paths = useQuery({ queryKey: ['system', 'paths'], queryFn: systemApi.paths });
   const storage = useQuery({ queryKey: ['system', 'storage'], queryFn: systemApi.storage });
   const backups = useQuery({ queryKey: ['backups'], queryFn: backupsApi.list });
+  const [downloading, setDownloading] = useState(false);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [cleanupResult, setCleanupResult] = useState<LogCleanupResult | null>(null);
+  const [cacheBusy, setCacheBusy] = useState(false);
+  const [cacheResult, setCacheResult] = useState<CacheClearResult | null>(null);
+
+  /*
+    A bug report needs the files on disk, and the only copy of that action lived
+    in the Logs page — a destination nobody opens while looking at diagnostics.
+    Both actions are read-only (open a folder / download a zip), so duplicating
+    them here creates no second write path.
+  */
+  const openLogs = async () => {
+    if (!paths.data?.logs_dir) return;
+    const result = await openPath(paths.data.logs_dir);
+    if (!result.ok) toast.error(result.error || translate('logs.openFailed'));
+  };
+
+  const downloadBundle = async () => {
+    setDownloading(true);
+    try {
+      await downloadFile(
+        systemApi.logsBundlePath(),
+        `lunarshroud-logs-${Date.now()}.zip`,
+      );
+      toast.success(translate('logs.downloaded'));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  /*
+    Manual log retention. One call is enough to report both halves: the backend
+    returns `matched_*` (what the threshold selected = "would remove") and
+    `removed_*` (what was actually unlinked) from the same pass. A separate
+    dry-run round trip would duplicate the scan and could disagree with itself if
+    a file aged past the threshold between the two calls.
+  */
+  const cleanupLogs = async () => {
+    setCleanupBusy(true);
+    try {
+      setCleanupResult(await systemApi.logsCleanup(false));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setCleanupBusy(false);
+    }
+  };
+
+  const clearCaches = async () => {
+    setCacheBusy(true);
+    try {
+      const result = await systemApi.cacheClear();
+      setCacheResult(result);
+      toast.success(translate('settings.cacheClearedToast'));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setCacheBusy(false);
+    }
+  };
 
   return (
     <div className="flex flex-col gap-5">
       <SectionHeader title={translate('settings.catDeveloper')} />
+      <div className="flex flex-wrap gap-2">
+        <Button
+          variant="secondary"
+          size="sm"
+          data-testid="diagnostics-open-logs"
+          disabled={!paths.data?.logs_dir}
+          onClick={() => void openLogs()}
+        >
+          {translate('logs.openFolder')}
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          data-testid="diagnostics-download-logs"
+          loading={downloading}
+          onClick={() => void downloadBundle()}
+        >
+          {translate('logs.downloadBundle')}
+        </Button>
+      </div>
       {paths.isPending ? <LoadingState label={translate('settings.loading')} /> : null}
       {paths.data ? (
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-[length:var(--text-xs)]">
@@ -75,6 +163,72 @@ export function DiagnosticsTab() {
           </ul>
         </div>
       ) : null}
+
+      {/*
+        Housekeeping. Both buttons are explicitly scoped in the backend: the log
+        cleanup only unlinks `<data>/logs/instances/*.log[.1]` older than the
+        retained threshold, and the cache clear only drops regenerable probe/GPU
+        caches plus orphan `.*.tmp` files. Neither can reach a database,
+        conversation, knowledge base, model or `config.json`.
+      */}
+      <div className="rounded-[var(--radius-md)] border border-[var(--border)] p-3">
+        <p className="mb-2 text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
+          {translate('settings.maintenance')}
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid="diagnostics-cleanup-logs"
+            loading={cleanupBusy}
+            onClick={() => void cleanupLogs()}
+          >
+            {translate('settings.logCleanup')}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid="diagnostics-clear-cache"
+            loading={cacheBusy}
+            onClick={() => void clearCaches()}
+          >
+            {translate('settings.cacheClear')}
+          </Button>
+        </div>
+        {cleanupResult ? (
+          <p
+            role="status"
+            data-testid="log-cleanup-result"
+            className="mt-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+          >
+            {cleanupResult.retention_disabled
+              ? translate('settings.logCleanupDisabled')
+              : cleanupResult.directory_missing
+                ? translate('settings.logCleanupMissing')
+                : translate('settings.logCleanupResult', {
+                    matched: cleanupResult.matched_files,
+                    matchedBytes: formatBytes(cleanupResult.matched_bytes),
+                    removed: cleanupResult.removed_files,
+                    removedBytes: formatBytes(cleanupResult.removed_bytes),
+                  })}
+          </p>
+        ) : null}
+        {cacheResult ? (
+          <p
+            role="status"
+            data-testid="cache-clear-result"
+            className="mt-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+          >
+            {cacheResult.cleared.length
+              ? translate('settings.cacheClearResult', {
+                  names: cacheResult.cleared.map((entry) => entry.name).join(', '),
+                  files: cacheResult.freed_files,
+                  bytes: formatBytes(cacheResult.freed_bytes),
+                })
+              : translate('settings.cacheClearEmpty')}
+          </p>
+        ) : null}
+      </div>
 
       <p className="text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
         {translate('settings.devBackups', { count: backups.data?.backups.length ?? 0 })}

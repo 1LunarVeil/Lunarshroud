@@ -117,6 +117,6 @@ Windows 上的移植（蓝紫强调色 + 灰阶分层 + 紧凑顶栏）。
 - [ ] 键盘焦点环在浅色与深色背景上都可见，且与 hover 不同
 - [ ] 颜色不单独承载语义（状态点同时有文字）
 - [ ] 中文/英文最长文案不溢出（侧栏标签、模型名、按钮）
-- [ ] 所有视觉值来自 `tokens.css`（`test_design_tokens.py` 守护）
+- [ ] 所有视觉值来自 `tokens.css`（`backend/tests/test_ui_tokens.py` 守护；1.0 时代的旧名 `test_design_tokens.py` 已不存在）
 - [ ] Chat 的三种状态（空 / 有消息 / 流式中）都像同一个 App
 - [ ] `prefers-reduced-motion` 下无位移动画

@@ -263,6 +263,14 @@ class SystemMonitor:
                 return cached
             return self.snapshot()
 
+    def clear_cache(self) -> None:
+        """丢弃缓存的最近一次快照（设置页「清理缓存」用）。
+
+        只清缓存，不清历史曲线：下一次 ``snapshot_cached`` 会重新采集。
+        """
+        with self._snapshot_lock:
+            self._last_snapshot = None
+
     def history(self) -> list[MetricSnapshot]:
         return list(self._history)
 

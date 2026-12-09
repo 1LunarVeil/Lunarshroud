@@ -6,9 +6,13 @@ to have been approved in this request. The policy itself lives in
 `core.computer_use` so it can be tested without a display; this module only adapts
 HTTP to it.
 
-The driver is injected through `_driver()`, which the Rust shell registers as a
-callable at startup. In the source-run channel there is no driver, and every route
-answers 503 with a message naming the reason — not a 500 and not a silent no-op.
+The driver is injected through `_driver()` — **by `api/lifecycle.py`, not by the
+Rust shell**. Lifecycle wires the Python `ctypes` driver from
+`core/computer_use_win32.py` at startup; this module is only the HTTP adapter in
+front of it. (An earlier version of this docstring said the shell registered it,
+which sent readers looking in `src-tauri/` for code that was never there.) In a
+build with no driver, every route answers 503 with a message naming the reason —
+not a 500 and not a silent no-op.
 """
 from __future__ import annotations
 
@@ -87,16 +91,21 @@ async def api_computer_capture(body: dict):
     Capturing first and checking the list afterwards would already have put a
     password manager's window into a base64 string that the model can read, so the
     allow-list decision is made on the process the driver reports with the frame.
+
+    **The configured monitor is the only source.** A request body used to be able
+    to override it, which meant two truths for one setting: Settings picked screen
+    1 while a caller silently captured screen 0. The settings field now decides
+    for both capture and input injection (see `api_computer_act`), and a request
+    that carries `monitor` is ignored rather than trusted.
     """
     from core import computer_use as policy
 
     cfg = _require_enabled()
     driver = _driver()
-    monitor = (body or {}).get("monitor", cfg.get("computer_use_monitor", 0))
     try:
-        monitor = int(monitor)
+        monitor = int(cfg.get("computer_use_monitor") or 0)
     except (TypeError, ValueError) as error:
-        raise HTTPException(400, "monitor must be an integer") from error
+        raise HTTPException(400, "computer_use_monitor must be an integer") from error
 
     try:
         shot = await asyncio.to_thread(policy.capture, driver, monitor)

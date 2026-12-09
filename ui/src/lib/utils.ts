@@ -152,3 +152,83 @@ export function makeId(prefix = 'id'): string {
   const random = Math.random().toString(36).slice(2, 10);
   return `${prefix}-${Date.now().toString(36)}-${random}`;
 }
+
+/**
+ * A fresh 256-bit gateway access key, lowercase hex.
+ *
+ * Generated **in the page** so the server never has to hand a key back (the GET
+ * routes redact it) and the user sees the value exactly once, at creation. One
+ * helper for both the serving page and the settings tab, so the two surfaces
+ * cannot generate keys of different lengths.
+ */
+export function generateApiKey(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * The fade applied to the whole-window wallpaper when `wallpaper_fade` is on.
+ *
+ * One constant for both the real `body::before` layer (`App.tsx`) and the
+ * settings preview (`WallpaperField.tsx`): a second copy of this gradient would
+ * let the preview drift from what the picture actually does.
+ */
+export const WALLPAPER_FADE_MASK =
+  'linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)';
+
+/**
+ * `wallpaper_fit` → the CSS `background-size` value.
+ *
+ * `fill` and `center` are not `background-size` keywords: "fill" is `100% 100%`
+ * and "center" means "keep the natural size, don't repeat" (`auto` + no-repeat,
+ * positioned by `wallpaper_position`). Mapping them here keeps the stored value
+ * readable instead of storing CSS syntax in the config file, and gives the
+ * editor preview and the real layer the same mapping.
+ */
+export function wallpaperBackgroundSize(fit: string): string {
+  switch (fit) {
+    case 'contain':
+      return 'contain';
+    case 'fill':
+      return '100% 100%';
+    case 'tile':
+    case 'center':
+      return 'auto';
+    default:
+      return 'cover';
+  }
+}
+
+/** The two wallpaper states the reference apps distinguish. */
+export interface WallpaperPresentation {
+  /** A translucent wash painted over the one image (a token, never a literal). */
+  gradient: string;
+  /** Transform factor for the same image; slightly tighter in a conversation. */
+  scale: string;
+}
+
+/**
+ * How the one wallpaper reads on the home screen versus an open conversation.
+ *
+ * Both states paint the **same** `body::before` image (App.tsx); this function
+ * only chooses the treatment, so the difference is a decision rather than an
+ * accident of two implementations. The home screen gets a light wash and a gentle
+ * 1.04 scale; a conversation gets a stronger bottom wash and a 1.08 crop, which
+ * keeps a transcript readable over a busy picture without adding an opaque coat.
+ *
+ * The values are token references, not numbers, so `tokens.css` stays the single
+ * place a treatment can be tuned. Defined here, beside the two wallpaper helpers
+ * above, so a caller cannot invent a third presentation.
+ */
+export function wallpaperPresentation(inConversation: boolean): WallpaperPresentation {
+  return inConversation
+    ? {
+        gradient: 'var(--wallpaper-gradient-conversation)',
+        scale: 'var(--wallpaper-scale-conversation)',
+      }
+    : {
+        gradient: 'var(--wallpaper-gradient-home)',
+        scale: 'var(--wallpaper-scale-home)',
+      };
+}

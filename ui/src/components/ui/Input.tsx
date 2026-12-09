@@ -77,6 +77,7 @@ export function Field({
   children,
   className,
   orientation = 'stacked',
+  adornment,
 }: {
   label: ReactNode;
   hint?: ReactNode;
@@ -84,6 +85,13 @@ export function Field({
   htmlFor?: string;
   children: ReactNode;
   className?: string;
+  /**
+   * Rendered beside the label in `compact` rows, outside the `<label>` element.
+   * The parameter editor puts its `?` help trigger here, matching LM Studio's
+   * label-adjacent question mark; a button nested *inside* a label would also
+   * activate the associated control when clicked.
+   */
+  adornment?: ReactNode;
   /**
    * `row` puts the label on the left and the control on the right, the shape
    * LM Studio's settings use: one control per line, its name beside it, the
@@ -134,6 +142,7 @@ export function Field({
           >
             {label}
           </label>
+          {adornment}
         </div>
         <div className="flex min-w-0 flex-1 items-center justify-end gap-2">{body}</div>
       </div>

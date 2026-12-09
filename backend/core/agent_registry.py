@@ -79,6 +79,8 @@ def start_run(
     permission_level: str | None = None,
     mcp_server_ids: list[str] | None = None,
     include_tool_packs: bool = False,
+    persist: bool = False,
+    parent_run_id: str | None = None,
 ) -> AgentRun:
     """Create a run and start it on a worker thread.
 
@@ -89,9 +91,25 @@ def start_run(
     ``mcp_server_ids`` / ``include_tool_packs`` are the run's dynamic tool
     bindings; both default to "off", so existing callers keep exactly the
     pre-MCP declaration set.
+
+    ``persist`` mirrors the run's transcript into `chats.db` as it goes. Default
+    **off**: a caller that has not checked the conversation exists would otherwise
+    write into whatever id it was handed, and the unit tests drive this loop with
+    throwaway ids on purpose. The HTTP route opts in after validating the row.
     """
     if not root:
         raise agent_progress.AgentLoopError("an authorized folder is required to run tools")
+
+    # **One conversation, one run.** See `_running_for_conversation`: two loops on
+    # the same conversation interleave their writes and neither can be stopped by the
+    # single stop button. Refused rather than queued — the caller asked to start a
+    # run, and silently serialising it behind an existing one would make the second
+    # send appear to do nothing for up to fifteen minutes.
+    existing = _running_for_conversation(conversation_id)
+    if existing is not None:
+        raise agent_progress.AgentLoopError(
+            "this conversation already has a run in flight; stop it first"
+        )
 
     level = tool_permissions.normalize(
         permission_level if permission_level else _configured_permission_level()
@@ -109,6 +127,23 @@ def start_run(
         permission_level=level,
         mcp_server_ids=[str(item) for item in (mcp_server_ids or [])],
         include_tool_packs=bool(include_tool_packs),
+        # **The recursion guard, in place before any caller can violate it.**
+        #
+        # A sub-run must never spawn its own children: one 24-turn budget would
+        # otherwise become an arbitrary tree, each level multiplying model calls and
+        # wall clock. `parent_run_id` being set is the entire condition, so no future
+        # caller has to remember a separate flag.
+        #
+        # Nothing sets `parent_run_id` yet — sub-agents are not implemented (see the
+        # note on the field in agent_state.py for why the trade-off was declined at
+        # this stage). The constraint is here so the invariant is already true when
+        # something does.
+        parent_run_id=parent_run_id,
+        sub_agent_allowed=parent_run_id is None,
+        # Off unless the caller says the conversation is real. `api/agent.py`
+        # sets it after confirming the row exists; tests and e2e scripts leave it
+        # alone so they never write into a user's `chats.db`.
+        persist=bool(persist),
     )
     run = AgentRun(state, client=client)
     _remember(run)
@@ -129,6 +164,26 @@ _LOCK = threading.Lock()
 # dropping the entry would make `/approve` and `/cancel` 404 for a run that is
 # visibly still going.
 MAX_RETAINED_RUNS = 32
+
+
+def _running_for_conversation(conversation_id: str) -> AgentRun | None:
+    """The live run for this conversation, if any.
+
+    One conversation, one run. Without this guard, two sends while a run is in flight
+    start two loops against the same conversation: both write turns to the same
+    `chats.db` rows, both stream `assistant_delta` into the same page state, and
+    neither can be stopped by the single stop button (which cancels one run id).
+    The user sees interleaved text and a transcript that cannot be reconstructed.
+
+    Found by the P5 capability audit (2026-12-06): the UI's send guard tests the
+    **chat stream's** `streaming` flag, not `activeRunId`, so a second send during a
+    project run really did reach `POST /api/agent/runs`.
+    """
+    with _LOCK:
+        for run in _RUNS.values():
+            if run.state.conversation_id == conversation_id and not run.finished():
+                return run
+    return None
 
 
 def _remember(run: AgentRun) -> None:

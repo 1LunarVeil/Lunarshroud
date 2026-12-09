@@ -131,6 +131,36 @@ export function DownloadDialog({
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : onClose())}>
       <DialogContent title={translate('models.downloadTitle')} description={translate('models.downloadHint')}>
         <div className="flex flex-col gap-3">
+          {/*
+            **Where models come from, and what to look for.**
+
+            Reported as "you added a model downloader but the front end is empty —
+            where does it download from, which models, how would I choose one?".
+            The honest answers are: from **any** direct `.gguf` link you paste
+            (there is no built-in catalogue — `docs/OFFLINE.md` requires that "where
+            did these bytes come from" has an answer the user typed), over https for
+            any host, and http only for loopback. That is a rule set, not guidance,
+            so the steps below turn it into something actionable without shipping a
+            mirror list.
+          */}
+          <details
+            className="rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-sunken)] px-3 py-2"
+            data-testid="model-download-guide"
+          >
+            <summary className="cursor-pointer text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
+              {translate('models.downloadGuideTitle')}
+            </summary>
+            <ol className="mt-2 flex list-decimal flex-col gap-1.5 pl-4 text-[length:var(--text-2xs)] text-[var(--text-secondary)]">
+              <li>{translate('models.downloadGuideStep1')}</li>
+              <li>{translate('models.downloadGuideStep2')}</li>
+              <li>{translate('models.downloadGuideStep3')}</li>
+              <li>{translate('models.downloadGuideStep4')}</li>
+            </ol>
+            <p className="mt-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+              {translate('models.downloadGuideNote')}
+            </p>
+          </details>
+
           <Field label={translate('models.downloadSource')} htmlFor="model-download-url">
             <Input
               id="model-download-url"
@@ -139,6 +169,7 @@ export function DownloadDialog({
               placeholder={translate('models.downloadSourcePh')}
               className="font-mono"
               disabled={busy}
+              data-testid="model-download-url"
             />
           </Field>
 

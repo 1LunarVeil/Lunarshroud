@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -77,6 +79,65 @@ def packs_root() -> Path:
 def dir_path() -> str:
     """产品工具目录（UI 的"打开目录"按钮与目录页头部都要用）。"""
     return str(packs_root())
+
+
+# ---------------------------------------------------------------------------
+# 随产品附带的工具包（seeded packs）
+# ---------------------------------------------------------------------------
+#
+# 产品应该**自带一批可用工具**，而不是让用户面对一个空目录。仓库里的
+# ``backend/tool_packs/<id>/tool.json`` 是随包发布的种子；首次打开工具页 /
+# 扫描时把它们复制进 ``DATA_DIR/tools``。
+#
+# 只补缺失的目录、绝不覆盖已有目录：用户改过的 manifest（或自己写的同名包）
+# 永远赢。复制是本地文件操作，不 spawn、不联网。
+SHIPPED_PACKS_DIRNAME = "tool_packs"
+
+_SEED_LOCK = threading.Lock()
+
+
+def shipped_packs_root() -> Path | None:
+    """种子目录的候选位置（源码模式与 PyInstaller onedir 都能找到）。"""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(str(meipass)) / SHIPPED_PACKS_DIRNAME)
+    candidates.append(Path(_config.BACKEND_DIR) / SHIPPED_PACKS_DIRNAME)
+    candidates.append(Path(_config.PROJECT_ROOT) / "backend" / SHIPPED_PACKS_DIRNAME)
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def ensure_shipped_packs() -> int:
+    """把种子包复制进 ``DATA_DIR/tools``；返回本次新增的包数量。
+
+    幂等：已存在的目录一律跳过（`tool.json` 是用户可编辑的文件，播种不能
+    覆盖它）。种子目录不存在（例如裁剪过的打包产物）时安静返回 0——工具目录
+    仍可用，只是没有预装包，这是可降级的。
+    """
+    source = shipped_packs_root()
+    if source is None:
+        return 0
+    with _SEED_LOCK:
+        target = packs_root()
+        copied = 0
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            for pack_dir in sorted(source.iterdir()):
+                if not pack_dir.is_dir():
+                    continue
+                destination = target / pack_dir.name
+                if destination.exists():
+                    continue
+                shutil.copytree(pack_dir, destination)
+                copied += 1
+        except OSError:
+            # 数据目录不可写是启动期就存在的大问题，由其它健康检查报告；
+            # 播种失败不该让工具页 500。
+            return copied
+        return copied
 
 
 def _slugify(text: Any) -> str:
@@ -222,19 +283,30 @@ def _scan_one(pack_dir: Path) -> dict[str, Any]:
 
 
 def _resolve_command(raw: str) -> str:
-    """``argv[0]`` 的绝对解析；解析不出来就是可读错误，绝不退回裸名。"""
+    """``argv[0]`` 的绝对解析；解析不出来就是可读错误，绝不退回裸名。
+
+    **`.bat` / `.cmd` 一律拒绝**（2026-12-08 安全审计）：`CreateProcess` 会把这类
+    镜像交给 `cmd.exe`，于是 manifest 里配置的 ``args`` 变成 shell 语法——实测一个
+    只 ``echo %1`` 的批处理能从**参数里**的 payload 创建出文件。工具包的契约是
+    "命令与参数完全由 manifest 固定、模型不能提供 argv"，而 shell 化让参数里的
+    `%VAR%` 变成了代码。复用 `agent_commands` 的同一张表，不另建一份。
+    """
     text = str(raw or "").strip()
     import os
+
+    from core import agent_commands
 
     if os.path.isabs(text):
         if not os.path.isfile(text):
             raise ToolPackError("command 指向的文件不存在: " + text)
+        agent_commands.assert_executable_image(text, error=ToolPackError)
         return text
     resolved = which_on_path(text)
     if resolved is None:
         raise ToolPackError(
             "无法按裸名运行 " + text + "（不在 PATH 上）；请写绝对路径"
         )
+    agent_commands.assert_executable_image(resolved, error=ToolPackError)
     return resolved
 
 
@@ -412,12 +484,14 @@ def execute_pack_tool(wire_name: Any, timeout_seconds: Any = None) -> dict[str, 
     err_reader.join(timeout=2)
     stdout_bytes, out_truncated = out_reader.snapshot()
     stderr_bytes, err_truncated = err_reader.snapshot()
-    for stream in (process.stdout, process.stderr):
-        try:
-            if stream is not None:
+    for reader, stream in ((out_reader, process.stdout), (err_reader, process.stderr)):
+        # 读线程还活着时不得从本线程 close（管道 IO 锁互等，见 _BoundedReader）；
+        # 正常情况下它已在 finally 里自行关闭。
+        if stream is not None and not reader.is_alive():
+            try:
                 stream.close()
-        except OSError:
-            pass
+            except OSError:
+                pass
     stdout = stdout_bytes.decode("utf-8", "replace")
     stderr = stderr_bytes.decode("utf-8", "replace")
     if out_truncated:

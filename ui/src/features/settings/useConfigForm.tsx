@@ -40,11 +40,29 @@ export function useConfigForm() {
     if (!draft) return false;
     setSaving(true);
     try {
-      await systemApi.updateConfig(draft);
+      const saved = await systemApi.updateConfig(draft);
       await client.invalidateQueries({ queryKey: ['system', 'config'] });
       await client.invalidateQueries({ queryKey: ['api-server'] });
       await client.invalidateQueries({ queryKey: ['system', 'paths'] });
+      /*
+        **The runtimes list and its preferences must be refreshed too.**
+
+        Saving `llama_server_path` now registers that build in the runtime registry
+        (`sync_config_path_to_default_preference`, `probe=False`). Without these two
+        invalidations the Runtimes screen keeps rendering the list it cached before
+        the save, so the user saves a path, opens "System & engines", still sees
+        "no runtimes registered yet" — and enters the same path a second time.
+        That is exactly the duplicate-registration report this fix addresses.
+      */
+      await client.invalidateQueries({ queryKey: ['runtimes'] });
+      await client.invalidateQueries({ queryKey: ['runtimes', 'preferences'] });
       toast.success(translate('settings.saved'));
+      // The path is registered but not probed (saving must not spawn `--help`).
+      // Say so, and say where the probe lives — otherwise "未探测" reads as a bug.
+      const mirrored = (saved as { runtime_default_synced?: string }).runtime_default_synced;
+      if (mirrored) {
+        toast.info(translate('settings.systemRuntimeRegistered'));
+      }
       setDraft(null);
       return true;
     } catch (error) {

@@ -66,6 +66,13 @@ test('choosing an accent preset repaints real elements, not just an attribute', 
   page,
 }) => {
   const evidence = collectEvidence(page);
+  /*
+    The hexes asserted below are the **light** theme's accent values. Every spec
+    shares one backend, and `core-paths` cycles the theme (… → dark) without
+    restoring it, so pin the theme before booting — otherwise this test reads the
+    dark token block and fails for a reason that has nothing to do with accents.
+  */
+  await page.request.put('/api/system/config', { data: { theme: 'light' } });
   await boot(page, evidence);
   const sheet = await openSettings(page);
   await sheet.getByRole('button', { name: /外观|Appearance/ }).click();
@@ -222,7 +229,9 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
   // `--wallpaper-background: var(--canvas)`: the body stays opaque and the image is
   // completely hidden).
   expect(layer.bodyBackground).toBe('rgba(0, 0, 0, 0)');
-  expect(layer.size).toBe('cover');
+  // A gradient wash and the picture are two *layers* of one element (Task 5.3),
+  // so the computed value is a list; the picture's own layer must still be `cover`.
+  expect(layer.size.split(',').map((value) => value.trim())).toContain('cover');
   // Fade is a **mask** now, not a second grey layer stacked over the picture. A
   // regression back to `body::after { background: linear-gradient(...) }` would
   // leave this `none` and reintroduce the washed-out look.
@@ -252,6 +261,8 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
       '--wallpaper-repeat',
       '--wallpaper-mask',
       '--wallpaper-background',
+      '--wallpaper-gradient',
+      '--wallpaper-scale',
     ]) {
       style.removeProperty(name);
     }
@@ -272,7 +283,15 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
     image: getComputedStyle(document.body, '::before').backgroundImage,
     bodyBackground: getComputedStyle(document.body).backgroundColor,
   }));
-  expect(after.image === 'none' || after.image === '').toBe(true);
+  // Both background layers are cleared. `body::before` now carries two layers
+  // (the gradient wash + the picture), so Chrome serialises the empty state as
+  // "none, none" rather than "none" — assert that no layer paints anything.
+  expect(
+    after.image
+      .split(',')
+      .map((value) => value.trim())
+      .every((value) => value === 'none' || value === ''),
+  ).toBe(true);
   expect(after.bodyBackground).not.toBe('rgba(0, 0, 0, 0)');
 });
 
@@ -520,7 +539,7 @@ test('the conversation visibility is the picture alpha, not an opaque veil', asy
       data: {
         chat_background_image: saved.chat_background_image ?? '',
         wallpaper_visibility: saved.wallpaper_visibility ?? 70,
-        wallpaper_conversation_visibility: saved.wallpaper_conversation_visibility ?? 0,
+        wallpaper_conversation_visibility: saved.wallpaper_conversation_visibility ?? 70,
         wallpaper_scope: saved.wallpaper_scope ?? 'all',
         wallpaper_fade: saved.wallpaper_fade ?? true,
         chat_background_blur: saved.chat_background_blur ?? 0,

@@ -750,6 +750,16 @@ export function ToolsPage() {
     onError: onErrorToast,
   });
 
+  /** Per-tool disable. A dedicated endpoint, so the rest of the list is untouched. */
+  const toggleServerTool = useMutation({
+    mutationFn: ({ id, name, disabled }: { id: string; name: string; disabled: boolean }) =>
+      toolsApi.setMcpToolDisabled(id, name, disabled),
+    onSuccess: async () => {
+      await invalidateCatalog();
+    },
+    onError: onErrorToast,
+  });
+
   const togglePack = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
       toolsApi.setToolPackEnabled(id, enabled),
@@ -804,7 +814,7 @@ export function ToolsPage() {
           }
         />
 
-        {catalog.isError ? (
+        {catalog.isError && !data ? (
           <div className="mt-4">
             <ErrorState
               title={translate('tools.loadFailed')}
@@ -962,17 +972,25 @@ export function ToolsPage() {
                           </p>
                         ) : null}
                         {server.tools.length ? (
-                          <p className="mt-1 break-anywhere text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                            {server.tools
-                              .map(
-                                (tool) =>
-                                  tool.name +
-                                  (tool.disabled
-                                    ? translate('tools.mcp.toolDisabledSuffix')
-                                    : ''),
-                              )
-                              .join(' · ')}
-                          </p>
+                          <div className="mt-2 flex flex-col gap-1.5">
+                            {server.tools.map((tool) => (
+                              <Switch
+                                key={tool.name}
+                                checked={!tool.disabled}
+                                disabled={toggleServerTool.isPending}
+                                onCheckedChange={(next) =>
+                                  toggleServerTool.mutate({
+                                    id: server.id,
+                                    name: tool.name,
+                                    disabled: !next,
+                                  })
+                                }
+                                label={tool.name}
+                                description={tool.description || undefined}
+                                id={`tools-mcp-tool-${server.id}-${tool.name}`}
+                              />
+                            ))}
+                          </div>
                         ) : null}
                       </div>
                     ))

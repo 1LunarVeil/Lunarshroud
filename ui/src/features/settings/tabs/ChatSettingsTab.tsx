@@ -1,6 +1,6 @@
 import { translate } from '@/lib/i18n';
 import { useConfigForm, SaveRow } from '@/features/settings/useConfigForm';
-import { Field, Input, Switch } from '@/components/ui/Input';
+import { Field, Input, Switch, Textarea } from '@/components/ui/Input';
 import { SectionHeader } from '@/components/ui/Feedback';
 import { MemoryEditor } from '@/features/settings/tabs/MemoryEditor';
 import { SkillSettings } from '@/features/settings/tabs/SkillSettings';
@@ -361,6 +361,140 @@ export function ChatSettingsTab() {
         />
       </Field>
 
+      {/*
+        Context management (2.2.1). Every value here is validated by
+        `validate_config`, and the *backend* is what applies them: the global
+        prompt is never sent by the page, so there is no second copy to drift.
+        The numbers are clamped client-side only so a typed value cannot turn
+        into a 400 after Save.
+      */}
+      <Field
+        label={translate('settings.globalSystemPrompt')}
+        hint={translate('settings.globalSystemPromptHelp')}
+        htmlFor="settings-global-system-prompt"
+      >
+        <Textarea
+          id="settings-global-system-prompt"
+          rows={4}
+          maxLength={20000}
+          value={draft.global_system_prompt ?? ''}
+          onChange={(event) => patch({ global_system_prompt: event.target.value })}
+        />
+      </Field>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field
+          label={translate('settings.contextMaxMessages')}
+          hint={translate('settings.contextMaxMessagesHelp')}
+          htmlFor="settings-context-max-messages"
+        >
+          <Input
+            id="settings-context-max-messages"
+            type="number"
+            min={0}
+            max={500}
+            value={draft.context_max_messages ?? 0}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              if (Number.isFinite(next) && next >= 0 && next <= 500) {
+                patch({ context_max_messages: Math.trunc(next) });
+              }
+            }}
+          />
+        </Field>
+        <Field
+          label={translate('settings.contextTruncatePercent')}
+          hint={translate('settings.contextTruncatePercentHelp')}
+          htmlFor="settings-context-truncate-percent"
+        >
+          <Input
+            id="settings-context-truncate-percent"
+            type="number"
+            min={0}
+            max={90}
+            value={draft.context_truncate_percent ?? 0}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              if (Number.isFinite(next) && next >= 0 && next <= 90) {
+                patch({ context_truncate_percent: Math.trunc(next) });
+              }
+            }}
+          />
+        </Field>
+        <Field
+          label={translate('settings.contextCompressModel')}
+          hint={translate('settings.contextCompressModelHelp')}
+          htmlFor="settings-context-compress-model"
+        >
+          <Input
+            id="settings-context-compress-model"
+            type="text"
+            maxLength={256}
+            value={draft.context_compress_model ?? ''}
+            onChange={(event) => patch({ context_compress_model: event.target.value })}
+          />
+        </Field>
+        <Field
+          label={translate('settings.contextCompressThreshold')}
+          hint={translate('settings.contextCompressThresholdHelp')}
+          htmlFor="settings-context-compress-threshold"
+        >
+          <Input
+            id="settings-context-compress-threshold"
+            type="number"
+            min={1}
+            max={100}
+            value={draft.context_compress_threshold ?? 80}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              if (Number.isFinite(next) && next >= 1 && next <= 100) {
+                patch({ context_compress_threshold: Math.trunc(next) });
+              }
+            }}
+          />
+        </Field>
+        <Field
+          label={translate('settings.firstTokenTimeout')}
+          hint={translate('settings.firstTokenTimeoutHelp')}
+          htmlFor="settings-first-token-timeout"
+        >
+          <Input
+            id="settings-first-token-timeout"
+            type="number"
+            min={0}
+            max={600000}
+            step={1000}
+            value={draft.first_token_timeout_ms ?? 0}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              if (Number.isFinite(next) && next >= 0 && next <= 600000) {
+                patch({ first_token_timeout_ms: Math.trunc(next) });
+              }
+            }}
+          />
+        </Field>
+        <Field
+          label={translate('settings.toolOutputMaxChars')}
+          hint={translate('settings.toolOutputMaxCharsHelp')}
+          htmlFor="settings-tool-output-max-chars"
+        >
+          <Input
+            id="settings-tool-output-max-chars"
+            type="number"
+            min={0}
+            max={200000}
+            step={1000}
+            value={draft.tool_output_max_chars ?? 20000}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              if (Number.isFinite(next) && next >= 0 && next <= 200000) {
+                patch({ tool_output_max_chars: Math.trunc(next) });
+              }
+            }}
+          />
+        </Field>
+      </div>
+
       <Switch
         checked={Boolean(draft.chat_show_model_name)}
         onCheckedChange={(next) => patch({ chat_show_model_name: next })}
@@ -437,6 +571,21 @@ export function ChatSettingsTab() {
             min={100}
             value={draft.log_buffer_lines}
             onChange={(event) => patch({ log_buffer_lines: Number(event.target.value) })}
+          />
+        </Field>
+        <Field
+          label={translate('settings.logRetention')}
+          hint={translate('settings.logRetentionHelp')}
+          htmlFor="settings-log-retention"
+        >
+          <Input
+            id="settings-log-retention"
+            data-testid="log-retention"
+            type="number"
+            min={0}
+            max={3650}
+            value={draft.log_retention_days}
+            onChange={(event) => patch({ log_retention_days: Number(event.target.value) })}
           />
         </Field>
         <Field

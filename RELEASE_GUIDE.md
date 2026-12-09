@@ -105,6 +105,75 @@ git push origin v1.0.0
 `backend/backend.exe` 与 `backend/_internal/` 是一个整体。第 16 步会检查
 `_internal` 条目数 ≥50。只装 exe 的包在用户机器上一启动就"后端启动失败"。
 
+### 3.5 `package_portable.py` 读的是**仓库根**的产物，不是 `release/` 下的部署
+
+`launcher = REPO / "LunarShroud.exe"`（`tools/package_portable.py:226`），后端同理。
+所以**部署器必须 `-Destination .`**（仓库根），产物才会被打进 zip。
+
+2026-12-06 实测：把新构建部署到 `release/local-run-2.2.1/` 后直接打包，脚本输出
+`staged files: 775` / `41.0 MiB` / 一个 SHA-256，**没有任何报错**——但它打的是仓库根
+那份 **12-05 的旧 exe**。哈希与上一次发布完全相同才是破绽：
+
+```
+旧: launcher 1c6e88e0…  backend d7c7f167…
+新: launcher 5b41eebd…  backend 20dd6f50…
+```
+
+脚本会在版本号不一致时拒绝（`stale launcher: … reports X but this release is Y`），
+但**版本号相同、内容不同**（同一版本号下重构建）它查不出来。所以：
+
+> 打包后必须核对 `launcher sha256` / `backend sha256` 与**本次构建**的产物一致，
+> 不能只看"打包成功"。
+
+### 3.5.1 打包期间改过源码 → 产物与源码不同步，必须重建
+
+2026-12-06 实测的完整链条，因为它比 §3.5 更隐蔽（那次至少哈希是对得上的）：
+
+1. 19:29 PyInstaller 出 `backend.exe`
+2. 19:41 修了一处路由校验顺序（`backend/api/agent.py`）
+3. 19:49 Tauri 出 `LunarShroud.exe`
+4. 打包 → zip 的 `backend.exe` 是 **19:29 那份**，与新源码差 12 分钟
+
+zip 的哈希全新、大小合理、`--apply` 式检查全过，**没有任何外部信号**指出
+里面那个后端不包含 19:41 的改动。识别它只有一个办法：
+
+```bash
+python -m pytest backend/tests/test_packaging_contracts.py -q
+# FAILED test_a_built_runtime_is_not_older_than_the_source_it_ships
+#   backend.exe is older than backend\api\agent.py
+```
+
+> **打包验证绝不能 `--ignore` 这条测试。** 它存在的唯一目的就是在这一步
+> 抓住"产物比源码旧"；跳过它等于关掉唯一的探测器，而所有其它检查都会通过。
+> 2026-12-06 本轮就是先 `--ignore` 了它、宣布打包成功，事后才发现 zip 里的
+> `backend.exe`（19:29）比 `backend/api/agent.py`（19:41）旧 12 分钟。
+
+**不要去 exe 里 grep 源码字符串来验证**。后端模块被打进 PYZ 压缩层，实测
+连 `llama-server`、`/api/instances`、`LunarShroud` 这种必然存在的串在
+`backend.exe` 里都是 **0 命中**——用"没搜到"当"旧产物"的证据会得到 100% 的
+假阳性，反过来"搜到了"也证明不了这是本次构建。唯一可靠的判据是
+`test_packaging_contracts.py` 的 mtime 比较，以及重建后重新打包并核对哈希。
+
+### 3.6 启动器二进制会嵌入 Rust 依赖源码的绝对路径
+
+Rust 把依赖源码路径写进调试信息。不带 remap 构建，zip 里那个 6 MB 的
+`LunarShroud.exe` 会含本机用户名与用户目录，**随便携包发出去**。
+
+必须带：
+
+```powershell
+$env:RUSTFLAGS="--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo-registry -C link-arg=/Brepro"
+cargo tauri build --no-bundle
+```
+
+2026-12-06 实测：漏掉前半段时，身份扫描在 `LunarShroud.exe` 里命中了用户目录路径
+（`…\.cargo\registry\src\index.crates.io-…\anyhow-1.0.104\src\error.rs`）；
+补上后同一扫描 **0 命中**。
+
+**打包后的验收顺序必须是"先扫描、再宣布成功"**：扫描对象是 zip 本身（逐个成员读字节），
+不是各个源目录——`_internal` 里的第三方二进制还可能有自己的嵌入路径。
+`runneradmin` 出现是正常的（上游 wheel 的构建路径，不是本机身份）。
+
 ---
 
 ## 4. 发布失败后怎么重发

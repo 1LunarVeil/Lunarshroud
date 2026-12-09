@@ -21,7 +21,6 @@ from api import backups as backups_api
 from api import chat as chat_api
 from api import chats as chats_api
 from api import computer_use as computer_use_api
-from api import engines as engines_api
 from api import history as history_api
 from api import instances as instances_api
 from api import knowledge as knowledge_api
@@ -270,10 +269,29 @@ def configure_file_logging(log_dir: Path) -> logging.Logger:
     —— 否则"后端启动失败"时文件里连一行原因都没有。
     """
     log_dir.mkdir(parents=True, exist_ok=True)
-    root = logging.getLogger(LOGGER_ROOT_NAME)
-    for handler in list(root.handlers):
+    # **One sink: the Python root logger, and only the Python root logger.**
+    #
+    # The previous wiring attached the handler to `lunarshroud` *and* to the Python
+    # root, then flipped `lunarshroud.propagate` back to True inside
+    # `_adopt_legacy_logger_names`. A record logged on `lunarshroud.backend`
+    # (i.e. `main.LOGGER`) was therefore handled by the `lunarshroud` handler and
+    # then propagated to the root logger, where **the same handler** wrote it a
+    # second time. Measured 2026-12-08 (independent process, no project imports):
+    #
+    #     'lunarshroud.backend probe\nlunarshroud.backend probe\n'
+    #
+    # Every `main.LOGGER` line — the instance lifecycle messages the user actually
+    # reads — was duplicated, doubling backend.log growth and the rotation rate.
+    # The audit report's F1 flagged this; the reproduction above is this repo's own.
+    #
+    # Root-only is the simpler of the two correct wirings and it also covers
+    # `core.*` / `sqlite` / `config` without renaming anything. The alternative
+    # (handler on `lunarshroud` with `propagate=False`) would need every legacy
+    # prefix re-parented into the `lunarshroud` tree.
+    python_root = logging.getLogger()
+    for handler in list(python_root.handlers):
         if getattr(handler, "_lunarshroud_managed", False):
-            root.removeHandler(handler)
+            python_root.removeHandler(handler)
             handler.close()
     handler = RotatingFileHandler(
         log_dir / "backend.log",
@@ -285,11 +303,20 @@ def configure_file_logging(log_dir: Path) -> logging.Logger:
     handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(threadName)s %(name)s %(message)s")
     )
-    root.addHandler(handler)
-    root.setLevel(logging.INFO)
-    # 不向 root 传播：root 在 windowed 构建里没有 handler，传播只会多走一遍
-    # 无用的 logger 链。派发由本 handler 完成。
-    root.propagate = False
+    python_root.addHandler(handler)
+    python_root.setLevel(logging.INFO)
+
+    # Every target logger must reach root exactly once. `lunarshroud` keeps
+    # propagating (default) so `lunarshroud.*` arrives there; the legacy prefixes
+    # are raised to NOTSET with propagation on so `core.chat_store` and friends do
+    # too. Nothing gets a handler of its own — that is what produced the duplicate.
+    root = logging.getLogger(LOGGER_ROOT_NAME)
+    for handler in list(root.handlers):
+        if getattr(handler, "_lunarshroud_managed", False):
+            root.removeHandler(handler)
+            handler.close()
+    root.propagate = True
+    root.setLevel(logging.NOTSET)
 
     # `core.*` / `sqlite` 这些名字仍在注册表里但**不是**
     # `lunarshroud.*` 的后代，父 logger 收不到它们。把它们统一改挂到
@@ -298,14 +325,18 @@ def configure_file_logging(log_dir: Path) -> logging.Logger:
     _adopt_legacy_logger_names(root)
 
     # uvicorn 的三条 logger 同理：它们默认直接挂 root，而 root 没有 handler。
+    # uvicorn's loggers default to their own default handlers plus propagation. Drop
+    # their handlers and let them reach the single root sink instead — attaching the
+    # rotation handler here as well is the same double-write this function just had
+    # removed, one layer down.
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         uvicorn_logger = logging.getLogger(name)
-        uvicorn_logger.handlers = [handler]
-        uvicorn_logger.propagate = False
+        uvicorn_logger.handlers = []
+        uvicorn_logger.propagate = True
         uvicorn_logger.setLevel(logging.INFO)
 
     LOGGER.setLevel(logging.INFO)
-    LOGGER.propagate = True  # 让 `lunarshroud.backend` 的消息冒泡到父 handler
+    LOGGER.propagate = True  # `lunarshroud.backend` -> `lunarshroud` -> root, once
     return LOGGER
 
 
@@ -321,19 +352,28 @@ def _adopt_legacy_logger_names(root: logging.Logger) -> None:
     遍历 loggerDict 的同时调用 `getLogger` 会与 logging 模块内部锁互相等待。
     那是 2026-11-03 真机启动验证抓到的挂死。
 
-    现在改用**零遍历**的做法：把同一个 handler 挂到 Python 的 root logger 上，
-    并让 `lunarshroud` 与已知的旧前缀都向 root 传播。root 默认没有 handler，
-    所以这里是"第一个也是唯一一个"消费者，不会产生重复行。
+    **现在只做传播，不挂 handler。** `configure_file_logging` 把唯一的 handler
+    放在 Python root 上，这里把旧前缀抬到 NOTSET 并打开 propagate 即可。
+
+    *曾经的缺陷（2026-12-08 修复）*：这个函数**也**把同一个 handler 加到了
+    Python root，而 `configure_file_logging` 已经把 handler 挂在 `lunarshroud`
+    上并把 `propagate` 改回 True —— 于是 `main.LOGGER` 的每条消息被同一个
+    handler 写两次。实测 `'probe\\nprobe\\n'`。**handler 只能有一个挂点**；
+    要覆盖多个名字前缀，靠传播，不靠复制 handler。
     """
-    python_root = logging.getLogger()
-    for handler in root.handlers:
-        if handler not in python_root.handlers:
-            python_root.addHandler(handler)
-    # `lunarshroud.*` 本来就以 root 为祖先（propagate 默认 True），保持默认即可。
+    # Only propagation. The handler lives on the Python root (see
+    # `configure_file_logging`); adding it here as well is what produced the
+    # duplicate lines this docstring records.
     for name in ("lunarshroud", "core", "sqlite", "config"):
         logger = logging.getLogger(name)
         logger.setLevel(logging.NOTSET)
         logger.propagate = True
+        for handler in list(logger.handlers):
+            # A managed handler must not linger on a child logger from an earlier
+            # call; two sinks is the same defect in a different arrangement.
+            if getattr(handler, "_lunarshroud_managed", False):
+                logger.removeHandler(handler)
+                handler.close()
 
 
 
@@ -435,7 +475,6 @@ app.include_router(backups_api.router)
 app.include_router(instances_api.router)
 app.include_router(chat_api.router)
 app.include_router(agent_api.router)
-app.include_router(engines_api.router)
 app.include_router(computer_use_api.router)
 app.include_router(usage_api.router)
 app.include_router(streams_api.router)
@@ -584,10 +623,24 @@ def _runtime_for_launch(
     if not fallback:
         profile = runtime_registry.get_runtime_profile(selected)
         if profile is None:
-            raise HTTPException(404, f"runtime not found: {selected}")
+            raise HTTPException(
+                404,
+                f"runtime not found: {selected}; register a llama-server executable "
+                "or pick another runtime",
+            )
+        path = str(profile.get("executable_path") or "<unset>")
+        name = str(profile.get("display_name") or selected)
         if profile.get("status") != "ok":
-            raise HTTPException(400, f"runtime probe failed: {selected}")
-        raise HTTPException(400, f"runtime executable is missing: {selected}")
+            raise HTTPException(
+                400,
+                f"runtime probe failed: {selected} ({name}, {path}); re-probe it or "
+                "re-locate the llama-server executable",
+            )
+        raise HTTPException(
+            400,
+            f"runtime executable is missing: {selected} ({name}, {path}); re-locate "
+            "this runtime to the moved llama-server.exe or remove it",
+        )
     # A history row may outlive the profile it referenced. Try the current
     # default once; if that is also gone, keep the legacy configured path.
     if preference and preference != selected:
@@ -689,6 +742,15 @@ async def _fit_chat_payload_to_context(inst: Any, payload: dict[str, Any]) -> in
     ``_open_chat_upstream`` 同一个理由（路由被搬走，patch/调用面不能跟着消失）。
     """
     return await chat_proxy.fit_payload_to_context(inst, payload)
+
+
+async def _read_first_chat_chunk(upstream: Any, timeout_ms: int):
+    """等第一块 SSE；超时抛可读 504（实现见 chat_proxy）。
+
+    与 ``_open_chat_upstream`` 一样留一个 main 上的名字：路由经 ``import main``
+    延迟取名，测试可以只替换这一层就钉住超时行为。
+    """
+    return await chat_proxy.read_first_stream_chunk(upstream, timeout_ms)
 
 
 # 11 条会话 CRUD 路由已搬进 ``api/chats.py``。

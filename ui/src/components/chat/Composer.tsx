@@ -1,4 +1,4 @@
-import { Loader2, Mic, Paperclip, SendHorizontal, Square } from 'lucide-react';
+import { Cpu, Paperclip, SendHorizontal, Square } from 'lucide-react';
 import {
   forwardRef,
   useCallback,
@@ -13,7 +13,6 @@ import {
   ATTACHMENT_ACCEPT,
   AUDIO_EXTENSIONS,
   MAX_ATTACHMENT_CHARS,
-  MAX_AUDIO_BYTES,
   MAX_IMAGE_BYTES,
   MAX_MESSAGE_ATTACHMENT_CHARS,
   classifyAttachmentFile,
@@ -70,21 +69,6 @@ export interface ComposerProps {
   position?: 'bottom' | 'top';
   /** `chat_paste_threshold`: pastes at or above this length become `.txt` attachments. `0` disables. */
   pasteThreshold?: number;
-  /** Omitted when no speech engine is configured — the microphone then does not render. */
-  onToggleDictation?: () => void;
-  dictationState?: 'idle' | 'recording' | 'transcribing';
-  /**
-   * A readable reason the last dictation attempt failed. Rendered in the same
-   * slot attachments use — speech failures used to be dropped on the floor, so a
-   * denied microphone looked like the button "just didn't work".
-   */
-  dictationError?: string | null;
-  /**
-   * Transcribe one audio clip to text. Omitted when no speech engine is
-   * configured — the audio branch then refuses the file with a readable sentence
-   * instead of attaching bytes the model cannot read.
-   */
-  onTranscribeAudio?: (file: File) => Promise<string | null>;
   /**
    * The conversation-capability pill row (tools / web search / knowledge / agent),
    * rendered between the microphone and the trailing cluster. A slot rather than
@@ -97,6 +81,15 @@ export interface ComposerProps {
    * **inside the sticky container** so it never scrolls away with the transcript.
    */
   statusStrip?: React.ReactNode;
+  /**
+   * Where the card is mounted. `docked` is the conversation's bottom edge;
+   * `hero` is the centred home-screen card, so the same composer serves both.
+   */
+  variant?: 'docked' | 'hero';
+  /** Active model name for the in-composer model selector. */
+  modelLabel?: string | null;
+  /** Opens the model chooser/parameter editor; omitted hides the chip. */
+  onOpenModel?: () => void;
 }
 
 /**
@@ -135,12 +128,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     sendKey = 'enter',
     position = 'bottom',
     pasteThreshold = 4000,
-    onToggleDictation,
-    dictationState = 'idle',
-    dictationError = null,
-    onTranscribeAudio,
     pills,
     statusStrip,
+    variant = 'docked',
+    modelLabel = null,
+    onOpenModel,
   },
   ref,
 ) {
@@ -187,39 +179,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     async (files: FileList | File[]) => {
       setError(null);
       const accepted = Array.from(files);
-      const nextAudio: PendingAttachment[] = [];
-      /*
-        **Audio becomes text.** The chat store holds text and images only, so an
-        audio clip is transcribed with the user's engine and its transcript becomes
-        a normal text attachment — keeping the recording's name so the turn is
-        traceable. With no engine configured the file is refused with a sentence
-        that says where to configure one; silently attaching bytes the model cannot
-        read would be worse.
-      */
-      const audio = accepted.filter((file) => isAudioAttachmentName(file.name));
-      for (const file of audio) {
-        if (!onTranscribeAudio) {
-          setError(translate('chat.attachAudioNoEngine', { name: file.name }));
-          continue;
-        }
-        if (file.size > MAX_AUDIO_BYTES) {
-          setError(translate('chat.attachTooLarge', { name: file.name }));
-          continue;
-        }
-        const transcript = await onTranscribeAudio(file);
-        if (!transcript) {
-          setError(translate('chat.attachAudioFailed', { name: file.name }));
-          continue;
-        }
-        nextAudio.push({
-          id: `${file.name}-${file.lastModified}`,
-          name: translate('chat.attachTranscriptName', { name: file.name }),
-          kind: 'text',
-          content: transcript,
-          size: transcript.length,
-        });
-      }
-      const next: PendingAttachment[] = nextAudio;
+      // 音频附件在 2026-12-07 随语音功能移除：没有转写引擎，所以这里直接跳过
+      // （`isAudioAttachmentName` 判断在下面的循环里）。静默把字节塞进去更糟——
+      // 模型读不到它。
+      const next: PendingAttachment[] = [];
       let textTotal = attachments.reduce(
         (sum, attachment) => sum + (attachment.kind === 'text' ? attachment.content.length : 0),
         0,
@@ -299,7 +262,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       }
       if (fileRef.current) fileRef.current.value = '';
     },
-    [attachments, supportsVision, onTranscribeAudio],
+    [attachments, supportsVision],
   );
 
   /**
@@ -332,9 +295,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       leave that container anchoring to the wrong edge.
     */
     <div
+      data-variant={variant}
       className={cn(
-        'pointer-events-none sticky z-[var(--z-sticky)] px-[var(--thread-pad)]',
-        position === 'top' ? 'top-0 pt-3' : 'bottom-0 pb-3',
+        // The home hero sits in the flow under the greeting; a conversation docks
+        // the same card to the transcript edge. Only the outer positioning differs,
+        // so the card's shape, shadow and controls are identical in both states.
+        variant === 'hero'
+          ? 'relative z-[var(--z-sticky)]'
+          : cn(
+              'pointer-events-none sticky z-[var(--z-sticky)] px-[var(--thread-pad)]',
+              position === 'top' ? 'top-0 pt-3' : 'bottom-0 pb-3',
+            ),
       )}
       data-composer-position={position}
     >
@@ -346,13 +317,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           contract ("you can always see what the tools are doing").
         */}
         {statusStrip}
-        {error || dictationError ? (
+        {error ? (
           <p
             role="alert"
             data-testid="composer-error"
             className="mb-1.5 px-1 text-[length:var(--text-xs)] text-[var(--danger)]"
           >
-            {error ?? dictationError}
+            {error}
           </p>
         ) : null}
 
@@ -500,6 +471,34 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               }}
               className="hidden"
             />
+            {/*
+              Model selector inside the composer (Task 5.4). The reference apps put
+              the current model beside the input; the toolbar capsule remains a
+              second route to the same parameter editor. It sits **outside** the
+              `composer-pills` group so the capability row keeps exactly its four
+              pills, and it is present even before a model loads ("未加载模型") so the
+              first action a new user needs is in reach.
+            */}
+            {onOpenModel ? (
+              <button
+                type="button"
+                data-testid="composer-model"
+                onClick={onOpenModel}
+                aria-label={modelLabel || translate('app.pickModel')}
+                title={modelLabel || translate('app.pickModel')}
+                className={cn(
+                  'flex h-7 min-w-0 max-w-[10rem] shrink items-center gap-1.5 rounded-[var(--radius-sm)] px-1.5',
+                  'text-[length:var(--text-xs)] text-[var(--text-tertiary)] transition-colors',
+                  'hover:bg-[var(--hover)] hover:text-[var(--text)]',
+                  'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
+                )}
+              >
+                <Cpu size={14} aria-hidden="true" className="shrink-0" />
+                <span className="truncate">
+                  {modelLabel || translate('app.modelCapsuleIdle')}
+                </span>
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
@@ -517,46 +516,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             </button>
 
             {/*
-              Microphone. Rendered **only** when a speech engine is configured and the
-              webview exposes both MediaRecorder and getUserMedia: a button that always
-              answers "voice is unavailable" is worse than no button. Recording is
-              local (MediaRecorder); the bytes go to the engine the user registered,
-              never to a cloud service — `SpeechRecognition` would use Microsoft's.
+              语音输入在 2026-12-07 随语音功能整体移除：麦克风按钮、听写状态与
+              `onRequestSpeechSetup` 引导一起消失。产品决定是只把 llama.cpp 这条
+              路径做扎实，所以这里不再渲染一个指向已不存在服务端的按钮。
             */}
-            {onToggleDictation ? (
-              <button
-                type="button"
-                data-testid="composer-mic"
-                onClick={onToggleDictation}
-                disabled={disabled || dictationState === 'transcribing'}
-                aria-pressed={dictationState === 'recording'}
-                aria-label={
-                  dictationState === 'recording'
-                    ? translate('chat.speechStop')
-                    : translate('chat.speechStart')
-                }
-                title={
-                  dictationState === 'recording'
-                    ? translate('chat.speechStop')
-                    : translate('chat.speechStart')
-                }
-                className={cn(
-                  'grid size-[26px] place-items-center rounded-full text-[length:var(--text-xs)]',
-                  'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
-                  dictationState === 'recording'
-                    ? 'bg-[var(--danger-subtle)] text-[var(--danger)]'
-                    : 'text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text)]',
-                  'disabled:opacity-40',
-                )}
-              >
-                {dictationState === 'transcribing' ? (
-                  <Loader2 size={15} className="animate-spin" aria-hidden="true" />
-                ) : (
-                  <Mic size={15} aria-hidden="true" />
-                )}
-              </button>
-            ) : null}
-
             {/*
               Capability pills. `min-w-0` + `flex-1` so at narrow widths the row
               squeezes instead of pushing the send cluster off; the pill labels

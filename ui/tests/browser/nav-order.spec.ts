@@ -72,8 +72,9 @@ async function sidebarOrder(page: import('@playwright/test').Page): Promise<stri
   return page.evaluate(() =>
     Array.from(document.querySelectorAll('[data-testid^="nav-"][data-testid]:not([data-testid^="nav-menu-"]):not([data-testid^="nav-move-"]):not([data-testid^="nav-pin-"])'))
       .map((node) => (node as HTMLElement).dataset.testid ?? '')
-      // `nav-settings` is the footer button, not a reorderable item.
-      .filter((id) => id !== 'nav-settings')
+      // Footer controls, not reorderable destinations. `nav-voice` opens the Voice
+      // settings tab (added 2026-12-06) and sits beside the settings button.
+      .filter((id) => id !== 'nav-settings' && id !== 'nav-voice')
       .map((id) => id.replace(/^nav-/, '')),
   );
 }
@@ -100,10 +101,15 @@ test('the row menu moves a destination, and Ctrl+K lists the same order', async 
     target. It cannot be a group's first row (`models`): that row renders no
     move-up item, which is exactly the timeout the first version of this edit
     produced. `presets` used to occupy this slot; the feature was removed on
-    2026-11-29 and the four destinations that remain are chat / serving / models /
-    observability.
+    2026-11-29.
+
+    `knowledge` was added after this list was written (2026-12-06, when the sidebar
+    gained a direct knowledge entry — before that the page was reachable only
+    through Settings). Kept explicit rather than derived from the DOM, because the
+    point of this assertion is that the *default order* is exactly this; a derived
+    list would agree with whatever the sidebar happens to render.
   */
-  expect(before).toEqual(['chat', 'serving', 'models', 'observability']);
+  expect(before).toEqual(['chat', 'knowledge', 'serving', 'models', 'observability']);
 
   await page.getByTestId('nav-menu-observability').click();
   await expect(page.getByRole('menu')).toBeVisible();
@@ -112,6 +118,7 @@ test('the row menu moves a destination, and Ctrl+K lists the same order', async 
   // The DOM must have changed — not merely a toast or a request.
   await expect.poll(() => sidebarOrder(page), { timeout: 10_000 }).toEqual([
     'chat',
+    'knowledge',
     'serving',
     'observability',
     'models',
@@ -134,7 +141,7 @@ test('the row menu moves a destination, and Ctrl+K lists the same order', async 
   const expectedLabels = await page.evaluate(() => {
     return Array.from(
       document.querySelectorAll(
-        '[data-testid^="nav-"]:not([data-testid^="nav-menu-"]):not([data-testid^="nav-move-"]):not([data-testid^="nav-pin-"]):not([data-testid="nav-settings"])',
+        '[data-testid^="nav-"]:not([data-testid^="nav-menu-"]):not([data-testid^="nav-move-"]):not([data-testid^="nav-pin-"]):not([data-testid="nav-settings"]):not([data-testid="nav-voice"])',
       ),
     ).map((node) => (node as HTMLElement).innerText.trim());
   });
@@ -322,6 +329,7 @@ test('the stored order comes back after a reload', async ({ page }) => {
   await page.getByTestId('nav-move-up-observability').click();
   await expect.poll(() => sidebarOrder(page), { timeout: 10_000 }).toEqual([
     'chat',
+    'knowledge',
     'serving',
     'observability',
     'models',

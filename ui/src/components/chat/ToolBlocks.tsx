@@ -1,16 +1,6 @@
 import { ChevronRight } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import type { ChatToolCall } from '@/lib/api/types';
-import { chatApi } from '@/lib/api';
-import {
-  normalizePermissionLevel,
-  requiresApproval,
-} from '@/features/chat/permissions';
-import {
-  TOOL_RISK,
-  describeToolExecution,
-  parseToolCallArguments,
-} from '@/lib/ported/chatTools';
 import { translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { Markdown } from '@/components/chat/Markdown';
@@ -23,33 +13,51 @@ import { Markdown } from '@/components/chat/Markdown';
  * it. That is both confusing and wrong: output is data, not prose.
  *
  * The block shows the tool name, collapsible output, and an explicit error tone
- * when the call failed.
+ * when the call failed. **`ok` must be passed in**: it used to default to a
+ * neutral look for everything, because no caller supplied `isError`, so a refused
+ * call and a successful one were visually identical (2026-12-09).
  */
 export function ToolResultBlock({
   name,
   content,
   toolCallId,
-  isError = false,
+  status,
 }: {
   name?: string | null;
   content: string;
   toolCallId?: string | null;
-  isError?: boolean;
+  /** `undefined` = the outcome was never recorded; render neutral, claim nothing. */
+  status?: 'ok' | 'error' | 'unknown';
 }) {
   const title = name || translate('chat.toolResult');
+  const isError = status === 'error';
+  /*
+    The raw `tool_calls[].id` is a 32-character upstream token. It was printed in
+    full beside the tool name, which told the user nothing and crowded out the
+    summary. It is now a short suffix whose title carries the full value, so the
+    row is still identifiable (and copyable from the tooltip) without shouting.
+  */
+  const shortId = toolCallId ? toolCallId.slice(0, 6) : null;
   return (
     <details
       data-testid="tool-result"
+      data-status={status ?? 'unknown'}
       className={cn(
         'group my-2 overflow-hidden rounded-[var(--radius-md)] border',
-        isError ? 'border-[var(--danger)]/40 bg-[var(--danger-subtle)]' : 'border-[var(--border)] bg-[var(--surface-sunken)]',
+        isError
+          ? 'border-[var(--danger)]/40 bg-[var(--danger-subtle)]'
+          : status === 'ok'
+            ? 'border-[var(--border)] bg-[var(--surface-sunken)]'
+            : 'border-[var(--border)] bg-[var(--surface-sunken)]',
       )}
     >
       <summary
         className={cn(
           'flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-1.5',
           'text-[length:var(--text-xs)] font-medium select-none',
-          isError ? 'text-[var(--danger)]' : 'text-[length:var(--text-sm)] text-[var(--text-secondary)]',
+          isError
+            ? 'text-[var(--danger)]'
+            : 'text-[length:var(--text-sm)] text-[var(--text-secondary)]',
           'hover:bg-[var(--hover)]',
           'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
         )}
@@ -60,9 +68,20 @@ export function ToolResultBlock({
           className="shrink-0 transition-transform duration-100 group-open:rotate-90"
         />
         <span className="truncate">{title}</span>
-        {toolCallId ? (
-          <span className="truncate font-mono text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-            {toolCallId}
+        {isError ? (
+          <span
+            data-testid="tool-result-status"
+            className="rounded-[var(--radius-pill)] bg-[var(--danger-subtle)] px-1.5 py-[1px] text-[length:var(--text-2xs)] text-[var(--danger)]"
+          >
+            {translate('chat.toolStatusFailed')}
+          </span>
+        ) : null}
+        {shortId ? (
+          <span
+            title={toolCallId ?? undefined}
+            className="ms-auto shrink-0 font-mono text-[length:var(--text-2xs)] text-[var(--text-quaternary)]"
+          >
+            {shortId}
           </span>
         ) : null}
       </summary>
@@ -114,7 +133,7 @@ function describeReason(reason: string | undefined): string {
  * the auto-scroll below must fire **once per awaiting transition**, and a block
  * -level effect keyed on the whole calls array cannot express that.
  */
-function ToolCallCard({
+export function ToolCallCard({
   call,
   plan,
   args,
@@ -128,9 +147,20 @@ function ToolCallCard({
   onSessionAllow,
 }: {
   call: ChatToolCall;
-  plan: { ok: boolean; summary: string; reason?: string };
+  /**
+   * Server-resolved preview (`agent_preview.describe`'s reply), with the client
+   * fallback folded in. `risk` is only present once the server answered — it is
+   * the backend's classification and the only correct input for
+   * `requiresApproval`; the client never guesses it.
+   */
+  plan: { ok: boolean; summary: string; reason?: string; risk?: string };
   args: Record<string, unknown> | null;
-  result?: { ok: boolean; content: string };
+  /**
+   * `unknown` means the row predates outcome persistence (before 2026-12-09): the
+   * text is there but whether the call succeeded was never recorded, so the card
+   * must not assert either way.
+   */
+  result?: { ok: boolean; content: string; unknown?: boolean };
   pending: boolean;
   /** The tool (by name) was allowed for this session — the call needs no answer. */
   sessionAllowed: boolean;
@@ -182,6 +212,15 @@ function ToolCallCard({
         <span className="font-mono text-[length:var(--text-xs)] font-medium text-[var(--text)]">
           {call.function.name || 'tool'}
         </span>
+        {/*
+          A rejected *plan* keeps its reason line even when a result row exists.
+          That combination used to read as a contradiction — "该调用被拒绝" on the
+          left, a green `ok` pill on the right — because the two halves keyed off
+          different fields (`plan.ok` vs `result.ok`) with no shared verdict. When
+          the preview refused the call, the pill must not claim it succeeded: it
+          did not run at all. A refusal therefore wins over whatever the result row
+          says, and the row's own status is only shown when the plan allowed it.
+        */}
         {plan.ok ? (
           <span className="min-w-0 flex-1 truncate font-mono text-[length:var(--text-2xs)] text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
             {plan.summary}
@@ -191,16 +230,32 @@ function ToolCallCard({
             {describeReason(plan.reason)}
           </span>
         )}
-        {result ? (
+        {!plan.ok ? (
           <span
+            data-testid="tool-status-refused"
+            className="rounded-[var(--radius-pill)] bg-[var(--danger-subtle)] px-1.5 py-[1px] text-[length:var(--text-2xs)] text-[var(--danger)]"
+          >
+            {translate('chat.toolStatusRefused')}
+          </span>
+        ) : result ? (
+          <span
+            data-testid="tool-status"
             className={cn(
               'rounded-[var(--radius-pill)] px-1.5 py-[1px] text-[length:var(--text-2xs)]',
-              result.ok
-                ? 'bg-[var(--success-subtle)] text-[var(--success)]'
-                : 'bg-[var(--danger-subtle)] text-[var(--danger)]',
+              result.unknown
+                ? // A row persisted before outcomes were recorded. Painting it
+                  // green would assert something the data does not contain.
+                  'bg-[var(--surface-sunken)] text-[var(--text-tertiary)]'
+                : result.ok
+                  ? 'bg-[var(--success-subtle)] text-[var(--success)]'
+                  : 'bg-[var(--danger-subtle)] text-[var(--danger)]',
             )}
           >
-            {result.ok ? 'ok' : 'error'}
+            {result.unknown
+              ? translate('chat.toolStatusUnknown')
+              : result.ok
+                ? translate('chat.toolStatusOk')
+                : translate('chat.toolStatusFailed')}
           </span>
         ) : awaiting ? (
           <>
@@ -270,160 +325,6 @@ function ToolCallCard({
           </pre>
         </div>
       ) : null}
-    </div>
-  );
-}
-
-/**
- * The calls an assistant message requested.
- *
- * Each call is shown with its **resolved target**, not just the tool name: an
- * approval prompt that only says "read_file" tells the user nothing about what
- * will be read. `describeToolExecution` is the single implementation of that
- * verdict (the same function the execution path consults), so the summary shown
- * here cannot drift from what will actually happen.
- */
-export function ToolCallBlock({
-  calls,
-  root,
-  results,
-  onApprove,
-  onDeny,
-  pending = false,
-  sessionAllowedNames,
-  canSessionAllow,
-  onSessionAllow,
-  permissionLevel = 'request',
-}: {
-  calls: ChatToolCall[];
-  root: string | null;
-  /** Consent level for this run; decides root confinement in the preview. */
-  permissionLevel?: string;
-  results?: Record<string, { ok: boolean; content: string }>;
-  onApprove?: (call: ChatToolCall) => void;
-  onDeny?: (call: ChatToolCall) => void;
-  pending?: boolean;
-  /** Tools the user allowed for this session; their calls render without decisions. */
-  sessionAllowedNames?: ReadonlySet<string>;
-  /** Whether the third decision ("always allow this session") is offered for a name. */
-  canSessionAllow?: (name: string) => boolean;
-  onSessionAllow?: (call: ChatToolCall) => void;
-}) {
-  const level = normalizePermissionLevel(permissionLevel);
-  const rows = useMemo(
-    () =>
-      calls.map((call) => ({
-        call,
-        plan: describeToolExecution(call.function.name, call.function.arguments, root ?? ''),
-        args: parseToolCallArguments(call.function.arguments),
-      })),
-    [calls, root],
-  );
-
-  /**
-   * Server-resolved previews, keyed by call id.
-   *
-   * The client-side `describeToolExecution` stays as the **first frame** so the
-   * card renders immediately and never disappears if the request fails; the
-   * server result replaces it when it arrives. `agent_preview.describe` is the
-   * one implementation the approval gate also uses, so the card and the executor
-   * cannot disagree about what a call touches — having only the client copy meant
-   * two implementations of the same security-relevant judgement.
-   */
-  const [previews, setPreviews] = useState<
-    Record<string, { ok: boolean; summary: string; risk?: string; argv?: string[] }>
-  >({});
-
-  useEffect(() => {
-    // `full` is the one level where a missing folder is legal, so the preview must
-    // still run without one — otherwise the card would say "no root" for a call
-    // the executor accepts.
-    if (!root && level !== 'full') return;
-    let cancelled = false;
-    for (const call of calls) {
-      const id = call.id;
-      if (!id || previews[id]) continue;
-      const args = parseToolCallArguments(call.function.arguments) ?? {};
-      void chatApi
-        .previewTool({
-          name: call.function.name,
-          arguments: args,
-          root: root ?? '',
-          // The preview has to see the same level as the executor: at `full` a
-          // path outside the folder is legal, and a preview that still flagged it
-          // as an escape would read as "refused" for a call that will run.
-          permission_level: level,
-        })
-        .then((result) => {
-          if (cancelled) return;
-          setPreviews((current) =>
-            current[id]
-              ? current
-              : {
-                  ...current,
-                  [id]: {
-                    ok: Boolean(result.ok),
-                    summary: String(result.summary ?? result.target ?? ''),
-                    risk: result.risk,
-                    argv: result.argv,
-                  },
-                },
-          );
-        })
-        .catch(() => {
-          // Keep the client-side verdict; a failed preview must not erase the
-          // approval card — the user still needs to be able to deny.
-        });
-    }
-    return () => {
-      cancelled = true;
-    };
-    // `previews` is intentionally not a dependency: it is the write target, and
-    // including it would re-run the loop on its own result.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [calls, root, level]);
-
-  if (!rows.length) return null;
-
-  return (
-    <div data-testid="tool-calls" className="my-2 flex flex-col gap-1.5">
-      {rows.map(({ call, plan: clientPlan, args }) => {
-        const server = call.id ? previews[call.id] : undefined;
-        // Server verdict wins when present; the client verdict is the fallback.
-        // `agent_preview.describe` knows every tool the chat page can declare
-        // (including `web_search`), so there is no per-tool exclusion here — a
-        // rejection from the server is authoritative precisely because it is the
-        // one implementation the executor also uses.
-        const plan = server
-          ? {
-              ...clientPlan,
-              ok: server.ok,
-              summary: server.summary || clientPlan.summary,
-            }
-          : clientPlan;
-        const result = call.id ? results?.[call.id] : undefined;
-        const name = call.function.name || '';
-        return (
-          <ToolCallCard
-            key={call.id || `${call.function.name}-${plan.summary}`}
-            call={call}
-            plan={plan}
-            args={args}
-            result={result}
-            pending={pending}
-            sessionAllowed={Boolean(name && sessionAllowedNames?.has(name))}
-            autoExecuted={!pending && !requiresApproval(level, {
-              isWrite: TOOL_RISK[name] ? TOOL_RISK[name] !== 'normal' : true,
-              risk: 'write',
-              tool: name,
-            })}
-            canSessionAllow={Boolean(canSessionAllow?.(name))}
-            onApprove={onApprove}
-            onDeny={onDeny}
-            onSessionAllow={onSessionAllow}
-          />
-        );
-      })}
     </div>
   );
 }

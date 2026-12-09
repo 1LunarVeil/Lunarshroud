@@ -4,7 +4,7 @@
 某个写法为什么是错的、哪条不变量一旦被破坏就会把已修过的缺陷重新引入。
 
 本项目（LunarShroud）是一个 **AI 全能工作台兼本地模型启动器**：本地 Chat、
-Agent 工具（16 个内置 + MCP 服务器 + 本地工具包）、知识库/RAG 与 llama.cpp
+Agent 工具（19 个内置 + 联网 2 个 + MCP 服务器 + 本地工具包）、知识库/RAG 与 llama.cpp
 启动器共用同一套回环、令牌与批准边界。"启动器"只是这个产品的一半，另一半是
 "工作台"——动手前先读 §4 的产品边界。
 
@@ -23,16 +23,62 @@ Agent 工具（16 个内置 + MCP 服务器 + 本地工具包）、知识库/RAG
 发布流水线约 25–35 分钟且无法本地完整复现，读一遍手册比反复试错省下的是小时级
 的时间和 token。
 
+### 仓库地图（先定位，再动手）
+
+| 位置 | 是什么 | 注意 |
+|---|---|---|
+| `backend/main.py` | FastAPI 应用、lifespan、CORS/`trusted_origins`、错误处理器 | 路由本体不在这里 |
+| `backend/api/` | 24 个路由模块，按域拆分 | 域模块必须调用时 `import main`，导入期副本会让打补丁静默失效 |
+| `backend/core/` | 70 个域模块：`process_manager` / `server_probe` / `param_builder` / `chat_*` / `knowledge_*` / `agent_*` / `mcp_*` / `web_search` / `computer_use` | 守卫都在这一层，路由只做装配 |
+| `backend/storage/` | SQLite 持久化（如 `scheduled_tasks_db.py`） | |
+| `backend/tests/` | 88 个 pytest 文件、约 1.5k 测试函数（参数化后约 2.2k 用例） | `backend/conftest.py` 先把 `DATA_DIR` 重定向到临时目录，见 §6.7 |
+| `ui/src/app/` | `App.tsx`、`AppShell.tsx`、`PageHost.tsx`（`ROUTES`）、`navigation.ts` | 新增页要同步四处，见 §5 |
+| `ui/src/features/<域>/` | chat / knowledge / models / params / serving / settings / tools / observability / help | |
+| `ui/src/lib/` | `api/`（client、`types.ts`、`index.ts`）、`i18n/`、`stores/`、`requestGate.ts`、`ported/` | `apiGet<T>` 不校验，见 §2.41/§2.46 |
+| `ui/src/styles/tokens.css` → `app.css` | 唯一允许出现颜色字面量的地方 | 见 §2.36/§2.44 |
+| `ui/tests/` | vitest（21 个）+ `browser/` Playwright（16 个 spec）+ `visual/` 自检矩阵 | 见 §6.9/§6.10 |
+| `src-tauri/src/lib.rs` | 单实例互斥体、就绪 HMAC、令牌 IPC、`open_path`、`open_external_url` | 见 §2.2/§2.17/§2.57 |
+| `src-tauri/build.rs` | 把 onedir 后端整棵复制成 sidecar | 见 §2.15 |
+| `tools/` | **不发布**的运维/调试脚本：`check_release_mirror.py`、`dev_backend.py`、`package_portable.py`、`Publish-PortableRuntime.ps1` | 见 §3.2 |
+| `github/` | **生成的**公开镜像（精选，不是工作树快照） | 手改会被 `--apply` 覆盖，见 §3 |
+| `release/` `data/` `ui/dist/` `logs/` `tmp/` `study/` `webview2-data/` `src-tauri/target/` `backend/{build,dist,_internal,backend.exe}` `LunarShroud.exe` | 构建产物与运行数据，全部已被 `.gitignore` 忽略 | 不得当源码读、不得提交、不得镜像 |
+
+**文档漂移已修（2026-12-08）。** `docs/ARCHITECTURE.md` 的 "Inference engines"
+块与 network-egress 条目、`docs/README.md` 的 `ENGINES.md` 索引行、`README.md`
+与 `README.en.md` 的定位段与出站通道段，都已改为"只有 llama.cpp 一条路径"。
+`ENGINES.md` 本身保留为历史说明，索引里标为 HISTORICAL。这条记录保留是为了
+说明**修改范围**；以后新增文档时仍须遵守 §2.34：写的路径/模块/能力必须是仓库里
+真实存在的东西。
+
 ## 1. 改完必须跑的三条命令
 
 ```bash
-python -m pytest backend/tests -q          # 全量后端测试
-python -m ruff check backend tools         # lint
-python tools/check_release_mirror.py       # 发布镜像门禁（见 §3）
+python -m pytest backend/tests -q          # 全量后端测试（Python 3.11）
+python -m ruff check backend tools         # lint（配置在 ruff.toml：line-length 120）
+python tools/check_release_mirror.py       # 发布镜像门禁，必须 CLEAN（见 §3）
 ```
 
-前端另有 `cd ui && npm test`（vitest）与 `npm run test:browser`（Playwright，需要真实后端，
-见 §6）；Rust 侧 `cargo test`（在 `src-tauri/`，`CARGO_TARGET_DIR` 指到仓库外）。
+前端（**在 `ui/` 里跑，根 `npm test` 是刻意失败的守卫**，见根 `package.json`）：
+
+```bash
+cd ui && npm run typecheck     # tsc -p tsconfig.app.json + tsconfig.node.json
+cd ui && npm test              # vitest run
+cd ui && npm run lint          # eslint
+cd ui && npm run build         # typecheck + vite build（只 typecheck 不够，见 §6 结尾）
+cd ui && npm run test:browser  # Playwright，需要先起真实后端（见 §6）
+```
+
+`ui/tsconfig.json` 是 `"files": []` + references 的空壳：`tsc --noEmit` **不带 `-p`
+或指到 `tsconfig.json` 时什么都不检查**，会安静地假绿。要么用 `npm run typecheck`
+（走 `tsconfig.app.json`），要么跑 `npm run build`。
+
+Rust 侧在 `src-tauri/` 跑 `cargo test`，`CARGO_TARGET_DIR` **必须**指到仓库外
+（短路径；在 `src-tauri/target` 下 `ring` 会编译失败）。Windows 上的 `cargo test`
+用例必须能在受限令牌/只读 `%TEMP%` 下通过（见 §6.8）。
+
+Playwright 没有 `webServer` 配置：要先用 `tools/dev_backend.py`（它把 `DATA_DIR`
+指到临时目录）起后端，并让 `LUNARSHROUD_TEST_URL` 与
+`LUNARSHROUD_LAUNCHER_PORT` 对齐，否则 WebSocket 403 是**假红**（见 §6.9）。
 
 **"CI 绿"不等于"能跑"。** CI 的 PowerShell 步骤用 `shell: pwsh`（PowerShell 7，
 强制 UTF-8），而用户机器上默认是 Windows PowerShell 5.1。已有真实教训：一个
@@ -102,11 +148,14 @@ python tools/check_release_mirror.py       # 发布镜像门禁（见 §3）
 ### 2.3 `extra_args` 是能力，不是越权入口
 
 受管参数 `host` / `api_key` / `port` / `path` / `log_file` **不得**被
-`extra_args` 覆盖，且在**导入预设时**就要拒绝（不能只在启动时拒）。
+`extra_args` 覆盖，必须在**写入按模型设置与构造启动请求时**就拒绝（不能只在
+启动时拒）。预设导入通道已于 2026-11-29 删除，但 `extra_args` 的写入路径仍然
+存在，所以这条规则继续适用。
 
 *为什么*：一条 `--host 0.0.0.0` 就能击穿代码自己声明的安全边界
 （非回环地址必须配 `api_key`）。
-*钉它的测试*：`param_builder.find_forbidden_extra_args`、`preset_store` 导入校验。
+*钉它的测试*：`param_builder.find_forbidden_extra_args`、
+`test_extra_args.py::test_per_model_defaults_reject_managed_flags`。
 
 ### 2.4 子进程环境必须剥掉 `LUNARSHROUD_*`
 
@@ -671,7 +720,8 @@ await page.evaluate(() => {
 
 **规则。** ①任何工具路径必须先 `Path.resolve()` 再与授权根比较，绝对路径 / UNC /
 盘符相对路径 / `..` 逃逸一律拒绝；②`run_command` **永不**带 shell（`shell=False`
-+ argv 列表），且子进程环境必须经 `sanitized_child_env()`；③待批准的调用时循环必须
++ argv 列表），且子进程环境必须经 `minimal_child_env()`（底层仍剥离
+`LUNARSHROUD_*`）；③待批准的调用时循环必须
 **挂起**——既不执行也不丢弃，超时按拒绝处理；④**`argv[0]` 的裸名不得交给
 `CreateProcess` 直接解析**，必须先用 `which_on_path` 解析成绝对路径，解析不出来就拒绝。
 
@@ -706,23 +756,53 @@ cwd 里真的种一个 exe**再断言请求被拒。
 注入缺陷验证：关掉批准分支 → 4 条红；`shell=True` → 调用点断言红；退回裸名解析 →
 劫持测试红。
 
-### 2.38 外部引擎是"用户已经在跑的服务"，不是启动器的子进程
+### 2.38 多引擎通道已整条移除（2026-12-07），不要再引入
 
-**规则。** `engine_registry` 只记录 `{kind, label, base_url, model, api_key_env}`；
-**永不**安装、升级或 spawn 一个外部引擎。默认只接受回环地址
-（`LUNARSHROUD_ALLOW_REMOTE_ENGINES=1` 才放开）；`api_key_env` 必须是**环境变量名**，
-不是密钥本身。`openai_compat` 引擎**没有** `/tokenize`，因此它的 token 数必须标注为
-估算，不得输出精确外观的数字。
+> **2026-12-07 重写。** 本条此前是"引擎按协议和谁启动进程两个维度描述"，
+> 2026-12-06 还重写过一次。**现在整条能力已经移除**，用户的决定：
+> *"也许是我的追求太多了…我决定了，将语音功能与多引擎剔除，以后只做好
+> llama.cpp 的支持以及对 llm 的推理打磨。"*
 
-*为什么*：vLLM 官方文档明确写 "does not support Windows natively"，SGLang 同理；
-"一键安装"需要多 GB 下载、WSL 发行版与匹配驱动，失败信息用户无法行动，并且直接
-破坏离线承诺。而一个精确外观的 token 数会让上下文裁剪看起来有依据，实际是字符数
-猜测——用户会毫无解释地丢掉长对话的尾部。
+**规则。** 产品只支持 **llama.cpp / llama-server** 一条推理路径。具体地：
 
-*钉它的测试*：`test_engines.py`（35 条：回环策略、未知 kind 不默认、密钥名校验、
-注册表损坏容错、探测历史保留、CJK 估算、`usage_estimated` 标记，以及 2026-11-23
-审计新增的 URL/凭据/响应预算用例）；
-`backend/tests/manual_engine_e2e.py`（9/9，对着真实 HTTP 的假 OpenAI 服务）。
+1. **没有引擎注册表。** `core/engine_registry.py`、`core/engine_client.py`、
+   `api/engines.py` 全部删除；`engines.json` 不再被读，也不再被写。
+   **不要**以"只是读旧文件"为理由把它加回来——半死的注册表会让设置页
+   承诺一个没有任何代码路径会用的东西。
+2. **没有 `EngineTarget`，也没有会话级 `engine_id`。** 模型来源只有一个：
+   `ProcessManager` 里正在运行的 llama-server 实例。`/api/agent/runs` 只接受
+   `instance_id`，没有 `engine_id`。
+
+   **残留已清理（2026-12-08）**：以下三处曾把已删除的通道保留为**数据**而不是
+   代码，现已全部删除，并由门禁钉住：
+   - `backend/core/chat_store.py` 的 `PARAM_KEYS` 里的 `engine_id`
+     （它会被写进 `params_json`，跟着导出与备份走，成为"有绑定但没人读"的假事实）；
+   - `ui/src/lib/api/index.ts` 的 `ChatTarget` 的 `{ kind: 'engine' }` 分支
+     （它会拼出 `/api/engines/<id>/chat/completions`，一个没有路由的 URL，
+     失败会被读成"模型挂了"）；
+   - `ui/src/lib/agent/client.ts` 的 `engineId?` 与 `body.engine_id = ...`。
+
+   *门禁*：`test_the_multi_engine_channel_is_gone_from_every_layer` 现在除了
+   文件/路由/装配，还扫这三处的**代码形态**（先 strip 注释再匹配，否则解释
+   "已移除"的 docstring 会让正确的实现变红——§2.37 与 §2.50 都踩过这个坑）。
+   红-绿已实测：把 `body.engine_id` 加回去，该用例立刻在 2633 行变红。
+3. **语音（STT/TTS）同样移除。** `core/tts_service.py`、`api/tts.py`、
+   `VoiceTab`、`useSpeechInput`/`useSpeechOutput`、`speech_*` 与
+   `tts_gpt_sovits_*` 配置键、麦克风与朗读按钮全部删除。录音、转写、朗读、
+   连续对话都不再是本产品的功能。
+4. **`docs/ENGINES.md` 保留但只作为历史说明**，讲清楚为什么这条路被放弃；
+   任何新的引擎支持提议都必须先推翻这条决定，而不是悄悄加一个 provider。
+
+**为什么**（这是本条唯一值得记住的部分）：多引擎通道的每一层都能"看起来
+完成"——注册表有校验、客户端有测试、界面有下拉、文档有章节——但它们合起来
+仍然没有让用户能用上任何非 llama.cpp 的模型。收窄之后，同样的工程投入全部
+落在一条路径上：端口分配、启动参数、上下文裁剪、显存估算、失败诊断。
+**"支持很多引擎"不是能力，是承诺的分散。**
+
+**钉它的测试**：`test_frontend_contracts.py` 的
+`test_the_multi_engine_channel_is_gone_from_every_layer`（文件、路由、装配
+三处都要消失，同时断言 llama.cpp 那条路径仍然存在）与
+`test_the_speech_config_keys_are_gone_from_the_config_and_the_client`。
 
 ### 2.39 "不可能成功"的外部输入必须在边界处变成可读的错误，不能变成 500 或进程退出
 
@@ -1005,7 +1085,7 @@ Wikipedia 在 TLS 握手超时，而同一台机器的 `curl` 走代理返回 20
 ### 2.50 MCP 与工具目录：新增的执行通道必须复用既有守卫
 
 > 2026-11-28 新增。工具/MCP 落地后，"模型可以动手"的通道从内置工具一条扩成了
-> 三条：**内置 16 个工具**（`backend/core/agent_declarations.py` 声明 + 前端镜像
+> 三条：**内置 19 个工具**（`backend/core/agent_declarations.py` 声明 + 前端镜像
 > `ui/src/lib/ported/chatTools.ts`，两侧集合由
 > `test_frontend_contracts.py::test_the_frontend_and_backend_agree_on_the_tool_catalogue`
 > 钉住）、**MCP 服务器**（`backend/core/mcp_registry.py` 登记、
@@ -1022,11 +1102,11 @@ JSON**，PATH 会变、文件会被删。实测在 backend CWD 种一个同名 e
 spawn 重走 `which_on_path`，解析不出就拒绝；工具包执行同理复检。不信任任何
 "扫描时/保存时验过一次"的缓存。
 
-(b) **子进程环境 = `sanitized_child_env()` 打底 + 用户 env 叠加。** 用户配置的
-值赢，但 `LUNARSHROUD_*`（会话令牌）必须先被剥掉（§2.4）；工具包走
-`minimal_child_env()`（`agent_commands` 里的允许清单收紧版，实测继承环境会把
-`OPENAI_API_KEY` 泄进工具结果）。`mcp_client` 与 `tools_dir` 都不得把原始环境
-直接交给子进程。
+(b) **子进程环境 = `minimal_child_env()` 打底 + 用户 env 叠加。** 用户配置的
+值赢，但它建立在 `sanitized_child_env()` 之上，`LUNARSHROUD_*`（会话令牌）先被
+剥掉（§2.4）；工具包与 MCP 都走同一份允许清单（`agent_commands.minimal_child_env`，
+实测继承环境会把 `OPENAI_API_KEY` 泄进工具结果）。`mcp_client` 与 `tools_dir`
+都不得把原始环境直接交给子进程。
 
 (c) **HTTP 传输（sse / streamableHttp）必须 `trust_env=False` +
 `follow_redirects=False`，且回环判定独立于注册表校验。** 一次回环 RPC 不得绕道
@@ -1039,7 +1119,7 @@ spawn 重走 `which_on_path`，解析不出就拒绝；工具包执行同理复�
 （诚实披露）：`auto` / `full` 不询问是四档拨盘的定义本身（§4）。
 `disabled_auto_approve_tools` 的语义是"**连会话内免批准都不许**"：聊天执行端点
 的语义就是每次一张卡，UI 不得为这类工具提供"本会话总是允许"选项——
-`ChatPage.canSessionAllowTool` 只对 16 个静态内置工具放行，`mcp__` / `tool_`
+`ChatPage.canSessionAllowTool` 只对 19 个静态内置工具放行，`mcp__` / `tool_`
 前缀与 `web_search` / `web_fetch` 一律不提供；工作台循环里的 `allow_session`
 短路由目前仍由 `agent_batch` 的通用逻辑处理，这是披露过的边界，不是"已闭合"。
 
@@ -1082,6 +1162,15 @@ argv（模型提供的 argv 是命令注入的第一个来源）。wire 名 `too
 属于 API 服务页，工具/MCP 开关（`conversation`）属于会话与设置。每一行**只有
 一个控件高**，说明放在标签后的 `?` 里，不再有"展开说明"链接与常驻摘要行。
 
+**2026-12-05 补充：端口只允许"单次启动的高级覆盖"，host 仍不渲染。**
+`service` 作用域的 `host` 不进入启动编辑器；默认情况下请求体**不带**
+`port`/`host`，由后端按 `instance_port_start`–`instance_port_end` 自动分配。
+编辑器可以在"高级"里提供**独立 state** 的单次端口覆盖（不写入按模型记忆的
+默认值）；一旦填写，请求体与命令预览必须显示同一个 `--port`。命令预览与实际
+启动体必须共用 `withoutLauncherOwnedKeys()`（`ui/src/features/params/dependencies.ts`），
+自动分配时预览说明"自动分配（范围 X–Y）"而不是凭空显示 `--port 8080`。门禁
+钉在**调用点**，不能只测纯函数（AGENTS §2.59）。
+
 *为什么*：92 个参数各带一行摘要和一个展开链接，用户的原话是"哪怕拼命滑动鼠标，
 可能也得很长时间才能见底"。LM Studio 能在两下滑动里过完，是因为它一行一个控件、
 散文在 `?` 后面。空间不是审美问题——它决定用户会不会去调参数。
@@ -1090,8 +1179,10 @@ argv（模型提供的 argv 是命令注入的第一个来源）。wire 名 `too
 （每个 group 必须有作用域；sampling/server/agent 不得是 `launch`；
 `ctx_size`/`n_gpu_layers` 必须是 `launch`）；`ui/tests/browser/settings-and-params.spec.ts`
 （默认只有一组两个控件、采样分组不出现、单行高度 `getBoundingClientRect` ≤ 40px、
-说明在 `?` 里且"展开说明"文本为 0）；`ui/tests/permissions.test.ts` 钉住前端
-按作用域过滤的入口。
+说明在 `?` 里且"展开说明"文本为 0）；`ui/tests/launchBodyParams.test.ts`
+（自动分配不带 `--port`；显式覆盖时预览与启动体一致）、
+`test_frontend_contracts.py` 的调用点门禁；`ui/tests/permissions.test.ts` 钉住
+前端按作用域过滤的入口。
 
 ### 2.52 "按模型记住设置"存在后端，且勾选框必须双向生效
 
@@ -1133,22 +1224,71 @@ toast 带**真实** `{name}`/`{port}`。`ChatPage` 消费该 handoff，优先绑
 批准卡；`web_search` / `web_fetch` 在任何档位都返回 true。没有工作目录时仍声明
 **无需文件系统**的工具（联网、记忆、思考）。
 
-*为什么*：四档只在 `agent_registry`（一个产品里不存在的界面）被读过，聊天执行端
+*为什么*：四档此前只在已删除的 `agent_registry` 里被读过，聊天执行端
 恒用默认 `request`——设置页改档位对用户可观察的行为零影响。而"无工作目录则零
 声明"让联网搜索的图标看起来可用、点下去什么也不发生。
 
 *钉它的测试*：`test_chat_mcp_integration.py` / `test_chat_tool_loop.py`（执行门禁）、
 `ui/tests/permissions.test.ts`（四档 × 读/写/高风险/联网；无根时的声明集合）。
 
-### 2.55 壁纸只有一层图像 + 一个可选遮罩，且"可见度"就是图像 alpha
+**2026-12-08 补充：`risk` 必须来自后端，调用点不得猜。**
+
+`requiresApproval(level, {isWrite, risk, tool})` 的 `risk` 参数只有一个合法来源：
+`agent_preview.describe` 的返回值（后端跑 `command_risk` / `target_risk` 的规则表）。
+聊天页两处调用点曾把它**硬编码成 `'write'`**，后果是 `delegate` 档对
+`run_command(["python","x.py"])`（后端实测 `high`）算成"无需批准"并直接执行，
+卡片还显示"已自动执行"。用户选的是"只问高风险的"，而高风险的恰好在所有情况里
+都没问——这不是展示问题，是执行问题。
+
+现行规则：
+- **有 server preview 就用它**（`ToolBlocks` 的 `plan.risk`，来自
+  `POST /api/chat/tools/preview`）。
+- **没有就 fail-closed 用 `'high'`**（`ChatPage` 的自动执行循环在任何 preview
+  之前运行）。未知风险按高风险处理。
+- **`'write'` / `'normal'` / `'command'` 在调用点一律禁止**——它们是在断言一个
+  调用方无从知道的分类。
+
+*钉它的测试*：`test_frontend_contracts.py::test_no_call_site_guesses_the_risk_level`
+（扫 `ui/src` 里每个 `requiresApproval(` 调用，只放行 `'high'`；
+红-绿已实测：把 `plan.risk ?? 'high'` 改回 `'write'` 立刻红在 `ToolBlocks.tsx:427`）。
+
+**同一条纪律也适用于 `/api/agent/tools` 的 `requires_approval`。** 它曾经自己
+推导 `name in (WRITE_TOOLS | COMMAND_TOOLS)`，于是对 `plan_write`
+（`CONTRACT_TOOLS` 成员、但非写工具）报 `False`，与四档拨盘给出 `True` 相矛盾。
+现在它直接调 `tool_permissions.requires_approval("request", ...)` —— 目录不得
+重新计算它描述的权威。
+
+### 2.55 壁纸只有一层图像（可选遮罩/渐变），且"可见度"就是图像 alpha
 
 **规则。** `wallpaper_visibility`（0–100）直接是图像透明度；`wallpaper_fade` 用
-`mask-image` 做渐隐，**不得**再叠一层主题色渐变。`chat_background_opacity` 与
+`mask-image` 做渐隐。渐变只能作为**这一层图像的呈现或遮罩**，不得再叠一层把图像
+盖住的实心主题色画布。`chat_background_opacity` 与
 `background_whole_window` 已被取代，不得重新出现。
 
 **`wallpaper_conversation_visibility` 是同一个 alpha 的第二个取值，不是一层遮罩。**
 唯一那层图像由 `body::before` 画；会话内按该值重设它的 alpha（`App.tsx` 的
 wallpaper effect），**转写区不得挂载自己的壁纸副本或画布 scrim**。
+
+**2026-12-05 扩展：只允许"一层真相"下的渐变、缩放与首页/对话差异化。**
+恢复参考应用的观感不等于恢复第二套实现——下面四条同时成立：
+
+- **图像只有一份。** 仍是 `body::before` 的那层图；首页与对话页的差异只来自
+  `wallpaper_visibility` / `wallpaper_conversation_visibility` 两个 alpha 取值，
+  不得再出现 `BackgroundLayer`、`chat-background`、`chat-background-scrim` 或
+  任何转写区自带的图像副本。
+- **渐变是这一层的呈现，不是第二层。** 允许用 `mask-image` 的
+  `linear-gradient` 做渐隐，也允许基于主题令牌的呈现渐变；它不能是盖在图像上的
+  实心画布，也不能让同一张图在首页/对话页各自解释一套遮罩语义。
+- **缩放的映射只有一处。** `wallpaper_fit` → CSS `background-size` 由
+  `ui/src/lib/utils.ts` 的 `wallpaperBackgroundSize()` 唯一实现；
+  设置预览（`WallpaperField.tsx`）与 `App.tsx` 必须 import 它，不得各写一份
+  `switch`（此前重复实现导致预览与真实渲染不一致）。
+- **渐隐的常量只有一处。** `WALLPAPER_FADE_MASK` 同样定义在
+  `ui/src/lib/utils.ts`，`App.tsx` 与设置预览共用；不得再复制字面量。
+
+*为什么（新增视觉层）*：同一张图在首页与对话页"看起来是两张"，根因从来不是数值不够漂亮，
+而是同一组设置存在两处渲染实现。允许新增视觉层次的前提，是层次仍由**同一处**
+实现派生。
 
 *为什么*：旧渲染把同一个滑杆在两条渲染路径上解释成两种含义（"遮罩多厚"与
 "scrim 多少"），并叠了四层主题色（图像 `1-o`、恒定 46/16/46 渐变、面板 58%/
@@ -1258,6 +1398,39 @@ token，真正的守卫是 `param_builder.find_forbidden_extra_args`（`--port` 
 `security_controlled_flags()` 里，实测被拒）。把它一起剥掉是为了让"启动体不含
 启动器拥有的参数"成为一句可以按字面检查的话，而不是"除了 `extra_args` 以外"。
 
+### 2.60 条号标签必须跨 section 继承，但不得跨页
+
+**规则。** `knowledge_extract.chunk_sections` 携带"最近一次出现的条文号"跨越
+相邻 section；遇到 **`section.page` 变化必须重置**；不向前看（`第一条` 之前的
+标题/公布日期/目录保持无标签）。
+
+**为什么**：DOCX 提取把**每个段落**变成一个 section，而条号继承原先只在 section
+**内部**发生。一条法条常写成多个段落（`第X条` 起头，后面几个"款"各成一段），
+续段自成 section、开头没有条号 → `heading=None` → `find_chunks_by_article`
+（按 `heading` 过滤）永远够不到它们。2026-12-08 实测：两篇 DOCX 分别有
+**87/161** 与 **77/155** 个空标签片段，且**全部** `char_start == 0`、**全部**
+不含条号标记——`char_start == 0` 是"独立段落 section"而非"续窗口"的判据，
+正是这个判据把根因从"标题识别失败"纠正到"跨 section 未继承"。
+修复后：74/161 → **159/161**、78/155 → **152/155**（各 ~1–2% 是文首标题与目录，
+本就该无标签）。PDF 不受影响（一页一个 section，页内连续）。
+
+**换页重置不是可选项**：`_extract_pdf` 一页一个 section，把第 4 页的 `第十六条`
+带到第 5 页，会给无关文字一个自信的错误引用——比没有标签更糟。
+
+*一个测试陷阱*：第一版测试用了"单条长于一窗口"的夹具，写完**直接绿**——因为
+同一 section 内的窗口继承本来就工作。真实形态是**跨 section**，测试必须构造
+多个 `ExtractedSection`（DOCX 每段一个）才会红。红-绿实测：修复前得到
+`['第十四条', None, None, '第十五条', None]`。
+
+*边界*：这次修的是**提取**，不会改写已有索引。已有知识库必须重新「更新索引」
+或「全量重建」才获得新标签。
+
+*钉它的测试*：`test_knowledge_extract.py` 的
+`test_a_paragraph_section_inherits_the_article_from_the_previous_section`、
+`test_section_inheritance_resets_on_a_page_break`、
+`test_a_preamble_section_before_any_article_stays_unlabelled`、
+`test_a_long_article_keeps_its_label_across_every_window`。
+
 
 ## 3. 发布镜像与门禁
 `github/` 是**精选的公开镜像**，不是工作树快照。任何被镜像文件的改动，
@@ -1292,6 +1465,22 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
 `PYTHONDONTWRITEBYTECODE=1`，或在**副本**里跑；跑完无论如何都要复查门禁。
 `__pycache__` 与缓存目录不在镜像清单里，所以它们不会让"缺失/漂移"变红，
 只会从"禁用路径/隐私面"侧面炸出来——这两种红字的原因完全不同，别混淆。
+
+#### 3.1.1 不要与 `vite build` 并发跑后端测试
+
+`test_auth_coverage.py::test_the_sweep_would_catch_a_missing_guard` 会遍历**全部**
+HTTP 路由，其中静态资源路由要读 `ui/dist/index.html`；而 `vite.config.ts` 设了
+`emptyOutDir: true`，构建开始时先清空整个 `ui/dist`。两者并发就会得到：
+
+```
+RuntimeError: File at path ...\ui\dist\index.html does not exist.
+```
+
+2026-12-06 实测一次，2267 passed / 1 failed，**与代码改动无关**。判断方法很简单：
+单独重跑那条文件，如果通过就说明是并发窗口，不是回归。
+
+同样成形的是反向误判风险：看到这条红就去"修"静态资源路由，会把一个正确的
+404/SPA 回退逻辑改坏。**先确认 `ui/dist/index.html` 是否存在**，再决定要不要动代码。
 
 ### 3.2 安全扫描的 5 条路径穿越是误报，别再"修"
 
@@ -1338,6 +1527,30 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
 
 ## 4. 产品边界（不要重新提议）
 
+### 本轮（2.2.1）常设规则
+
+- **版本保持 `2.2.1`；本轮收尾时提交并推送，但不打 tag、不发布。** 2026-12-09
+  的收口动作是：重建产物 → 打包 → 提交到 `github/` 镜像并 push。**没有**打 tag、
+  没有创建 GitHub Release，所以「已发布的最近一个便携包仍是 `2.1.1`」这句话继续
+  成立，README 与 CHANGELOG 不得把本轮写成已发布。
+  更早的规则是"连提交都不做"，它在 2026-12-09 用户明确要求"打包构建并发起提交
+  v2.2.1"之后被取代——**规则跟着决定走，但这个变化要写下来**，否则下一轮会拿着
+  旧规则拒绝提交，或者反过来把"提交过"误读成"发布过"。
+- **非源码内容先隔离、验收后经用户确认再删除。** 构建产物、运行数据、重复仓库
+  副本、临时文件一律先进工作区外的隔离区并生成清单与 SHA-256。
+- **git 可用，但没有远端。** 2026-12-08 核对：`.git` 完整，`HEAD` 指向
+  `refs/heads/master`，可 `git log`（28 个提交）、可 `git diff`，但
+  `git remote -v` **为空**——没有 upstream，push 无处可去。工作树是**大范围未提交**
+  状态（约 200 个修改 + 24 个删除 + 94 个未跟踪），所以：
+  ①不要用 `git reset --hard` / `git checkout -- <file>` 做回滚，那会丢掉本轮全部
+  工作；要回滚单个文件就先复制到工作区外的隔离区并记 SHA-256。
+  ②`git commit` 会被 Mimosa 钩子拦（扫描器 `scanner_enobufs`/超时时按兼容策略
+  放行），**放行不等于安全结论**，不要据此宣称项目已审计。
+  ③提交信息不能用 `-m`（反引号会被 shell 执行），写文件用 `-F`；详见
+  `GIT_PUSH_GUIDE.md`。
+- **文档必须与代码一致。** 如果一句话只能靠改代码才能成立，文档要明确写出缺口，
+  不能把未实现的能力写成现状。
+
 - **不提供预设（2026-11-29 删除整条通道）。** 预设要求"记得保存、记得命名、记得
   选"，而 everyday case 只是"这个模型上次怎么跑的"。替代品是参数编辑器底部的
   **按模型记住设置**，存后端的 `data/model-defaults/md_<hash>.json`（跟着数据目录
@@ -1354,16 +1567,14 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
   会被判成成功）；取消用独立 marker、读取 fail-closed；镜像回退失败不得把整体判为
   终态；取消不是镜像失败。训练/图像/视频/音频生成**不做**——它们要 torch/CUDA 栈，
   会把 40 MB 便携包变成数 GB，并让离线承诺无法成立。
-- **语音（本地 STT + 系统 TTS）、内置浏览器、电脑操作**：前两项与电脑操作**已实现**
-  （2026-11-26，随 2.1.1 落地；此前这一条写的是"已列入产品范围"，读者会以为
-  还没做）。三者的形态不同，且形态本身就是边界：
-  - **语音（已实现）**：STT 交给**用户自己运行**的 OpenAI 兼容转写服务（whisper.cpp
-    server / faster-whisper-server），启动器不内置 whisper —— 本地跑它需要
-    torch/CUDA，会把 40 MB 便携包变成数 GB。录音走 `MediaRecorder` 而**不是**
-    `SpeechRecognition`（后者在 WebView2 里由微软云提供，会静默违背离线承诺）。
-    TTS 走 WebView2 自带语音，不下载模型、不联网；voice 列表必须监听
-    `voiceschanged`（Chromium 异步填充，挂载时读一次拿到的是空列表）。
-    **不要**改为内置模型。
+- **语音已移除（2026-12-07）、内置浏览器不做、电脑操作已实现**：三者形态不同，
+  且形态本身就是边界：
+  - **语音：已整条移除。** STT 与 TTS（含 GPT-SoVITS、系统 TTS、连续对话、
+    麦克风与朗读按钮、`speech_*` / `tts_gpt_sovits_*` 配置键）全部删除。
+    原因是它和多引擎一起把工程投入摊薄了（见 §2.38）：一条只能靠"用户自己先
+    跑起 whisper.cpp / GPT-SoVITS"才能用的语音通道，实际上没人能用上。
+    **不要**以"再加一个外部转写服务就行"为理由把它加回来——那句话在 2026-12-07
+    之前已经试过，结果是三套半成品。
   - **不做内置浏览器**（2026-11-26 裁定）。应用内加载任意网站要放开 CSP 的
     `frame-src`，而承载会话令牌与管理界面的正是同一个 WebView；iframe 也不行
     ——多数站点 `X-Frame-Options: DENY`。外部链接一律经
@@ -1391,7 +1602,8 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
   **四条边界在任何档位下都不变**，因为它们不是"信不信任这次运行"而是"运行模型的
   这套系统是否还完整"：①`argv[0]` 仍经 `which_on_path` 解析成绝对路径（裸名交给
   `CreateProcess` 会让**父进程**的 cwd 决定执行什么，§2.37④）；②子进程环境仍经
-  `sanitized_child_env()`；③仍不带 shell（`shell=True` 是另一种执行模型，不是
+  `minimal_child_env()`（其底层剥离 `LUNARSHROUD_*`，并按允许清单只传必要变量）；
+  ③仍不带 shell（`shell=True` 是另一种执行模型，不是
   更强的权限）；④UNC/网络共享路径仍被拒绝（那是出站连接，不属于 `full` 放宽的
   "本机哪个位置"）。未知档位**拒绝**而不是夹到最近一档。
 
@@ -1399,13 +1611,47 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
   下一次。钉它的是 `backend/tests/test_tool_permissions.py`（含"四条边界与档位
   无关"的正向断言，以及 `full` 必须真的能读授权目录外的绝对路径 —— 只测拒绝的
   套件分不清"`full` 生效"和"所有路径都被拒"）。
-- **Agent 工具 + MCP + 工具包是产品能力，边界是"默认关闭、用户配置、回环默认、
-  逐次批准"**（2026-11-28）。16 个内置工具随产品发布；MCP 服务器与工具包则
-  **永不**捆绑远端目录、**永不**自动安装——MCP 是"用户已经在跑的服务"的登记表
-  （§2.38 的同一条纪律），工具包是用户手写进数据目录的 manifest。MCP 端点默认
-  只接受回环地址；MCP 调用恒按 `high` 分级、`delegate` 档每次都问；工具包默认
-  停用、执行时复检。三条通道的执行守卫必须复用（§2.50），且不提供任何"应用内
-  浏览/安装 MCP 市场"——那会把"用户配置"变成"供应链入口"。
+- **工具与 MCP 的产品边界（2026-12-05 修订）。** 内置工具集**扩容并默认全部
+  可用**：新建会话无需逐个勾选，工具页展示的目录就是可用集；风险分级与批准档位
+  仍由后端单一真相提供。产品自有的工具目录（`DATA_DIR/tools`）**随产品预置一批
+  可直接启用的工具包**，用户也可以放入自己的 `tool.json`；执行时仍重新解析
+  `argv[0]`、复检存在性、使用 `minimal_child_env()`。
+  **MCP 保持供应链边界不变**：**永不**捆绑远端目录、**永不**自动安装、**不提供**
+  应用内市场；但补齐**本地 stdio 服务器的定义与生命周期管理**（配置、启动/停止、
+  健康检查、工具同步与失效清理、逐次审批），与参考应用的 MCP 管理能力对齐。
+  MCP 端点默认只接受回环地址；MCP 调用恒按 `high` 分级、`delegate` 档每次都问。
+  三条通道的执行守卫必须复用（§2.50），逐次批准纪律不变。
+- **GPT-SoVITS / 语音已整条移除（2026-12-07）。** 上一条曾经把"pi 与 GPT-SoVITS
+  以外部服务方式集成"写成产品边界；语音那半已经不存在——`core/tts_service.py`、
+  `api/tts.py`、`VoiceTab`、`speech_*` / `tts_gpt_sovits_*` 全部删除（见 §2.38）。
+  **不要再引用这条旧边界为语音开绿灯。**
+- **pi 集成已整条移除（2026-12-08），不要再引入。** 它经历过三个阶段，每个阶段的
+  理由不同，记下来免得被当成"还活着"：
+  1. 2026-12-06 标为 deprecated 但保留：原生循环当时已覆盖九项能力（长驻多轮、
+     工具调用、四档审批、增量流式、计划、持久化、跨刷新附着、崩溃诊断），但 pi
+     仍有 TypeScript 扩展、崩溃退避重启、多会话并发管理三样原生没有的东西。
+  2. 2026-12-07 面板停止挂载：`PiSessionPanel` 渲染在原生转写**上方**，同一窗格
+     出现两个 Agent 运行时、两种失败形态，且分不清是谁回答的。此时只删了前端入口，
+     后端原样保留。
+  3. 2026-12-08 后端一并删除。触发条件是它**正好符合上面那条"无前端入口的遗留
+     后端代码"**：`pi_enabled` 变成一个写进 `config.json` 却没人读的装饰开关，
+     `ui/src` 里**零调用点**指向 `/api/agent/pi/*`，shutdown 钩子是最后一个消费者。
+
+  删除的内容（一次改完，不留半死的注册表）：`backend/core/agent_pi_service.py`、
+  `backend/core/agent_pi_protocol.py`、`backend/api/agent.py` 里 10 条
+  `/api/agent/pi/*` 路由、`backend/api/lifecycle.py` 的 shutdown 钩子、`DEFAULT_CONFIG` 的
+  9 个 `pi_*` 键及其校验块、`ui/src/lib/api/types.ts` 的 `pi_*` 字段、i18n 的 26 个
+  `settings.pi*` / `chat.pi*` 键、两个专用测试文件。
+
+  **`chat.piBlocked` 保留**：它的文案是通用的"该工具调用已被拒绝"，原生聊天拒绝
+  工具时也在用。键名带 `pi` 是历史包袱，不是活着的集成——不要因为它去恢复其余部分。
+
+  *钉它的测试*：`test_frontend_contracts.py::test_the_pi_integration_is_gone_from_every_layer`
+  （方向已反转：原先要求 AGENTS 保留三项能力清单，现在要求整条消失，因为清单的
+  前提——"有东西可交付"——已随代码一起不存在）。
+- **没有产品价值且无前端入口的遗留后端代码要被删除，不是保留。** 删除前必须
+  给出无引用证据，并同步移除路由挂载、测试、文档与 i18n 键；仅当它属于对外协议
+  （如本地 OpenAI 兼容网关）时才保留，并写清消费者。
 - **双通道是硬要求**：既能 clone 源码自己编译，也能拿到装好即用的**免安装**
   便携包（`release/*-portable-x64.zip`）。只在一条通道上工作的改动算缺陷。
 - **不提供安装包（NSIS 已移除，2026-11-05 决定）。** 这不是"某次发版不必交"，
@@ -1528,3 +1774,368 @@ UTF-8 / UTF-16LE / UTF-16BE / latin-1 以及 gzip/zlib 容器——所以"把路
    （假绿），也会在永远等不到闪现的中间态时超时（假红）。断言要读
    `GET /api/knowledge/{id}` 的 `status` + `updated_at`，再给界面一点追上来的
    时间。本项目 2026-10-23 两条都踩到了。
+
+### 2.61 声明 / 可执行 / 可预览：三个门都要对账
+
+**规则。** 一个工具要真的能被模型用上，必须同时满足：①在
+`agent_declarations.tool_declarations()` 里；②在 `agent_tools.available_tools()`
+里；③`agent_preview.describe` 有它的分支。缺第③条时工具**声明了但永远执行不了**。
+
+**为什么**：`agent_batch` 在派发前做
+
+```python
+if not preview.get("ok"):
+    … continue          # 静默跳过，不报错
+```
+
+所以 `describe` 拒绝一个已声明的工具时，表现不是错误，而是"模型调了、什么都没发生"。
+
+2026-12-08 实测：`plan_write` 正好处于这个状态——声明里有、派发表里有、`describe`
+没有分支（`raise PreviewError("tool is not available")`）。整条 plan mode 契约
+（`plan` 事件、`state.set_plan`、审批卡）都写好了，全部跑不到。而当时
+`test_every_declared_tool_can_actually_run` 是绿的，因为它只对账①与②。
+
+*钉它的测试*：`test_agent_tools.py::test_every_declared_tool_can_be_previewed`
+（逐个拿占位参数调 `describe`，只把 "tool is not available" 算失败——分支存在但
+拒绝占位参数是合法结果）。红-绿已实测：删掉 `plan_write` 分支立刻报
+`declared tools that describe() cannot preview at all: ['plan_write']`。
+
+**一个同源的陷阱**：`plan_write` 的 preview 校验必须与 `agent_tools._plan_write`
+**逐条一致**。preview 收了 handler 会拒的输入 → 卡片批准了一个必然失败的调用；
+preview 拒了 handler 会收的输入 → 工具不可达（就是这个缺陷本身）。
+
+### 2.62 会读文件的工具不得留在 `ROOTLESS_TOOLS`
+
+**规则。** `ROOTLESS_TOOLS` 只放**不碰文件系统**的工具（思考、计划、记忆、知识库
+**查询**）。任何接受路径参数并会打开文件的工具都必须在集合之外，并在
+`agent_tools.run()` 里用 `chat_tools.path_verdict(root, path, confined=...)` 校验；
+UNC 在任何档位都拒绝。
+
+**为什么**：`ROOTLESS_TOOLS` 是"聊天执行端**跳过**授权目录检查"的名单。放错一个
+会读文件的工具进去，等于让模型在没有批准卡的情况下读任意绝对路径——因为
+`kb_manage` 的 risk 是 `write`，而 `requires_approval` 在 `delegate`/`auto` 都
+返回 `False`。
+
+**2026-12-08 实测的完整攻击链**（真 HTTP 路由、真令牌）：
+
+```
+POST /api/knowledge  → 200，建一个空库
+kb_manage(action="add", paths=["<APPDATA>/LunarShroud/config.json"])
+                     → 200，无批准卡（auto 与 delegate 都不问）
+kb_read(...)         → 200，内容含 "api_server_key": "gw-..."
+```
+
+`kb_tools.manage_knowledge` 把 `paths` 直接交给
+`knowledge_extract.collect_paths`，后者**只要求路径是绝对的**——全链路没有
+`resolve_inside`、没有 `path_verdict`、没有 root 比较。一个被提示注入的模型可以
+读完整个数据目录（`config.json`、`mcp_servers.json`、`chats.db`），而界面上写着
+"`auto` 不再询问，但路径仍限制在授权目录内"。
+
+**修法**：`kb_manage` 移出 `ROOTLESS_TOOLS`（恢复"需要授权目录"），并在
+`agent_tools.run()` 的单一入口校验每个 `paths` 项；`full` 档照常解除约束
+（`confines_to_root` 只对 `full` 返回 False），UNC 任何档位都拒。
+
+*钉它的测试*：`test_tool_surface_v2.py::test_kb_manage_cannot_read_outside_the_authorized_folder`
+（三个受限档位都拒绝且理由是 `outside-root`；`full` 档不拒绝路径——**双向断言**，
+只测拒绝的套件分不清"受限生效"和"所有路径都被拒"）。红-绿已实测：把
+`kb_manage` 加回 `ROOTLESS_TOOLS` 立刻红。
+
+**同一条纪律适用于未来任何新工具**：判断"是否需要授权目录"看它**会不会打开文件**，
+不是看它属于哪个功能模块。
+
+### 2.63 三条 spawn 通道共用同一张"禁止镜像"表
+
+**规则。** `run_command`、MCP stdio 服务器、本地工具包在解析出可执行路径后，
+都必须调用 `agent_commands.assert_executable_image()`。`argv[0]` 的解析（`which_on_path`）
+与镜像类型的拒绝是**两件事**，两条路都要过。
+
+**为什么**：`CreateProcess` 把 `.bat` / `.cmd` / `.com` / `.pif` / `.scr` 交给
+`cmd.exe`，于是 **argv 里的 `%1` / `%VAR%` 变成 shell 语法**。2026-12-08 实测：一个
+只 `echo %1` 的批处理，能从**参数里**的 payload 创建出文件。
+
+三条通道里只有 `run_command` 有这个守卫（`_reject_forbidden_image`，私有），
+`mcp_client._resolve_command` 与 `tools_dir._resolve_command` 都直接接受
+`run.bat`——而工具包的契约恰恰是"命令与参数完全由 manifest 固定，模型不提供
+argv"。shell 化让这条契约名存实亡：模型确实没提供 argv，但用户配置的参数变成了代码。
+
+`.ps1` / `.exe` 仍然通过：PowerShell 不会像 `cmd.exe` 那样展开 `%VAR%`，且产品自带的
+`folder-inventory` 包就用 powershell（固定 argv）。
+
+*钉它的测试*：`test_tools_dir.py::test_a_batch_launcher_is_refused_by_the_pack_resolver`
+与 `::test_a_powershell_launcher_is_still_accepted`（**双向**：只测拒绝的套件分不清
+"批处理被拦"和"所有脚本都被禁"）；`test_mcp_client.py` 的同类用例。
+
+### 2.64 `web_fetch` 的地址判定必须先规范化
+
+**规则。** `_is_link_local_or_metadata()` 先 `rstrip(".")`，再对 IPv6 取
+`.ipv4_mapped` 展开，**然后**才判 `169.254.0.0/16` 与 `is_link_local`。
+
+**为什么**：三种写法都能到达被拒绝的同一个地址（2026-12-08 安全审计）：
+
+| 写法 | 为什么原判定失效 |
+|---|---|
+| `http://169.254.169.254./` | `getaddrinfo` 会剥掉尾点，字符串比较不会 |
+| `http://[::ffff:169.254.169.254]/` | `ipaddress` 报 `is_link_local == False`，而 `.ipv4_mapped` 就是元数据地址 |
+| `http://metadata.google.internal./` | 主机名表精确匹配，尾点让它落空 |
+
+这是"校验器的原语与解析器的语义不一致"，不是策略选择——`getaddrinfo('169.254.169.254.')`
+返回的就是裸地址。云 VM 上这条等于"抓个网页"变"读走实例凭据"。
+
+**边界（诚实披露）**：解析器仍然**不做 DNS**（那会变成校验器发起的网络调用），
+所以 `169.254.169.254.nip.io` 这种"解析到链路本地"的主机名依然放行。要关掉它需要
+在解析时钉住 IP，无法离线验证。
+
+*钉它的测试*：`test_web_search.py::test_fetch_refuses_cloud_metadata_and_link_local_addresses`
+（四个规范化变体都拒绝；`https://example.com./page` 仍放行——修复不得退化成"拒绝
+所有带点主机名"）。
+
+### 2.65 `full` 档必须对**每一个**单路径工具生效
+
+**规则。** `agent_tools._PATH_TOOLS` 必须覆盖所有"单个 `path` 参数"的路径工具：
+`read_file` / `write_file` / `edit_file` / `list_directory` / `get_file_info` /
+`file_glob_search` / `grep_search` / `create_directory`。`move_path` 因有两个参数
+（`source`/`destination`）不在其中，需要各自的 rebase。
+
+**为什么**：`full` 的文档承诺是"模型可以命名本账户能到达的任何路径"。而
+`_PATH_TOOLS` 曾是三项，于是 2026-12-08 实测 `full` 下：
+
+```
+read_file          OK
+list_directory     REFUSED path escapes the authorized root
+get_file_info      REFUSED
+file_glob_search   REFUSED
+grep_search        REFUSED
+create_directory   REFUSED
+```
+
+这是 fail-closed（不越权），但功能残缺：选 `full` 想整理目录的用户，得到一个
+"能读写任意单文件、但列不出也搜不了也建不了目录"的模型。
+
+*钉它的测试*：`test_tool_permissions.py::TestFullLiftsEverySinglePathTool`
+（六个工具在 `full` 全部成功；在 `auto` 全部拒绝——双向，否则"修复"可能把 `auto`
+一起放开）。红-绿已实测：把集合缩回三项，六条立刻报
+`path escapes the authorized root`。
+
+### 2.66 电脑操作的阻止名单按**能力类别**补齐，不是按已知名字
+
+**规则。** `BLOCKED_PROCESS_PATTERNS` 必须覆盖四类：shell/终端宿主、WSL 与第三方
+shell、系统管理界面、凭据管理器与登录界面。
+
+**为什么**：列表是子串匹配且**优先于白名单**，所以它是"允许某个应用"之后唯一的
+防线。2026-12-08 安全审计实测下列全部 `blocked=False`：`powershell_ise.exe`、
+`pwsh-preview.exe`、`wt.exe`、`bash.exe`、`wsl.exe`、`Keeper.exe`、`NordPass.exe`、
+`RoboForm.exe`、`Enpass.exe`、`Proton Pass.exe`。
+
+**顺带发现一处注释与实现不符**：表上方的注释写着"`chrome_password` is caught by
+`password`"，而表里**从来没有 `password` 这一项**。已补上——这正是 §2.34
+"文档说 A、代码做 B"在安全列表上的形态。
+
+*钉它的测试*：`test_computer_use.py::test_the_blocked_list_covers_every_shell_and_credential_store`
+（16 个名字即使被白名单命中也不可点；四个普通应用仍可点——双向）。
+
+### 2.67 日志 handler 只能有一个挂点
+
+**规则。** `configure_file_logging` 把唯一的 `RotatingFileHandler` 挂在 **Python
+root** logger 上；`lunarshroud` / `core` / `sqlite` / `config` 与 `uvicorn.*` 只设
+`propagate=True` 与 `setLevel(NOTSET)`，**不得各自 `addHandler`**。
+
+**为什么**：2026-12-08 第三方审计 F1。原实现把同一个 handler 既挂在 `lunarshroud`
+上、又加到 Python root，然后 `_adopt_legacy_logger_names` 把 `lunarshroud.propagate`
+从 False 改回 True。于是 `main.LOGGER`（`lunarshroud.backend`）的每条消息先由父
+logger 的 handler 写一次，再冒泡到 root 被**同一个** handler 写第二次。独立进程实测：
+
+```
+'lunarshroud.backend probe
+lunarshroud.backend probe
+'
+```
+
+`backend.log` 体积与轮转速度翻倍，而日志正是用户排查"后端启动失败"的唯一线索。
+
+*钉它的测试*：`test_reliability_features.py` 的日志用例现在断言**每条消息恰好出现
+一次**（`occurrences == 1`），并覆盖 `main.LOGGER`、`core.*` 与 `uvicorn.error`
+三种来源——只断言"消息出现了"看不出重复，这正是它此前幸存的原因。
+
+### 2.68 描述工具存在的表必须三向对账
+
+**规则。** 声明表（`agent_declarations.tool_declarations()`）、执行表
+（`agent_tools.available_tools()`）与**用户可见目录**
+（`GET /api/tools/catalog` 的 `builtins`）对静态工具名必须一致。
+
+**为什么**：2026-12-08 第三方审计 F2。`plan_write` 在后两张表里都有，却没进目录——
+模型能用、界面列不出。既有门禁只做了**两两**核对（声明↔前端镜像、目录↔硬编码集合），
+第三对没有任何检查，于是遗漏被"写死正确结果"的目录测试固化成了基线。
+
+同一处还有第二个错误：`_approval_for` 按 `risk` 推导批准档位，把 `plan_write`
+（risk `normal`，但是 `CONTRACT_TOOLS` 成员）报成 `never`，与四档拨盘矛盾。现在它
+直接调用 `tool_permissions.requires_approval("request", ...)`。
+
+*钉它的测试*：`test_tools_catalog.py::test_the_three_tool_tables_agree_on_the_static_names`
+（三向集合断言）与 `::test_catalog_returns_builtins_mcp_and_dir_sections`（含
+`plan_write` 的 23 项**逐字**集合 + 其 `risk`/`approval`）。
+
+### 2.69 执行端的技能白名单必须覆盖**所有**工具类别
+
+**规则。** `POST /api/chat/tools/execute` 的 `allowed_tools` 校验必须放在**路由入口**，
+在任何按类别分派的早返回之前。声明裁剪只是"告诉模型什么可用"，不是授权。
+
+**为什么**：2026-12-08 第三方审计 F3。校验曾位于 `web_search` / `mcp__*` / `tool_*`
+三个早返回分支**之后**，于是被技能禁止的 `web_fetch` 或 `mcp__srv__tool` 仍可执行。
+红-绿实测：注掉入口校验后，被禁止的 `web_search` 返回 **200 并真的发起了网络请求**。
+
+*钉它的测试*：`test_chat_tool_loop.py::test_a_skill_allow_list_also_gates_the_network_and_mcp_branches`
+（三个类别逐一断言 400 + 正确的拒绝理由）。
+
+### 2.70 就绪挑战必须每次探测重新生成
+
+**规则。** `wait_backend_ready` 的 nonce 与由它算出的 `expected_proof` 必须在
+`while` 循环**体内**生成。
+
+**为什么**：2026-12-08 第三方审计 F8。docstring 写着"外壳每次探测生成一个新的
+256 位 nonce"，而生成调用在循环外——500 ms 间隔的所有探测共享同一挑战，同一启动
+窗口内留下应答重放面。
+
+*钉它的测试*：`test_frontend_contracts.py::test_the_readiness_probe_uses_a_fresh_nonce_per_attempt`
+（源码位置断言：`random_session_secret()` 必须出现在 `while` 之后、`readiness_proof`
+必须在它之后）。红-绿已实测：把 nonce 提到循环外，报
+`the readiness nonce is generated before the polling loop`。
+
+### 2.71 只有"不问"的档位才限制可执行文件的位置
+
+**规则。** `agent_commands.resolve_program(name, workdir, *, confined, root)` 的
+`confined` 与 `run_command` 的 `program_confined` 是**与 cwd 分离**的两个参数。
+`agent_tools.run` 只对 `auto` 传 `program_confined=True`；`request`/`delegate`
+传 False（卡片已显示完整 argv），`full` 从不限制。
+
+**为什么**：2026-12-08 三盲审 2.2。绝对路径分支原本无条件 `return candidate`，
+于是 `auto` 档能跑 `C:\Windows\System32\cmd.exe` —— 而
+`tool_permissions.confines_to_root("auto")` 返回 `True`，代码与自己的声明矛盾。
+
+**第一版修错的方向**（值得记）：把限制加在**所有**受限档位上，结果 11 条测试红，
+其中 `test_run_command_still_accepts_an_absolute_program` 用 `sys.executable` 跑
+`print('ok')` —— **那是正常用途，不是攻击**。语义分层是：`request`/`delegate`
+的卡片把完整 argv 摆给用户看，root 外的解释器/脚本是"看着批准的选择"；只有
+`auto` 一张卡都没有。
+
+*已知缺口（诚实披露）*：**裸名不受此限制**。`which_on_path("cmd.exe")` 仍解析到
+System32，因为 `git`/`python` 与所有系统工具都靠裸名。所以 `auto` 档仍可用裸名
+执行 shell 类程序；要关掉需要一份"可运行名字"白名单，那是另一个功能。
+
+*钉它的测试*：`test_tool_permissions.py` 的 `TestFullLiftsEverySinglePathTool`
+与 `test_agent_tools.py` 的绝对程序用例；`agent_preview._command_plan` 与执行侧
+共用 `resolve_program`，卡片与进程不会就同一调用给出相反答案。
+
+### 2.72 MCP 预览必须给出 `mcp_tool` 与 dict 型 `arguments`
+
+**规则。** `agent_preview._mcp_plan` 必须同时输出 `mcp_tool`（真实工具名）与
+**dict 型** `arguments`；卡片用的截断字符串放在 `arguments_preview`。
+
+**为什么**：`agent_approvals.approval_scope` 正是从这两项构造会话级许可的身份
+（`mcp=<server>/<tool>` + `args=<json>`）。2026-12-08 三盲审 2.1 实测：预览给的
+`arguments` 是截断**字符串**、`mcp_tool` 缺失，于是 scope 退化成 `mcp=<server>/`
+—— **同一服务器上的所有工具共享一个许可**，一次"本会话允许"覆盖全服务器。
+
+同一次审计还发现 `mcp_tools.auto_approve_blocked`（`disabled_auto_approve_tools`
+的读取者）**全后端只有定义、零调用**：那个设置只影响 UI 与测试。`agent_batch`
+现在会调用它，并**绕过 `session_allows` 短路** —— 否则"连会话内免批准都不给"
+仍然会被上一次会话许可跳过。
+
+*钉它的测试*：`test_mcp_tools.py` 的 `auto_approve_blocked` 用例，
+`test_agent_tools.py` 的 `test_session_approval_for_a_command_includes_its_arguments`。
+
+### 2.73 技能白名单必须在**服务端**按会话解析
+
+**规则。** `POST /api/chat/tools/execute` 的 `allowed_tools` 不得只从请求体读。
+请求体给了就当作**收窄**请求；没给就从 `conversation_id` → `params.skill_id` →
+技能白名单解析。库不可用或会话不存在时返回 `None`（无限制），但那是既有的
+"没有技能"语义，不是"校验被跳过"。
+
+**为什么**：2026-12-08 三盲审里两个审计员从不同角度独立触及同一缺口 —— 后端
+`body.get("allowed_tools")` 恒为 `None`（前端 `executeTool` 的类型里根本没有这个
+字段，`ui/src` 里该词只出现在技能编辑器），所以校验是**死代码**；而即便前端发了，
+那也等于把授权决定交给客户端。
+
+红-绿实测：注掉服务端解析后，被技能禁止的 `run_command` 返回 **200 并真的执行**
+（响应里的 argv 能看到实际跑起来的 `echo.EXE`）。
+
+*钉它的测试*：`test_chat_tool_loop.py::test_the_skill_allow_list_is_resolved_on_the_server`
+（请求体**故意不带** `allowed_tools`，断言 400 + 技能拒绝文案）与
+`::test_a_skill_allow_list_also_gates_the_network_and_mcp_branches`（三个类别）。
+
+### 2.74 "读不到"不是"通过" —— 身份/版本读不出来的产物必须拒绝打包
+
+**规则。** 打包脚本里每一道"读产物里的某个标识再比一比"的检查，都必须把
+**读不到**处理成失败，而不是 `print` 一行 note 然后继续。具体到
+`tools/package_portable.py`：`read_launcher_file_version()` 返回空串（文件是空的、
+不是合法 PE、`GetFileVersionInfoSizeW` 返回 0）时，必须 `return 4` 拒绝打包。
+
+**为什么**：2026-12-09 实测踩到。仓库根的 `LunarShroud.exe` 是一个 **0 字节**
+文件（12-08 13:41 的一次部署残留），而当时的代码是：
+
+```python
+if embedded and not versions_equivalent(embedded, VERSION):
+    return 4            # 只有"读到了但不一致"才拒绝
+if not embedded:
+    print("note: could not read ...; skipping that check")   # 读不到就继续
+```
+
+于是 `path.exists()` 为真、版本读不出、检查被跳过 —— 一个 0 字节的壳会被原样
+写进 zip，而包名、条目数、大小、SHA-256 四项"检查"全部正常。这正是本仓库
+反复出现的形态：**校验写成了"能比对时才比对"**，而最需要拦住的恰恰是比对
+不了的那份输入。
+
+同一条纪律适用于所有同类检查：`sha256` 读文件失败、`zip` 里某条目读不出、
+`GGUF` 头解析失败（§2.6 已按"返回 None 让调用方跳过"处理，那是**扫描**语义，
+不是**打包**语义），处理方向都必须是"拒绝这次发布"，不是"跳过这一项"。
+
+**一个测试陷阱**：当时已有的两条断言（`"stale launcher" in source`、
+`re.search(r"return\s+4")`）**都活在另一条分支里**，所以 fail-open 的那两行
+代码能让测试全绿。要钉住一条分支，断言必须落在**那条分支的代码形态**上：
+`assert "skipping that check" not in source` 才是真正指向缺陷的断言。
+
+*钉它的测试*：`test_packaging_version_source.py::test_packager_refuses_a_launcher_whose_version_cannot_be_read`
+（红-绿已实测：把旧的 `if not embedded: print(...)` 两行放回去，该用例立刻在
+`'skipping that check' not in source` 上变红；恢复后 15 passed）。
+
+### 2.75 一轮对话的渲染单位是"运行段"，不是"每次调用一张卡"
+
+**规则。** 助手回合里的**思考 + 工具调用 + 空白文本**是一个连续的 *run*；只有
+**非空正文**才结束它。一个 run 渲染成**一个**可折叠块，块头给出摘要
+（`思考了 1s · 6 calls · kb_search × 3 · …`）。规则实现在
+`ui/src/features/chat/turnSegments.ts` 的一个纯函数里，只此一处。
+
+四条配套约束：
+
+1. **需要决定时不得折叠。** run 内只要有一个调用在等 Allow/Deny，块**强制展开**
+   并说明有几个待决定。把按钮折进头部等于把这一轮唯一被阻塞的交互藏起来。
+2. **有结果的调用不再问。** 结果行存在就没有问题要回答，审批卡不再为该调用渲染。
+   曾经的形态是"该调用被拒绝"（来自 preview 的 `plan.ok`）与绿色 `ok`（来自
+   `result.ok`）并排出现——两个独立判断各说各话，读者无法调和。
+3. **结果状态必须持久化。** `role:'tool'` 行只存 `content` 时，重载后
+   `ChatThread` 无从判断成败，于是**硬编码成 `ok: true`**，一次拒绝在重开之后变成
+   绿色的成功。现在写成 `stats.ok`；早于这次改动的行没有这个标志，显示中性"未知"，
+   **不臆断**。
+4. **`role:'tool'` 行不单独渲染。** 它的内容已经在拥有该调用的 run 里，两边都画
+   会把每个结果打印两次。唯一例外是"请求它的助手行已不在转写里"（消息被删、或
+   project run 的助手行 `stats` 为空）——那些保留自己的折叠行，否则内容不可达。
+
+**为什么**：2026-12-09 用户对着 5 张截图说"对话界面我不满意"。实测同一个提问产生
+6 次 `kb_search`，旧实现渲染成 6 张全宽卡片、每张 `JSON.stringify(args, null, 2)`，
+约 140 行 JSON 夹在问题与回答之间，回答被挤出屏幕。**这不是审美问题，是信息的
+组织方式错了**：转写本来说的是"模型想→做→再想→说"，却按"每次调用一个盒子"画。
+
+**JSON 是 fallback，不是默认。** 每种工具应有自己的视图（`kb_search` → 文件名/页码/
+条文；`read_file` → 路径头 + 内容；`web_search` → 标题 + 域名）。`run_command`
+**故意没有**命令行视图：把 argv 排成 shell 字符串会诱导人复制回终端，而引号语义
+不同，且执行端从不用 shell（§2.37）。
+
+**这些视图只负责显示。** 风险、权限、路径约束一律来自 `agent_preview.describe`
+——执行端用的**同一份**实现（§2.54）。视图不得重算。
+
+*钉它的测试*：`ui/tests/turnSegments.test.ts`（12 条：空白 delta 不切段、答案后
+起新段、纯调用回合、纯思考回合、key 稳定性）；`ui/tests/browser/a11y.spec.ts`
+覆盖双主题对比度；`test_ui_tokens.py` 442 条覆盖新增的 `--tool-run-bg` /
+`--tool-run-border` 与 shimmer 的令牌化渐变。视觉验收脚本
+`ui/tests/visual/chat-transcript-preview.mjs` 用真实后端播种同样的回合并断言
+`runs: 1, runCalls: 6, kbHits: 3`。
+

@@ -1,0 +1,11 @@
+{
+  "name": "folder-inventory",
+  "description": "列出本工具包目录里的文件（名称、字节数、修改时间），按大小降序。把要检查的文件放进这个目录后调用；命令与参数固定，不接受模型传参。",
+  "command": "powershell",
+  "args": [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    "Get-ChildItem -File | Sort-Object Length -Descending | Select-Object Name,Length,LastWriteTime | Format-Table -AutoSize"
+  ]
+}

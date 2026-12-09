@@ -280,6 +280,47 @@ def _sequential_thinking_declarations() -> list[dict[str, Any]]:
     ]
 
 
+def _plan_declarations() -> list[dict[str, Any]]:
+    """The plan-mode tool.
+
+    Distinct from `sequential_thinking`, and the description says so: thinking is how
+    the model reasons, a plan is what the **user** approves. The reference workbenches
+    all have this step, and its absence is why "the agent did seven things I did not
+    ask for" was possible — the loop acted as it thought, with no artifact the human
+    could look at first.
+    """
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "plan_write",
+                "description": (
+                    "在工作台里提交一份可执行的计划（目标 + 有序步骤），交用户批准后再执行。"
+                    "用于任务需要多个步骤、多轮工具调用时；简单问题不要调用。"
+                    "与 sequential_thinking 不同：那个是模型自己的推理草稿，这个是给用户看的契约。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "goal": {
+                            "type": "string",
+                            "description": "这次任务要达成的一句话目标",
+                        },
+                        "steps": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "maxItems": 40,
+                            "description": "按执行顺序排列的步骤；每步一句具体的动作",
+                        },
+                    },
+                    "required": ["steps"],
+                },
+            },
+        }
+    ]
+
+
 def _memory_declarations() -> list[dict[str, Any]]:
     return [
         {
@@ -341,6 +382,158 @@ def _memory_declarations() -> list[dict[str, Any]]:
     ]
 
 
+def _knowledge_declarations() -> list[dict[str, Any]]:
+    """本地知识库工具（与 Cherry Studio 的 ``kb_*`` 同名同职责）。
+
+    它们全部**不碰授权目录**：数据在 ``DATA_DIR/knowledge.db``，与聊天记忆
+    一样属于启动器自己的存储。因此它们是无根工具，默认对每一个会话可用。
+
+    ``kb_search`` 默认走关键词（纯 SQLite 读），``semantic=true`` 才复用知识库
+    页面同一条嵌入服务路径——一个读工具不该在每次调用时悄悄拉起一个
+    ``llama-server``。``kb_manage`` 是唯一的写工具，按逐次批准处理。
+    """
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "kb_list",
+                "description": (
+                    "列出本地知识库；传入 base_id 时改为列出该库的文档清单。"
+                    "文档清单里的 document_id 可交给 kb_read，base_id 可交给 kb_search。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "base_id": {
+                            "type": "string",
+                            "description": "可选：只展开这一个知识库的文档清单。",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "最多返回多少项（库最多 50，文档最多 200）。",
+                        },
+                    },
+                    "required": [],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "kb_search",
+                "description": (
+                    "在本地知识库中检索。默认关键词检索（快速、不启动模型）；"
+                    "semantic=true 时改用该库配置的嵌入模型做语义检索，失败会退回关键词。"
+                    "命中带 base_id / document_id，可继续用 kb_read 读全文。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "检索关键词或问题（最多 500 字符）。",
+                        },
+                        "base_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "要检索的知识库 id；省略表示检索全部本地知识库。",
+                        },
+                        "semantic": {
+                            "type": "boolean",
+                            "description": "是否使用语义检索（默认 false，仅关键词）。",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "最多返回多少条命中（1..20，默认 8）。",
+                        },
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "kb_read",
+                "description": (
+                    "读取知识库中一篇已索引文档的正文，支持按字符分页；"
+                    "content 未读完时 next_char_start 是下一页的起点。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "base_id": {"type": "string", "description": "知识库 id。"},
+                        "document_id": {
+                            "type": "string",
+                            "description": "文档 id（来自 kb_list / kb_search 的命中）。",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "文档的原始路径（与 document_id 二选一）。",
+                        },
+                        "char_start": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "起始字符偏移（0 起）。",
+                        },
+                        "char_end": {
+                            "type": "integer",
+                            "description": "结束字符偏移（不含）；省略则最多读 20000 字符。",
+                        },
+                    },
+                    "required": ["base_id"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "kb_manage",
+                "description": (
+                    "管理本地知识库：create（新建库，需 name）/ add（把绝对路径的文件导入库，"
+                    "需 paths）/ delete（按 document_ids 删除文档）/ refresh（重建索引）。"
+                    "这是会修改知识库数据的写操作，逐次批准。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["add", "create", "delete", "refresh"],
+                            "description": "要执行的管理动作。",
+                        },
+                        "base_id": {
+                            "type": "string",
+                            "description": "目标知识库 id（create 之外都需要）。",
+                        },
+                        "name": {
+                            "type": "string",
+                            "description": "action=create：新知识库的名称。",
+                        },
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "action=add：要导入的绝对文件路径（最多 20 个）。",
+                        },
+                        "document_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "action=delete：要删除的文档 id（最多 50 个）。",
+                        },
+                        "force": {
+                            "type": "boolean",
+                            "description": "action=refresh：是否强制重建全部文档索引。",
+                        },
+                    },
+                    "required": ["action"],
+                },
+            },
+        },
+    ]
+
+
 def tool_declarations(
     *,
     web_search_enabled: bool = False,
@@ -384,7 +577,9 @@ def tool_declarations(
     declarations.extend(_write_declarations())
     declarations.extend(_command_declarations())
     declarations.extend(_sequential_thinking_declarations())
+    declarations.extend(_plan_declarations())
     declarations.extend(_memory_declarations())
+    declarations.extend(_knowledge_declarations())
     if web_search_enabled:
         from core import web_fetch, web_search
 
@@ -398,6 +593,12 @@ def tool_declarations(
 
         if get_config().get("mcp_enabled"):
             declarations.extend(mcp_tools.mcp_tool_declarations(list(mcp_server_ids)))
+            # MCP resources are a second half of the protocol (tools are the
+            # first). They are only meaningful while at least one server is bound
+            # and the global gate is open, and their names are static — the
+            # per-request server scope is the `server_ids` argument / the
+            # conversation binding, not a wire-name fragment.
+            declarations.extend(mcp_tools.mcp_resource_declarations())
     if include_packs:
         from core import tools_dir
 

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 import sys
 import time
@@ -114,12 +115,19 @@ def test_disabled_gateway_answers_503_not_404(monkeypatch, tmp_path):
     assert "disabled" in response.json()["detail"].lower()
 
 
-def test_empty_key_does_not_require_authorization(monkeypatch, tmp_path):
+def test_empty_key_refuses_to_serve(monkeypatch, tmp_path):
+    """空密钥 = 拒绝服务，**不是**"仅本机、不校验"。
+
+    这条断言在 2026-12 被有意反转：旧测试钉住的是"空密钥放行"，而那正是
+    审计 finding 1。网关把用户的对话数据交给调用方，Windows 回环端口又不按
+    用户隔离，所以空密钥只能意味着"服务不可用"。改成 503 也保证客户端能
+    区分"配置缺失"与"凭据错误"。
+    """
     _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key="")
     _patch_pm(monkeypatch, [FakeInstance()])
     response = _client().get("/v1/models")
-    assert response.status_code == 200
-    assert [item["id"] for item in response.json()["data"]] == ["D:/models/demo.gguf"]
+    assert response.status_code == 503
+    assert "api_server_key" in response.json()["detail"]
 
 
 def test_non_empty_key_rejects_missing_or_wrong_bearer(monkeypatch, tmp_path):
@@ -145,15 +153,16 @@ def test_x_api_key_header_is_also_accepted(monkeypatch, tmp_path):
     assert response.status_code == 200
 
 
-def test_authorization_beats_an_empty_key_rule(monkeypatch, tmp_path):
-    """密钥为空时不校验 —— 这是**本机默认**的明示行为，不是漏洞。
+def test_an_empty_key_cannot_be_bypassed_with_any_bearer(monkeypatch, tmp_path):
+    """带着任意 Bearer 也不能绕过"空密钥 = 不服务"。
 
-    钉住它是为了让"哪天把默认改成必须配置密钥"这件事必须先改这条测试，
-    而不是悄悄发生。
+    旧版本把空密钥当成不校验，于是任何头都能通过；现在先看配置是否可用，
+    再看头。两条断言都要在，否则"永远 401/503"也能让第一条测试变绿。
     """
     _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key="")
     _patch_pm(monkeypatch, [FakeInstance()])
-    assert _client().get("/v1/models", headers={"Authorization": "Bearer anything"}).status_code == 200
+    for headers in ({}, {"Authorization": "Bearer anything"}, {"x-api-key": "anything"}):
+        assert _client().get("/v1/models", headers=headers).status_code == 503
 
 
 def test_cross_origin_without_allowlist_is_refused(monkeypatch, tmp_path):
@@ -162,9 +171,18 @@ def test_cross_origin_without_allowlist_is_refused(monkeypatch, tmp_path):
     网关把用户的对话数据交出去，一个随便的网页不该能读它。这条与
     "空清单 = 放行所有"是两个相反的默认，所以必须有测试钉住选的是哪个。
     """
-    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_cors_origins="")
+    _use_config(
+        monkeypatch,
+        tmp_path,
+        api_server_enabled=True,
+        api_server_key=TEST_KEY,
+        api_server_cors_origins="",
+    )
     _patch_pm(monkeypatch, [FakeInstance()])
-    response = _client().get("/v1/models", headers={"Origin": "https://evil.example"})
+    response = _client().get(
+        "/v1/models",
+        headers={"Origin": "https://evil.example", "Authorization": f"Bearer {TEST_KEY}"},
+    )
     assert response.status_code == 403
     assert "cross-origin" in response.json()["detail"].lower()
 
@@ -174,16 +192,20 @@ def test_listed_origin_is_echoed_back(monkeypatch, tmp_path):
         monkeypatch,
         tmp_path,
         api_server_enabled=True,
+        api_server_key=TEST_KEY,
         api_server_cors_origins="https://app.local, http://localhost:3000",
     )
     _patch_pm(monkeypatch, [FakeInstance()])
-    response = _client().get("/v1/models", headers={"Origin": "http://localhost:3000"})
+    response = _client().get(
+        "/v1/models",
+        headers={"Origin": "http://localhost:3000", "Authorization": f"Bearer {TEST_KEY}"},
+    )
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
 
 
 def test_models_lists_only_running_instances(monkeypatch, tmp_path):
-    _use_config(monkeypatch, tmp_path, api_server_enabled=True)
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
     _patch_pm(
         monkeypatch,
         [
@@ -191,7 +213,9 @@ def test_models_lists_only_running_instances(monkeypatch, tmp_path):
             FakeInstance(inst_id="dead", model="D:/m/b.gguf", status="stopped"),
         ],
     )
-    data = _client().get("/v1/models").json()["data"]
+    data = _client().get(
+        "/v1/models", headers={"Authorization": f"Bearer {TEST_KEY}"}
+    ).json()["data"]
     assert [item["id"] for item in data] == ["D:/m/a.gguf"]
 
 
@@ -225,7 +249,7 @@ def test_chat_completions_normalizes_through_the_shared_chat_pipeline(monkeypatc
     """
     import main
 
-    _use_config(monkeypatch, tmp_path, api_server_enabled=True)
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
     _patch_pm(monkeypatch, [FakeInstance()])
     seen: dict = {}
 
@@ -265,6 +289,7 @@ def test_chat_completions_normalizes_through_the_shared_chat_pipeline(monkeypatc
 
     response = _client().post(
         "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
         json={"model": "demo.gguf", "messages": [{"role": "user", "content": "hello"}]},
     )
     assert response.status_code == 200
@@ -340,7 +365,7 @@ def test_embedding_instances_are_not_offered_as_chat_models(monkeypatch, tmp_pat
     它们也是 llama-server，但 `/v1/chat/completions` 会 400；把它们当可对话
     模型暴露出去，用户只会看到一个无法解释的失败。
     """
-    _use_config(monkeypatch, tmp_path, api_server_enabled=True)
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
     embedding = FakeInstance(inst_id="emb", model="D:/m/embed.gguf", status="running")
     embedding.params["embeddings"] = True
     _patch_pm(
@@ -354,7 +379,9 @@ def test_embedding_instances_are_not_offered_as_chat_models(monkeypatch, tmp_pat
             ),
         ],
     )
-    data = _client().get("/v1/models").json()["data"]
+    data = _client().get(
+        "/v1/models", headers={"Authorization": f"Bearer {TEST_KEY}"}
+    ).json()["data"]
     ids = [item["id"] for item in data]
     assert ids == ["D:/m/chat.gguf"], f"non-chat instances leaked into /v1/models: {ids}"
 
@@ -392,7 +419,7 @@ def test_a_busy_port_is_reported_instead_of_killing_the_process(monkeypatch, tmp
 
     from api import gateway
 
-    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key="")
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
 
     holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     holder.bind(("127.0.0.1", 0))
@@ -419,7 +446,7 @@ def test_the_gateway_refuses_an_oversized_body(monkeypatch, tmp_path):
     """
     from api import gateway
 
-    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key="")
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
     client = TestClient(gateway.create_gateway_app())
 
     oversized = {
@@ -433,11 +460,43 @@ def test_the_gateway_refuses_an_oversized_body(monkeypatch, tmp_path):
     assert "too large" in response.text
 
 
+def test_gateway_manager_refuses_to_start_when_the_key_is_empty(monkeypatch, tmp_path):
+    """配置了"开启"但密钥为空时，服务不能启动（审计 finding 1）。
+
+    只把数据面请求改成 503 还不够：端口若照常监听，状态页会显示"运行中"，
+    用户看不到真正原因。`apply()` 与 `start()` 两层都必须拒绝，因为
+    `start()` 也可能被直接调用。
+    """
+    import socket
+
+    from api import gateway
+
+    cfg = _use_config(
+        monkeypatch, tmp_path, api_server_enabled=True, api_server_key=""
+    )
+    manager = gateway.GatewayManager()
+    asyncio.run(manager.apply(cfg))
+    assert manager.running is False
+    assert "api_server_key" in manager.error
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    direct = gateway.GatewayManager()
+    asyncio.run(direct.start(port))
+    try:
+        assert direct.running is False
+        assert "api_server_key" in direct.error
+    finally:
+        asyncio.run(direct.stop())
+
+
 def test_the_request_log_bounds_attacker_controlled_fields(monkeypatch, tmp_path):
     """F6: `model` is echoed from the request body into a polled log."""
     from api import gateway
 
-    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key="")
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
     gateway.record_request(
         time.time(),
         method="POST",
@@ -451,3 +510,174 @@ def test_the_request_log_bounds_attacker_controlled_fields(monkeypatch, tmp_path
     assert len(entry["model"]) <= gateway.LOG_FIELD_CHARS
     assert len(entry["error"]) <= gateway.LOG_FIELD_CHARS
     assert len(entry["path"]) <= gateway.LOG_FIELD_CHARS
+
+
+# ---------------------------------------------------------------------------
+# Tool calls on the non-streaming path.
+# ---------------------------------------------------------------------------
+
+# The exact chunks llama-server sends for one function call: `id`/`name` arrive
+# once, `arguments` is split in the middle of the JSON string. This is the shape
+# a standard OpenAI SDK posts `stream: false` for.
+_TOOL_CALL_EVENTS = [
+    {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_abc123",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": ""},
+                        }
+                    ]
+                },
+                "finish_reason": None,
+            }
+        ]
+    },
+    {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "function": {"arguments": '{"city":'}}
+                    ]
+                },
+                "finish_reason": None,
+            }
+        ]
+    },
+    {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "function": {"arguments": '"Paris"}'}}
+                    ]
+                },
+                "finish_reason": None,
+            }
+        ]
+    },
+    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+]
+
+
+def _sse_lines(events):
+    return ["data: " + json.dumps(event) for event in events] + ["data: [DONE]"]
+
+
+def _open_fake_upstream(monkeypatch, upstream):
+    import main
+
+    async def fake_open(inst, payload):
+        return _FakeClient(), upstream
+
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+
+
+class _FakeClient:
+    async def aclose(self):
+        return None
+
+
+def test_non_streaming_response_preserves_tool_calls(monkeypatch, tmp_path):
+    """Regression: the SSE aggregation dropped `tool_calls` entirely.
+
+    The gateway always talks to llama-server over SSE and re-assembles a JSON
+    response when the client asked for ``stream: false``. The old aggregation
+    only copied ``content``/``reasoning_content``, so a function-calling reply
+    came back with ``finish_reason: "tool_calls"`` and **no calls to execute** —
+    every non-streaming OpenAI client was broken while streaming (pi) worked.
+    """
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance()])
+
+    class FakeUpstream:
+        status_code = 200
+
+        async def aiter_lines(self):
+            for line in _sse_lines(_TOOL_CALL_EVENTS):
+                yield line
+
+        async def aclose(self):
+            return None
+
+    _open_fake_upstream(monkeypatch, FakeUpstream())
+
+    response = _client().post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={
+            "model": "demo.gguf",
+            "messages": [{"role": "user", "content": "weather in Paris?"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    choice = response.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    # Verbatim: id, type and the reassembled function name/arguments must match
+    # what the upstream streamed, split fragments joined back together.
+    assert choice["message"] == {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_abc123",
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "arguments": '{"city":"Paris"}',
+                },
+            }
+        ],
+    }
+
+
+def test_streaming_response_is_still_an_unmodified_passthrough(monkeypatch, tmp_path):
+    """The streaming path must stay byte-for-byte: pi depends on it.
+
+    Fixing the aggregation must not route streaming through the new merge code —
+    that would re-serialise SSE and change ids/timestamps clients already parse.
+    """
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance()])
+
+    raw = ("\n\n".join(_sse_lines(_TOOL_CALL_EVENTS)) + "\n\n").encode("utf-8")
+
+    class FakeUpstream:
+        status_code = 200
+
+        async def aiter_bytes(self):
+            yield raw
+
+        async def aclose(self):
+            return None
+
+    _open_fake_upstream(monkeypatch, FakeUpstream())
+
+    response = _client().post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={
+            "model": "demo.gguf",
+            "messages": [{"role": "user", "content": "weather in Paris?"}],
+            "stream": True,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.content == raw
