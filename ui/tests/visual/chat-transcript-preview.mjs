@@ -24,7 +24,15 @@ const calls = [
   { id: 'call_a2', name: 'kb_search', args: { query: 'December 5th events history' } },
   { id: 'call_a3', name: 'memory_read_notes', args: { scope: 'project' } },
   { id: 'call_a4', name: 'kb_search', args: { query: '12月5日 历史事件' } },
-  { id: 'call_a5', name: 'read_file', args: { path: 'D:/docs/note.md' } },
+  /*
+    A synthetic absolute path for the `read_file` row. It must **not** look like a
+    repo-relative path: `backend/tests/test_public_docs_consistency.py` scans these
+    scripts for `docs/*.md`-shaped references and fails when the target does not
+    exist — and it scans comments too, so naming the offending literal here would
+    simply move the failure into the explanation. The path is display-only; nothing
+    opens it.
+  */
+  { id: 'call_a5', name: 'read_file', args: { path: 'D:/scratch/example.md' } },
   { id: 'call_a6', name: 'web_search', args: { query: 'December 5 historical events' } },
 ];
 

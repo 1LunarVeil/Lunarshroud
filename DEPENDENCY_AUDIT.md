@@ -1,6 +1,36 @@
 # Dependency Audit Baseline
 
-Audit date: 2026-08-17 (baseline) · revalidated: 2026-09-19, 2026-10-17.
+Audit date: 2026-08-17 (baseline) · revalidated: 2026-09-19, 2026-10-17, 2026-12-10.
+
+## Rust — three vulnerabilities fixed 2026-12-10
+
+`cargo audit --file src-tauri/Cargo.lock` failed on the 2026-12-09 push with
+**three** vulnerabilities, all in `serde_json 1.0.151`:
+
+| Advisory | Title | Fixed in |
+| --- | --- | --- |
+| RUSTSEC-2026-0659 | Deserialization of `bool` in a map key can produce non-UTF-8 error message | ≥ 1.0.156 |
+| RUSTSEC-2026-0649 | Deserializing `RawValue` from Map skips JSON validation | ≥ 1.0.157 |
+| RUSTSEC-2026-0650 | Parsing `Value` from untrusted input can overflow stack | ≥ 1.0.157 |
+
+`serde_json` is a **direct** dependency (`src-tauri/Cargo.toml`), so this was a
+lockfile update rather than an upstream wait. `cargo update -p serde_json -p serde
+-p serde_core -p serde_derive -p pin-project-lite` moved:
+
+- `serde_json` 1.0.151 → **1.0.157** (clears all three)
+- `serde` / `serde_core` / `serde_derive` 1.0.229 → **1.0.230** and
+  `pin-project-lite` 0.2.17 → **0.2.19** — the previous versions were **yanked**,
+  which `cargo audit` reports separately.
+
+Re-audited after the update: **0 vulnerabilities**, 9 allowed warnings. The Rust
+test suite passes against the new lockfile (`cargo test --lib` → 30 passed).
+
+The 9 warnings are: `chrono` unmaintained, `proc-macro-error` unmaintained, five
+`unic-* 0.9.0` crates (unmaintained, pulled in on Windows via Tauri's
+`urlpattern`), `glib 0.18.5` unsound (Linux-only — not in the Windows graph), and
+`tokio 1.53.1` (`AsyncFd::new` I/O-safety, which this launcher never calls: it only
+uses `tokio::sync`). None is a reachable vulnerability here; all are recorded
+rather than suppressed, and the weekly scheduled workflow re-reads them.
 
 ## Python
 

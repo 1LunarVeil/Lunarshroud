@@ -41,7 +41,7 @@ Agent 工具（19 个内置 + 联网 2 个 + MCP 服务器 + 本地工具包）�
 | `src-tauri/build.rs` | 把 onedir 后端整棵复制成 sidecar | 见 §2.15 |
 | `tools/` | **不发布**的运维/调试脚本：`check_release_mirror.py`、`dev_backend.py`、`package_portable.py`、`Publish-PortableRuntime.ps1` | 见 §3.2 |
 | `github/` | **生成的**公开镜像（精选，不是工作树快照） | 手改会被 `--apply` 覆盖，见 §3 |
-| `release/` `data/` `ui/dist/` `logs/` `tmp/` `study/` `webview2-data/` `src-tauri/target/` `backend/{build,dist,_internal,backend.exe}` `LunarShroud.exe` | 构建产物与运行数据，全部已被 `.gitignore` 忽略 | 不得当源码读、不得提交、不得镜像 |
+| 构建产物与运行数据：`LunarShroud.exe`（根目录部署对）、`backend/{build,dist,_internal,backend.exe}`、Cargo 的 target 目录、`ui/dist/`、`release/`、`data/`、`logs/`、`tmp/`、`study/`、`webview2-data/` | 构建输出，全部已被 `.gitignore` 忽略 | 不得当源码读、不得提交、不得镜像。**这些目录在干净检出里本来就不存在**——本行是在列举"可能出现但不属于源码"的路径，不是让读者去找它们 |
 
 **文档漂移已修（2026-12-08）。** `docs/ARCHITECTURE.md` 的 "Inference engines"
 块与 network-egress 条目、`docs/README.md` 的 `ENGINES.md` 索引行、`README.md`

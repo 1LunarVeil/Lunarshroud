@@ -106,8 +106,8 @@ embedded UI bundle now includes the lazily-loaded mermaid chunk.
 | Fact | Value |
 | --- | --- |
 | Portable zip | **150 entries**, 40,732,059 B (38.8 MiB) |
-| Zip SHA-256 | `7866cc801b0d518673668f7904de4c8edaa11c0cd41280e7c21dc4bd5ef04481` |
-| Launcher SHA-256 | `137248530d844bb6f5e4a8f1d170fec96bbbd4b609723fff133e6c475471f13c` |
+| Zip SHA-256 | `81f78cf8e358d55ae01ab00c64c225c3b1b954552ff4cdc68e67e1f7e8fc097f` |
+| Launcher SHA-256 | `4cf06104cbed26242fcadc5723a46d225bda0bdd15b49e43faa31100f89d476c` |
 | `backend.exe` SHA-256 | `e3ed2b86d3f59dd476e5bf1ce7e0ddb19dc065906cc9c8bb39da99d14a8c2c39` |
 | `_internal` | 144 files (70 top-level + 17 directories) |
 | Toolchain | Python 3.11.9, PyInstaller 6.21.0, numpy 2.4.6, Rust 1.97.1 |
