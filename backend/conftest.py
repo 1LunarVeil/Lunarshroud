@@ -96,9 +96,18 @@ def pytest_configure(config) -> None:
     与上面的 `_SESSION_DATA` 是两套。2026-12-09 实测：只改 `_SESSION_DATA`
     时 `pytest-of-<user>/` 仍然落在仓库根。这里在 `basetemp` 尚未被用户显式
     指定时补上默认值；`--basetemp=...` 仍然优先。
+
+    **赋值不等价于传 `--basetemp`。** pytest 只在命令行给了 `--basetemp` 时才
+    清空目标目录；在代码里赋值不做这件事。实测 2026-12-10：跑完一轮全量套件后
+    `pytest-of-user/` 里堆了 **2036 个文件 / 31 MB**，全部是上一轮的 `tmp_path`
+    夹具，且每次运行继续叠加。所以这里手动清一次 —— 目标是本文件自己选定的私有
+    子目录，不含用户数据。
     """
     if not getattr(config.option, "basetemp", None):
-        config.option.basetemp = str(_TEST_TEMP_ROOT / "pytest-of-user")
+        target = _TEST_TEMP_ROOT / "pytest-of-user"
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        config.option.basetemp = str(target)
 
 
 def _sweep_stale_test_dirs(root: Path) -> None:
@@ -131,6 +140,13 @@ def _sweep_stale_test_dirs(root: Path) -> None:
 
 def pytest_sessionfinish(session, exitstatus) -> None:
     shutil.rmtree(_SESSION_DATA, ignore_errors=True)
+    # 本轮的 `tmp_path` 夹具也一并删掉。它们只在这一轮有意义（失败时 pytest 自己
+    # 会保留并在摘要里打印路径），跑完就没有用途；留下 2036 个文件 / 31 MB 只会让
+    # 下一次运行在同一目录里再铺一遍。`pytest_configure` 开头的清扫管"上一轮被杀
+    # 时的残留"，这里管"这一轮正常结束"。
+    basetemp = getattr(session.config.option, "basetemp", None)
+    if basetemp:
+        shutil.rmtree(str(basetemp), ignore_errors=True)
 
 
 # Runs once the sweep function exists; `_SESSION_DATA` was created above and is

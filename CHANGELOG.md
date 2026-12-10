@@ -23,6 +23,15 @@ next run rather than failing the session. Verified by planting a fake
 `lunarshroud-tests-FAKE…` directory and watching it disappear on the next pytest
 start, and by confirming `%TEMP%` returns to zero after a full suite run.
 
+**`pytest`'s own `tmp_path` root leaked too, and for a different reason.** Setting
+`config.option.basetemp` in `pytest_configure` is *not* the same as passing
+`--basetemp`: pytest only clears that directory when the flag came from the command
+line. Measured 2026-12-10 after one full suite: **2036 files / 31 MB** of `tmp_path`
+fixtures left behind, and every later run added another layer. The configure hook now
+clears it before the run starts, and `pytest_sessionfinish` removes it afterwards; a
+failed case keeps the two files pytest deliberately preserves, which is the behaviour
+worth keeping.
+
 ## [2.2.1] - 2026-12-10
 
 Published as `v2.2.1` on 2026-12-10. The round began as a continuing adjustment on
