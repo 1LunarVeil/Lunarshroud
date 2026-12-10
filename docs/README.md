@@ -106,10 +106,11 @@ Two sources are recorded in the project READMEs under "致谢与来源" /
 
 ## Standing rules for this round (2.2.1)
 
-- The version stays **`2.2.1`**. This is a **continuing adjustment**, not a
-  release: the round closes with a build, a package and a commit, but **no tag and
-  no publish**. (This line previously forbade committing as well; that was replaced
-  on 2026-12-09 when the maintainer asked for the build and the commit explicitly.)
+- **`2.2.1` is released** (tag `v2.2.1`, 2026-12-10). The version is frozen for this
+  cycle; new work starts from 2.2.2. This line has tracked three stages, each
+  triggered by an explicit instruction: no commit at all (continuing adjustment),
+  then commit-and-push without a tag (2026-12-09), then the tagged release
+  (2026-12-10).
 - Non-source content is **quarantined first, deleted only after user
   confirmation**. The workspace root is a `git` tree with no remote, so rollback
   depends on the quarantine copies outside the tree.

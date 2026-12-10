@@ -4,308 +4,15 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
 
 ## [Unreleased]
 
-Fixes reported after the 2.1.1 release, folded into the 2.2.1 continuing-adjustment
-round below. No release has been made. A portable zip was built locally on
-2026-12-09 as a **verification artifact** only (see `docs/RELEASE.md`); it is not a
-release and must not be cited as one.
+Nothing yet. Everything below shipped as `v2.2.1` on 2026-12-10.
 
-### Changed — the transcript is a sequence again, not a stack of cards (2026-12-09)
+## [2.2.1] - 2026-12-10
 
-Reported against five screenshots of one conversation: *"前端对话界面回复等设计我不满意"*,
-naming tool-call display, thinking display, structured output, code, diagrams, lists and
-colour. Each complaint traced to a specific implementation, not to taste.
-
-**One run, one block.** A turn used to render its thinking and its tool calls as two
-independent things regardless of what the model did: a reasoning panel, then one
-full-width card per call, each printing `JSON.stringify(arguments, null, 2)`. A single
-question that produced six `kb_search` attempts therefore emitted six white cards and
-~140 lines of JSON between the question and the reply, and the answer was pushed off
-screen. Thinking, tool calls and blank text now fold into **one** collapsible run —
-`思考了 1s · 6 个工具调用 · kb_search × 3 · …` — and only non-blank answer text ends it.
-The rule lives in `ui/src/features/chat/turnSegments.ts` as a pure function with twelve
-tests of its own.
-
-**Each tool has a view; JSON is the fallback.** `kb_search` returns passages with
-document names and pages, and now draws them as entries — document, page, heading,
-snippet — instead of an object literal. `read_file` shows its resolved path as a header,
-`web_search` shows title and host per result. `run_command` deliberately has **no**
-command-line view: an argv laid out like a shell string invites copying it into a
-terminal, where the quoting differs, and the executor never uses a shell (AGENTS §2.37).
-Anything unrecognised falls back to JSON.
-
-**A run awaiting a decision cannot be collapsed.** Folding Allow/Deny behind a header
-would bury the one interaction the turn is blocked on, so the block forces itself open
-and reports how many decisions are pending.
-
-**`role: 'tool'` rows are no longer drawn on their own.** Their content is already inside
-the run that owns the call, so drawing both printed every result twice — six bare
-`> kb_search call_…` disclosures under the reply. A result whose requesting call is
-missing from the transcript keeps its own disclosure, so nothing becomes unreachable.
-
-**Diagrams and tables.** ```` ```mermaid ```` fences render as SVG through a lazily
-loaded `mermaid` (≈665 KB, separate chunk; a conversation without a diagram never loads
-it). Parsing is bounded at 20,000 characters, `securityLevel: 'strict'` is mandatory
-because the source is model output, and a syntax error falls back to a code block rather
-than throwing into the transcript boundary. Tables gained a copy-TSV / export-CSV
-toolbar and a scroll container — a wide table used to overflow the message column with
-no way to reach the last columns.
-
-**Thinking is live while it runs.** The header shimmers during generation and settles to
-the elapsed time; a manual toggle still always wins (`ReasoningPanel`'s precedence rule,
-unchanged).
-
-### Fixed — a tool result could read as denied and successful at once (2026-12-09)
-
-Seen in the user's screenshots and traced to two independent verdicts: the red
-"该调用被拒绝" line keyed off the *preview*'s `plan.ok`, while the green `ok` pill keyed
-off `result.ok`. Once a result exists there is no question left, so the approval card is
-no longer drawn for it — the tool's own view is, and a refused plan can no longer sit
-beside a successful result.
-
-**Reload no longer turns every result green.** `ChatThread` built the persisted half of
-`resolvedToolResults` as a hardcoded `{ ok: true }`, because the append route stored only
-`content`. A denied call — whose content is the literal "用户拒绝执行此工具。" — therefore
-came back with a success pill after a reopen. The outcome is now written to the row's
-`stats.ok` by both persistence paths and read back; a row written before this change
-carries no flag and renders a neutral "unknown" state instead of asserting success.
-
-### Changed — the preview hook is shared, not copies (2026-12-09)
-
-Moving the approval card inside the run would have duplicated `agent_preview.describe`'s
-request loop. It is now `ui/src/features/chat/useToolPreviews.ts`, used by both the card
-and the run. That matters beyond tidiness: `risk` has no client-side equivalent, and a
-second copy of the request is a second place for the field that must have exactly one
-source to drift (AGENTS §2.54).
-
-### Fixed — three-blind-audit follow-up (2026-12-08)
-
-Three independent reviewers audited the tree on 2026-12-08. Eleven findings; five
-were fixed here and six are recorded as known windows in `docs/SECURITY_MODEL.md`
-rather than quietly patched.
-
-**At `auto`, an absolute program outside the authorized folder ran unconfined.**
-`resolve_program` now receives the authorized root for `auto` only: that is the
-level whose definition is "nothing asks", so it is the only level where confining
-the program *path* is required. `request`/`delegate` still approve an absolute
-program on a visible card, which is why the new `program_confined` argument is
-separate from the cwd rule. The first attempt defaulted it to "confined" and broke
-eleven tests — `sys.executable` is outside the project folder and running it is
-normal use, not an attack. Pinned by
-`test_agent_commands.py`'s `program_confined` cases.
-
-**MCP approvals could degrade to a session-wide allow, and
-`auto_approve_blocked` had no caller.** `agent_batch` now asks
-`mcp_tools.auto_approve_blocked` before consulting the session allow-list, so
-`disabled_auto_approve_tools` means what it says for `mcp__*` tools. Pinned by
-`test_mcp_tools.py`.
-
-**The skill allow-list was dead code on the server.** `POST
-/api/chat/tools/execute` read `allowed_tools` from the request body, which the
-frontend never sends — `ui/src` contains that word only inside the skill editor.
-The list is now resolved on the server from the conversation's pinned skill
-(`params.skill_id` → `chat_store.get_skill` → `skills.allowed_tools`), moved to the
-route entry so it covers every category branch. Red-green measured: with the
-server-side resolution commented out, a tool the skill forbids returns **200 and
-actually executes**. Pinned by
-`test_chat_tool_loop.py::test_the_skill_allow_list_is_resolved_on_the_server`.
-
-**`kb_manage` was in `ROOTLESS_TOOLS` and accepted arbitrary paths.** An HTTP
-proof of concept read `api_server_key` out of `config.json`; the tool now runs
-through the same `path_verdict` confinement as every other file tool. `_PATH_TOOLS`
-also grew from three to eight entries, so the `full` level's path rebase covers
-every single-path tool instead of a third of them.
-
-**The code block's wrap toggle was titled "copy code".** The `title` used the copy
-button's key while `aria-label` said Wrap/Unwrap — a screen reader and a hovering
-user were told different things about one control. Now both use the new
-`chat.wrapCode` / `chat.unwrapCode` keys.
-
-**`_inject_knowledge_context` had twelve unreachable lines** after its `return
-headers`. Deleted; the function's only exit is the one that actually runs.
-
-### Fixed — the packager would zip a launcher it could not identify (2026-12-09)
-
-`tools/package_portable.py` read the launcher's embedded `FileVersion` and, when
-that failed, printed `note: could not read the launcher's embedded version;
-skipping that check` and **continued**. The repository-root `LunarShroud.exe` was
-a **0-byte** file dated 2026-12-08 13:41: `path.exists()` was true,
-`GetFileVersionInfoSizeW` returned 0, so that empty file would have been copied
-into the zip — with the name, entry count, size and SHA-256 all looking normal.
-
-This is the failure mode the file's own test docstring had already named
-("版本读不到时**不**静默放行成功路径"); it was never pinned because the existing
-assertions (`"stale launcher" in source`, `re.search("return 4")`) both live in the
-*other* branch. Unreadable now aborts with `return 4`, and the printed message
-names the observed size. Pinned by
-`test_packaging_version_source.py::test_packager_refuses_a_launcher_whose_version_cannot_be_read`
-(red-green: restoring the old two lines makes it fail on
-`'skipping that check' not in source`).
-
-**Not fixed, and written down instead** (`docs/SECURITY_MODEL.md`, "Known windows
-and unimplemented guarantees"): at `auto` a *bare* program name still resolves
-through `PATH`; chat tool approval is a client-side gate; the scheduled-task loop is
-single-threaded with no per-task budget; two restart-path windows around port
-reservation; a theoretical MCP stdio close deadlock; and
-`X-LunarShroud-Memory` is emitted but nothing renders it.
-
-### Changed — context compression on by default, RAG retrieval hardened (2026-12-07)
-
-**Context compression now ships enabled.** `context_compress_model` defaults to
-`"auto"`, which resolves to the model the running instance is already serving
-(request `model` → instance record → launch params). It previously defaulted to an
-empty string, so the feature was implemented, tested, and **never fired**: a long
-conversation silently lost its beginning to truncation with no alternative. Both
-Chat and Agent runs share `chat_proxy.fit_payload_to_context`, so this applies to
-both paths from one change.
-
-**Chunks are embedded with their document context.** The vector was built from
-`chunk.text` alone, so a passage reading "the limit is 4,000 yuan" carried nothing
-saying what the limit applies to — which document, which section, which page.
-Each chunk is now embedded with a deterministic header (file name · heading ·
-page). Anthropic's contextual-retrieval measurement put this before chunk-size
-changes: ~50–100 tokens of situating context cut top-20 retrieval failures by 35%.
-No extra model call, so it still works offline. The **stored** text is unchanged —
-the header places the vector, it does not annotate the document.
-
-**The rerank candidate pool grew from 20 to 50.** It was the same number as
-`top_k`, so reranking could only shuffle what fusion had already chosen. Their
-measurement rescored 150 and kept 20; 50 is the compromise for an 8 GB GPU, since
-rerank cost is linear and the shortlist must actually be larger than the output
-for reranking to change anything.
-
-### Fixed — sidebar and pi (2026-12-07)
-
-**Project conversations no longer appear twice.** The Projects section is the entry
-point, but the conversation list also rendered a block per project, so every
-project chat showed up in both places — and the two sections blurred the product's
-own distinction between a plain chat and an Agent session with tools. The list now
-shows only conversations with no project; moving one into a project makes it leave
-the list, which is also the clearest feedback that the move happened. Pinned
-project chats are excluded for the same reason.
-
-**The pi transcript is no longer mounted.** `PiSessionPanel` rendered a second,
-external-process conversation above the native one, so the chat pane could show two
-transcripts with different runtimes and different failure modes. Project
-conversations already have plans, per-call approval, streaming deltas and persisted
-history natively. The backend and settings tab are untouched (retiring ~2.7k lines
-needs its own verification); the copy now says "retired" instead of "external
-process", because "external process" read as a recommendation.
-
-### Removed — voice and the multi-engine channel (2026-12-07)
-
-*"也许是我的追求太多了…我决定了，将语音功能与多引擎剔除，以后只做好 llama.cpp
-的支持以及对 llm 的推理打磨。"*
-
-**Scope narrowed to llama.cpp.** Everything below is gone, not hidden:
-
-- **Engine registry** — `core/engine_registry.py`, `core/engine_client.py`,
-  `api/engines.py`, the `EngineTarget` adapter, the per-conversation `engine_id`
-  binding, and the "System & engines" registry form. `POST /api/agent/runs` takes
-  `instance_id` only.
-- **Speech** — `core/tts_service.py`, `api/tts.py`, the Voice settings tab, the
-  dictation and read-aloud hooks, the composer microphone, the read-aloud action on
-  replies, the sidebar voice entry, `speech_*` and `tts_gpt_sovits_*` config keys,
-  and the 46 MiB transcription body limit.
-- **Docs** — `docs/ENGINES.md` is now a retirement note; `docs/OFFLINE.md` lost the
-  "registered engines are an outbound channel" section (that exit no longer exists).
-
-Why: every layer of that channel looked finished — schema validation, a probe
-route, a client, a documented protocol, 45 tests — and it still did not let anyone
-use a non-llama.cpp model without first solving WSL, drivers and multi-GB
-downloads. Three half-features instead of one solid path. `AGENTS.md` §2.38 and §4
-record the decision so it is not re-proposed as an incremental feature.
-
-Two gates pin the removal in both directions: the modules/routers/client must be
-absent **and** the llama.cpp path must still be wired
-(`test_the_multi_engine_channel_is_gone_from_every_layer`,
-`test_the_speech_config_keys_are_gone_from_the_config_and_the_client`).
-
-### Fixed — five reports from a real-device session (2026-12-06)
-
-**1. A project conversation's reply disappeared.** The server loop persisted the
-turn (`persist=True`), so the data was never lost — `onAssistant` only wrote the
-`runLive` buffer, and `onEnd` cleared it. The bubble therefore existed only while
-the run was live; navigating away and back re-read the persisted row, which is
-exactly the reported "leave and come back and it's there, ask again and it's gone".
-The finished turn is now appended to `messages` (with the live buffer cleared so it
-does not render twice), and a call-site gate pins it.
-
-**2. Settings → General and System & engines disagreed.** Saving
-`llama_server_path` only mirrored into the runtime registry when the path was
-already registered, so a first-time entry left the Runtimes screen saying "no
-runtimes registered yet" and the user had to type the same path again. Saving now
-**registers** the build (with `probe=False`, so the save stays instant: no
-`--help`/`--list-devices` child processes) and makes it the default; the frontend
-invalidates the runtimes queries and says the build details await a probe. Profiles
-gained an `unprobed` status so "not asked yet" is not mislabelled "probe failed".
-
-**3. No first-run guidance.** A fresh install showed "No instance" with two buttons
-and no explanation that a model has to exist on disk, that a directory has to point
-at it, and that llama-server is a separate download. There is now a four-step guide
-under that empty state, dismissible, with the dismissal stored in `config.json`
-(`onboarding_dismissed`) so it follows the installation rather than the WebView's
-storage.
-
-**4. TTS was one hard-wired implementation, not a protocol.** The engine registry
-declared `purposes: {chat, stt, tts}` and the Voice tab filtered by it, but
-**nothing consumed `tts`**: read-aloud only ever called the managed GPT-SoVITS
-service, so registering audio.cpp / Kokoro / openedai-speech had no effect at all.
-`/api/speech/tts` now routes by request: an `engine_id` goes to that engine's
-`/v1/audio/speech` (`engine_client.synthesize`), omitting it keeps the
-launcher-managed GPT-SoVITS process. `speech_tts_engine_id` persists the choice and
-the Voice tab offers a "speech engine" picker filtered by `purposes`.
-
-**5. The model downloader had no guidance.** The empty Model Library said "make
-sure .gguf files are in the directory" — accurate, and useless on a fresh install —
-while the downloader sat behind an opt-in switch in Settings. The empty state now
-gives three concrete paths (choose a folder, copy a file in, or download one) and
-the download dialog explains what to look for: GGUF vs PyTorch weights, what the
-quantisation suffixes mean, that `https` works for any host while `http` is
-loopback-only, and that a supplied SHA-256 upgrades the result from "digest
-reported" to "digest compared".
-
-### Fixed — the instance port could not be changed (2026-12-03)
-
-Reported as *"锁定 8080 端口，实际端口修改无法生效"*: `config.json` said
-`instance_port_start: 8081`, the parameter editor's command preview still read
-`--port 8080`, and there was no field to change it — `port` is `scope: service`,
-so the launch editor never renders it.
-
-The chain:
-
-```
-GET /api/params/defaults  →  {port: 8080, host: '127.0.0.1', …}   (all 92 defaults)
-editor seeds `values` from that dict
-launch() submitted `{...values}`                                   ← the bug
-start_instance(): `port != 0` means "the caller named a port"
-                  → find_available_port() skipped
-                  → instance_port_start never read
-```
-
-So the configured range was dead on every launch, and the user had no way to pick
-a port at all. Measured against a running backend: the same request with no `port`
-allocated **8081** (the configured start), while `port: 8080` gave **8080**.
-
-`LAUNCHER_OWNED_KEYS` (model / model_dir / host / port / api_key / cors_origins /
-path / log_file / extra_args) now lives once in
-`ui/src/features/params/dependencies.ts` and every launch body is built with
-`withoutLauncherOwnedKeys(...)`, so `port` is absent and the backend auto-allocates
-from `instance_port_start`. Two call sites are covered: the parameter editor and
-the model library's "load now" (the latter also scrubs a stored per-model file
-written before this fix, which may still contain `port`).
-
-`test_frontend_contracts.py::test_every_launch_call_site_strips_launcher_owned_params`
-pins it **at the call site**, not on the helper: a unit test of
-`withoutLauncherOwnedKeys` stays green when the call site is reverted — verified by
-reverting it and watching the first version of the test pass.
-
-## [2.2.1] - 2026-12-05 (continuing adjustment, unreleased)
-
-This round is a **continuing adjustment**, not a release. **Nothing was published or
-tagged.** Version 2.2.1 is the single number every manifest, both READMEs and the
-version gate now agree on. A portable zip exists under `release/` from a local
-verification build (2026-12-09); it is an artifact for checking the build itself,
-not a release.
+Published as `v2.2.1` on 2026-12-10. The round began as a continuing adjustment on
+2026-12-05 and grew to cover defect fixes, the transcript rendering rework, the
+removal of voice and the multi-engine channel, and the three-blind-audit follow-up.
+Version 2.2.1 is the single number every manifest, both READMEs and the version gate
+agree on.
 
 ### Fixed — the wallpaper disappeared the moment a conversation opened (2026-12-06)
 
@@ -599,6 +306,301 @@ real path again.
 optional `on_delta(kind, text)` callback, and the loop wires it to a new
 `assistant_delta` event. Without this the loop could only offer "one complete
 `assistant_message` per turn", and moving the chat page onto it would have replaced
+
+Nothing yet. Everything below this line shipped as `v2.2.1` on 2026-12-10; the
+sections that used to sit here were folded into that release and are kept there in
+full.
+
+### Changed — the transcript is a sequence again, not a stack of cards (2026-12-09)
+
+Reported against five screenshots of one conversation: *"前端对话界面回复等设计我不满意"*,
+naming tool-call display, thinking display, structured output, code, diagrams, lists and
+colour. Each complaint traced to a specific implementation, not to taste.
+
+**One run, one block.** A turn used to render its thinking and its tool calls as two
+independent things regardless of what the model did: a reasoning panel, then one
+full-width card per call, each printing `JSON.stringify(arguments, null, 2)`. A single
+question that produced six `kb_search` attempts therefore emitted six white cards and
+~140 lines of JSON between the question and the reply, and the answer was pushed off
+screen. Thinking, tool calls and blank text now fold into **one** collapsible run —
+`思考了 1s · 6 个工具调用 · kb_search × 3 · …` — and only non-blank answer text ends it.
+The rule lives in `ui/src/features/chat/turnSegments.ts` as a pure function with twelve
+tests of its own.
+
+**Each tool has a view; JSON is the fallback.** `kb_search` returns passages with
+document names and pages, and now draws them as entries — document, page, heading,
+snippet — instead of an object literal. `read_file` shows its resolved path as a header,
+`web_search` shows title and host per result. `run_command` deliberately has **no**
+command-line view: an argv laid out like a shell string invites copying it into a
+terminal, where the quoting differs, and the executor never uses a shell (AGENTS §2.37).
+Anything unrecognised falls back to JSON.
+
+**A run awaiting a decision cannot be collapsed.** Folding Allow/Deny behind a header
+would bury the one interaction the turn is blocked on, so the block forces itself open
+and reports how many decisions are pending.
+
+**`role: 'tool'` rows are no longer drawn on their own.** Their content is already inside
+the run that owns the call, so drawing both printed every result twice — six bare
+`> kb_search call_…` disclosures under the reply. A result whose requesting call is
+missing from the transcript keeps its own disclosure, so nothing becomes unreachable.
+
+**Diagrams and tables.** ```` ```mermaid ```` fences render as SVG through a lazily
+loaded `mermaid` (≈665 KB, separate chunk; a conversation without a diagram never loads
+it). Parsing is bounded at 20,000 characters, `securityLevel: 'strict'` is mandatory
+because the source is model output, and a syntax error falls back to a code block rather
+than throwing into the transcript boundary. Tables gained a copy-TSV / export-CSV
+toolbar and a scroll container — a wide table used to overflow the message column with
+no way to reach the last columns.
+
+**Thinking is live while it runs.** The header shimmers during generation and settles to
+the elapsed time; a manual toggle still always wins (`ReasoningPanel`'s precedence rule,
+unchanged).
+
+### Fixed — a tool result could read as denied and successful at once (2026-12-09)
+
+Seen in the user's screenshots and traced to two independent verdicts: the red
+"该调用被拒绝" line keyed off the *preview*'s `plan.ok`, while the green `ok` pill keyed
+off `result.ok`. Once a result exists there is no question left, so the approval card is
+no longer drawn for it — the tool's own view is, and a refused plan can no longer sit
+beside a successful result.
+
+**Reload no longer turns every result green.** `ChatThread` built the persisted half of
+`resolvedToolResults` as a hardcoded `{ ok: true }`, because the append route stored only
+`content`. A denied call — whose content is the literal "用户拒绝执行此工具。" — therefore
+came back with a success pill after a reopen. The outcome is now written to the row's
+`stats.ok` by both persistence paths and read back; a row written before this change
+carries no flag and renders a neutral "unknown" state instead of asserting success.
+
+### Changed — the preview hook is shared, not copies (2026-12-09)
+
+Moving the approval card inside the run would have duplicated `agent_preview.describe`'s
+request loop. It is now `ui/src/features/chat/useToolPreviews.ts`, used by both the card
+and the run. That matters beyond tidiness: `risk` has no client-side equivalent, and a
+second copy of the request is a second place for the field that must have exactly one
+source to drift (AGENTS §2.54).
+
+### Fixed — three-blind-audit follow-up (2026-12-08)
+
+Three independent reviewers audited the tree on 2026-12-08. Eleven findings; five
+were fixed here and six are recorded as known windows in `docs/SECURITY_MODEL.md`
+rather than quietly patched.
+
+**At `auto`, an absolute program outside the authorized folder ran unconfined.**
+`resolve_program` now receives the authorized root for `auto` only: that is the
+level whose definition is "nothing asks", so it is the only level where confining
+the program *path* is required. `request`/`delegate` still approve an absolute
+program on a visible card, which is why the new `program_confined` argument is
+separate from the cwd rule. The first attempt defaulted it to "confined" and broke
+eleven tests — `sys.executable` is outside the project folder and running it is
+normal use, not an attack. Pinned by
+`test_agent_commands.py`'s `program_confined` cases.
+
+**MCP approvals could degrade to a session-wide allow, and
+`auto_approve_blocked` had no caller.** `agent_batch` now asks
+`mcp_tools.auto_approve_blocked` before consulting the session allow-list, so
+`disabled_auto_approve_tools` means what it says for `mcp__*` tools. Pinned by
+`test_mcp_tools.py`.
+
+**The skill allow-list was dead code on the server.** `POST
+/api/chat/tools/execute` read `allowed_tools` from the request body, which the
+frontend never sends — `ui/src` contains that word only inside the skill editor.
+The list is now resolved on the server from the conversation's pinned skill
+(`params.skill_id` → `chat_store.get_skill` → `skills.allowed_tools`), moved to the
+route entry so it covers every category branch. Red-green measured: with the
+server-side resolution commented out, a tool the skill forbids returns **200 and
+actually executes**. Pinned by
+`test_chat_tool_loop.py::test_the_skill_allow_list_is_resolved_on_the_server`.
+
+**`kb_manage` was in `ROOTLESS_TOOLS` and accepted arbitrary paths.** An HTTP
+proof of concept read `api_server_key` out of `config.json`; the tool now runs
+through the same `path_verdict` confinement as every other file tool. `_PATH_TOOLS`
+also grew from three to eight entries, so the `full` level's path rebase covers
+every single-path tool instead of a third of them.
+
+**The code block's wrap toggle was titled "copy code".** The `title` used the copy
+button's key while `aria-label` said Wrap/Unwrap — a screen reader and a hovering
+user were told different things about one control. Now both use the new
+`chat.wrapCode` / `chat.unwrapCode` keys.
+
+**`_inject_knowledge_context` had twelve unreachable lines** after its `return
+headers`. Deleted; the function's only exit is the one that actually runs.
+
+### Fixed — the packager would zip a launcher it could not identify (2026-12-09)
+
+`tools/package_portable.py` read the launcher's embedded `FileVersion` and, when
+that failed, printed `note: could not read the launcher's embedded version;
+skipping that check` and **continued**. The repository-root `LunarShroud.exe` was
+a **0-byte** file dated 2026-12-08 13:41: `path.exists()` was true,
+`GetFileVersionInfoSizeW` returned 0, so that empty file would have been copied
+into the zip — with the name, entry count, size and SHA-256 all looking normal.
+
+This is the failure mode the file's own test docstring had already named
+("版本读不到时**不**静默放行成功路径"); it was never pinned because the existing
+assertions (`"stale launcher" in source`, `re.search("return 4")`) both live in the
+*other* branch. Unreadable now aborts with `return 4`, and the printed message
+names the observed size. Pinned by
+`test_packaging_version_source.py::test_packager_refuses_a_launcher_whose_version_cannot_be_read`
+(red-green: restoring the old two lines makes it fail on
+`'skipping that check' not in source`).
+
+**Not fixed, and written down instead** (`docs/SECURITY_MODEL.md`, "Known windows
+and unimplemented guarantees"): at `auto` a *bare* program name still resolves
+through `PATH`; chat tool approval is a client-side gate; the scheduled-task loop is
+single-threaded with no per-task budget; two restart-path windows around port
+reservation; a theoretical MCP stdio close deadlock; and
+`X-LunarShroud-Memory` is emitted but nothing renders it.
+
+### Changed — context compression on by default, RAG retrieval hardened (2026-12-07)
+
+**Context compression now ships enabled.** `context_compress_model` defaults to
+`"auto"`, which resolves to the model the running instance is already serving
+(request `model` → instance record → launch params). It previously defaulted to an
+empty string, so the feature was implemented, tested, and **never fired**: a long
+conversation silently lost its beginning to truncation with no alternative. Both
+Chat and Agent runs share `chat_proxy.fit_payload_to_context`, so this applies to
+both paths from one change.
+
+**Chunks are embedded with their document context.** The vector was built from
+`chunk.text` alone, so a passage reading "the limit is 4,000 yuan" carried nothing
+saying what the limit applies to — which document, which section, which page.
+Each chunk is now embedded with a deterministic header (file name · heading ·
+page). Anthropic's contextual-retrieval measurement put this before chunk-size
+changes: ~50–100 tokens of situating context cut top-20 retrieval failures by 35%.
+No extra model call, so it still works offline. The **stored** text is unchanged —
+the header places the vector, it does not annotate the document.
+
+**The rerank candidate pool grew from 20 to 50.** It was the same number as
+`top_k`, so reranking could only shuffle what fusion had already chosen. Their
+measurement rescored 150 and kept 20; 50 is the compromise for an 8 GB GPU, since
+rerank cost is linear and the shortlist must actually be larger than the output
+for reranking to change anything.
+
+### Fixed — sidebar and pi (2026-12-07)
+
+**Project conversations no longer appear twice.** The Projects section is the entry
+point, but the conversation list also rendered a block per project, so every
+project chat showed up in both places — and the two sections blurred the product's
+own distinction between a plain chat and an Agent session with tools. The list now
+shows only conversations with no project; moving one into a project makes it leave
+the list, which is also the clearest feedback that the move happened. Pinned
+project chats are excluded for the same reason.
+
+**The pi transcript is no longer mounted.** `PiSessionPanel` rendered a second,
+external-process conversation above the native one, so the chat pane could show two
+transcripts with different runtimes and different failure modes. Project
+conversations already have plans, per-call approval, streaming deltas and persisted
+history natively. The backend and settings tab are untouched (retiring ~2.7k lines
+needs its own verification); the copy now says "retired" instead of "external
+process", because "external process" read as a recommendation.
+
+### Removed — voice and the multi-engine channel (2026-12-07)
+
+*"也许是我的追求太多了…我决定了，将语音功能与多引擎剔除，以后只做好 llama.cpp
+的支持以及对 llm 的推理打磨。"*
+
+**Scope narrowed to llama.cpp.** Everything below is gone, not hidden:
+
+- **Engine registry** — `core/engine_registry.py`, `core/engine_client.py`,
+  `api/engines.py`, the `EngineTarget` adapter, the per-conversation `engine_id`
+  binding, and the "System & engines" registry form. `POST /api/agent/runs` takes
+  `instance_id` only.
+- **Speech** — `core/tts_service.py`, `api/tts.py`, the Voice settings tab, the
+  dictation and read-aloud hooks, the composer microphone, the read-aloud action on
+  replies, the sidebar voice entry, `speech_*` and `tts_gpt_sovits_*` config keys,
+  and the 46 MiB transcription body limit.
+- **Docs** — `docs/ENGINES.md` is now a retirement note; `docs/OFFLINE.md` lost the
+  "registered engines are an outbound channel" section (that exit no longer exists).
+
+Why: every layer of that channel looked finished — schema validation, a probe
+route, a client, a documented protocol, 45 tests — and it still did not let anyone
+use a non-llama.cpp model without first solving WSL, drivers and multi-GB
+downloads. Three half-features instead of one solid path. `AGENTS.md` §2.38 and §4
+record the decision so it is not re-proposed as an incremental feature.
+
+Two gates pin the removal in both directions: the modules/routers/client must be
+absent **and** the llama.cpp path must still be wired
+(`test_the_multi_engine_channel_is_gone_from_every_layer`,
+`test_the_speech_config_keys_are_gone_from_the_config_and_the_client`).
+
+### Fixed — five reports from a real-device session (2026-12-06)
+
+**1. A project conversation's reply disappeared.** The server loop persisted the
+turn (`persist=True`), so the data was never lost — `onAssistant` only wrote the
+`runLive` buffer, and `onEnd` cleared it. The bubble therefore existed only while
+the run was live; navigating away and back re-read the persisted row, which is
+exactly the reported "leave and come back and it's there, ask again and it's gone".
+The finished turn is now appended to `messages` (with the live buffer cleared so it
+does not render twice), and a call-site gate pins it.
+
+**2. Settings → General and System & engines disagreed.** Saving
+`llama_server_path` only mirrored into the runtime registry when the path was
+already registered, so a first-time entry left the Runtimes screen saying "no
+runtimes registered yet" and the user had to type the same path again. Saving now
+**registers** the build (with `probe=False`, so the save stays instant: no
+`--help`/`--list-devices` child processes) and makes it the default; the frontend
+invalidates the runtimes queries and says the build details await a probe. Profiles
+gained an `unprobed` status so "not asked yet" is not mislabelled "probe failed".
+
+**3. No first-run guidance.** A fresh install showed "No instance" with two buttons
+and no explanation that a model has to exist on disk, that a directory has to point
+at it, and that llama-server is a separate download. There is now a four-step guide
+under that empty state, dismissible, with the dismissal stored in `config.json`
+(`onboarding_dismissed`) so it follows the installation rather than the WebView's
+storage.
+
+**4. TTS was one hard-wired implementation, not a protocol.** The engine registry
+declared `purposes: {chat, stt, tts}` and the Voice tab filtered by it, but
+**nothing consumed `tts`**: read-aloud only ever called the managed GPT-SoVITS
+service, so registering audio.cpp / Kokoro / openedai-speech had no effect at all.
+`/api/speech/tts` now routes by request: an `engine_id` goes to that engine's
+`/v1/audio/speech` (`engine_client.synthesize`), omitting it keeps the
+launcher-managed GPT-SoVITS process. `speech_tts_engine_id` persists the choice and
+the Voice tab offers a "speech engine" picker filtered by `purposes`.
+
+**5. The model downloader had no guidance.** The empty Model Library said "make
+sure .gguf files are in the directory" — accurate, and useless on a fresh install —
+while the downloader sat behind an opt-in switch in Settings. The empty state now
+gives three concrete paths (choose a folder, copy a file in, or download one) and
+the download dialog explains what to look for: GGUF vs PyTorch weights, what the
+quantisation suffixes mean, that `https` works for any host while `http` is
+loopback-only, and that a supplied SHA-256 upgrades the result from "digest
+reported" to "digest compared".
+
+### Fixed — the instance port could not be changed (2026-12-03)
+
+Reported as *"锁定 8080 端口，实际端口修改无法生效"*: `config.json` said
+`instance_port_start: 8081`, the parameter editor's command preview still read
+`--port 8080`, and there was no field to change it — `port` is `scope: service`,
+so the launch editor never renders it.
+
+The chain:
+
+```
+GET /api/params/defaults  →  {port: 8080, host: '127.0.0.1', …}   (all 92 defaults)
+editor seeds `values` from that dict
+launch() submitted `{...values}`                                   ← the bug
+start_instance(): `port != 0` means "the caller named a port"
+                  → find_available_port() skipped
+                  → instance_port_start never read
+```
+
+So the configured range was dead on every launch, and the user had no way to pick
+a port at all. Measured against a running backend: the same request with no `port`
+allocated **8081** (the configured start), while `port: 8080` gave **8080**.
+
+`LAUNCHER_OWNED_KEYS` (model / model_dir / host / port / api_key / cors_origins /
+path / log_file / extra_args) now lives once in
+`ui/src/features/params/dependencies.ts` and every launch body is built with
+`withoutLauncherOwnedKeys(...)`, so `port` is absent and the backend auto-allocates
+from `instance_port_start`. Two call sites are covered: the parameter editor and
+the model library's "load now" (the latter also scrubs a stored per-model file
+written before this fix, which may still contain `port`).
+
+`test_frontend_contracts.py::test_every_launch_call_site_strips_launcher_owned_params`
+pins it **at the call site**, not on the helper: a unit test of
+`withoutLauncherOwnedKeys` stays green when the call site is reverted — verified by
+reverting it and watching the first version of the test pass.
+
 token-by-token streaming with stall-then-dump — a visible regression, which is why
 the deltas came before the switchover.
 

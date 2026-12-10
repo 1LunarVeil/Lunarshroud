@@ -19,14 +19,7 @@ Inference has **exactly one path: llama.cpp / llama-server** (product narrowing,
 2026-12-07). The multi-engine registry and voice (STT/TTS) were removed as a whole;
 see [docs/ENGINES.md](docs/ENGINES.md) for the reasoning and what replaced them.
 
-> Current version: `2.2.1`. This round is a **continuing adjustment** (defect
-> fixes, repository sweep, UI and capability restoration): **no new portable zip
-> was published**. The most recently *published* portable package is still `2.1.1`
-> (`LunarShroud-2.1.1-portable-x64.zip`, unzip and run). While the version is
-> still settling, a locally built `2.2.1` zip is a verification artifact, not a
-> release. No installer ships, and none is built. Published artifacts are **not
-> code-signed**; verify the SHA-256 from the release page before running. See
-> [docs/RELEASE.md](docs/RELEASE.md).
+> Current version: `2.2.1`, published as tag `v2.2.1` on 2026-12-10 (`LunarShroud-2.2.1-portable-x64.zip`, unzip and run), superseding `2.1.1`. No installer is provided (the NSIS channel was removed); the artifact is **not code-signed**, so verify the SHA-256 from the release page before running it. See [docs/RELEASE.md](docs/RELEASE.md).
 >
 > Positioning: `2.2.1` means **feature-complete and usable daily**, not an
 > unqualified "production-grade stable". The **8-hour soak and the

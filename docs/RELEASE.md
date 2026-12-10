@@ -96,18 +96,18 @@ Verified at 1.0.0 (historical measurements; re-verify each release):
   path, no user name, no workspace name; ASCII and UTF-16LE both scanned).
 - `verify_checksums.py` recomputes both published digests independently.
 
-### Latest measured values (2.2.1 local build, 2026-12-09)
+### Latest measured values (v2.2.1 release, 2026-12-10)
 
-Recorded so the 1.0.0 numbers above are not read as current. This was a **local
-build, not a release** (nothing tagged or published). It carries the transcript
-rendering rework, so its launcher is larger than the earlier 2.2.1 build: the
-embedded UI bundle now includes the lazily-loaded mermaid chunk.
+These are the digests of the **published `v2.2.1` artifact**. They are recorded so
+the 1.0.0 numbers above are not read as current. The launcher is noticeably larger
+than the 2.2.0-era builds because the embedded UI bundle now carries the transcript
+rework and the lazily-loaded mermaid chunk.
 
 | Fact | Value |
 | --- | --- |
 | Portable zip | **150 entries**, 40,732,059 B (38.8 MiB) |
-| Zip SHA-256 | `81f78cf8e358d55ae01ab00c64c225c3b1b954552ff4cdc68e67e1f7e8fc097f` |
-| Launcher SHA-256 | `4cf06104cbed26242fcadc5723a46d225bda0bdd15b49e43faa31100f89d476c` |
+| Zip SHA-256 | `fa7658dc60f06fa9521f418778bf5f340e4dabb2f038d3bf6fd8426174872800` |
+| Launcher SHA-256 | `18a7cb1fa34ae77d522ef28223c6185dfb244b23e0af865fec1ae6043a503e6f` |
 | `backend.exe` SHA-256 | `e3ed2b86d3f59dd476e5bf1ce7e0ddb19dc065906cc9c8bb39da99d14a8c2c39` |
 | `_internal` | 144 files (70 top-level + 17 directories) |
 | Toolchain | Python 3.11.9, PyInstaller 6.21.0, numpy 2.4.6, Rust 1.97.1 |
