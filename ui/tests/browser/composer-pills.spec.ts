@@ -1,9 +1,6 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import net from 'node:net';
 import { expect, test, type Page } from '@playwright/test';
 import { boot, collectEvidence, goTo } from './helpers';
+import { ensureRunningInstance } from './stubInstance';
 
 /**
  * The composer pills — the chat input as the first-class surface for tools /
@@ -36,158 +33,6 @@ interface CatalogReply {
   mcp_servers: Array<{ id: string; name: string }>;
 }
 
-const STUB_SERVER = `"""Stub llama-server: serves 200 on every GET so the launcher's
-health probe reaches RUNNING. Written by the composer-pills browser spec."""
-import sys, time
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-args = sys.argv[1:]
-port = 0
-for i, arg in enumerate(args):
-    if arg == "--port" and i + 1 < len(args):
-        port = int(args[i + 1])
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", "2")
-        self.end_headers()
-        self.wfile.write(b"ok")
-
-    def log_message(self, *args):
-        pass
-
-server = None
-for _ in range(40):
-    try:
-        server = HTTPServer(("127.0.0.1", port), Handler)
-        break
-    except OSError:
-        time.sleep(0.05)
-if server is None:
-    raise SystemExit("stub could not bind")
-print("stub llama-server listening on", port, flush=True)
-server.serve_forever()
-`;
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => (port ? resolve(port) : reject(new Error('no free port'))));
-    });
-    server.on('error', reject);
-  });
-}
-
-interface RunningInstance {
-  id: string;
-  port: number;
-  cleanup: () => Promise<void>;
-}
-
-/**
- * Create a running chat instance from a stub server binary.
- *
- * Returns null (instead of failing) when the environment cannot run the stub —
- * the interaction tests then skip with the honest reason.
- */
-async function ensureRunningInstance(page: Page): Promise<RunningInstance | null> {
-  const dir = mkdtempSync(path.join(tmpdir(), 'lunarshroud-pill-spec-'));
-  const port = await freePort();
-  try {
-    const script = path.join(dir, 'stub_llama_server.py');
-    writeFileSync(script, STUB_SERVER, 'utf-8');
-    const wrapper = path.join(dir, 'llama-server.bat');
-    const python = process.env.LUNARSHROUD_TEST_PYTHON || 'python';
-    writeFileSync(wrapper, `@"${python}" "${script}" %*\r\n`, 'utf-8');
-    const model = path.join(dir, 'model.gguf');
-    writeFileSync(model, Buffer.from('gguf', 'utf-8'));
-
-    // Point the legacy server path at the stub, then restore whatever it was.
-    const original = await page.evaluate(async () => {
-      const config = (await (await fetch('/api/system/config')).json()) as Record<string, unknown>;
-      return String(config.llama_server_path ?? '');
-    });
-    await page.evaluate((serverPath) => {
-      return fetch('/api/system/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ llama_server_path: serverPath }),
-      });
-    }, wrapper);
-
-    const created = await page.evaluate(async (body) => {
-      const response = await fetch('/api/instances', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!response.ok) throw new Error(`instance create failed: HTTP ${response.status}`);
-      return (await response.json()) as { id: string };
-    }, {
-      name: 'pill-spec stub',
-      params: { model, host: '127.0.0.1', port, startup_timeout: 20 },
-    });
-
-    const cleanup = async () => {
-      try {
-        await page.evaluate(async (instanceId) => {
-          await fetch(`/api/instances/${instanceId}/stop`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ force: true }),
-          });
-          await fetch(`/api/instances/${instanceId}`, { method: 'DELETE' });
-        }, created.id);
-      } finally {
-        // Restore the configured path so nothing else in the suite sees the stub.
-        await page.evaluate((serverPath) => {
-          return fetch('/api/system/config', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ llama_server_path: serverPath }),
-          });
-        }, original);
-        // The stub's python process may take a beat to die after the force stop;
-        // a temp dir left behind on a locked file system is not worth failing the
-        // run over.
-        try {
-          rmSync(dir, { recursive: true, force: true });
-        } catch {
-          /* best effort */
-        }
-      }
-    };
-
-    // The health probe flips the instance to RUNNING on its own cadence.
-    let running = false;
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      const status = await page.evaluate(async (instanceId) => {
-        const response = await fetch(`/api/instances/${instanceId}`);
-        if (!response.ok) return 'missing';
-        return ((await response.json()) as { status: string }).status;
-      }, created.id);
-      if (status === 'running') {
-        running = true;
-        break;
-      }
-      if (status === 'failed' || status === 'missing') break;
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-    if (!running) {
-      await cleanup();
-      return null;
-    }
-    return { id: created.id, port, cleanup };
-  } catch {
-    rmSync(dir, { recursive: true, force: true });
-    return null;
-  }
-}
 
 async function readCatalog(page: Page): Promise<CatalogReply> {
   return page.evaluate(async () => {
@@ -379,7 +224,8 @@ test('the tools pill popover lists the real catalog and writes enabled_tools', a
   await boot(page, evidence);
   await goTo(page, 'chat');
 
-  const instance = await ensureRunningInstance(page);
+  // `request` lets the shared helper clean up after the page is torn down.
+  const instance = await ensureRunningInstance(page, 'pill-spec stub');
   test.skip(!instance, 'the stub llama-server could not run in this environment');
   if (!instance) return;
 

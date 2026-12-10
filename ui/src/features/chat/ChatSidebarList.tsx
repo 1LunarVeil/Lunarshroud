@@ -856,6 +856,29 @@ function ConversationGroups({
     groups.push({ key: '__ungrouped', title: null, items: rest });
   }
 
+  /*
+    **One section per project, for the conversations it owns.**
+
+    The comment above always claimed this ("…and appear under that project"), but
+    the code never did it: a conversation moved into a project left this list and
+    then appeared **nowhere** — the Projects block above lists project names only.
+    Measured 2026-12-10 by the browser acceptance suite
+    (`scheduled-and-projects.spec.ts:298`), which asserts exactly this grouping and
+    had been failing on a pristine backend.
+
+    So the two halves are now consistent: the ungrouped list excludes project
+    conversations (no duplicate rows), and each project gets a titled section here
+    holding its own. A project with no conversations still renders nothing in this
+    list — it is visible in the Projects block above, which is where it is created,
+    renamed and deleted.
+  */
+  for (const project of projects) {
+    const items = conversations.filter((conversation) => conversation.project_id === project.id);
+    if (items.length) {
+      groups.push({ key: project.id, title: project.name, items });
+    }
+  }
+
   const renderRow = (conversation: Conversation) => (
     <li key={conversation.id} className="group/row relative">
       {renaming === conversation.id ? (
@@ -912,7 +935,22 @@ function ConversationGroups({
                 autoFocus
                 aria-label={translate('chat.projectAssign')}
                 value={conversation.project_id ?? ''}
-                onChange={(event) => void onAssign(conversation, event.target.value || null)}
+                onChange={(event) => {
+                  /*
+                    **Clear `revealed` here, before the blur lands.** The select only
+                    renders while `revealed === conversation.id`, and it also has
+                    `onBlur={() => setRevealed(null)}`. Blur fires before change in
+                    some paths, so the element unmounted and `onAssign` never ran —
+                    measured 2026-12-10: a user picking a project from the dropdown
+                    watched it vanish with nothing saved, and the browser spec's
+                    `selectOption` produced **zero** `PATCH /api/chats/<id>` requests.
+                    Clearing here makes the transition deterministic; the blur handler
+                    stays as the "clicked away without choosing" path.
+                  */
+                  const projectId = event.target.value || null;
+                  setRevealed(null);
+                  void onAssign(conversation, projectId);
+                }}
                 onBlur={() => setRevealed(null)}
                 className={cn(
                   'absolute end-[3.4rem] top-1/2 h-[18px] max-w-[4.5rem] -translate-y-1/2 rounded-[var(--radius-xs)]',

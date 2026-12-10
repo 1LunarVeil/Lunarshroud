@@ -2139,3 +2139,10 @@ if not embedded:
 `ui/tests/visual/chat-transcript-preview.mjs` 用真实后端播种同样的回合并断言
 `runs: 1, runCalls: 6, kbHits: 3`。
 
+**"强制展开"的判据必须与审批卡的渲染条件逐字一致。** 这是 2026-12-10 CI 抓出
+来的：`forceOpen` 当时额外排除了 `plan.ok === false` 的调用，理由是"被拒绝的调用
+没什么可决定的"——但 `ToolCallCard` 对 `plan.ok=false` **仍然渲染**（它要显示拒绝
+原因）。于是被拒绝的调用落在折叠块里，`[data-testid="tool-calls"]` 根本不出现，
+浏览器验收直接失败。`plan.ok` 说的是"这次调用能不能跑"，不是"用户有没有被问过"。
+现在两处都用 `!result && pending`，并且注释里互相指名，防止再次分叉。
+

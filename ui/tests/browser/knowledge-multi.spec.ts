@@ -81,6 +81,7 @@ test('two bases bind in order, clear, and the inspector mirrors the pill', async
   await goTo(page, 'chat');
 
   // The pills are honestly disabled without a chat-serving instance.
+  // `request` is passed so the helper can clean up after the page is gone.
   const instance = await ensureRunningInstance(page);
   test.skip(!instance, 'the stub llama-server could not run in this environment');
   if (!instance) return;

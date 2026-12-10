@@ -68,24 +68,24 @@ export function ThinkingRun({
   const level = normalizePermissionLevel(permissionLevel);
 
   /*
-    Which calls genuinely need a decision. Kept in one place because both the
-    forced-open rule and the header count depend on it, and computing it twice is
-    how the two would drift apart.
+    Which calls will render an approval card, and therefore must not be hidden.
+    Kept in one place because both the forced-open rule and the header count depend
+    on it, and computing it twice is how the two would drift apart.
+
+    **This must match `RunCallRow`'s `useApprovalCard` exactly** (`!result &&
+    pending`). It previously also excluded calls whose preview said `ok: false`,
+    on the theory that a refused call has no decision to make — but the card still
+    renders for it (it shows the refusal reason), so a refused call inside a
+    collapsed run became unreachable. Measured 2026-12-10 by the browser acceptance
+    suite: an approval scenario with no authorized folder produced `plan.ok=false`,
+    the run collapsed, and `[data-testid="tool-calls"]` never appeared. `plan.ok`
+    is about whether the call *can* run, not about whether the user has been asked.
   */
-  const awaiting = calls.filter(({ call, result, plan }) => {
+  const awaiting = calls.filter(({ call, result }) => {
     if (result) return false;
-    if (plan && !plan.ok) return false;
     const name = call.function.name || '';
     if (sessionAllowedNames?.has(name)) return false;
-    // Mirror `ToolCallCard`'s own auto-execution rule exactly, so a call the card
-    // draws as "ran automatically" never counts as awaiting.
-    const risk = plan?.risk ?? 'high';
-    const needsApproval = requiresApproval(level, {
-      isWrite: TOOL_RISK[name] ? TOOL_RISK[name] !== 'normal' : true,
-      risk,
-      tool: name,
-    });
-    return pending && needsApproval;
+    return pending;
   });
   const forceOpen = awaiting.length > 0;
 
@@ -277,32 +277,41 @@ function RunCallRow({
   const useApprovalCard = !result && pending;
   if (useApprovalCard) {
     return (
-      <ToolCallCard
-        call={call}
-        plan={plan ?? { ok: true, summary }}
-        args={args}
-        result={result}
-        pending={pending}
-        sessionAllowed={sessionAllowed}
-        autoExecuted={
-          !pending &&
-          !requiresApproval(
-            // `level` was normalized above; `requiresApproval` narrows its own
-            // argument, so the value is passed as the normalized union rather than
-            // the raw prop string.
-            normalizePermissionLevel(level),
-            {
-              isWrite: TOOL_RISK[name] ? TOOL_RISK[name] !== 'normal' : true,
-              risk: plan?.risk ?? 'high',
-              tool: name,
-            },
-          )
-        }
-        canSessionAllow={canSessionAllow}
-        onApprove={onApprove}
-        onDeny={onDeny}
-        onSessionAllow={onSessionAllow}
-      />
+      /*
+        `data-testid="tool-calls"` is the historical id for "the region holding the
+        calls of this turn", and the browser acceptance suite locates the approval
+        buttons through it. A turn can now produce several runs, so the id lives on
+        each awaiting call rather than on one wrapper — the spec queries it inside
+        the row it opened, and `toBeVisible()` / `getByRole` resolve the same way.
+      */
+      <div data-testid="tool-calls" data-tool={name}>
+        <ToolCallCard
+          call={call}
+          plan={plan ?? { ok: true, summary }}
+          args={args}
+          result={result}
+          pending={pending}
+          sessionAllowed={sessionAllowed}
+          autoExecuted={
+            !pending &&
+            !requiresApproval(
+              // `level` was normalized above; `requiresApproval` narrows its own
+              // argument, so the value is passed as the normalized union rather
+              // than the raw prop string.
+              normalizePermissionLevel(level),
+              {
+                isWrite: TOOL_RISK[name] ? TOOL_RISK[name] !== 'normal' : true,
+                risk: plan?.risk ?? 'high',
+                tool: name,
+              },
+            )
+          }
+          canSessionAllow={canSessionAllow}
+          onApprove={onApprove}
+          onDeny={onDeny}
+          onSessionAllow={onSessionAllow}
+        />
+      </div>
     );
   }
 
