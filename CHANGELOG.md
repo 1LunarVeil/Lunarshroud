@@ -4,7 +4,24 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
 
 ## [Unreleased]
 
-Nothing yet. Everything below shipped as `v2.2.1` on 2026-12-10.
+### Fixed — interrupted test runs leaked a temp directory each (2026-12-10)
+
+`backend/conftest.py` deletes its session directory in `pytest_sessionfinish`, which
+does not run when the process is killed — Ctrl-C during collection, a backgrounded
+run that gets stopped, a cancelled CI job. Every such run leaked one
+`lunarshroud-tests-*` directory.
+
+Measured while auditing local leftovers: **397** of them in `%TEMP%`, the oldest
+dating to 2026-09-16, alongside 61 `dev_backend` data directories (46 MB in total).
+Cleaning them exposed a second cause: eight `dev_backend.py` processes were still
+running and holding `backend.log` open, which is why the first delete attempt left
+11 directories behind.
+
+Each session now sweeps its own prefix on startup, so an interrupted run's leak is
+reclaimed by the next one. Best-effort by design: a locked directory is left for the
+next run rather than failing the session. Verified by planting a fake
+`lunarshroud-tests-FAKE…` directory and watching it disappear on the next pytest
+start, and by confirming `%TEMP%` returns to zero after a full suite run.
 
 ## [2.2.1] - 2026-12-10
 

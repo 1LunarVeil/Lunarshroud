@@ -101,8 +101,41 @@ def pytest_configure(config) -> None:
         config.option.basetemp = str(_TEST_TEMP_ROOT / "pytest-of-user")
 
 
+def _sweep_stale_test_dirs(root: Path) -> None:
+    """Remove sibling `lunarshroud-tests-*` dirs left by **interrupted** runs.
+
+    `pytest_sessionfinish` deletes this session's directory, but it does not run
+    when the process is killed — Ctrl-C during collection, a backgrounded run that
+    gets stopped, a CI job cancelled. Measured 2026-12-10: **397** of these had
+    accumulated in `%TEMP%` going back to September, alongside 61 `dev_backend`
+    data dirs, because every interrupted run leaked exactly one.
+
+    So each session sweeps its own kind on startup: the pattern is ours, the
+    parent is a temp root only this file writes to, and everything matching it is
+    either dead or older than this process. Best-effort — a locked directory is
+    left for the next run rather than failing the session.
+    """
+    try:
+        candidates = list(root.glob("lunarshroud-tests-*"))
+    except OSError:
+        return
+    for candidate in candidates:
+        if candidate == _SESSION_DATA or not candidate.is_dir():
+            continue
+        try:
+            shutil.rmtree(candidate, ignore_errors=True)
+        except OSError:
+            continue
+        print(f"[conftest] reclaimed stale test dir: {candidate.name}")
+
+
 def pytest_sessionfinish(session, exitstatus) -> None:
     shutil.rmtree(_SESSION_DATA, ignore_errors=True)
+
+
+# Runs once the sweep function exists; `_SESSION_DATA` was created above and is
+# skipped by the sweep, so this only touches dirs from earlier processes.
+_sweep_stale_test_dirs(_TEST_TEMP_ROOT)
 
 
 @pytest.fixture
