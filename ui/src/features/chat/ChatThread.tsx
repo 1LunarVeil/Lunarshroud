@@ -10,6 +10,8 @@ import { translate } from '@/lib/i18n';
 import { basename, cn } from '@/lib/utils';
 import { contextUsage } from '@/lib/ported/chatStream';
 import { MessageRow, type ChatIdentity } from '@/components/chat/MessageRow';
+import { AssistantTurnView } from '@/components/chat/AssistantTurnView';
+import { groupTranscript } from '@/features/chat/turnGroups';
 import { RunApprovalPanel, type RunApprovalDecisionInput } from '@/components/chat/RunApprovalPanel';
 import type { RunApprovalItem } from '@/features/chat/projectRun';
 import type { ToolPreview } from '@/features/chat/useToolPreviews';
@@ -79,6 +81,7 @@ export function ChatThread({
   onStop,
   composerRef,
   onNavigate,
+  onOpenModel,
   onDeleteMessage,
   onBranchMessage,
   onEditMessage,
@@ -176,6 +179,8 @@ export function ChatThread({
   composerRef: React.RefObject<ComposerHandle | null>;
   onNewConversation: () => void;
   onNavigate: (page: 'params' | 'observability') => void;
+  /** Opens the real ModelPicker dialog; never routes to the parameters page. */
+  onOpenModel?: () => void;
   onDeleteMessage: (message: ChatMessage) => void | Promise<void>;
   onBranchMessage: (message: ChatMessage) => void | Promise<void>;
   onEditMessage: (message: ChatMessage, content: string) => void | Promise<void>;
@@ -374,6 +379,40 @@ export function ChatThread({
     );
   }, [messages, toolNamesByCallId]);
 
+  /**
+   * One render unit per user question: all assistant/tool rows up to the next
+   * user or system message become a single `AssistantTurnView` (§2.75), so a
+   * multi-iteration run draws one author chip, one timeline and one action bar.
+   * The in-flight stream is appended to the last assistant turn instead of
+   * mounting a second floating row.
+   */
+  const transcriptGroups = useMemo(() => {
+    const groups = groupTranscript(messages);
+    if (!streaming) return groups;
+    const liveRow: ChatMessage = {
+      id: 'streaming',
+      conversation_id: '',
+      role: 'assistant',
+      content: live.content,
+      reasoning: live.reasoning,
+      tool_call_id: null,
+      stats:
+        statsMode === 'live'
+          ? {
+              ...(live.usage ?? {}),
+              elapsed_ms: Math.round(liveElapsed),
+            }
+          : {},
+      created_at: Date.now() / 1000,
+      attachments: [],
+    };
+    const last = groups[groups.length - 1];
+    if (last?.kind === 'assistant') {
+      return [...groups.slice(0, -1), { ...last, rows: [...last.rows, liveRow] }];
+    }
+    return [...groups, { kind: 'assistant' as const, key: 'assistant-streaming', startIndex: groups.length, rows: [liveRow] }];
+  }, [messages, streaming, live.content, live.reasoning, live.usage, statsMode, liveElapsed]);
+
   const showEmpty = !loading && messages.length === 0 && !streaming;
 
   /**
@@ -431,7 +470,7 @@ export function ChatThread({
          put it beside the input, and the toolbar capsule remains a second route to
          the same place. */
       modelLabel={modelLabel}
-      onOpenModel={() => onNavigate('params')}
+      onOpenModel={onOpenModel ?? (() => onNavigate('params'))}
     />
   );
 
@@ -592,52 +631,80 @@ export function ChatThread({
               disclosure, so nothing can become unreachable: `orphanToolRows` below
               holds exactly those.
             */}
-            {messages.map((message, index) =>
-              message.role === 'tool' ? null : (
-              <MessageRow
-                key={message.id}
-                message={message}
-                toolRoot={toolRoot}
-                toolResults={resolvedToolResults}
-                identity={identity}
-                toolNamesByCallId={toolNamesByCallId}
-                /*
-                  `chat_tool_display` supersedes the reasoning-only `chat_reasoning`
-                  for *default open state*, because two settings that both claim to
-                  control the same block would disagree the moment one changed.
-                  `chat_reasoning` still wins when set to an explicit
-                  expand/collapse, since that is the older, more specific choice.
-                */
-                reasoningMode={
-                  reasoningMode === 'auto' ? mapToolDisplay(toolDisplay) : reasoningMode
+            {/*
+              `chat_tool_display` supersedes the reasoning-only `chat_reasoning`
+              for *default open state*, because two settings that both claim to
+              control the same block would disagree the moment one changed.
+              `chat_reasoning` still wins when set to an explicit
+              expand/collapse, since that is the older, more specific choice.
+            */}
+            {(() => {
+              const effectiveReasoningMode =
+                reasoningMode === 'auto' ? mapToolDisplay(toolDisplay) : reasoningMode;
+              return transcriptGroups.map((group) => {
+                if (group.kind !== 'assistant') {
+                  return (
+                    <MessageRow
+                      key={group.key}
+                      message={group.message}
+                      toolRoot={toolRoot}
+                      toolResults={resolvedToolResults}
+                      identity={identity}
+                      reasoningMode={effectiveReasoningMode}
+                      showStats={showStats}
+                      showTimestamp={showTimestamps}
+                      showReplyTime={showReplyTime}
+                      showModelName={showModelName}
+                      modelName={modelLabel}
+                      onDelete={(item) => void onDeleteMessage(item)}
+                      onBranch={(item) => void onBranchMessage(item)}
+                      onEdit={(item) => setEditingId(item.id)}
+                      editing={editingId === group.message.id}
+                      onEditCancel={() => setEditingId(null)}
+                      onEditSubmit={(content) => {
+                        setEditingId(null);
+                        void onEditMessage(group.message, content);
+                      }}
+                    />
+                  );
                 }
-                showStats={showStats}
-                showTimestamp={showTimestamps}
-                showReplyTime={showReplyTime}
-                showModelName={showModelName}
-                modelName={modelLabel}
-                canRegenerate={index === lastAssistantIndex && !streaming}
-                onDelete={(item) => void onDeleteMessage(item)}
-                onBranch={(item) => void onBranchMessage(item)}
-                onEdit={(item) => setEditingId(item.id)}
-                onRegenerate={() => void onRegenerateMessage()}
-                onApproveTool={(call) => void onApproveTool(call)}
-                onDenyTool={(call) => void onDenyTool(call)}
-                sessionAllowedNames={sessionAllowedNames}
-                canSessionAllowTool={canSessionAllowTool}
-                onSessionAllowTool={(call) => void onSessionAllowTool?.(call)}
-                permissionLevel={permissionLevel}
-                serverRunManaged={serverRunManaged}
-                busyToolCallIds={busyToolCallIds}
-                toolPreviews={toolPreviews}
-                editing={editingId === message.id}
-                onEditCancel={() => setEditingId(null)}
-                onEditSubmit={(content) => {
-                  setEditingId(null);
-                  void onEditMessage(message, content);
-                }}
-              />
-            ))}
+                const isLastAssistant =
+                  lastAssistantIndex >= 0 &&
+                  group.startIndex + group.rows.length - 1 >= lastAssistantIndex;
+                const isStreamingTurn = streaming && group.rows.some((row) => row.id === 'streaming');
+                return (
+                  <AssistantTurnView
+                    key={group.key}
+                    rows={group.rows}
+                    startIndex={group.startIndex}
+                    streaming={isStreamingTurn}
+                    reasoningMode={effectiveReasoningMode}
+                    toolRoot={toolRoot}
+                    toolResults={resolvedToolResults}
+                    identity={identity}
+                    showStats={isStreamingTurn ? true : showStats}
+                    streamingStatsHidden={statsMode !== 'live'}
+                    showTimestamp={showTimestamps}
+                    showReplyTime={showReplyTime}
+                    showModelName={showModelName}
+                    modelName={modelLabel}
+                    canRegenerate={isLastAssistant && !streaming}
+                    onDelete={(item) => void onDeleteMessage(item)}
+                    onBranch={(item) => void onBranchMessage(item)}
+                    onRegenerate={() => void onRegenerateMessage()}
+                    onApproveTool={(call) => void onApproveTool(call)}
+                    onDenyTool={(call) => void onDenyTool(call)}
+                    sessionAllowedNames={sessionAllowedNames}
+                    canSessionAllowTool={canSessionAllowTool}
+                    onSessionAllowTool={(call) => void onSessionAllowTool?.(call)}
+                    permissionLevel={permissionLevel}
+                    serverRunManaged={serverRunManaged}
+                    busyToolCallIds={busyToolCallIds}
+                    toolPreviews={toolPreviews}
+                  />
+                );
+              });
+            })()}
 
             {/* Results with no owning call keep their own disclosure. */}
             {orphanToolRows.map((message) => (
@@ -649,50 +716,6 @@ export function ChatThread({
                 showStats={false}
               />
             ))}
-
-            {streaming ? (
-              <MessageRow
-                message={{
-                  id: 'streaming',
-                  conversation_id: '',
-                  role: 'assistant',
-                  content: live.content,
-                  reasoning: live.reasoning,
-                  tool_call_id: null,
-                  /*
-                    `chat_stats_mode` decides whether the stats row ticks *during*
-                    generation (`live`) or only once the turn settles (`done`).
-                    The switch existed in Settings with no consumer at all; the
-                    `live` half needs real counters here, so they come from the
-                    stream's own `usage` frame rather than from a synthetic
-                    estimate. With `done`, this stays `{}` and the row appears
-                    when the message is persisted — the previous behaviour.
-                  */
-                  stats:
-                    statsMode === 'live'
-                      ? {
-                          ...(live.usage ?? {}),
-                          // `elapsed` from `useChatStream` is already milliseconds
-                          // (`performance.now() - startedAt`), so it is used as-is.
-                          elapsed_ms: Math.round(liveElapsed),
-                        }
-                      : {},
-                  created_at: Date.now() / 1000,
-                  attachments: [],
-                }}
-                streaming
-                /* `live` keeps the row visible while text arrives. */
-                showStats
-                streamingStatsHidden={statsMode !== 'live'}
-                reasoningMode={
-                  reasoningMode === 'auto' ? mapToolDisplay(toolDisplay) : reasoningMode
-                }
-                toolRoot={toolRoot}
-                toolResults={resolvedToolResults}
-                identity={identity}
-                serverRunManaged={serverRunManaged}
-              />
-            ) : null}
           </div>
         )}
       </div>

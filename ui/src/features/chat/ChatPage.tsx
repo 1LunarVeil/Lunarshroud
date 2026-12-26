@@ -311,6 +311,7 @@ export function ChatPage() {
   const setInspectorOpen = useUiStore((state) => state.setInspectorOpen);
   const inspectorWidth = useUiStore((state) => state.inspectorWidth);
   const navigate = useUiStore((state) => state.navigate);
+  const setModelPickerOpen = useUiStore((state) => state.setModelPickerOpen);
   const composerRef = useRef<{ focus: () => void; clear: () => void; insertText: (text: string) => void } | null>(null);
   const [runElapsed, setRunElapsed] = useState(0);
   useEffect(() => {
@@ -1942,6 +1943,7 @@ export function ChatPage() {
           }}
           onNewConversation={() => void createConversation()}
           onNavigate={(page) => navigate(page)}
+          onOpenModel={() => setModelPickerOpen(true)}
           onDeleteMessage={async (message) => {
             if (!activeId) return;
             try {

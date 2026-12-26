@@ -127,7 +127,7 @@ await page.waitForFunction(() => document.documentElement.dataset.hydrated !== u
 
 // Open the seeded conversation by clicking its row.
 await page.getByText('12月5号发生了什么').first().click();
-await page.waitForSelector('[data-testid="thinking-run"]', { timeout: 15_000 });
+await page.waitForSelector('[data-testid="tool-timeline-toggle"]', { timeout: 15_000 });
 
 /*
   Wait for the diagram to finish. Mermaid is a lazily-loaded ~665 KB chunk, so the
@@ -141,8 +141,9 @@ await page
 
 await page.screenshot({ path: `${OUT}/transcript-collapsed.png`, fullPage: true });
 
-// Expand the run and confirm the per-tool views appear.
-await page.locator('[data-testid="thinking-run"] button').first().click();
+// Expand the turn's tool timeline and confirm the per-tool views appear.
+await page.getByTestId('tool-timeline-toggle').click();
+await page.waitForSelector('[data-testid="thinking-run"]', { timeout: 15_000 });
 await page.waitForTimeout(400);
 await page.screenshot({ path: `${OUT}/transcript-expanded.png`, fullPage: true });
 

@@ -461,7 +461,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             )}
           />
 
-          <div className="mt-1 flex items-center gap-1">
+          <div className="mt-1 flex min-w-0 items-center gap-1">
             <input
               ref={fileRef}
               type="file"
@@ -473,12 +473,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               className="hidden"
             />
             {/*
-              Model selector inside the composer (Task 5.4). The reference apps put
-              the current model beside the input; the toolbar capsule remains a
-              second route to the same parameter editor. It sits **outside** the
-              `composer-pills` group so the capability row keeps exactly its four
-              pills, and it is present even before a model loads ("未加载模型") so the
-              first action a new user needs is in reach.
+              Model selector — the real trigger into the model/parameter editor via
+              `onOpenModel`. Compact and truncating so it never pushes the context
+              group or the send button off a narrow pane.
             */}
             {onOpenModel ? (
               <button
@@ -488,7 +485,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 aria-label={modelLabel || translate('app.pickModel')}
                 title={modelLabel || translate('app.pickModel')}
                 className={cn(
-                  'flex h-7 min-w-0 max-w-[10rem] shrink items-center gap-1.5 rounded-[var(--radius-sm)] px-1.5',
+                  'flex h-7 min-w-0 max-w-[7rem] shrink items-center gap-1 rounded-[var(--radius-sm)] px-1.5 sm:max-w-[10rem] sm:gap-1.5',
                   'text-[length:var(--text-xs)] text-[var(--text-tertiary)] transition-colors',
                   'hover:bg-[var(--hover)] hover:text-[var(--text)]',
                   'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
@@ -500,6 +497,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </span>
               </button>
             ) : null}
+            {/*
+              Attachments share the same sunk surface as the capability icon group
+              that follows, so the two read as one small context cluster rather
+              than a row of separate pills.
+            */}
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
@@ -507,13 +509,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               aria-label={translate('chat.attach')}
               title={translate('chat.attach')}
               className={cn(
-                'grid size-[26px] place-items-center rounded-full text-[length:var(--text-xs)] text-[var(--text-tertiary)]',
+                'grid size-7 shrink-0 place-items-center rounded-[var(--radius-pill)] bg-[var(--surface-sunken)] text-[length:var(--text-xs)] text-[var(--text-tertiary)]',
                 'hover:bg-[var(--hover)] hover:text-[var(--text)]',
                 'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
                 'disabled:opacity-40',
               )}
             >
-              <Paperclip size={15} aria-hidden="true" />
+              <Paperclip size={14} aria-hidden="true" />
             </button>
 
             {/*
@@ -522,14 +524,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               路径做扎实，所以这里不再渲染一个指向已不存在服务端的按钮。
             */}
             {/*
-              Capability pills. `min-w-0` + `flex-1` so at narrow widths the row
-              squeezes instead of pushing the send cluster off; the pill labels
-              collapse to icon-only under `sm:` (in the pills themselves), which is
-              the 360px-pane budget: 4×28px icons + attach + mic + send all fit.
+              Capability cluster: permission badge + tools / knowledge / web icon
+              group (+ closable web chip when enabled). `min-w-0` lets it squeeze
+              on narrow panes without wrapping or displacing send/stop.
             */}
-            {pills ? <div className="min-w-0 flex-1">{pills}</div> : null}
+            {pills ? <div className="ms-0.5 min-w-0">{pills}</div> : null}
 
-            <span className="flex-1" />
+            <span className="min-w-1 flex-1" />
 
             {contextLabel ? (
               <span

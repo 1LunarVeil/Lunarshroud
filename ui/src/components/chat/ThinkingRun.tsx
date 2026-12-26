@@ -1,4 +1,4 @@
-import { ChevronRight, Clock, ShieldAlert } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ChevronRight, Clock, ShieldAlert } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
@@ -7,7 +7,8 @@ import { MessageBoundary } from '@/components/chat/MessageBoundary';
 import { ToolCallCard } from '@/components/chat/ToolBlocks';
 import { ArtifactLink } from '@/components/chat/ArtifactDialog';
 import { ToolGlyph, ToolView, summaryOf, toolViewKind } from '@/components/chat/toolViews';
-import { describeRunCalls, type SegmentCall } from '@/features/chat/turnSegments';
+import { describeCallAction, summarizeTimeline } from '@/features/chat/toolTimeline';
+import type { SegmentCall } from '@/features/chat/turnSegments';
 import { normalizePermissionLevel, requiresApproval } from '@/features/chat/permissions';
 import { reasoningPanelOpen } from '@/lib/ported/chatStream';
 import { TOOL_RISK } from '@/lib/ported/chatTools';
@@ -140,7 +141,10 @@ export function ThinkingRun({
 
   const seconds =
     typeof durationMs === 'number' && durationMs > 0 ? Math.round(durationMs / 1000) : null;
-  const callSummary = describeRunCalls(calls);
+  const timeline = summarizeTimeline(calls);
+  const reasoningTail = reasoning.trim().split('\n').filter(Boolean).pop() ?? '';
+  const streamingPreview =
+    reasoningTail.length > 40 ? `${reasoningTail.slice(0, 39)}…` : reasoningTail;
 
   return (
     <div
@@ -174,24 +178,40 @@ export function ThinkingRun({
           aria-hidden="true"
           className={cn('shrink-0 transition-transform duration-100', open && 'rotate-90')}
         />
-        <Clock size={12} aria-hidden="true" className="shrink-0 text-[var(--text-tertiary)]" />
-        <span className="shrink-0">
-          {streaming ? (
-            <span className="shimmer-text">{translate('chat.thinkingLive')}</span>
-          ) : seconds !== null ? (
-            translate('chat.workedFor', { duration: `${seconds}s` })
-          ) : (
-            translate('chat.thinking')
-          )}
-        </span>
+        {reasoning || !calls.length ? (
+          <>
+            <Clock size={12} aria-hidden="true" className="shrink-0 text-[var(--text-tertiary)]" />
+            <span className="shrink-0">
+              {streaming ? (
+                <span className="shimmer-text">{translate('chat.thinkingLive')}</span>
+              ) : seconds !== null ? (
+                translate('chat.workedFor', { duration: `${seconds}s` })
+              ) : (
+                translate('chat.thinking')
+              )}
+            </span>
+          </>
+        ) : null}
         {calls.length ? (
           <span className="shrink-0 text-[var(--text-tertiary)]">
             {translate('chat.toolCallsCount', { count: calls.length })}
           </span>
         ) : null}
-        {callSummary ? (
+        {timeline.phrase ? (
           <span className="min-w-0 truncate text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
-            {callSummary}
+            {timeline.phrase}
+          </span>
+        ) : streaming && streamingPreview ? (
+          <span className="min-w-0 truncate text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
+            {streamingPreview}
+          </span>
+        ) : null}
+        {timeline.failed || timeline.denied ? (
+          <span className="ms-auto flex shrink-0 items-center gap-1 rounded-[var(--radius-pill)] bg-[var(--danger-subtle)] px-1.5 py-[1px] text-[length:var(--text-2xs)] text-[var(--danger)]">
+            <AlertCircle size={10} aria-hidden="true" />
+            {timeline.failed
+              ? translate('chat.turnFailedCount', { count: timeline.failed })
+              : translate('chat.turnDeniedCount', { count: timeline.denied })}
           </span>
         ) : null}
         {forceOpen ? (
@@ -202,10 +222,12 @@ export function ThinkingRun({
             <ShieldAlert size={10} aria-hidden="true" />
             {translate('chat.toolAwaitingDecision', { count: awaiting.length })}
           </span>
+        ) : timeline.ok && !timeline.failed && !timeline.denied ? (
+          <CheckCircle2 size={11} aria-hidden="true" className="ms-auto shrink-0 text-[var(--success)]" />
         ) : null}
       </button>
       {open ? (
-        <div className="flex flex-col gap-2 border-t border-[var(--tool-run-border)] px-2.5 py-2">
+        <div className="flex max-h-[240px] flex-col gap-2 overflow-y-auto border-t border-[var(--tool-run-border)] px-2.5 py-2">
           {reasoning ? (
             <div className="trace">
               <MessageBoundary fallbackText={reasoning}>
@@ -279,7 +301,10 @@ function RunCallRow({
   const { call, args, result, plan } = entry;
   const name = call.function.name || 'tool';
   const summary = summaryOf(name, args);
+  const { action, target } = describeCallAction(name, args);
   const status = result ? (result.unknown ? 'unknown' : result.ok ? 'ok' : 'error') : undefined;
+  const [detailOpen, setDetailOpen] = useState(false);
+  const structuredView = result && toolViewKind(name) !== 'generic';
 
   /*
     **A result settles the call, whatever the preview thought.** The approval card
@@ -339,12 +364,15 @@ function RunCallRow({
     <div data-testid="run-call" data-tool={name} className="flex flex-col gap-1">
       <div className="flex items-baseline gap-1.5">
         <ToolGlyph name={name} />
-        <span className="shrink-0 font-mono text-[length:var(--text-2xs)] font-medium text-[var(--text-secondary)]">
+        <span className="shrink-0 text-[length:var(--text-2xs)] font-medium text-[var(--text-secondary)]">
+          {action}
+        </span>
+        <span className="shrink-0 font-mono text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
           {name}
         </span>
-        {summary ? (
+        {target ? (
           <span className="min-w-0 truncate font-mono text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
-            {summary}
+            {target}
           </span>
         ) : null}
         <span className="ms-auto flex shrink-0 items-center gap-1">
@@ -370,9 +398,29 @@ function RunCallRow({
           ) : null}
         </span>
       </div>
-      {result ? (
+      {!structuredView ? (
+        <button
+          type="button"
+          data-testid="run-call-detail-toggle"
+          aria-expanded={detailOpen}
+          onClick={() => setDetailOpen((open) => !open)}
+          className="self-start ps-[calc(11px+0.375rem)] text-[length:var(--text-2xs)] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)]"
+        >
+          {translate(detailOpen ? 'chat.turnHideDetails' : 'chat.turnShowDetails')}
+        </button>
+      ) : null}
+      {structuredView || detailOpen ? (
         <div className="ps-[calc(11px+0.375rem)]">
-          <ToolView name={name} args={args} content={result.content} status={status} />
+          {result ? (
+            <ToolView name={name} args={args} content={result.content} status={status} />
+          ) : args ? (
+            <pre
+              data-testid="tool-args"
+              className="max-h-[160px] overflow-auto rounded-[var(--radius-sm)] bg-[var(--surface-sunken)] p-2 font-mono text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
+            >
+              {JSON.stringify(args, null, 2)}
+            </pre>
+          ) : null}
         </div>
       ) : null}
       {result?.artifact ? (
@@ -380,12 +428,11 @@ function RunCallRow({
           <ArtifactLink artifact={result.artifact} />
         </div>
       ) : null}
-      {result && toolViewKind(name) === 'generic' && !result.content ? (
+      {(structuredView || detailOpen) && result && toolViewKind(name) === 'generic' && !result.content ? (
         <p className="ps-[calc(11px+0.375rem)] text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
           {translate('chat.toolNoOutput')}
         </p>
       ) : null}
-      {null}
     </div>
   );
 }

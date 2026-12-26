@@ -1,4 +1,4 @@
-import { Check, Copy, Pencil, RefreshCw, Split, Trash2 } from 'lucide-react';
+import { Check, Copy, Pencil, RefreshCw, Sparkles, Split, Trash2, UserRound } from 'lucide-react';
 import { memo, useState } from 'react';
 import type {
   AgentArtifactMetadata,
@@ -124,13 +124,16 @@ export interface ChatIdentity {
  * `classifyAvatar` in the backend already refuses remote URLs, so there is no
  * path here where a missing image turns into a network request.
  */
-function AuthorChip({ role, identity }: { role: 'user' | 'assistant'; identity?: ChatIdentity }) {
+export function AuthorChip({ role, identity }: { role: 'user' | 'assistant'; identity?: ChatIdentity }) {
   if (!identity) return null;
   const isUser = role === 'user';
   const name = (isUser ? identity.userName : identity.assistantName).trim();
   const avatar = (isUser ? identity.userAvatar : identity.assistantAvatar).trim();
   const fallback = translate(isUser ? 'chat.you' : 'chat.assistant');
   const label = name || fallback;
+  // Default config uses "你"/"你" for both avatar letter and name. Use a glyph
+  // instead of repeating the same character twice in one chip.
+  const defaultAvatar = !avatar && label === fallback;
 
   return (
     <div className="mb-1 flex items-center gap-1.5" data-testid={`author-${role}`}>
@@ -152,7 +155,11 @@ function AuthorChip({ role, identity }: { role: 'user' | 'assistant'; identity?:
               : 'bg-[var(--surface-sunken)] text-[var(--text-secondary)]',
           )}
         >
-          {(avatar || label).slice(0, 1)}
+          {defaultAvatar ? (
+            isUser ? <UserRound size={11} /> : <Sparkles size={11} />
+          ) : (
+            (avatar || label).slice(0, 1)
+          )}
         </span>
       )}
       <span className="truncate text-[length:var(--text-2xs)] font-medium text-[var(--text-secondary)]">
@@ -244,6 +251,83 @@ function IconAction({
   );
 }
 
+/** One global action bar, shared by user rows and the assistant turn view. */
+export function MessageActions({
+  message,
+  isUser = false,
+  canRegenerate = false,
+  onCopy,
+  onEdit,
+  onBranch,
+  onRegenerate,
+  onDelete,
+}: {
+  message: ChatMessage;
+  isUser?: boolean;
+  canRegenerate?: boolean;
+  onCopy?: (message: ChatMessage, includeReasoning: boolean) => void;
+  onEdit?: (message: ChatMessage) => void;
+  onBranch?: (message: ChatMessage) => void;
+  onRegenerate?: (message: ChatMessage) => void;
+  onDelete?: (message: ChatMessage) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const copy = async (includeReasoning: boolean) => {
+    if (onCopy) {
+      onCopy(message, includeReasoning);
+    } else if (typeof navigator !== 'undefined') {
+      const reasoning = includeReasoning ? String(message.reasoning ?? '').trim() : '';
+      const label = translate('chat.thinking');
+      const text = reasoning
+        ? `${label}\n\n${reasoning}\n\n${message.content}`
+        : message.content;
+      await navigator.clipboard.writeText(text);
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1400);
+  };
+
+  return (
+    <div
+      className={cn(
+        'mt-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-100',
+        'group-hover:opacity-100 group-focus-within:opacity-100',
+        isUser && 'justify-end',
+      )}
+    >
+      <IconAction label={translate('chat.copy')} onClick={() => void copy(false)}>
+        {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+      </IconAction>
+      {message.reasoning ? (
+        <IconAction label={translate('chat.copyWithThinking')} onClick={() => void copy(true)}>
+          <Copy size={13} aria-hidden="true" />
+        </IconAction>
+      ) : null}
+      {isUser && onEdit ? (
+        <IconAction label={translate('chat.edit')} onClick={() => onEdit(message)}>
+          <Pencil size={13} aria-hidden="true" />
+        </IconAction>
+      ) : null}
+      {onBranch ? (
+        <IconAction label={translate('chat.branch')} onClick={() => onBranch(message)}>
+          <Split size={13} aria-hidden="true" />
+        </IconAction>
+      ) : null}
+      {!isUser && canRegenerate && onRegenerate ? (
+        <IconAction label={translate('chat.regenerate')} onClick={() => onRegenerate(message)}>
+          <RefreshCw size={13} aria-hidden="true" />
+        </IconAction>
+      ) : null}
+      {onDelete ? (
+        <IconAction label={translate('common.delete')} onClick={() => onDelete(message)} danger>
+          <Trash2 size={13} aria-hidden="true" />
+        </IconAction>
+      ) : null}
+    </div>
+  );
+}
+
 export const MessageRow = memo(function MessageRow({
   message,
   streaming = false,
@@ -277,7 +361,6 @@ export const MessageRow = memo(function MessageRow({
   onEditCancel,
   onEditSubmit,
 }: MessageRowProps) {
-  const [copied, setCopied] = useState(false);
   const [editDraft, setEditDraft] = useState(message.content);
   const isUser = message.role === 'user';
   const isTool = message.role === 'tool';
@@ -325,75 +408,17 @@ export const MessageRow = memo(function MessageRow({
   const durationMs =
     typeof message.stats?.elapsed_ms === 'number' ? (message.stats.elapsed_ms as number) : null;
 
-  const copy = async (includeReasoning: boolean) => {
-    /*
-      The fallback path has to honour `includeReasoning` too. It used to write
-      `message.content` unconditionally, so "copy with thinking" — a button that
-      exists precisely for the reasoning text — produced the same bytes as plain
-      copy. `ChatThread` does not pass `onCopy`, so this branch is the live one.
-    */
-    if (onCopy) {
-      onCopy(message, includeReasoning);
-    } else if (typeof navigator !== 'undefined') {
-      const reasoning = includeReasoning ? String(message.reasoning ?? '').trim() : '';
-      /*
-        1.0's format, restored: a labelled block, then the answer, separated only by
-        blank lines. 2.0 emitted `<reasoning>\n\n---\n\n<content>`, which loses the
-        distinction between "this is my thinking" and "this is my answer" the moment
-        the text is pasted somewhere that renders `---` as a horizontal rule — and
-        pastes into a terminal or a chat box with no markdown at all, where the
-        separator line is just noise.
-
-        The label is the translated `chat.thinking` rather than 1.0's hard-coded
-        English "Reasoning", which stayed English even in the Chinese UI.
-      */
-      const label = translate('chat.thinking');
-      const text = reasoning
-        ? `${label}\n\n${reasoning}\n\n${message.content}`
-        : message.content;
-      await navigator.clipboard.writeText(text);
-    }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
-  };
-
   const actions = (
-    <div
-      className={cn(
-        'mt-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-100',
-        'group-hover:opacity-100 group-focus-within:opacity-100',
-        isUser && 'justify-end',
-      )}
-    >
-      <IconAction label={translate('chat.copy')} onClick={() => void copy(false)}>
-        {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-      </IconAction>
-      {message.reasoning ? (
-        <IconAction label={translate('chat.copyWithThinking')} onClick={() => void copy(true)}>
-          <Copy size={13} aria-hidden="true" />
-        </IconAction>
-      ) : null}
-      {isUser && onEdit ? (
-        <IconAction label={translate('chat.edit')} onClick={() => onEdit(message)}>
-          <Pencil size={13} aria-hidden="true" />
-        </IconAction>
-      ) : null}
-      {onBranch ? (
-        <IconAction label={translate('chat.branch')} onClick={() => onBranch(message)}>
-          <Split size={13} aria-hidden="true" />
-        </IconAction>
-      ) : null}
-      {!isUser && canRegenerate && onRegenerate ? (
-        <IconAction label={translate('chat.regenerate')} onClick={() => onRegenerate(message)}>
-          <RefreshCw size={13} aria-hidden="true" />
-        </IconAction>
-      ) : null}
-      {onDelete ? (
-        <IconAction label={translate('common.delete')} onClick={() => onDelete(message)} danger>
-          <Trash2 size={13} aria-hidden="true" />
-        </IconAction>
-      ) : null}
-    </div>
+    <MessageActions
+      message={message}
+      isUser={isUser}
+      canRegenerate={canRegenerate}
+      onCopy={onCopy}
+      onEdit={onEdit}
+      onBranch={onBranch}
+      onRegenerate={onRegenerate}
+      onDelete={onDelete}
+    />
   );
 
 
@@ -672,30 +697,21 @@ export const MessageRow = memo(function MessageRow({
  * worse than the original sentence, and `localizeBackendError` is for errors, not
  * for notices.
  */
-function KnowledgeNotes({ notes }: { notes: string[] }) {
+export function KnowledgeNotes({ notes }: { notes: string[] }) {
   return (
-    <div
+    <p
       data-testid="knowledge-notes"
-      className="my-2 rounded-[var(--radius-md)] border border-[var(--warning)] bg-[var(--warning-subtle)] px-2.5 py-1.5"
+      className="mt-1 flex flex-wrap items-baseline gap-x-1.5 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
     >
-      <p className="text-[length:var(--text-2xs)] font-medium text-[var(--warning)]">
+      <span className="shrink-0 font-medium">
         {translate('chat.knowledgeNotesTitle', { count: notes.length })}
-      </p>
-      <ul className="mt-0.5 flex list-disc flex-col gap-0.5 ps-4">
-        {notes.map((note, index) => (
-          <li
-            key={`${index}-${note.slice(0, 24)}`}
-            className="text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
-          >
-            {note}
-          </li>
-        ))}
-      </ul>
-    </div>
+      </span>
+      <span className="min-w-0 break-anywhere">{notes.join('；')}</span>
+    </p>
   );
 }
 
-function MessageStats({
+export function MessageStats({
   stats,
   streaming,
   streamingStatsHidden = true,

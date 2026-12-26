@@ -9,7 +9,7 @@ import { translate, localizeBackendError } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { sortConversations, parseConversationImport, buildConversationMarkdown } from '@/lib/ported/conversations';
 import { useChatSearch, useConversations } from '@/features/chat/queries';
-import { EmptyState, Skeleton } from '@/components/ui/Feedback';
+import { Skeleton } from '@/components/ui/Feedback';
 import { Button } from '@/components/ui/Button';
 import { Field, Input, PathInput } from '@/components/ui/Input';
 import { Dialog, DialogContent, DialogFooter } from '@/components/ui/Dialog';
@@ -107,6 +107,47 @@ export function ChatSidebarList({
     () => sortConversations<Conversation>(conversations.data ?? []),
     [conversations.data],
   );
+
+  /**
+   * Keep untitled rows in sync with the backend's `_auto_title`.
+   *
+   * `chatsApi.create` starts a conversation with an empty title; the backend
+   * derives one from the first user message (`chat_store._auto_title`) when that
+   * message is appended. The sidebar owns its own `['chats', 'list']` query, so
+   * without a refresh here a freshly-started chat keeps showing "New chat" until
+   * the user navigates away and back. Polling is bounded per conversation id
+   * (12 × 2.5 s = 30 s) and only runs while an untitled row exists, so an
+   * abandoned empty draft cannot keep a timer alive forever.
+   */
+  const untitledKey = useMemo(
+    () =>
+      (conversations.data ?? [])
+        .filter((item) => !item.title?.trim())
+        .map((item) => item.id)
+        .join(','),
+    [conversations.data],
+  );
+  const titlePollCount = useRef<Record<string, number>>({});
+  useEffect(() => {
+    const ids = untitledKey ? untitledKey.split(',') : [];
+    const counts = titlePollCount.current;
+    for (const id of Object.keys(counts)) {
+      if (!ids.includes(id)) delete counts[id];
+    }
+    for (const id of ids) counts[id] ??= 0;
+    if (!ids.some((id) => (counts[id] ?? 0) < 12)) return;
+    const timer = window.setInterval(() => {
+      let active = false;
+      for (const id of ids) {
+        if ((counts[id] ?? 0) < 12) {
+          counts[id] = (counts[id] ?? 0) + 1;
+          active = true;
+        }
+      }
+      if (active) void client.invalidateQueries({ queryKey: ['chats', 'list'] });
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [untitledKey, client]);
 
   const results = query.trim() ? (search.data?.results ?? []) : [];
 
@@ -829,22 +870,13 @@ export function ChatSidebarList({
             onAssign={assignProject}
             unreadByConversation={unreadByConversation}
           />
-        ) : (
-          <EmptyState
-            compact
-            title={translate('chat.noConversations')}
-            description={translate('chat.emptyHint2')}
-            action={
-              <button
-                type="button"
-                onClick={onNew}
-                className="text-[length:var(--text-xs)] font-medium text-[var(--accent-text)] hover:underline"
-              >
-                {translate('chat.newChat')}
-              </button>
-            }
-          />
-        )}
+        ) : null}
+        {/*
+          No "还没有对话" card here: the central hero in `ChatThread` already
+          carries the first-run / start-a-model guidance. A second compact card in
+          the narrow sidebar repeated the same sentence and pushed the projects
+          section visually out of balance (C3).
+        */}
       </div>
     </div>
   );
@@ -863,13 +895,15 @@ export function ChatSidebarList({
 function UnreadBadges({
   conversationId,
   unread,
+  className,
 }: {
   conversationId: string;
   unread?: ConversationUnread;
+  className?: string;
 }) {
   if (!unread || (unread.unread === 0 && unread.pending === 0)) return null;
   return (
-    <span className="ms-auto flex shrink-0 items-center gap-1">
+    <span className={cn('ms-auto flex shrink-0 items-center gap-1', className)}>
       {unread.pending > 0 ? (
         <span
           role="img"
@@ -1049,6 +1083,7 @@ function ConversationGroups({
             <UnreadBadges
               conversationId={conversation.id}
               unread={unreadByConversation?.[conversation.id]}
+              className="transition-opacity group-hover/row:opacity-0 group-focus-within/row:opacity-0"
             />
           </button>
           {/*
@@ -1204,11 +1239,16 @@ function ExportMenuButton({
         triggerRef.current?.focus();
       }
     };
+    // A fixed portal cannot follow its trigger when the sidebar list scrolls;
+    // dismiss on any scroll instead of leaving a detached menu over other rows.
+    const onScroll = () => setOpen(false);
     document.addEventListener('click', onOutsideClick);
     document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('click', onOutsideClick);
       document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [open]);
 

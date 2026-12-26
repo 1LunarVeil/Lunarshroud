@@ -71,11 +71,11 @@ test('chat does not run a persisted tool call on render and shows no local appro
   await page.getByRole('button', { name: /Please read notes\.txt for me\./ }).first().click();
   await page.getByText('Let me look at that file.').first().waitFor({ timeout: 15_000 });
 
-  // Persisted calls render inside a collapsed ThinkingRun block (§2.75); expand it
-  // to inspect the call row without a live run driving it.
-  const runHeader = page.getByRole('button').filter({ hasText: 'read_file' }).first();
-  await runHeader.click();
-  await expect(runHeader).toHaveAttribute('aria-expanded', 'true');
+  // Persisted calls render behind one collapsed tool-timeline row (§2.75 / C1);
+  // expand it to inspect the call row without a live run driving it.
+  const timelineToggle = page.getByTestId('tool-timeline-toggle');
+  await timelineToggle.click();
+  await expect(timelineToggle).toHaveAttribute('aria-expanded', 'true');
 
   // Under `serverRunManaged` non-live calls render as compact `run-call` rows.
   const callRow = page.locator('[data-testid="run-call"][data-tool="read_file"]');

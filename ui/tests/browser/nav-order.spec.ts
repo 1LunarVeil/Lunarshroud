@@ -108,7 +108,7 @@ test('the row menu moves a destination, and Ctrl+K lists the same order', async 
     point of this assertion is that the *default order* is exactly this; a derived
     list would agree with whatever the sidebar happens to render.
   */
-  expect(before).toEqual(['chat', 'knowledge', 'serving', 'models', 'observability']);
+  expect(before).toEqual(['chat', 'knowledge', 'tools', 'serving', 'models', 'observability']);
 
   await page.getByTestId('nav-menu-observability').click();
   await expect(page.getByRole('menu')).toBeVisible();
@@ -118,6 +118,7 @@ test('the row menu moves a destination, and Ctrl+K lists the same order', async 
   await expect.poll(() => sidebarOrder(page), { timeout: 10_000 }).toEqual([
     'chat',
     'knowledge',
+    'tools',
     'serving',
     'observability',
     'models',
@@ -337,6 +338,7 @@ test('the stored order comes back after a reload', async ({ page }) => {
   await expect.poll(() => sidebarOrder(page), { timeout: 10_000 }).toEqual([
     'chat',
     'knowledge',
+    'tools',
     'serving',
     'observability',
     'models',

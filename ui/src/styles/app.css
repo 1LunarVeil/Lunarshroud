@@ -402,8 +402,13 @@
     letter-spacing: var(--tracking-tight);
   }
 
+  /* Distinct size and leading-space steps for h1–h4: h1 used to share
+     `--text-xl` with h2, so the top-level heading read as just another
+     section title in long model answers. */
   .markdown h1 {
-    font-size: var(--text-xl);
+    margin-top: 1.8em;
+    margin-bottom: 0.7em;
+    font-size: var(--text-2xl);
   }
 
   .markdown h2 {
@@ -450,13 +455,22 @@
     list-style-type: square;
   }
 
-  .markdown ol ol {
+  .markdown ol ol,
+  .markdown ul ol {
     list-style-type: lower-alpha;
   }
 
+  .markdown ol ul {
+    list-style-type: circle;
+  }
+
+  /* Tailwind preflight zeroes padding as well as list-style; the marker lives
+     outside the content box, so restoring padding-inline-start is what gives
+     nested bullets and numbers room to show up. */
   .markdown ul,
   .markdown ol {
     padding-inline-start: 1.5em;
+    list-style-position: outside;
   }
 
   .markdown li:has(> input[type='checkbox']) {
@@ -493,7 +507,11 @@
   }
 
   .markdown table {
-    width: 100%;
+    /* `TableFrame` owns the horizontal scroll container. `max-content` stops
+       wide tables from being squeezed to the message column and clipping their
+       rightmost columns, while `min-width: 100%` keeps short tables full-width. */
+    width: max-content;
+    min-width: 100%;
     border-collapse: collapse;
     font-size: var(--text-sm);
   }

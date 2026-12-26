@@ -1239,6 +1239,17 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'chat.toolPresetHintSmart': '按目录、绑定知识库与联网开关自动精简默认工具集，无需手动维护长名单。',
   'chat.toolPresetSmart': '智能默认',
   'chat.toolPresetTitle': '场景预设',
+  'chat.turnReasoning': '思考过程',
+  'chat.turnReasoningChars': '{count} 字',
+  'chat.turnFailedCount': '{count} 项失败',
+  'chat.turnDeniedCount': '{count} 项被拒绝',
+  'chat.turnPendingCount': '{count} 项待执行',
+  'chat.turnShowDetails': '查看参数与结果',
+  'chat.turnHideDetails': '收起明细',
+  'chat.toolPresetReadOnlyFiles': '只读查文件',
+  'chat.toolPresetFullFileAssistant': '完整文件助手',
+  'chat.toolPresetReadOnlyFilesDesc': '仅声明 5 个只读文件工具（读取、查找、列目录、文件信息），不声明写入或命令；目录类工具仍需已授权目录。',
+  'chat.toolPresetWebDesc': '仅声明联网搜索与网页抓取；仍需在设置里开启联网搜索，每次调用逐次批准。',
 };
 
 export const EN_US_EXTRA: Record<string, string> = {
@@ -2524,4 +2535,15 @@ export const EN_US_EXTRA: Record<string, string> = {
   'chat.toolPresetHintSmart': 'Picks a minimal default tool set from the folder, bound knowledge bases, and web-search toggle — no manual long list needed.',
   'chat.toolPresetSmart': 'Smart default',
   'chat.toolPresetTitle': 'Presets',
+  'chat.turnReasoning': 'Thinking',
+  'chat.turnReasoningChars': '{count} chars',
+  'chat.turnFailedCount': '{count} failed',
+  'chat.turnDeniedCount': '{count} denied',
+  'chat.turnPendingCount': '{count} pending',
+  'chat.turnShowDetails': 'Show arguments and result',
+  'chat.turnHideDetails': 'Hide details',
+  'chat.toolPresetReadOnlyFiles': 'Read-only file lookup',
+  'chat.toolPresetFullFileAssistant': 'Full file assistant',
+  'chat.toolPresetReadOnlyFilesDesc': 'Declares only the 5 read-only file tools (read, search, list, info); no writes or commands; folder tools still require an authorized folder.',
+  'chat.toolPresetWebDesc': 'Declares only web_search and web_fetch; web search must still be enabled in Settings, and each call asks for approval.',
 };

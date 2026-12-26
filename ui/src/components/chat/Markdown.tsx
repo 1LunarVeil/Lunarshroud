@@ -233,7 +233,7 @@ export const Markdown = memo(function Markdown({ text, className }: MarkdownProp
     return (
       <div className={cn('markdown', className)} data-testid="markdown">
         <p className="meta-text">{translate('chat.renderTooComplex')}</p>
-        <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-anywhere font-mono text-[length:var(--text-2xs)] text-[length:var(--text-sm)] text-[var(--text-secondary)]">
+        <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-anywhere font-mono text-[length:var(--text-sm)] text-[var(--text-secondary)]">
           {text}
         </pre>
       </div>

@@ -6,6 +6,7 @@ import {
   Radio,
   Server,
   SlidersHorizontal,
+  Wrench,
   type LucideIcon,
 } from 'lucide-react';
 import type { PageId } from '@/lib/stores/ui';
@@ -25,10 +26,16 @@ import type { PageId } from '@/lib/stores/ui';
  * its action is "start a new conversation and show chat", which is what the row
  * says and what a user expects from the plus.
  *
+ * **Tools / MCP is a primary destination again** (2026-12-26, C3). It had been
+ * moved into the Settings sheet, leaving built-in tools and MCP servers reachable
+ * only through a Composer pill; putting `tools` back after `knowledge` restores
+ * the manage-your-capabilities step of the main flow. `ToolsPage` is already a
+ * route in `PageHost`, and `nav.tools` exists in both dictionaries.
+ *
  * Groups still exist in the model because `applyNavOrder` orders *within* a group
- * and a cross-group id would be silently dropped. With three destinations the
- * grouping is one flat list, but the shape stays so a later destination does not
- * need a migration.
+ * and a cross-group id would be silently dropped. With one destination list the
+ * grouping is flat, but the shape stays so a later destination does not need a
+ * migration.
  */
 export interface NavItem {
   id: PageId;
@@ -65,6 +72,7 @@ export const NAV_GROUPS: NavGroup[] = [
       // First row doubles as the **new-conversation action** (see `Sidebar`).
       { id: 'chat', icon: MessageSquarePlus, labelKey: 'nav.newChat' },
       { id: 'knowledge', icon: BookOpenText, labelKey: 'nav.knowledge' },
+      { id: 'tools', icon: Wrench, labelKey: 'nav.tools' },
       { id: 'serving', icon: Radio, labelKey: 'nav.api_server' },
       { id: 'models', icon: Boxes, labelKey: 'nav.models' },
       { id: 'observability', icon: Server, labelKey: 'nav.observability' },
