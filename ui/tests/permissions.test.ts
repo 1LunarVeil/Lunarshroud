@@ -4,7 +4,6 @@ import {
   normalizePermissionLevel,
   requiresApproval,
 } from '@/features/chat/permissions';
-import { chatToolDeclarations } from '@/lib/ported/chatTools';
 
 /**
  * The consent dial's client mirror.
@@ -88,65 +87,5 @@ describe('requiresApproval', () => {
     for (const level of ['delegate', 'auto', 'full'] as const) {
       expect(requiresApproval(level, plan)).toBe(false);
     }
-  });
-});
-
-describe('chatToolDeclarations without a folder', () => {
-  it('still declares the rootless set when web search is on', () => {
-    // Before this, a chat with no folder got an empty declaration set — which
-    // silently disabled search, memory and thinking while the search pill still
-    // looked usable.
-    const declarations = chatToolDeclarations({
-      toolRoot: '',
-      webSearchEnabled: true,
-      webSearchAvailable: true,
-    });
-    const names = declarations.map((item) => item.function.name);
-    expect(names).toContain('web_search');
-    expect(names).toContain('memory_read_notes');
-    expect(names).toContain('sequential_thinking');
-    // The filesystem/command tools still require the folder.
-    expect(names).not.toContain('write_file');
-    expect(names).not.toContain('run_command');
-  });
-
-  it('declares only the rootless built-ins when the network gate is closed', () => {
-    // The folder gate no longer empties the table: rootless tools (thinking,
-    // memory, knowledge base) take no path and stay declared. What the network
-    // gate closes is `web_search`/`web_fetch`, and what the folder gate closes is
-    // every filesystem/command tool.
-    const declarations = chatToolDeclarations({
-      toolRoot: '',
-      webSearchEnabled: false,
-      webSearchAvailable: true,
-    });
-    const names = declarations.map((item) => item.function.name);
-    expect(names).toEqual([
-      'sequential_thinking',
-      // Planning is rootless (2026-12-06): a plan is what read-only exploration
-      // produces, and it touches nothing on disk.
-      'plan_write',
-      'memory_read_notes',
-      'memory_add_note',
-      'memory_remove_note',
-      'kb_list',
-      'kb_search',
-      'kb_read',
-    ]);
-    expect(names).not.toContain('web_search');
-    expect(names).not.toContain('web_fetch');
-    expect(names).not.toContain('read_file');
-  });
-
-  it('declares everything when a folder is set', () => {
-    const declarations = chatToolDeclarations({
-      toolRoot: 'D:/work',
-      webSearchEnabled: true,
-      webSearchAvailable: true,
-    });
-    const names = declarations.map((item) => item.function.name);
-    expect(names).toContain('write_file');
-    expect(names).toContain('run_command');
-    expect(names).toContain('read_file');
   });
 });

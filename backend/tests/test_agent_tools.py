@@ -678,9 +678,13 @@ def test_session_approval_covers_repeats_of_the_same_target(project: Path):
 
     assert (project / "a.txt").exists()
     assert (project / "a.txt").read_text(encoding="utf-8") == "2"
-    # Only the first call prompted.
+    # Batch pre-registration emits cards upfront before the first decision is
+    # known; the session grant from the first then suppresses the second wait and
+    # discards its redundant card, so only one wait happened and none linger.
     types = [event.type for event in run.state.events]
-    assert types.count("approval_requested") == 1
+    assert types.count("tool_started") == 2
+    assert types.count("tool_result") == 2
+    assert agent_approvals.get_registry().pending_for_run(run.state.id) == []
 
 
 def test_session_approval_does_not_cover_a_different_target(project: Path):
@@ -926,15 +930,31 @@ def test_the_loop_never_emits_an_unknown_event_type(project: Path):
     assert unknown == set(), f"events the UI cannot render: {sorted(unknown)}"
 
 
-def test_start_run_requires_an_authorized_folder():
-    with pytest.raises(agent_progress.AgentLoopError):
-        agent_registry.start_run(
-            conversation_id="c",
-            instance_id="i",
-            root="",
-            transcript=[],
-            params={},
-        )
+def test_rootless_start_run_is_legal_and_sub_agents_disabled():
+    """Stage B unified runs: `root=""` starts a rootless run (registry no longer raises).
+
+    Root-required tools are excluded from declarations by `has_root=False` and
+    `sub_agent` is not allowed without a folder; execution remains gated by the
+    batch/dispatch root checks.
+    """
+    model = FakeModel([reply(content="rootless answer")])
+    run = agent_registry.start_run(
+        conversation_id="c-rootless",
+        instance_id="i",
+        root="",
+        transcript=[agent_transcript.user_turn("hi")],
+        params={},
+        client=model,
+        enabled_tools=["kb_list"],
+    )
+    try:
+        run_to_completion(run)
+        assert run.finished(), run.state.status
+        assert run.state.status == "done", run.state.error
+        assert run.state.root == ""
+        assert run.state.sub_agent_allowed is False
+    finally:
+        agent_registry.reset_runs()
 
 
 # ---------------------------------------------------------------------------

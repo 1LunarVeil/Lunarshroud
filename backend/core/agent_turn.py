@@ -147,6 +147,7 @@ def request_body(
     enabled_tools: list[str] | None = None,
     web_search_enabled: bool = False,
     sub_agent_allowed: bool = True,
+    has_root: bool = True,
 ) -> dict[str, Any]:
     """Assemble one chat request body from the transcript.
 
@@ -169,7 +170,13 @@ def request_body(
         enabled_tools=enabled_tools,
         web_search_enabled=bool(web_search_enabled),
         sub_agent_allowed=bool(sub_agent_allowed),
+        has_root=bool(has_root),
     )
+    # llama-server only emits a `usage` chunk when `include_usage` is requested;
+    # without it every agent reply had `{}` stats and 0 recorded tokens.
+    stream_options = dict(body.get("stream_options")) if isinstance(body.get("stream_options"), dict) else {}
+    stream_options["include_usage"] = True
+    body["stream_options"] = stream_options
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
@@ -190,6 +197,7 @@ def request_reply(
     web_search_enabled: bool = False,
     sub_agent_allowed: bool = True,
     on_delta: Any | None = None,
+    has_root: bool = True,
 ) -> dict[str, Any]:
     """Ask for one reply: ``{content, reasoning}`` plus ``tool_calls``.
 
@@ -210,6 +218,7 @@ def request_reply(
         enabled_tools=enabled_tools,
         web_search_enabled=web_search_enabled,
         sub_agent_allowed=sub_agent_allowed,
+        has_root=has_root,
     )
 
     if client is not None:
@@ -246,6 +255,11 @@ def request_reply(
         # `messages.stats_json`. Dropping it here made agent traffic invisible on the
         # usage page while the same tokens counted for chat.
         "usage": usage if isinstance(usage, dict) else {},
+        "dropped_turns": (
+            int(reply.get("dropped_turns") or 0)
+            if isinstance(reply, dict) and isinstance(reply.get("dropped_turns"), (int, float))
+            else 0
+        ),
     }
 
 
@@ -274,11 +288,15 @@ async def _collect_within_context(
     """
     from core import chat_collect, chat_proxy
 
+    dropped = 0
     try:
-        await chat_proxy.fit_payload_to_context(instance, validated)
+        dropped = await chat_proxy.fit_payload_to_context(instance, validated)
     except Exception:  # noqa: BLE001 - trimming must never fail a run
         LOGGER.warning(
             "agent turn could not fit the payload to the context window; sending as-is",
             exc_info=True,
         )
-    return await chat_collect.collect_reply(instance, validated, on_delta=on_delta)
+    reply = await chat_collect.collect_reply(instance, validated, on_delta=on_delta)
+    if isinstance(reply, dict):
+        reply = {**reply, "dropped_turns": dropped if isinstance(dropped, int) else 0}
+    return reply

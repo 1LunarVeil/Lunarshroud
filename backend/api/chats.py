@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 
-from core import chat_store
+from core import agent_approvals, chat_store
 from fastapi import APIRouter, HTTPException, Query
 
 router = APIRouter()
@@ -131,6 +131,7 @@ async def api_delete_chat(conversation_id: str):
         raise HTTPException(400, str(error)) from error
     if not deleted:
         raise HTTPException(404, "conversation not found")
+    agent_approvals.get_registry().clear_conversation(conversation_id)
     return {"deleted": True}
 
 

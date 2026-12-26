@@ -713,3 +713,41 @@ def test_http_two_concurrent_auto_starts_get_distinct_ports_and_histories(
     finally:
         for holder in sockets:
             holder.close()
+
+
+def test_concurrent_first_init_and_record_launch_do_not_race_on_wal(monkeypatch, tmp_path):
+    """Pin the process-level init lock that concurrent auto starts depend on.
+
+    `sqlite_recovery.init_database` requires its caller to hold a lock around the
+    "already initialized" check and schema creation; without it two threads
+    switching a fresh history.db into WAL mode at once can make SQLite return
+    `attempt to write a readonly database` on the post-launch history write.
+    """
+    from core import history_store
+
+    fresh_db = str(tmp_path / "history.db")
+    saved_paths = set(history_store._initialized_paths)
+    monkeypatch.setattr(history_store, "HISTORY_DB", fresh_db)
+    history_store._initialized_paths.clear()
+    barrier = threading.Barrier(4)
+
+    def launch(index: int):
+        barrier.wait()
+        return history_store.record_launch(
+            instance_id=f"concurrent-init-{index}",
+            preset_id=None,
+            preset_name=None,
+            model_path="model.gguf",
+            port=24000 + index,
+            params={},
+            command_text="llama-server",
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            ids = list(pool.map(launch, range(4)))
+        assert len(set(ids)) == 4
+        assert len(history_store.list_history()) == 4
+    finally:
+        history_store._initialized_paths.clear()
+        history_store._initialized_paths.update(saved_paths)

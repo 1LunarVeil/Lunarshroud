@@ -239,9 +239,13 @@ def test_risk_calibration_python_write_routine_tests_and_network_always_ask(tmp_
     assert tool_permissions.requires_approval("delegate", tool="plan_write", risk="normal", is_write=False) is False
 
 
-def test_frontend_rootless_mirror_matches_backend_rootless_tools():
-    """The chat page's ROOTLESS_TOOL_NAMES must not drift wider than backend ROOTLESS_TOOLS."""
-    import re
+def test_frontend_has_no_tool_declaration_or_rootless_mirror():
+    """Declarations and rootless filtering come only from the backend agent layer.
+
+    `chatTools.ts` keeps only `TOOL_RISK` (display risk mirror) and path/preview
+    helpers; its hand-copied schema tables and `ROOTLESS_TOOL_NAMES` selector are
+    gone so they cannot declare a tool the backend considers non-rootless.
+    """
     from pathlib import Path
 
     from core import agent_tools
@@ -249,12 +253,8 @@ def test_frontend_rootless_mirror_matches_backend_rootless_tools():
     src = (
         Path(__file__).resolve().parents[2] / "ui" / "src" / "lib" / "ported" / "chatTools.ts"
     ).read_text(encoding="utf-8")
-    m = re.search(r"export const ROOTLESS_TOOL_NAMES[^=]*=\s*new Set\(\[([\s\S]*?)\]\)", src)
-    assert m, "ROOTLESS_TOOL_NAMES literal not found in chatTools.ts"
-    frontend_names = set(re.findall(r"'([^']+)'", m.group(1)))
-    backend_names = set(agent_tools.ROOTLESS_TOOLS)
-    # mcp_resource_* are rootless on the backend too, but their declarations come
-    # from dynamic MCP bindings rather than this static table.
-    dynamic_only = {"mcp_resource_list", "mcp_resource_read"}
-    assert frontend_names <= backend_names
-    assert backend_names - dynamic_only <= frontend_names
+    for dead in ("TOOL_DECLARATIONS", "chatToolDeclarations", "ROOTLESS_TOOL_NAMES"):
+        assert dead not in src
+    assert "kb_manage" not in agent_tools.ROOTLESS_TOOLS
+    assert "kb_search" in agent_tools.ROOTLESS_TOOLS
+    assert "read_file" not in agent_tools.ROOTLESS_TOOLS

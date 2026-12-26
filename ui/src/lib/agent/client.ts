@@ -178,7 +178,12 @@ export interface AgentApproveBatchResult {
  * never sent.
  */
 export type RunMessage =
-  | { role: 'user' | 'system'; content: string }
+  | {
+      role: 'user';
+      content: string;
+      attachments?: Array<{ name: string; content: string }>;
+    }
+  | { role: 'system'; content: string }
   | { role: 'assistant'; content: string; tool_calls?: ChatToolCall[] }
   | { role: 'tool'; content: string; tool_call_id: string };
 
@@ -201,6 +206,10 @@ export interface StartRunInput {
   model?: string | null;
   /** Explicit model key (`conversation.model_key`), when one is recorded. */
   modelKey?: string | null;
+  /**
+   * Authorized working folder for the run, or `''` for a rootless chat run
+   * (no filesystem root; only rootless/web/KB tools per policy are declared).
+   */
   root: string;
   messages: RunMessage[];
   params?: Record<string, unknown>;
@@ -306,7 +315,7 @@ export const agentApi = {
   start: (input: StartRunInput) => {
     const body: Record<string, unknown> = {
       conversation_id: input.conversationId,
-      root: input.root,
+      root: input.root ?? '',
       messages: input.messages,
       params: input.params ?? {},
       system_prompt: input.systemPrompt ?? '',
@@ -367,12 +376,6 @@ export const agentApi = {
   latestPlan: (conversationId: string) =>
     apiGet<{ plan: AgentPlan | null }>(
       `/api/agent/conversations/${encodeURIComponent(conversationId)}/plan`,
-    ),
-
-  approve: (runId: string, approvalId: string, decision: ApprovalDecision) =>
-    apiPost<AgentApproveResult>(
-      `/api/agent/runs/${encodeURIComponent(runId)}/approve`,
-      { approval_id: approvalId, decision },
     ),
 
   approveBatch: (

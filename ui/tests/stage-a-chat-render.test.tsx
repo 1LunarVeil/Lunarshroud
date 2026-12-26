@@ -134,7 +134,6 @@ import { RunApprovalPanel } from '@/components/chat/RunApprovalPanel';
 import { MessageRow } from '@/components/chat/MessageRow';
 import type { ChatMessage, ChatToolCall } from '@/lib/api/types';
 import type { RunApprovalItem } from '@/features/chat/projectRun';
-import type { StreamOutcome } from '@/features/chat/useChatStream';
 
 function toolCall(id: string, name: string, args: Record<string, unknown> = {}): ChatToolCall {
   return { id, type: 'function', function: { name, arguments: JSON.stringify(args) } };
@@ -150,25 +149,6 @@ function dbRow(partial: Partial<ChatMessage> & Pick<ChatMessage, 'role'>): ChatM
     stats: {},
     created_at: 1,
     attachments: [],
-    ...partial,
-  };
-}
-
-function outcome(partial: Partial<StreamOutcome> = {}): StreamOutcome {
-  const calls = partial.toolCalls ?? [];
-  return {
-    content: '',
-    reasoning: '',
-    toolCalls: [],
-    stats: calls.length > 0 ? { tool_calls: calls } : {},
-    citations: [],
-    knowledgeNotes: [],
-    knowledge: null,
-    droppedTurns: 0,
-    contextNotes: [],
-    stopped: false,
-    error: null,
-    thinkingExhausted: false,
     ...partial,
   };
 }
@@ -577,51 +557,34 @@ describe('ChatPage lightweight state machine, approvals and isolation (Stage A)'
     expect(typeof (mocks.capture.thread as Record<string, unknown>).onInlineErrorAction).toBe('function');
   });
 
-  it('denyToolCall persists denied JSON + stats and continues turn once all calls are answered', async () => {
-    const call = toolCall('call_deny_1', 'write_file', { path: 'a.txt', content: 'x' });
-    const assistantRow = dbRow({
-      id: 'asst_deny',
-      role: 'assistant',
-      stats: { tool_calls: [call] },
-    });
-    detailsById.conv_light!.messages = [assistantRow];
-    mocks.streamStub.run.mockResolvedValue(outcome({ content: 'Understood, I did not write it.' }));
-
+  it('Stage B: thread tool callbacks never execute tools locally or persist local tool rows', async () => {
+    const call = toolCall('call_srv_only', 'write_file', { path: 'a.txt', content: 'x' });
     await renderPage();
     await openConv('conv_light');
-    await waitFor(() => expect(threadProps().messages.some((m) => m.id === 'asst_deny')).toBe(true));
 
+    expect(threadProps().serverRunManaged).toBe(true);
     await act(async () => {
+      await threadProps().onApproveTool(call);
       await threadProps().onDenyTool(call);
     });
-
-    const toolAppend = mocks.chatsApi.appendMessage.mock.calls.find(
-      (c) => (c[1] as { role: string }).role === 'tool',
-    );
-    expect(toolAppend).toBeTruthy();
-    const body = toolAppend![1] as { content: string; tool_call_id: string; stats: Record<string, unknown> };
-    expect(body.tool_call_id).toBe('call_deny_1');
-    expect(body.stats).toMatchObject({ ok: false, denied: true });
-    const parsed = JSON.parse(body.content) as { denied: boolean; reason: string; instruction: string };
-    expect(parsed.denied).toBe(true);
-    expect(parsed.reason).toBe('the user denied this call');
-    expect(parsed.instruction.length).toBeGreaterThan(0);
-
-    // Continuation ran exactly once and received a protocol-valid paired transcript.
-    await waitFor(() => expect(mocks.streamStub.run).toHaveBeenCalledTimes(1));
-    const req = mocks.streamStub.run.mock.calls[0]?.[0] as { messages: Array<Record<string, unknown>> };
-    const lastMsg = req.messages[req.messages.length - 1];
-    expect(lastMsg?.role).toBe('tool');
-    expect(lastMsg?.tool_call_id).toBe('call_deny_1');
+    expect(mocks.chatApi.executeTool).not.toHaveBeenCalled();
     expect(mocks.streamStub.executeTool).not.toHaveBeenCalled();
+    expect(mocks.streamStub.run).not.toHaveBeenCalled();
+    expect(mocks.chatsApi.appendMessage).not.toHaveBeenCalled();
   });
 
-  it('partial auto-execution does NOT recurse streamTurn; remaining manual approval resumes once and is idempotent', async () => {
+  it('Stage B: multi-tool assistant_message from a server run never triggers local auto-execution or recursion', async () => {
+    let handlers: { onEvent: (e: unknown) => void } | null = null;
+    mocks.followRun.mockImplementation((_id: string, h: { onEvent: (e: unknown) => void }) => {
+      handlers = h;
+      return () => {};
+    });
+    mocks.apiPost.mockImplementation(async (url: string) => {
+      if (url === '/api/agent/runs') return { run_id: 'run_multi', status: 'running' };
+      return {};
+    });
     const readC = toolCall('call_auto_r', 'read_file', { path: 'a.txt' });
     const writeC = toolCall('call_man_w', 'write_file', { path: 'b.txt', content: 'b' });
-    mocks.streamStub.run
-      .mockResolvedValueOnce(outcome({ toolCalls: [readC, writeC] }))
-      .mockResolvedValueOnce(outcome({ content: 'Both finished.' }));
 
     await renderPage();
     await openConv('conv_light');
@@ -631,37 +594,54 @@ describe('ChatPage lightweight state machine, approvals and isolation (Stage A)'
     await act(async () => {
       await threadProps().onSend([]);
     });
+    await waitFor(() => expect(handlers).toBeTruthy());
 
-    // Only read_file was auto-executed (preview risk normal, permission level request).
-    await waitFor(() => expect(mocks.streamStub.executeTool).toHaveBeenCalledTimes(1));
-    expect(mocks.streamStub.executeTool.mock.calls[0]?.[0]).toMatchObject({ id: 'call_auto_r' });
-    await flush(30);
-    // write_file has no tool row yet -> NO continuation recursion.
-    expect(mocks.streamStub.run).toHaveBeenCalledTimes(1);
-
-    // Approve remaining write_file manually; double-clicking must not execute twice.
     await act(async () => {
-      const p1 = threadProps().onApproveTool(writeC);
-      const p2 = threadProps().onApproveTool(writeC);
-      await Promise.all([p1, p2]);
+      handlers!.onEvent({ type: 'turn_started', turn: 1 });
+      handlers!.onEvent({
+        type: 'assistant_message',
+        content: '',
+        reasoning: '',
+        tool_calls: [readC, writeC],
+      });
+      handlers!.onEvent({
+        type: 'tool_result',
+        call_id: 'call_auto_r',
+        tool: 'read_file',
+        ok: true,
+        output: 'server executed content',
+      });
     });
-    const writeExecutions = mocks.streamStub.executeTool.mock.calls.filter(
-      (c) => (c[0] as ChatToolCall).id === 'call_man_w',
-    );
-    expect(writeExecutions).toHaveLength(1);
-    await waitFor(() => expect(mocks.streamStub.run).toHaveBeenCalledTimes(2));
+    await flush(30);
+
+    // Server emitted tool_result for read_file; write_file stays for server batch or model follow-up.
+    // Frontend executed nothing itself and started no second run.
+    expect(mocks.streamStub.executeTool).not.toHaveBeenCalled();
+    expect(mocks.chatApi.executeTool).not.toHaveBeenCalled();
+    expect(mocks.streamStub.run).not.toHaveBeenCalled();
+    expect(
+      mocks.apiPost.mock.calls.filter((c) => c[0] === '/api/agent/runs'),
+    ).toHaveLength(1);
+    expect(
+      mocks.chatsApi.appendMessage.mock.calls.filter((c) => (c[1] as { role: string }).role === 'tool'),
+    ).toHaveLength(0);
+    expect(
+      threadProps().messages.some(
+        (m) => m.role === 'tool' && m.tool_call_id === 'call_auto_r' && m.content === 'server executed content',
+      ),
+    ).toBe(true);
   });
 
-  it('persists stopped/error partial output with stats traces and inline banner, omitting orphan tool_calls', async () => {
-    mocks.streamStub.run.mockResolvedValueOnce(
-      outcome({
-        content: 'half answer',
-        stopped: true,
-        error: 'stream dropped',
-        toolCalls: [toolCall('never_ran', 'write_file', {})],
-        stats: { tool_calls: [toolCall('never_ran', 'write_file', {})] },
-      }),
-    );
+  it('Stage B: server run error event surfaces inline banner without fabricating local assistant rows', async () => {
+    let handlers: { onEvent: (e: unknown) => void; onEnd?: (s: string) => void } | null = null;
+    mocks.followRun.mockImplementation((_id: string, h: { onEvent: (e: unknown) => void }) => {
+      handlers = h as { onEvent: (e: unknown) => void };
+      return () => {};
+    });
+    mocks.apiPost.mockImplementation(async (url: string) => {
+      if (url === '/api/agent/runs') return { run_id: 'run_fail', status: 'running' };
+      return {};
+    });
     await renderPage();
     await openConv('conv_light');
     await act(async () => {
@@ -670,16 +650,16 @@ describe('ChatPage lightweight state machine, approvals and isolation (Stage A)'
     await act(async () => {
       await threadProps().onSend([]);
     });
-    const assistantAppend = mocks.chatsApi.appendMessage.mock.calls.find(
-      (c) => (c[1] as { role: string }).role === 'assistant',
-    );
-    expect(assistantAppend).toBeTruthy();
-    const stats = (assistantAppend![1] as { stats: Record<string, unknown> }).stats;
-    expect(stats.stopped).toBe(true);
-    expect(stats.error).toBe('stream dropped');
-    expect(stats.partial).toBe(true);
-    expect('tool_calls' in stats).toBe(false);
-    await waitFor(() => expect(threadProps().inlineError).toBeTruthy());
+    await waitFor(() => expect(handlers).toBeTruthy());
+
+    await act(async () => {
+      handlers!.onEvent({ type: 'error', message: 'model exploded mid-stream' });
+      handlers!.onEvent({ type: 'failed' });
+      handlers!.onEnd?.('failed');
+    });
+    await waitFor(() => expect(threadProps().inlineError).toContain('model exploded mid-stream'));
+    expect(mocks.chatsApi.appendMessage.mock.calls.some((c) => (c[1] as { role: string }).role === 'assistant')).toBe(false);
+    expect(threadProps().streaming).toBe(false);
   });
 
   it('server-run approvals live in RunApprovalPanel props, never messages, and decide via approveBatch only', async () => {
@@ -770,92 +750,39 @@ describe('ChatPage lightweight state machine, approvals and isolation (Stage A)'
     expect(mocks.streamStub.executeTool).not.toHaveBeenCalled();
   });
 
-  it('allowToolForSession updates ref before state (no stale closure) and auto-executes subsequent writes of same tool', async () => {
-    const firstCall = toolCall('sess_w1', 'write_file', { path: '1.txt', content: '1' });
-    const secondCall = toolCall('sess_w2', 'write_file', { path: '2.txt', content: '2' });
-    mocks.streamStub.run
-      .mockResolvedValueOnce(outcome({ content: 'initial answer' }))
-      .mockResolvedValueOnce(outcome({ toolCalls: [secondCall] }))
-      .mockResolvedValueOnce(outcome({ content: 'wrote both via session grant' }));
-
+  it('Stage B: ChatThread is not given legacy local session-allow or auto-budget handlers', async () => {
     await renderPage();
     await openConv('conv_light');
-    // Persist assistant row carrying firstCall so approveToolCall path has context.
-    const assistantRow = dbRow({ id: 'asst_sess', role: 'assistant', stats: { tool_calls: [firstCall] } });
-    detailsById.conv_light!.messages = [assistantRow];
-
-    // Trigger session-allow for firstCall; approveToolCall executes firstCall and continues.
-    mocks.streamStub.run.mockReset();
-    mocks.streamStub.run
-      .mockResolvedValueOnce(outcome({ toolCalls: [secondCall] }))
-      .mockResolvedValueOnce(outcome({ content: 'done both' }));
-    const onSessionAllow = (mocks.capture.thread as unknown as { onSessionAllowTool: (c: ChatToolCall) => Promise<void> }).onSessionAllowTool;
-    await act(async () => {
-      await onSessionAllow(firstCall);
-    });
-    await waitFor(() => expect(mocks.streamStub.executeTool).toHaveBeenCalledTimes(2));
-    const executedIds = mocks.streamStub.executeTool.mock.calls.map((c) => (c[0] as ChatToolCall).id);
-    expect(executedIds).toEqual(['sess_w1', 'sess_w2']);
-  });
-
-  it('autoBudget exhaustion appends skipped tool rows instead of spinning forever', async () => {
-    let counter = 0;
-    mocks.streamStub.run.mockImplementation(async () => {
-      counter += 1;
-      return outcome({ toolCalls: [toolCall(`loop_${counter}`, 'read_file', { path: `${counter}.txt` })] });
-    });
-    // Use session grant on read_file? read_file is not session-allowable; instead set permission_level full
-    // so read_file is auto-approved by level, and model loops on tool calls.
-    mocks.systemApi.getConfig.mockResolvedValue({
-      agent_tool_permission: 'full',
-      web_search_enabled: false,
-      onboarding_dismissed: true,
-    });
-    await renderPage();
-    await openConv('conv_light');
-    await act(async () => {
-      threadProps().onDraftChange('loop please');
-    });
-    await act(async () => {
-      await threadProps().onSend([]);
-    });
-    await waitFor(() => {
-      const skipped = mocks.chatsApi.appendMessage.mock.calls.find(
-        (c) =>
-          (c[1] as { role: string }).role === 'tool' &&
-          String((c[1] as { content: string }).content).includes('turn tool budget exhausted'),
-      );
-      expect(skipped).toBeTruthy();
-    });
-    const skippedCall = mocks.chatsApi.appendMessage.mock.calls.find(
-      (c) => String((c[1] as { content: string }).content).includes('turn tool budget exhausted'),
-    );
-    expect(JSON.parse((skippedCall![1] as { content: string }).content)).toMatchObject({
-      skipped: true,
-      reason: 'turn tool budget exhausted',
-    });
-    // Bounded: far fewer than an unbounded loop, and stream stops recursing.
-    expect(counter).toBeLessThanOrEqual(12);
+    const raw = mocks.capture.thread as Record<string, unknown>;
+    expect(raw.serverRunManaged).toBe(true);
+    expect(raw.onSessionAllowTool).toBeUndefined();
+    expect(raw.sessionAllowedTools).toBeUndefined();
   });
 
   it('queued item carries conversationId and drains back to its OWN conversation after user switches away', async () => {
-    let resolveFirst: (value: StreamOutcome) => void = () => {};
-    const firstRun = new Promise<StreamOutcome>((resolve) => {
-      resolveFirst = resolve;
+    let firstHandlers: { onEvent: (e: unknown) => void; onEnd?: (s: string) => void } | null = null;
+    let runSeq = 0;
+    mocks.apiPost.mockImplementation(async (url: string) => {
+      if (url === '/api/agent/runs') {
+        runSeq += 1;
+        return { run_id: `run_q_${runSeq}`, status: 'running' };
+      }
+      return {};
     });
-    mocks.streamStub.run.mockReturnValueOnce(firstRun);
-    mocks.streamStub.run.mockResolvedValue(outcome({ content: 'followup done' }));
+    mocks.followRun.mockImplementation((_id: string, h: { onEvent: (e: unknown) => void }) => {
+      if (!firstHandlers) firstHandlers = h as { onEvent: (e: unknown) => void };
+      return () => {};
+    });
 
     await renderPage();
     await openConv('conv_light');
     await act(async () => {
       threadProps().onDraftChange('first slow message');
     });
-    // Kick off first send without awaiting its completion inside act.
-    act(() => {
-      void threadProps().onSend([]);
+    await act(async () => {
+      await threadProps().onSend([]);
     });
-    await waitFor(() => expect(mocks.streamStub.run).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(runSeq).toBe(1));
     await waitFor(() => expect(threadProps().streaming).toBe(true));
 
     await act(async () => {
@@ -864,20 +791,21 @@ describe('ChatPage lightweight state machine, approvals and isolation (Stage A)'
     await act(async () => {
       await threadProps().onSend([]);
     });
-    // While busy in queue mode, user message is NOT persisted immediately.
+    // While busy with a server run, queued user message is NOT persisted immediately.
     expect(
       mocks.chatsApi.appendMessage.mock.calls.some((c) => (c[1] as { content: string }).content === 'queued while busy'),
     ).toBe(false);
 
-    // Switch to a different conversation BEFORE the first stream resolves.
+    // Switch to a different conversation BEFORE the first server run finishes.
     await act(async () => {
       mocks.capture.sidebar!.onSelect('conv_other');
     });
     await waitFor(() => expect(threadProps().messages).toEqual([]));
 
+    // Finish run_q_1 on the server stream while viewing conv_other.
     await act(async () => {
-      resolveFirst(outcome({ content: 'first slow answer' }));
-      await firstRun;
+      firstHandlers!.onEvent({ type: 'done' });
+      firstHandlers!.onEnd?.('done');
     });
 
     await waitFor(() => {
@@ -890,6 +818,11 @@ describe('ChatPage lightweight state machine, approvals and isolation (Stage A)'
         ),
       ).toBe(true);
     });
+    await waitFor(() => expect(runSeq).toBe(2));
+    const secondStart = mocks.apiPost.mock.calls.filter((c) => c[0] === '/api/agent/runs')[1]?.[1] as {
+      conversation_id: string;
+    };
+    expect(secondStart.conversation_id).toBe('conv_light');
     // It was NEVER appended to conv_other.
     expect(
       mocks.chatsApi.appendMessage.mock.calls.some(

@@ -3,6 +3,8 @@ import { ShieldAlert } from 'lucide-react';
 import { translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
+import { useUiStore } from '@/lib/stores/ui';
+import { toolDisplay } from '@/features/tools/toolLabels';
 import type { RunApprovalItem } from '@/features/chat/projectRun';
 
 export type { RunApprovalItem };
@@ -29,37 +31,24 @@ export function canBatchSessionAllow(item: RunApprovalItem): boolean {
   return SESSION_WRITE_TOOLS.has(item.tool) && item.risk !== 'high';
 }
 
-function friendlyToolName(tool: string): string {
-  switch (tool) {
-    case 'write_file':
-      return translate('chat.toolFriendlyWriteFile');
-    case 'edit_file':
-      return translate('chat.toolFriendlyEditFile');
-    case 'create_directory':
-      return translate('chat.toolFriendlyCreateDirectory');
-    case 'run_command':
-      return translate('chat.toolFriendlyRunCommand');
-    case 'read_file':
-      return translate('chat.toolFriendlyReadFile');
-    case 'web_search':
-      return translate('chat.toolFriendlyWebSearch');
-    case 'web_fetch':
-      return translate('chat.toolFriendlyWebFetch');
-    default:
-      return tool || 'tool';
-  }
+function riskLabel(risk: string): string {
+  const known = risk === 'normal' || risk === 'write' || risk === 'command' || risk === 'high';
+  return known ? translate(`agent.risk.${risk}`) : risk || translate('agent.risk.high');
 }
 
+/**
+ * Compact target summary shown above the fold.
+ *
+ * `run_command` deliberately returns no command line: joining `argv` into a shell
+ * string suggests shell syntax that `shell=False` execution never uses (§2.37,
+ * §2.75). Full `argv`/arguments live in the collapsed `<details>` block.
+ */
 function keyArgumentLine(item: RunApprovalItem): string {
+  if (item.tool === 'run_command') return '';
   const args = item.arguments;
   if (typeof args.path === 'string' && args.path) return args.path;
-  if (typeof args.command === 'string' && args.command) {
-    return args.command.length > 200 ? `${args.command.slice(0, 200)}…` : args.command;
-  }
-  if (Array.isArray(item.preview?.argv)) {
-    const argv = (item.preview?.argv as unknown[]).filter((v): v is string => typeof v === 'string');
-    if (argv.length) return argv.join(' ').slice(0, 200);
-  }
+  if (typeof args.query === 'string' && args.query) return args.query;
+  if (typeof args.url === 'string' && args.url) return args.url;
   return '';
 }
 
@@ -74,6 +63,7 @@ function keyArgumentLine(item: RunApprovalItem): string {
 export function RunApprovalPanel({ items, onDecide, busy = false, onCancelRun }: RunApprovalPanelProps) {
   const inFlightRef = useRef(false);
   const [localBusy, setLocalBusy] = useState(false);
+  const locale = useUiStore((state) => state.locale);
   const locked = busy || localBusy;
 
   const submit = async (decisions: RunApprovalDecisionInput[]) => {
@@ -89,7 +79,6 @@ export function RunApprovalPanel({ items, onDecide, busy = false, onCancelRun }:
   };
 
   if (items.length === 0) return null;
-  const hasSessionWritable = items.some(canBatchSessionAllow);
 
   return (
     <section
@@ -114,6 +103,7 @@ export function RunApprovalPanel({ items, onDecide, busy = false, onCancelRun }:
                 ? planInfo.reason
                 : null;
           const detailLine = keyArgumentLine(item);
+          const displayName = toolDisplay(item.tool, locale).name || item.tool || 'tool';
           return (
             <li
               key={item.approvalId}
@@ -123,22 +113,18 @@ export function RunApprovalPanel({ items, onDecide, busy = false, onCancelRun }:
               className="flex flex-col gap-1.5 px-3 py-2"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <span className="text-[length:var(--text-xs)] font-medium text-[var(--text)]">
-                    {friendlyToolName(item.tool)}
+                    {displayName}
                   </span>
-                  {friendlyToolName(item.tool) !== item.tool ? (
-                    <span className="font-mono text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
-                      {item.tool}
-                    </span>
-                  ) : null}
                   <span
+                    data-testid="run-approval-item-risk"
                     className={cn(
                       'rounded-[var(--radius-pill)] bg-[var(--surface-sunken)] px-1.5 py-[1px]',
                       'text-[length:var(--text-2xs)] text-[var(--text-tertiary)]',
                     )}
                   >
-                    {item.risk}
+                    {riskLabel(item.risk)}
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -153,6 +139,19 @@ export function RunApprovalPanel({ items, onDecide, busy = false, onCancelRun }:
                   >
                     {translate('chat.toolDeny')}
                   </Button>
+                  {canBatchSessionAllow(item) ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={locked}
+                      data-testid="run-approval-item-allow-session"
+                      onClick={() =>
+                        void submit([{ approval_id: item.approvalId, decision: 'allow_session' }])
+                      }
+                    >
+                      {translate('chat.toolApproveSession')}
+                    </Button>
+                  ) : null}
                   <Button
                     variant="primary"
                     size="sm"
@@ -193,46 +192,6 @@ export function RunApprovalPanel({ items, onDecide, busy = false, onCancelRun }:
       </ul>
       <footer className="border-t border-[var(--border)] bg-[var(--surface)] px-3 py-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          {onCancelRun ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={locked}
-              data-testid="run-approval-cancel-run"
-              onClick={onCancelRun}
-            >
-              {translate('chat.runApprovalCancelRun')}
-            </Button>
-          ) : null}
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={locked}
-            data-testid="run-approval-deny-all"
-            onClick={() =>
-              void submit(items.map((item) => ({ approval_id: item.approvalId, decision: 'deny' })))
-            }
-          >
-            {translate('chat.runApprovalDenyAll')}
-          </Button>
-          {hasSessionWritable ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={locked}
-              data-testid="run-approval-allow-session-writes"
-              onClick={() =>
-                void submit(
-                  items.map((item) => ({
-                    approval_id: item.approvalId,
-                    decision: canBatchSessionAllow(item) ? 'allow_session' : 'allow_once',
-                  })),
-                )
-              }
-            >
-              {translate('chat.runApprovalAllowSessionWrites')}
-            </Button>
-          ) : null}
           <Button
             variant="primary"
             size="sm"
@@ -245,8 +204,47 @@ export function RunApprovalPanel({ items, onDecide, busy = false, onCancelRun }:
               )
             }
           >
-            {translate('chat.runApprovalApproveAll', { count: items.length })}
+            {translate('chat.runApprovalAllowOnceAll')}
           </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={locked}
+            title={translate('chat.runApprovalSessionScopeHint')}
+            data-testid="run-approval-allow-session-writes"
+            onClick={() =>
+              void submit(
+                items.map((item) => ({
+                  approval_id: item.approvalId,
+                  decision: canBatchSessionAllow(item) ? 'allow_session' : 'allow_once',
+                })),
+              )
+            }
+          >
+            {translate('chat.runApprovalAllowSessionWrites')}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={locked}
+            data-testid="run-approval-deny-all"
+            onClick={() =>
+              void submit(items.map((item) => ({ approval_id: item.approvalId, decision: 'deny' })))
+            }
+          >
+            {translate('chat.runApprovalDenyAll')}
+          </Button>
+          {onCancelRun ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={locked}
+              data-testid="run-approval-cancel-run"
+              onClick={onCancelRun}
+            >
+              {translate('chat.runApprovalCancelRun')}
+            </Button>
+          ) : null}
         </div>
       </footer>
     </section>

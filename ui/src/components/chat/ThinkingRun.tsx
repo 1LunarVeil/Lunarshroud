@@ -370,15 +370,17 @@ function RunCallRow({
           ) : null}
         </span>
       </div>
-      <div className="ps-[calc(11px+0.375rem)]">
-        <ToolView name={name} args={args} content={result?.content} status={status} />
-      </div>
+      {result ? (
+        <div className="ps-[calc(11px+0.375rem)]">
+          <ToolView name={name} args={args} content={result.content} status={status} />
+        </div>
+      ) : null}
       {result?.artifact ? (
         <div className="ps-[calc(11px+0.375rem)]">
           <ArtifactLink artifact={result.artifact} />
         </div>
       ) : null}
-      {toolViewKind(name) === 'generic' && !result?.content ? (
+      {result && toolViewKind(name) === 'generic' && !result.content ? (
         <p className="ps-[calc(11px+0.375rem)] text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
           {translate('chat.toolNoOutput')}
         </p>

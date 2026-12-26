@@ -16,7 +16,6 @@ import {
   INDEX_TIMEOUT_MS,
   LONG_TIMEOUT_MS,
   SEARCH_TIMEOUT_MS,
-  openStream,
   watchSocket,
   type RequestOptions,
   type SocketHandlers,
@@ -798,30 +797,6 @@ export const scheduledApi = {
     ),
 };
 
-/**
- * Start a streaming chat completion for one instance.
- *
- * The caller owns the AbortController: a generation can legitimately run for
- * minutes, so this call has no timeout. It also does not parse the stream —
- * `ported/chatStream.ts` does, and is unit-tested independently.
- *
- * **There is exactly one target: a llama-server instance this launcher spawned.**
- * Until 2026-12-07 a second variant ({ kind: 'engine' }) pointed at
- * `/api/engines/{id}/chat/completions` for a user-registered OpenAI-compatible
- * server. That whole channel was removed (AGENTS §2.38), so the variant built a
- * URL no route answers — a 404 that would have read as "the model is down".
- *
- * The `string` overload is kept because every existing call site passes a bare
- * instance id.
- */
-export function streamChatCompletion(
-  target: string,
-  body: Record<string, unknown>,
-  options: { signal?: AbortSignal } = {},
-): Promise<Response> {
-  return openStream(`/api/instances/${enc(target)}/chat/completions`, body, options);
-}
-
 export const chatApi = {
   /**
    * Execute one **user-approved** call.
@@ -1184,7 +1159,6 @@ export const api = {
   scheduled: scheduledApi,
   tools: toolsApi,
   packages: packagesApi,
-  streamChatCompletion,
 } as const;
 
 export type { RequestOptions, SocketWatcher, SocketHandlers };

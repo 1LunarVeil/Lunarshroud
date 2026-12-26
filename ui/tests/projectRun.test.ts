@@ -4,8 +4,8 @@ import {
   dispatchRunEvent,
   findResumableRun,
   removeRunApprovals,
+  reconcileSettledRunMessages,
   replaceRunApprovalItems,
-  runsAsAgent,
   toRunMessages,
   upsertPlanMessage,
   upsertRunApprovalItem,
@@ -32,15 +32,45 @@ function message(role: string, content: unknown): ChatMessage {
   return { id: 1, role, content, created_at: 0 } as ChatMessage;
 }
 
-describe('runsAsAgent', () => {
-  it('requires both a project and a working folder', () => {
-    // A project **without** a folder is grouping only: no files, no commands, so the
-    // workbench loop has nothing to do that the chat loop cannot. Treating it as a
-    // workbench would put ordinary grouped chats behind a 24-turn budget.
-    expect(runsAsAgent({ projectId: 'p1', toolRoot: 'D:/work' })).toBe(true)
-    expect(runsAsAgent({ projectId: 'p1', toolRoot: null })).toBe(false);
-    expect(runsAsAgent({ projectId: null, toolRoot: 'D:/work' })).toBe(false);
-    expect(runsAsAgent({ projectId: null, toolRoot: null })).toBe(false);
+describe('reconcileSettledRunMessages', () => {
+  it('replaces matched local echo rows with persisted rows carrying usage stats and keeps plan rows', () => {
+    const user = stored({ id: 'db_u1', role: 'user', content: 'go' });
+    const localA1 = stored({ id: 'agent-reply-r-1', role: 'assistant', content: 'first', stats: {} });
+    const localA2 = stored({ id: 'agent-reply-r-2', role: 'assistant', content: 'second', stats: {} });
+    const plan = stored({ id: 'agent-plan-r', role: 'tool', content: '{"plan":true}' });
+    const current = [user, localA1, plan, localA2];
+    const dbA1 = stored({
+      id: 'db_a1',
+      role: 'assistant',
+      content: 'first',
+      stats: { usage: { total_tokens: 12 } },
+    });
+    const dbA2 = stored({
+      id: 'db_a2',
+      role: 'assistant',
+      content: 'second',
+      stats: { usage: { total_tokens: 30 } },
+    });
+    const merged = reconcileSettledRunMessages(
+      current,
+      [user, dbA1, dbA2],
+      new Set(['agent-reply-r-1', 'agent-reply-r-2']),
+    );
+    expect(merged?.map((m) => m.id)).toEqual(['db_u1', 'db_a1', 'db_a2', 'agent-plan-r']);
+    expect(merged?.[1]?.stats).toEqual({ usage: { total_tokens: 12 } });
+  });
+
+  it('returns null when persisted rows have not caught up with local assistant echoes', () => {
+    const localA1 = stored({ id: 'agent-reply-r-1', role: 'assistant', content: 'first' });
+    const localA2 = stored({ id: 'agent-reply-r-2', role: 'assistant', content: 'second' });
+    const current = [localA1, localA2];
+    expect(
+      reconcileSettledRunMessages(
+        current,
+        [stored({ id: 'db_a1', role: 'assistant', content: 'first' })],
+        new Set(['agent-reply-r-1', 'agent-reply-r-2']),
+      ),
+    ).toBeNull();
   });
 });
 
@@ -258,9 +288,18 @@ describe('dispatchRunEvent', () => {
         throw new Error('must not fire');
       },
     };
-    for (const type of ['turn_started', 'tool_call', 'tool_started', 'done', 'cancelled', 'some_future_type']) {
+    for (const type of ['tool_call', 'tool_started', 'done', 'cancelled', 'some_future_type']) {
       expect(() => dispatchRunEvent({ type }, handlers)).not.toThrow();
     }
+  });
+
+  it('dispatches turn_started to onTurnStart without firing onDelta', () => {
+    const turns: number[] = [];
+    dispatchRunEvent(
+      { type: 'turn_started', turn: 3 },
+      { onTurnStart: (t) => turns.push(t), onDelta: () => { throw new Error('no'); } },
+    );
+    expect(turns).toEqual([3]);
   });
 });
 

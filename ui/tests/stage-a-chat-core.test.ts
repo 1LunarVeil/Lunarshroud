@@ -1,6 +1,4 @@
-import { act, createElement } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -21,19 +19,7 @@ vi.mock('@/lib/api/client', () => ({
   pickPath: vi.fn(),
 }));
 
-const chatMock = vi.hoisted(() => ({
-  executeTool: vi.fn(),
-  streamChatCompletion: vi.fn(),
-}));
 
-vi.mock('@/lib/api', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/api')>();
-  return {
-    ...actual,
-    chatApi: { ...actual.chatApi, executeTool: chatMock.executeTool },
-    streamChatCompletion: chatMock.streamChatCompletion,
-  };
-});
 
 import {
   agentApi,
@@ -60,7 +46,6 @@ import {
 import { canSessionAllowToolName as canSessionAllowNameAlias } from '@/features/chat/settings';
 import { isRunningInstance, selectRunningChatInstance } from '@/features/chat/instanceSelection';
 import { canBatchSessionAllow } from '@/components/chat/RunApprovalPanel';
-import { useChatStream } from '@/features/chat/useChatStream';
 
 /* -------------------------------------------------------------------------- */
 /* §2.41 / §2.46 hand-written API contract reconciliation (types, no index sig) */
@@ -343,120 +328,5 @@ describe('agentApi run hydration and approval endpoints', () => {
     expect(slice).toContain('conversation_id?: string;');
     expect(slice).toContain('enabled_tools?: string[];');
     expect(slice).toContain('enabled_mcp_servers?: string[];');
-  });
-});
-
-describe('useChatStream executeTool gate fields and per-conversation stop', () => {
-  let root: Root | null = null;
-  let container: HTMLDivElement | null = null;
-
-  afterEach(async () => {
-    if (root) {
-      await act(async () => root?.unmount());
-      root = null;
-    }
-    container?.remove();
-    container = null;
-    chatMock.streamChatCompletion.mockReset();
-  });
-
-  async function mountStream() {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    let api: ReturnType<typeof useChatStream> | null = null;
-    function Probe() {
-      api = useChatStream();
-      return null;
-    }
-    await act(async () => {
-      root!.render(createElement(Probe));
-    });
-    return () => api!;
-  }
-
-  beforeEach(() => {
-    chatMock.executeTool.mockReset();
-    chatMock.streamChatCompletion.mockReset();
-  });
-
-  it('executeTool forwards conversation_id, [] enabled_tools and [] enabled_mcp_servers', async () => {
-    chatMock.executeTool.mockResolvedValue({ ok: true, result: { saved: true } });
-    const getApi = await mountStream();
-    const res = await getApi().executeTool(call('c1', 'write_file', '{"path":"a.txt"}'), 'D:/work', {
-      conversationId: 'conv_9',
-      enabledTools: [],
-      enabledMcpServers: [],
-      permissionLevel: 'request',
-    });
-    expect(res.ok).toBe(true);
-    expect(res.content).toBe('{"saved":true}');
-    expect(chatMock.executeTool).toHaveBeenCalledTimes(1);
-    const sent = chatMock.executeTool.mock.calls[0]?.[0] as Record<string, unknown>;
-    expect(sent.conversation_id).toBe('conv_9');
-    expect(sent.enabled_tools).toEqual([]);
-    expect(sent.enabled_mcp_servers).toEqual([]);
-  });
-
-  it('executeTool omits enabled_tools / enabled_mcp_servers when undefined', async () => {
-    chatMock.executeTool.mockResolvedValue({ ok: true, result: 'ok' });
-    const getApi = await mountStream();
-    await getApi().executeTool(call('c2', 'read_file', '{"path":"a.txt"}'), 'D:/work', {
-      conversationId: 'conv_9',
-    });
-    const sent = chatMock.executeTool.mock.calls[0]?.[0] as Record<string, unknown>;
-    expect('enabled_tools' in sent).toBe(false);
-    expect('enabled_mcp_servers' in sent).toBe(false);
-  });
-
-  it('stop(conversationId) aborts only that conversation stream and marks it stopped without error', async () => {
-    const controllers: AbortController[] = [];
-    chatMock.streamChatCompletion.mockImplementation(
-      (_instanceId: string, _body: unknown, opts: { signal: AbortSignal }) => {
-        const signal = opts.signal as unknown as AbortController;
-        void signal;
-        const controllerSignal = opts.signal;
-        return new Promise((resolve, reject) => {
-          controllerSignal.addEventListener('abort', () => {
-            reject(new DOMException('Aborted', 'AbortError'));
-          });
-          // Keep stream open until aborted.
-          void resolve;
-        });
-      },
-    );
-
-    const getApi = await mountStream();
-    const base = {
-      instanceId: 'inst_1',
-      messages: [{ role: 'user', content: 'hello' }],
-      attachments: [],
-      params: {},
-      declaredTools: [],
-      supportsVision: false,
-      thinking: 'off' as const,
-      locale: 'en-US',
-    };
-    const boxA: { value: { stopped: boolean; error: string | null } | null } = { value: null };
-    const boxB: { value: { stopped: boolean; error: string | null } | null } = { value: null };
-    await act(async () => {
-      const pa = getApi().run({ ...base, conversationId: 'conv_A' }).then((r) => (boxA.value = r));
-      const pb = getApi().run({ ...base, conversationId: 'conv_B' }).then((r) => (boxB.value = r));
-      void pa;
-      void pb;
-      await new Promise((r) => setTimeout(r, 10));
-      expect(chatMock.streamChatCompletion).toHaveBeenCalledTimes(2);
-      getApi().stop('conv_A');
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    void controllers;
-    expect(boxA.value?.stopped).toBe(true);
-    expect(boxA.value?.error).toBeNull();
-    expect(boxB.value).toBeNull(); // conv_B was never aborted.
-    await act(async () => {
-      getApi().stop('conv_B');
-      await new Promise((r) => setTimeout(r, 10));
-    });
-    expect(boxB.value?.stopped).toBe(true);
   });
 });

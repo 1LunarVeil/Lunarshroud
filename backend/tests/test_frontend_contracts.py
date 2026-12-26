@@ -79,19 +79,31 @@ def test_every_custom_response_header_the_frontend_reads_is_cors_exposed():
 
 
 def test_the_three_chat_contract_headers_are_still_read_by_the_ui():
-    """Reverse direction: the middleware exposes headers the UI must actually use.
+    """RAG citations, skipped-base notes and dropped turns still reach the UI (§2.25/§2.31).
 
-    Without this, removing a read site (say, dropping citation handling) would let
-    the expose list drift toward "exposing something nobody reads" while the
-    feature silently disappears.
+    The browser no longer calls `/chat/completions` directly for chat turns — every
+    chat runs on `/api/agent/runs`. So instead of `useChatStream` reading HTTP
+    headers, the server captures `_inject_knowledge_context`'s returned headers in
+    `_project_context` and persists them into assistant `stats`:
+    `sources` (citations), `knowledge_notes` (skipped bases), `dropped_turns`
+    (context trimming from `fit_payload_to_context`). `MessageRow` renders all three
+    from `message.stats`. The CORS expose list stays unchanged for external callers
+    of the proxy route.
     """
-    sources = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in _ui_sources())
-    for header in (
-        "x-lunarshroud-sources",
-        "x-lunarshroud-knowledge",
-        "x-lunarshroud-dropped-turns",
-    ):
-        assert header in sources.lower(), f"the UI no longer reads {header}"
+    agent_route = (REPO_ROOT / "backend" / "api" / "agent.py").read_text(encoding="utf-8")
+    for header in ("X-LunarShroud-Sources", "X-LunarShroud-Knowledge-Notes"):
+        assert header in agent_route, f"agent route no longer extracts {header}"
+    assert "context_meta=context_meta" in agent_route, (
+        "knowledge metadata is not passed to start_run; citations would never persist"
+    )
+
+    progress = (REPO_ROOT / "backend" / "core" / "agent_progress.py").read_text(encoding="utf-8")
+    for key in ('stats["sources"]', 'stats["knowledge_notes"]', 'stats["dropped_turns"]'):
+        assert key in progress, f"agent_progress no longer writes {key} into message stats"
+
+    row = (UI_SRC / "components" / "chat" / "MessageRow.tsx").read_text(encoding="utf-8")
+    for field in ("stats?.sources", "stats?.knowledge_notes", "stats?.dropped_turns"):
+        assert field in row, f"MessageRow no longer renders {field}"
 
 
 def test_frontend_never_falls_back_to_a_hardcoded_backend_port_inside_tauri():
@@ -709,7 +721,7 @@ def test_the_chat_tool_execute_route_returns_the_envelope_the_client_reads():
 
     The route used to return each handler's raw payload (`{tool, path, content}` for
     a read, `{results: […]}` for a search, `{tool, server, result}` for MCP), while
-    `useChatStream` read `ok` / `result` / `error`. Every field was `undefined`, so
+    the chat client read `ok` / `result` / `error`. Every field was `undefined`, so
     the transcript marked **successful** calls as `error` with empty content, the
     model received an empty tool result, and a write that had actually run looked
     like it failed — which invites the user to approve the same destructive call
@@ -717,7 +729,7 @@ def test_the_chat_tool_execute_route_returns_the_envelope_the_client_reads():
 
     Bidirectional, because either side alone is satisfied by the broken state:
     - the route must normalise every success path through one wrapper;
-    - the client must read that wrapper's fields.
+    - the client's `executeTool` type declares that wrapper's fields.
     """
     route = (REPO_ROOT / "backend" / "api" / "chat.py").read_text(encoding="utf-8")
     assert "_tool_execution_envelope" in route, (
@@ -740,10 +752,6 @@ def test_the_chat_tool_execute_route_returns_the_envelope_the_client_reads():
     client = (UI_SRC / "lib" / "api" / "index.ts").read_text(encoding="utf-8")
     assert "apiPost<{ ok: boolean; result?: unknown; error?: string }>('/api/chat/tools/execute'" in client, (
         "the client type for the execute route no longer declares the envelope"
-    )
-    hook = (UI_SRC / "features" / "chat" / "useChatStream.ts").read_text(encoding="utf-8")
-    assert "result.ok" in hook and "result.result" in hook, (
-        "useChatStream no longer reads the envelope fields the route sends"
     )
 
 
@@ -1235,25 +1243,17 @@ def test_the_appearance_profile_exports_only_real_config_keys():
 
 
 def test_the_frontend_and_backend_agree_on_the_tool_catalogue():
-    """Both sides declare tools; the name sets must match exactly.
+    """Tool schemas have ONE source of truth: `agent_declarations.py` (§2.50).
 
-    There are **two** declaration tables by design — `core/agent_declarations.py`
-    for the agent loop and the chat proxy's server-side check, and
-    `ui/src/lib/ported/chatTools.ts` for the chat page, which builds its request in
-    the browser. That duplication was never reconciled, so a tool added or renamed
-    on one side would ship as "the model asks for something the card cannot render"
-    (or the reverse: a card for a tool that never gets declared).
+    Until Stage B the browser maintained three hand-copied schema tables in
+    `chatTools.ts` (`TOOL_DECLARATIONS`, `AGENT_TOOL_DECLARATIONS`,
+    `WEB_SEARCH_DECLARATION`) and built its own `tools` array for a local loop.
+    Unified runs send tool policy to `/api/agent/runs` and the server declares
+    tools; the UI reads `/api/tools/catalog` for display and keeps only the
+    `TOOL_RISK` display mirror (pinned by `test_tool_surface_v2.py`).
 
-    The filter test in `test_skill_store.py` covers the allow-list. This one covers
-    the catalogue itself, in both directions, which is the cheapest way to keep two
-    hand-maintained lists honest.
-
-    **The static set is compared over non-prefixed names only.** MCP tools
-    (`mcp__<server>__<tool>`) and tool-dir packs (`tool_<pack>`) are data driven:
-    they exist when a server/pack is enabled, so neither side lists them as static
-    declarations and a prefix would never appear in either extraction. Everything
-    else — including `web_fetch`, which shares the search gate — must match
-    name-for-name.
+    This gate fails if a hand-copied schema table comes back, or if `ChatPage`
+    goes back to declaring/executing tools locally instead of starting a run.
     """
     import sys
 
@@ -1262,45 +1262,32 @@ def test_the_frontend_and_backend_agree_on_the_tool_catalogue():
         sys.path.insert(0, str(backend_dir))
     from core import agent_declarations  # noqa: E402
 
-    def _is_dynamic(name: str) -> bool:
-        return name.startswith(("mcp__", "tool_"))
-
     backend_names = {
         item["function"]["name"]
         for item in agent_declarations.tool_declarations(web_search_enabled=True)
-        if not _is_dynamic(item["function"]["name"])
+        if not item["function"]["name"].startswith(("mcp__", "tool_"))
     }
+    assert len(backend_names) >= 20, "the backend declared fewer tools than the static set"
 
     ui_source = (UI_SRC / "lib" / "ported" / "chatTools.ts").read_text(encoding="utf-8")
+    for dead in (
+        "TOOL_DECLARATIONS",
+        "AGENT_TOOL_DECLARATIONS",
+        "WEB_SEARCH_DECLARATION",
+        "chatToolDeclarations",
+        "selectToolDeclarations",
+    ):
+        assert dead not in ui_source, (
+            f"{dead} is back in chatTools.ts; tool schemas must come from the backend"
+        )
 
-    def _names_in(block_name: str) -> set[str]:
-        block = ui_source.split(f"export const {block_name}", 1)[1]
-        # Take the whole array literal. The previous "first 2000/4000 chars"
-        # heuristic silently truncated longer tables, so a tool appended past the
-        # cut-off looked absent from the UI while the backend declared it.
-        block = block.split("];", 1)[0]
-        return set(re.findall(r"name:\s*'([a-z_]+)'", block))
+    page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
+    assert "agentApi.start(" in page
+    assert "chatToolDeclarations(" not in page and "selectToolDeclarations(" not in page
+    assert "chatApi.executeTool" not in page
 
-    ui_names = _names_in("TOOL_DECLARATIONS") | _names_in("AGENT_TOOL_DECLARATIONS")
-    # The web-search declaration is a single object, not an array.
-    web_decl = ui_source.split("export const WEB_SEARCH_DECLARATION", 1)[1][:400]
-    if "name: 'web_search'" in web_decl:
-        ui_names.add("web_search")
-    ui_names = {name for name in ui_names if not _is_dynamic(name)}
-
-    assert backend_names, "the backend declared no tools"
-    assert ui_names, "could not extract tool names from the UI"
-
-    missing_in_ui = sorted(backend_names - ui_names)
-    missing_in_backend = sorted(ui_names - backend_names)
-    assert not missing_in_ui, (
-        f"tools declared by the backend but absent from chatTools.ts: {missing_in_ui}. "
-        "The chat page builds its own request, so it will never offer them."
-    )
-    assert not missing_in_backend, (
-        f"tools in chatTools.ts that the backend cannot dispatch: {missing_in_backend}. "
-        "The model would be offered a name the executor refuses."
-    )
+    pills = (UI_SRC / "components" / "chat" / "ComposerPills.tsx").read_text(encoding="utf-8")
+    assert "toolsApi.catalog" in pills, "the composer tool list must read /api/tools/catalog"
 
 
 def test_the_scheduled_task_type_names_the_fields_the_routes_return():
@@ -1785,60 +1772,46 @@ def test_the_edit_message_call_matches_the_route_reply():
 
 
 def test_the_chat_send_path_carries_message_attachments_to_the_model():
-    """Vision chat must actually send the images it stored.
+    """Stored attachments must reach the model, never stop at the transcript (§2.49).
 
-    `streamTurn` built its history from `message.content` alone and passed
-    `attachments: []`, with a comment claiming "the pictures already live in the
-    user message". They lived in the *database*, not in the request: nothing ever
-    populated `request.attachments`, so `buildMessagePayloadContent` — the only
-    thing that turns an attachment into an `image_url` content block — was never
-    reached with a non-empty list in production. The backend has accepted content
-    blocks since 1.0 (`chat_proxy`), so an image conversation failed silently:
-    the picture showed in the transcript and the model never saw it.
+    Unified runs send messages to `/api/agent/runs` and the server builds the
+    OpenAI content blocks. Four links must all exist:
 
-    Four assertions, because each one alone can be true while the feature is dead:
-
-    1. the transcript mapper must read `message.attachments`;
-    2. something must call `classifyAttachmentContent` (the backend stores no
-       `kind`, so a `kind` taken from the client would be a lie on reload);
-    3. `run()` must be called with that derived list, not with `[]`;
-    4. `StreamRequest.attachments` must not be typed as the composer's
-       `PendingAttachment`, whose `id`/`size` do not exist on a stored row.
+    1. `ChatPage` persists `attachments` with the user row via `appendMessage`
+       (no attachment-blocking early return).
+    2. `toRunMessages` in `projectRun.ts` maps `message.attachments` onto the
+       outbound user `RunMessage` so reload/regenerate/resume keep them too.
+    3. `api/agent.py` converts attachments into delimited text and `image_url`
+       parts via `_user_payload_content` (validated by `chat_proxy._normalize_content`)
+       and attaches them to `Turn.content` **after** `_project_context` ran on strings.
+    4. Resume rebuilds user `Turn`s with `_user_payload_content` as well.
     """
     page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
-    # Slice *only* `streamTurn`. Ending at `send` included the unrelated
-    # project-run subscription between them, so any legitimate UI-only assistant
-    # row (for example the approval preview with `attachments: []`) tripped a
-    # test that is specifically about the chat send path.
-    stream_turn = page.split("const streamTurn = useCallback(", 1)[1].split(
-        "const subscribeToRun = useCallback(", 1
-    )[0]
-
-    assert "message.attachments" in stream_turn or "lastUser?.attachments" in stream_turn, (
-        "streamTurn no longer reads attachments off the transcript; vision chat will "
-        "send text only again"
+    assert "agentRunAttachmentsUnsupported" not in page, (
+        "ChatPage still refuses attachments instead of sending them"
     )
-    assert "classifyAttachmentContent" in stream_turn, (
-        "the attachment kind must be derived from content — the backend stores no "
-        "kind column, so a loaded conversation would otherwise lose it"
-    )
-    assert "attachments," in stream_turn, (
-        "run() must be called with the derived attachments list"
-    )
-    assert "attachments: []," not in stream_turn, (
-        "streamTurn passes a hard-coded empty attachment list; the model will never "
-        "receive an image"
+    append_block = page.split("chatsApi.appendMessage(conversationId", 1)[1][:500]
+    assert "attachments" in append_block and "content" in append_block, (
+        "appendMessage call dropped the composer attachments"
     )
 
-    stream = (UI_SRC / "features" / "chat" / "useChatStream.ts").read_text(encoding="utf-8")
-    request = stream.split("export interface StreamRequest", 1)[1].split("}", 1)[0]
-    assert "PendingAttachment[]" not in request, (
-        "StreamRequest.attachments must not require the composer's PendingAttachment: "
-        "a stored attachment has no id/size, and demanding them is what pushed callers "
-        "to pass an empty list"
+    mapper = (UI_SRC / "features" / "chat" / "projectRun.ts").read_text(encoding="utf-8")
+    mapper_block = mapper.split("export function toRunMessages(", 1)[1]
+    assert "message.attachments" in mapper_block, (
+        "toRunMessages ignores message.attachments; reloaded or sent images never reach the run"
     )
-    assert "buildMessagePayloadContent" in stream, (
-        "the request builder no longer turns attachments into content blocks"
+
+    route = (REPO_ROOT / "backend" / "api" / "agent.py").read_text(encoding="utf-8")
+    assert "def _user_payload_content(" in route and '"image_url"' in route
+    assert "chat_proxy._normalize_content" in route, (
+        "user attachment blocks must be validated with chat_proxy's budget rules"
+    )
+    assert route.index("await _project_context(") < route.index("turns[index] = replace("), (
+        "multimodal content must be attached after _project_context (string injectors)"
+    )
+    resume_block = route.split("def _resume_transcript(", 1)[1]
+    assert "_user_payload_content(" in resume_block, (
+        "resume transcript rebuild drops persisted attachments"
     )
 
 
@@ -1896,6 +1869,11 @@ def test_every_core_module_is_reachable_from_something():
 #: product decision that has to be written down — the point is not zero entries,
 #: it is zero *unexplained* entries.
 INTENTIONALLY_UNWIRED: dict[str, str] = {
+    "chatApi.executeTool": (
+        "in-app chat runs execute tools inside the server agent loop; the gated "
+        "POST /api/chat/tools/execute route stays for external/manual callers and "
+        "its envelope and §2.69 gates are pinned by backend tests"
+    ),
     "systemApi.health": (
         "the shell probes /api/system/ready (HMAC challenge), never the UI; a health "
         "call from the page would bypass the generation check"
@@ -2089,6 +2067,11 @@ RUNTIME_ONLY_CONFIG: dict[str, str] = {
         "read at call time by api/chat.py and passed to the selected provider. It is "
         "never returned to the page: the settings form treats an empty value as "
         "'keep the stored key', so the UI cannot read it back by design"
+    ),
+    "backend:web_search_enabled": (
+        "consumed by backend web_fetch.gate_reason() and api/agent.py::_resolved_tool_policy "
+        "(ANDed with the conversation's params.web_search); the UI reads the derived "
+        "web_search_available flag instead of the raw switch"
     ),
     "backend:web_search_endpoint": (
         "consumed by web_fetch.gate_reason and the provider implementations. The page "
@@ -2735,50 +2718,37 @@ def test_the_pi_integration_is_gone_from_every_layer():
 
 
 def test_a_project_conversation_takes_the_agent_path_and_an_ungrouped_one_does_not():
-    """The mode switch has to be one predicate, applied at the one send site.
+    """Every conversation uses ONE engine: a server-side run (§2.75 / Stage B).
 
-    The product is two things at once: a chatbox and an Agent workbench. The rule is
-    "a conversation inside a project **with a working folder** runs the server-side
-    loop; everything else stays on the lightweight chat path".
+    The old split (`runsAsAgent` choosing between `startProjectRun` and a browser
+    `streamTurn` loop) meant plain chats had different tool policy, different
+    approvals and no server loop. Now all chats call `startProjectRun`, which
+    reaches `agentApi.start` (`/api/agent/runs`), with `root` defaulting to `""`
+    when no folder is authorized. The browser must not retain a parallel loop.
 
-    Three ways this can rot, and the gate is written to catch each:
-    - the predicate is inlined at the call site instead of imported (then a second
-      call site is free to disagree),
-    - the branch exists but `startProjectRun` never reaches the run route,
-    - or the chat path stops being reachable at all (a one-sided test passes when
-      **every** conversation became an Agent run).
+    Asserted in both directions, after the user row is persisted:
+    - persist-before-start order is kept (a failed start never eats the question);
+    - no `runsAsAgent` / `streamTurn` / `useChatStream` branch survives.
     """
-    project_run = (UI_SRC / "features" / "chat" / "projectRun.ts").read_text(
-        encoding="utf-8"
-    )
-    # The predicate: project **and** folder. `working_folder: null` is documented as
-    # "grouping only, no file access", so a project without one has nothing for the
-    # workbench loop to do.
-    assert "export function runsAsAgent" in project_run, "the mode predicate is gone"
-    assert "projectId" in project_run and "toolRoot" in project_run, (
-        "the predicate must consider both halves; either alone changes the product's "
-        "behaviour for a whole class of conversations"
+    project_run = (UI_SRC / "features" / "chat" / "projectRun.ts").read_text(encoding="utf-8")
+    assert "runsAsAgent" not in _strip_comments(project_run), (
+        "the old project-vs-chat mode predicate is back in code"
     )
 
     page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
-    assert "runsAsAgent({" in page, (
-        "ChatPage does not call the predicate, so the branch was inlined or removed"
+    code_only = _strip_comments(page)
+    for dead in ("runsAsAgent", "streamTurn", "useChatStream"):
+        assert dead not in code_only, f"{dead} still appears in ChatPage; two engines again"
+
+    start_at = code_only.index("const startProjectRun = useCallback(")
+    assert "agentApi.start(" in code_only[start_at:start_at + 3000], (
+        "startProjectRun must call agentApi.start (/api/agent/runs)"
     )
-    # The branch must come **after** the user turn is persisted: a run that starts
-    # before the question is stored would lose it if the run failed to start.
-    send_at = page.index("if (runsAsAgent(")
-    persist_at = page.index("chatsApi.appendMessage(conversationId", 0)
-    assert persist_at < send_at, (
-        "the Agent branch runs before the user turn is persisted; a failed start "
-        "would then lose the question"
-    )
-    # And the chat path must still be there — a gate that only checks "the Agent path
-    # exists" would pass if every conversation became a run.
-    after = page[send_at:]
-    assert "return streamTurn(" in after, (
-        "the chat path is unreachable from `send`; every conversation would now run "
-        "the 24-turn Agent loop, which is the opposite of the intended split"
-    )
+    send_at = code_only.index("const send = useCallback(")
+    send_block = code_only[send_at:]
+    persist_at = send_block.index("chatsApi.appendMessage(conversationId")
+    run_at = send_block.index("startProjectRun(conversationId")
+    assert persist_at < run_at, "the user turn must be persisted before starting the run"
 
 
 def test_the_capabilities_users_asked_for_are_reachable_from_the_sidebar():

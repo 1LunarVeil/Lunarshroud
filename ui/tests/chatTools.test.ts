@@ -2,10 +2,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  AGENT_TOOL_DECLARATIONS,
   buildToolResultMessage,
   CHAT_TOOLS_NEEDING_ROOT,
-  chatToolDeclarations,
   describeToolExecution,
   isExecutableTool,
   needsApproval,
@@ -13,9 +11,6 @@ import {
   pendingToolCalls,
   resolveSearchRoot,
   resolveToolPath,
-  ROOTLESS_TOOL_NAMES,
-  selectToolDeclarations,
-  TOOL_DECLARATIONS,
   TOOL_RISK,
 } from '@/lib/ported/chatTools';
 
@@ -115,174 +110,11 @@ describe('isExecutableTool', () => {
   });
 });
 
-describe('chatToolDeclarations', () => {
-  /*
-    **A working folder IS the Agent capability** (2026-11-28).
-
-    These two tests used to split the declaration set: reads with a folder, and
-    writes/commands only with a folder *plus* an `agent_mode` toggle. The toggle
-    was removed from the UI in favour of the project model — a chat inside a
-    project carries the project's folder, a plain chat carries none — so the old
-    split would have left a project chat unable to write: the folder was set and
-    the write tools were still suppressed by a switch nobody could reach.
-
-    The rule the tests now pin is the user-visible one: the folder decides *which*
-    tools exist; approval decides *whether each call runs*.
-  */
-  it('offers every tool that reaches the folder once a folder is authorized', () => {
-    const names = chatToolDeclarations({ toolRoot: ROOT }).map((tool) => tool.function.name);
-    expect(names).toEqual([
-      'read_file',
-      'file_glob_search',
-      'grep_search',
-      'list_directory',
-      'get_file_info',
-      'create_directory',
-      'move_path',
-      'sequential_thinking',
-      'plan_write',
-      'memory_read_notes',
-      'memory_add_note',
-      'memory_remove_note',
-      'kb_list',
-      'kb_search',
-      'kb_read',
-      'kb_manage',
-      'write_file',
-      'edit_file',
-      'run_command',
-      'sub_agent',
-    ]);
-  });
-
-  it('offers the rootless built-ins without a folder, and nothing that touches the filesystem', () => {
-    // No folder ⇒ no file tools; the knowledge/memory/thinking tools still work
-    // because they only read or write the launcher's own store.
-    expect(chatToolDeclarations({ toolRoot: null }).map((tool) => tool.function.name)).toEqual([
-      'sequential_thinking',
-      'plan_write',
-      'memory_read_notes',
-      'memory_add_note',
-      'memory_remove_note',
-      'kb_list',
-      'kb_search',
-      'kb_read',
-    ]);
-    expect(chatToolDeclarations({ toolRoot: '   ' }).map((tool) => tool.function.name)).toEqual([
-      'sequential_thinking',
-      'plan_write',
-      'memory_read_notes',
-      'memory_add_note',
-      'memory_remove_note',
-      'kb_list',
-      'kb_search',
-      'kb_read',
-    ]);
-  });
-
-  it('offers web search when the global flag and backend availability are both true', () => {
-    /*
-      可用性由**后端**判定（`GET /api/system/config` 的 `web_search_available`，
-      来自 `core.web_fetch.gate_reason()`），不再看端点是否非空：默认服务商
-      wikipedia 免端点，端点为空也必须能声明 `web_search`。
-    */
-    const available = chatToolDeclarations({
-      toolRoot: ROOT,
-      webSearchEnabled: true,
-      webSearchAvailable: true,
-    }).map((tool) => tool.function.name);
-    expect(available).toContain('web_search');
-
-    // 后端判定不可用（如 searxng 缺端点、tavily 缺 key、总开关关闭）：不声明。
-    const unavailable = chatToolDeclarations({
-      toolRoot: ROOT,
-      webSearchEnabled: true,
-      webSearchAvailable: false,
-    }).map((tool) => tool.function.name);
-    expect(unavailable).not.toContain('web_search');
-
-    const disabled = chatToolDeclarations({
-      toolRoot: ROOT,
-      webSearchEnabled: false,
-      webSearchAvailable: true,
-    }).map((tool) => tool.function.name);
-    expect(disabled).not.toContain('web_search');
-  });
-
-  it('web_fetch rides the exact same gate as web_search', () => {
-    // Both gates open: the outbound pair appears together.
-    const open = chatToolDeclarations({
-      toolRoot: ROOT,
-      webSearchEnabled: true,
-      webSearchAvailable: true,
-    }).map((tool) => tool.function.name);
-    expect(open).toContain('web_search');
-    expect(open).toContain('web_fetch');
-
-    // Backend says unavailable: neither outbound tool is declared — declaring the
-    // fetch while the search waits for a prerequisite would split "what may leave
-    // the machine" across two switches.
-    const unavailable = chatToolDeclarations({
-      toolRoot: ROOT,
-      webSearchEnabled: true,
-      webSearchAvailable: false,
-    }).map((tool) => tool.function.name);
-    expect(unavailable).not.toContain('web_search');
-    expect(unavailable).not.toContain('web_fetch');
-
-    // Global switch off: same.
-    const disabled = chatToolDeclarations({
-      toolRoot: ROOT,
-      webSearchEnabled: false,
-      webSearchAvailable: true,
-    }).map((tool) => tool.function.name);
-    expect(disabled).not.toContain('web_fetch');
-  });
-
-  it('enabledTools=null keeps everything, [] keeps nothing, a list filters by name', () => {
-    const all = chatToolDeclarations({ toolRoot: ROOT, enabledTools: null }).map(
-      (tool) => tool.function.name,
-    );
-    expect(all).toContain('read_file');
-
-    expect(chatToolDeclarations({ toolRoot: ROOT, enabledTools: [] })).toEqual([]);
-
-    const narrowed = chatToolDeclarations({
-      toolRoot: ROOT,
-      enabledTools: ['read_file', 'run_command'],
-    }).map((tool) => tool.function.name);
-    expect(narrowed).toEqual(['read_file', 'run_command']);
-  });
-
-  it('offers only the rootless built-ins without an authorized folder', () => {
-    // No folder no longer means no tools: sequential_thinking, memory_* and kb_*
-    // take no path and touch no filesystem path, so they stay available.
-    expect(
-      chatToolDeclarations({ toolRoot: '' }).map((tool) => tool.function.name),
-    ).toEqual([
-      'sequential_thinking',
-      'plan_write',
-      'memory_read_notes',
-      'memory_add_note',
-      'memory_remove_note',
-      'kb_list',
-      'kb_search',
-      'kb_read',
-    ]);
-  });
-
-  it('server-side --tools still wins over every client declaration', () => {
-    expect(
-      chatToolDeclarations({ declaredTools: ['read_file'], toolRoot: ROOT }),
-    ).toEqual([]);
-  });
-});
-
 describe('the chat page wires the gate at the call site', () => {
   /*
     纯函数测试只证明"传对参数时行为正确"，不证明调用点传的参数来自后端。
     AGENTS §2.49 / `test_frontend_contracts.py` 的调用点门禁是这里的模板：
-    对源码钉住 ChatPage 的发送链，而不是只测 `chatToolDeclarations`。
+    对源码钉住 ChatPage 的发送链，而不是只测已删除的前端声明函数。
 
     - 可用性读后端字段，不再出现 `web_search_endpoint`；
     - `webSearchEnabled` 仍是"全局开关 AND 本会话 params.web_search === true"，
@@ -298,12 +130,17 @@ describe('the chat page wires the gate at the call site', () => {
     expect(source).not.toContain('web_search_endpoint');
   });
 
-  it('gates the send on the global flag AND the conversation checkbox', () => {
-    expect(source).toContain('Boolean(config.data?.web_search_enabled)');
-    expect(source).toContain('settings.params.web_search === true');
-    // 该布尔值必须真的进入请求（`useChatStream` 的 `webSearchEnabled`）。
-    expect(source).toContain('webSearchEnabled:');
-    expect(source).toContain('webSearchAvailable,');
+  it('sends chat turns to the server agent run with full params and never declares local chat tools', () => {
+    // Stage B §2.4: tool policy (including `web_search_enabled` = global flag AND
+    // conversation `params.web_search === true`) is resolved on the server by
+    // `_resolved_tool_policy` from the forwarded `params`. ChatPage must not run
+    // a second client-side declaration/tool loop.
+    expect(source).toContain('params: s.params');
+    expect(source).toContain('root,');
+    expect(source).not.toContain('runsAsAgent(');
+    expect(source).not.toContain('chatToolDeclarations(');
+    expect(source).not.toContain('selectToolDeclarations(');
+    expect(source).not.toContain('chatApi.executeTool');
   });
 });
 
@@ -408,18 +245,10 @@ describe('describeToolExecution', () => {
   });
 });
 
-describe('declaration table parity', () => {
-  // The backend contract test unions both tables; this is the UI-side canary so a
-  // tool added to one table without the other reds here first, with names.
-  it('TOOL_DECLARATIONS and AGENT_TOOL_DECLARATIONS name the same tools', () => {
-    const chatNames = TOOL_DECLARATIONS.map((entry) => entry.function.name).sort();
-    const workbenchNames = AGENT_TOOL_DECLARATIONS.map((entry) => entry.function.name).sort();
-    expect(workbenchNames).toEqual(chatNames);
-  });
-
-  it('every declared name carries a risk class', () => {
-    for (const entry of [...TOOL_DECLARATIONS, ...AGENT_TOOL_DECLARATIONS]) {
-      expect(TOOL_RISK[entry.function.name]).toBeDefined();
+describe('TOOL_RISK risk mirror', () => {
+  it('every root-requiring tool and common builtin carries a risk class', () => {
+    for (const name of CHAT_TOOLS_NEEDING_ROOT) {
+      expect(TOOL_RISK[name]).toBeDefined();
     }
   });
 });
@@ -453,75 +282,11 @@ describe('pendingToolCalls', () => {
   });
 });
 
-describe('selectToolDeclarations', () => {
-  it('declares nothing when the instance already has built-in tools', () => {
-    // Server-side tools run on the host without approval; declaring a second copy
-    // would create two implementations of one capability.
-    expect(selectToolDeclarations(['read_file'], ROOT)).toEqual([]);
-  });
-
-  it('declares nothing when no folder is authorized', () => {
-    expect(selectToolDeclarations([], '')).toEqual([]);
-  });
-
-  it('declares the full chat-page table when the instance has none and a root is set', () => {
-    // The 1.0 bug: filtering by an `enabled` list that was necessarily empty in
-    // this branch, so the whole client-side tool path was dead code.
-    const declarations = selectToolDeclarations([], ROOT);
-    expect(declarations).toHaveLength(TOOL_DECLARATIONS.length);
-    expect(declarations.map((entry) => entry.function.name)).toEqual([
-      'read_file',
-      'file_glob_search',
-      'grep_search',
-      'list_directory',
-      'get_file_info',
-      'create_directory',
-      'move_path',
-      'sequential_thinking',
-      'plan_write',
-      'memory_read_notes',
-      'memory_add_note',
-      'memory_remove_note',
-      'kb_list',
-      'kb_search',
-      'kb_read',
-      'kb_manage',
-      'write_file',
-      'edit_file',
-      'run_command',
-      'web_fetch',
-      'sub_agent',
-    ]);
-  });
-
-  it('enabledTools narrows the table without touching the gates', () => {
-    const narrowed = selectToolDeclarations([], ROOT, TOOL_DECLARATIONS, ['grep_search']);
-    expect(narrowed.map((entry) => entry.function.name)).toEqual(['grep_search']);
-    // [] is "none", not "no restriction" — collapsing the two would silently
-    // re-enable everything the user just turned off.
-    expect(selectToolDeclarations([], ROOT, TOOL_DECLARATIONS, [])).toEqual([]);
-  });
-});
-
 describe('sub_agent mirror (P4 Phase 4)', () => {
-  it('is declared in both tables with a required string task, high risk, and needs root/approval', () => {
-    for (const table of [TOOL_DECLARATIONS, AGENT_TOOL_DECLARATIONS]) {
-      const declaration = table.find((item) => item.function.name === 'sub_agent');
-      expect(declaration).toBeTruthy();
-      expect(declaration?.function.parameters.required).toEqual(['task']);
-      expect(declaration?.function.parameters.properties.task?.type).toBe('string');
-    }
+  it('keeps high risk, root requirement and approval', () => {
     expect(TOOL_RISK.sub_agent).toBe('high');
     expect(needsApproval('sub_agent')).toBe(true);
     expect(CHAT_TOOLS_NEEDING_ROOT.has('sub_agent')).toBe(true);
-    expect(ROOTLESS_TOOL_NAMES.has('sub_agent')).toBe(false);
-    // Without a folder it is not offered at all; with one it is offered for approval.
-    expect(chatToolDeclarations({ toolRoot: null }).map((t) => t.function.name)).not.toContain(
-      'sub_agent',
-    );
-    expect(chatToolDeclarations({ toolRoot: ROOT }).map((t) => t.function.name)).toContain(
-      'sub_agent',
-    );
   });
 
   it('previews the task string and rejects an empty task', () => {

@@ -248,6 +248,33 @@ export function toolPopoverGate(
   return { disabled: !tool.available || needsRoot, needsRoot };
 }
 
+/** Explicit 7-tool file preset; matches CORE_DEFAULT_ROOT_TOOLS on the server. */
+export const FILE_CORE_PRESET_TOOLS: readonly string[] = [
+  'read_file',
+  'grep_search',
+  'file_glob_search',
+  'list_directory',
+  'write_file',
+  'edit_file',
+  'run_command',
+];
+
+export type ToolPresetId = 'smart' | 'chat-only' | 'file-core' | 'custom';
+
+/** Identify which scenario preset `params.enabled_tools` currently expresses. */
+export function activeToolPreset(params: Record<string, unknown> | null | undefined): ToolPresetId {
+  const value = params?.enabled_tools;
+  if (!Array.isArray(value)) return 'smart';
+  if (value.length === 0) return 'chat-only';
+  if (
+    value.length === FILE_CORE_PRESET_TOOLS.length &&
+    FILE_CORE_PRESET_TOOLS.every((name) => value.includes(name))
+  ) {
+    return 'file-core';
+  }
+  return 'custom';
+}
+
 function riskBadge(risk: string): React.ReactNode {
   const key =
     risk === 'write'
@@ -289,6 +316,15 @@ function ToolsPopoverBody({
   const servers = catalog.data?.mcp_servers ?? [];
   const names = builtins.map((item) => item.name);
   const { allChecked, checked } = builtinCheckedState(params, names);
+  const preset = activeToolPreset(params);
+  const presetHintKey =
+    preset === 'smart'
+      ? 'chat.toolPresetHintSmart'
+      : preset === 'chat-only'
+        ? 'chat.toolPresetHintChatOnly'
+        : preset === 'file-core'
+          ? 'chat.toolPresetHintFileCore'
+          : 'chat.toolPresetHintCustom';
   const navigate = useUiStore((state) => state.navigate);
   const locale = useUiStore((state) => state.locale);
   const hasRoot = Boolean(String(toolRoot ?? '').trim());
@@ -314,6 +350,47 @@ function ToolsPopoverBody({
 
   return (
     <>
+      <div data-testid="pill-tool-presets" className="border-b border-[var(--border)] px-2.5 py-2">
+        <p className="mb-1 text-[length:var(--text-2xs)] font-medium text-[var(--text-tertiary)]">
+          {translate('chat.toolPresetTitle')}
+        </p>
+        <div className="flex flex-wrap gap-1">
+          {(
+            [
+              ['smart', 'chat.toolPresetSmart', 'pill-tool-preset-smart'],
+              ['chat-only', 'chat.toolPresetChatOnly', 'pill-tool-preset-chat-only'],
+              ['file-core', 'chat.toolPresetFileCore', 'pill-tool-preset-file-core'],
+            ] as const
+          ).map(([id, labelKey, testId]) => (
+            <button
+              key={id}
+              type="button"
+              data-testid={testId}
+              aria-pressed={preset === id}
+              onClick={() =>
+                void onPatchParams({
+                  enabled_tools:
+                    id === 'smart' ? null : id === 'chat-only' ? [] : [...FILE_CORE_PRESET_TOOLS],
+                })
+              }
+              className={cn(
+                'rounded-[var(--radius-pill)] border px-2 py-0.5 text-[length:var(--text-2xs)]',
+                preset === id
+                  ? 'border-[var(--accent)] bg-[var(--accent-subtle)] text-[var(--accent-text)]'
+                  : 'border-[var(--border-control)] text-[var(--text-secondary)] hover:bg-[var(--hover)]',
+              )}
+            >
+              {translate(labelKey)}
+            </button>
+          ))}
+        </div>
+        <p
+          data-testid="pill-tool-preset-desc"
+          className="mt-1 text-[length:var(--text-2xs)] leading-[var(--leading-relaxed)] text-[var(--text-secondary)]"
+        >
+          {translate(presetHintKey)}
+        </p>
+      </div>
       {/*
         **The authorized folder lives here now** (2026-11-30).
 
@@ -381,16 +458,18 @@ function ToolsPopoverBody({
             className="h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-2xs)] outline-none placeholder:text-[var(--text-tertiary)] focus-visible:border-[var(--border-focus)]"
           />
         </div>
-        <CheckRow
-          testId="pill-tools-all"
-          label={translate('chat.pillMasterAll')}
-          checked={allChecked}
-          onToggle={() => {
-            // The master row IS the absent state: "no restriction" — every tool
-            // the gates declare is offered, including ones added after today.
-            void onPatchParams({ enabled_tools: null });
-          }}
-        />
+        <div title={translate('chat.pillToolsMasterHint')}>
+          <CheckRow
+            testId="pill-tools-all"
+            label={translate('chat.pillMasterAll')}
+            checked={allChecked}
+            onToggle={() => {
+              // The master row writes null (absent = server smart default); the
+              // preset row above states what smart default vs pure chat means.
+              void onPatchParams({ enabled_tools: null });
+            }}
+          />
+        </div>
         {groupedBuiltins.map(({ group, items }) => (
           <div key={group}>
             <p className="bg-[var(--surface-sunken)] px-2.5 py-0.5 text-[length:var(--text-2xs)] font-medium text-[var(--text-tertiary)]">

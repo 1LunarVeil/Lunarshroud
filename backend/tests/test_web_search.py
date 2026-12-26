@@ -552,11 +552,12 @@ def test_saving_the_settings_form_back_ignores_the_derived_fields(monkeypatch):
 def test_the_chat_page_reads_web_search_availability_from_the_backend():
     """调用点门禁：聊天链路不得再用端点非空推断可用性。
 
-    纯函数（`chatToolDeclarations`）测试只证明"传对参数时行为正确"，不证明
-    调用点传的参数来自后端。这里对源码钉住调用点：
-    - `ChatPage` 读 `web_search_available`，且不再出现 `web_search_endpoint`；
-    - 发送请求仍同时要求全局开关与会话的 `params.web_search === true`；
-    - `ChatInspector` / `useChatStream` / `chatTools` 都不再引用端点。
+    统一服务端 run 之后：
+    - `ChatPage` 仍读后端 `web_search_available` 决定 pill 可用性，不出现 `web_search_endpoint`；
+    - 发送透传会话 `params: s.params`，全局 `web_search_enabled` 与 `params.web_search is True`
+      的 AND 由后端 `_resolved_tool_policy` 裁决（行为测试见
+      `test_stage_b_agent_api.py::test_web_search_default_requires_global_and_conversation_opt_in`）；
+    - `ChatInspector` / `chatTools` 都不再引用端点。
     """
     from pathlib import Path
 
@@ -564,14 +565,11 @@ def test_the_chat_page_reads_web_search_availability_from_the_backend():
     chat_page = (ui_src / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
     assert "web_search_available" in chat_page
     assert "web_search_endpoint" not in chat_page
-    assert "settings.params.web_search === true" in chat_page, (
-        "the send path must still AND the global flag with the per-conversation checkbox"
-    )
-    assert "webSearchAvailable," in chat_page, "the stream request lost the availability flag"
+    assert "params: s.params" in chat_page, "ChatPage must forward conversation params to the run"
+    assert "webSearchAvailable={webSearchAvailable}" in chat_page
 
     for relative in (
         "features/chat/ChatInspector.tsx",
-        "features/chat/useChatStream.ts",
         "lib/ported/chatTools.ts",
     ):
         source = (ui_src / relative).read_text(encoding="utf-8")

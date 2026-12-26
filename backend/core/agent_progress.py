@@ -54,6 +54,24 @@ class RunProgress:
             return False
         return True
 
+    def _merge_context_stats(
+        self, stats: dict[str, Any], reply: dict[str, Any], *, final: bool
+    ) -> None:
+        """Attach run-level RAG citations/notes and this request's dropped-turn count.
+
+        Citations/notes go on the answer row (`final=True`) so intermediate
+        tool-calling rows do not repeat the same citation block.
+        """
+        meta = self.state.context_meta if isinstance(self.state.context_meta, dict) else {}
+        if final:
+            if meta.get("sources"):
+                stats["sources"] = list(meta["sources"])
+            if meta.get("knowledge_notes"):
+                stats["knowledge_notes"] = list(meta["knowledge_notes"])
+        dropped = reply.get("dropped_turns")
+        if isinstance(dropped, (int, float)) and dropped > 0:
+            stats["dropped_turns"] = int(dropped)
+
     def take_turn(self) -> bool:
         """One model turn plus its tool batch. False means the run is over."""
         self.state.turns = self.state.turns + 1
@@ -88,6 +106,7 @@ class RunProgress:
         # One handle per model turn, shared with `chat_collect.collect_reply` via
         # a ContextVar (no extra kwargs on `agent_turn.request_reply`). `cancel()`
         # from the HTTP thread aborts this handle's asyncio task in place.
+        has_root = bool(str(self.state.root or "").strip())
         stream_handle = chat_collect.StreamCancelHandle()
         self.state.set_stream_handle(stream_handle)
         handle_token = chat_collect.ACTIVE_STREAM_HANDLE.set(stream_handle)
@@ -106,7 +125,8 @@ class RunProgress:
                 allowed_tools=self.state.allowed_tools,
                 enabled_tools=self.state.enabled_tools,
                 web_search_enabled=self.state.web_search_enabled,
-                sub_agent_allowed=self.state.sub_agent_allowed,
+                sub_agent_allowed=has_root and bool(self.state.sub_agent_allowed),
+                has_root=has_root,
                 # `client` (the test seam) returns a whole reply and never streams,
                 # so the callback simply never fires there.
                 on_delta=on_delta,
@@ -128,13 +148,15 @@ class RunProgress:
             partial_content = str(reply.get("content") or "")
             partial_reasoning = str(reply.get("reasoning") or "")
             if partial_content or partial_reasoning:
+                partial_stats: dict[str, Any] = {"stopped": True, "partial": True}
+                self._merge_context_stats(partial_stats, reply, final=True)
                 try:
                     self.state.record(
                         assistant_turn(partial_content, partial_reasoning, []),
                         role="assistant",
                         content=partial_content,
                         reasoning=partial_reasoning,
-                        stats={"stopped": True, "partial": True},
+                        stats=partial_stats,
                     )
                 except agent_state.RunPersistError as error:
                     self.fail(str(error))
@@ -177,6 +199,7 @@ class RunProgress:
         # for chat.
         usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else {}
         stats = agent_history.assistant_turn_stats(usage, reply["tool_calls"])
+        self._merge_context_stats(stats, reply, final=not reply["tool_calls"])
         try:
             self.state.record(
                 assistant_turn(reply["content"], reply["reasoning"], reply["tool_calls"]),
@@ -207,6 +230,11 @@ class RunProgress:
                 "the model repeated the same tool call more than "
                 + str(agent_batch.MAX_IDENTICAL_CALLS)
                 + " times"
+            )
+            return False
+        except agent_batch.ToolFailureStreak as error:
+            self.fail(
+                str(error) or "too many consecutive tool failures"
             )
             return False
         except agent_batch.ToolRunCancelled:

@@ -544,10 +544,10 @@ def test_the_agent_route_merges_project_context_into_one_system_prompt(chat_clie
     async def fake_with_context(system_prompt, body, turns, conv_id):
         # Call the real implementation, but record what it produced so the
         # assertion is about the merged string, not a stub's return value.
-        result, skill = await _real_with_context(system_prompt, body, turns, conv_id)
+        result, skill, headers = await _real_with_context(system_prompt, body, turns, conv_id)
         captured["merged"] = result
         captured["skill"] = skill
-        return result, skill
+        return result, skill, headers
 
     _real_with_context = agent_api._project_context
     monkeypatch.setattr(agent_api, "_project_context", fake_with_context)

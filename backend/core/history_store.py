@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -30,11 +31,12 @@ def _get_conn() -> sqlite3.Connection:
 # 已完成建表的库路径。按**路径**记忆而不是用布尔标志：测试会 monkeypatch
 # HISTORY_DB 指向不同的临时库（test_api_integration.py:28、
 # test_reliability_features.py:23/64），布尔标志会让第二个临时库拿不到表结构。
+_LOCK = threading.RLock()
 _initialized_paths: set[str] = set()
 
 
 def _create_schema() -> None:
-    with closing(_get_conn()) as conn:
+    with _LOCK, closing(_get_conn()) as conn:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
         except sqlite3.Error:
@@ -121,13 +123,17 @@ def init_db() -> None:
     错误做隔离重建；锁冲突、权限错误等仍然原样抛出，避免把可恢复问题
     误判成损坏。
     """
-    sqlite_recovery.init_database(
-        path=Path(HISTORY_DB),
-        label="history",
-        connect=_get_conn,
-        create_schema=_create_schema,
-        initialized=_initialized_paths,
-    )
+    # 与 chat_store 同一把进程内锁：sqlite_recovery.init_database 的"已初始化"
+    # 判定必须与建表处在同一个临界区。本模块所有读写也都持 _LOCK，否则并发
+    # 启动（auto 端口重试）在 Windows SQLite 上会返回 "attempt to write a readonly database"。
+    with _LOCK:
+        sqlite_recovery.init_database(
+            path=Path(HISTORY_DB),
+            label="history",
+            connect=_get_conn,
+            create_schema=_create_schema,
+            initialized=_initialized_paths,
+        )
 
 
 def scrub_legacy_secrets() -> None:
@@ -137,7 +143,7 @@ def scrub_legacy_secrets() -> None:
     只允许在后端启动（lifespan）时调用一次，绝不放在读写热路径上。
     """
     init_db()
-    with closing(_get_conn()) as conn, conn:
+    with _LOCK, closing(_get_conn()) as conn, conn:
         rows = conn.execute(
             "SELECT id, params_json, command_text FROM launch_history"
         ).fetchall()
@@ -178,7 +184,7 @@ def mark_unfinished_as_interrupted() -> int:
     evidence.
     """
     init_db()
-    with closing(_get_conn()) as conn, conn:
+    with _LOCK, closing(_get_conn()) as conn, conn:
         cursor = conn.execute(
             """UPDATE launch_history
                SET status = ?,
@@ -208,7 +214,7 @@ def record_launch(
     started_at = datetime.now().isoformat()
     safe_params = scrub_sensitive_params(params)
     safe_command = redact_command_text(command_text)
-    with closing(_get_conn()) as conn, conn:
+    with _LOCK, closing(_get_conn()) as conn, conn:
         cur = conn.execute(
             """INSERT INTO launch_history
                (instance_id, preset_id, preset_name, model_path, port,
@@ -272,7 +278,7 @@ def update_status(
         sets.append("duration_seconds = ?")
         vals.append(duration_seconds)
     vals.append(record_id)
-    with closing(_get_conn()) as conn, conn:
+    with _LOCK, closing(_get_conn()) as conn, conn:
         conn.execute(
             f"UPDATE launch_history SET {', '.join(sets)} WHERE id = ?",
             vals,
@@ -289,7 +295,7 @@ def list_history(limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
     两处排序同一个表，口径必须一致。
     """
     init_db()
-    with closing(_get_conn()) as conn:
+    with _LOCK, closing(_get_conn()) as conn:
         rows = conn.execute(
             """SELECT id, instance_id, preset_id, preset_name, model_path, port,
                       started_at, stopped_at, duration_seconds, status, exit_code, error_message,
@@ -305,7 +311,7 @@ def list_history(limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
 def get_history(record_id: int) -> dict[str, Any] | None:
     """获取单条历史详情（含完整 params 和 command）"""
     init_db()
-    with closing(_get_conn()) as conn:
+    with _LOCK, closing(_get_conn()) as conn:
         row = conn.execute(
             "SELECT * FROM launch_history WHERE id = ?",
             (record_id,),
@@ -320,7 +326,7 @@ def get_history(record_id: int) -> dict[str, Any] | None:
 def delete_history(record_id: int) -> bool:
     """删除单条记录"""
     init_db()
-    with closing(_get_conn()) as conn, conn:
+    with _LOCK, closing(_get_conn()) as conn, conn:
         cur = conn.execute("DELETE FROM launch_history WHERE id = ?", (record_id,))
         return cur.rowcount > 0
 
@@ -328,7 +334,7 @@ def delete_history(record_id: int) -> bool:
 def clear_history() -> int:
     """清空所有历史。返回删除条数。"""
     init_db()
-    with closing(_get_conn()) as conn, conn:
+    with _LOCK, closing(_get_conn()) as conn, conn:
         cur = conn.execute("SELECT COUNT(*) FROM launch_history")
         count = cur.fetchone()[0]
         conn.execute("DELETE FROM launch_history")
@@ -338,7 +344,7 @@ def clear_history() -> int:
 def get_history_params(record_id: int) -> dict[str, Any] | None:
     """获取历史记录的 params（用于重新启动）"""
     init_db()
-    with closing(_get_conn()) as conn:
+    with _LOCK, closing(_get_conn()) as conn:
         row = conn.execute(
             "SELECT params_json FROM launch_history WHERE id = ?",
             (record_id,),
@@ -356,7 +362,7 @@ def get_history_runtime(record_id: int) -> dict[str, Any]:
     get_history_params 的 mock 契约。
     """
     init_db()
-    with closing(_get_conn()) as conn:
+    with _LOCK, closing(_get_conn()) as conn:
         row = conn.execute(
             "SELECT runtime_id, runtime_label FROM launch_history WHERE id = ?",
             (record_id,),

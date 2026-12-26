@@ -5,25 +5,19 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useUiStore } from '@/lib/stores/ui';
 import { useHandoffStore } from '@/lib/stores/handoff';
 import { translate, localizeBackendError } from '@/lib/i18n';
-import { chatApi, chatsApi, systemApi } from '@/lib/api';
+import { chatsApi, systemApi } from '@/lib/api';
 import { pickPath } from '@/lib/api/client';
 import type {
-  AgentArtifactMetadata,
   ChatMessage,
-  ChatToolCall,
   Conversation,
   Instance,
 } from '@/lib/api/types';
 import { ChatSidebarList } from '@/features/chat/ChatSidebarList';
 import { ChatThread } from '@/features/chat/ChatThread';
+import type { PendingAttachment } from '@/components/chat/Composer';
 import {
   resolveChatSettings,
-  enabledToolsParam,
   applyParamChanges,
-  canSessionAllowToolName,
-  unansweredToolCallIds,
-  findToolResultMessage,
-  sanitizeOutboundMessages,
   appendUniqueMessage,
   type ResolvedChatSettings,
 } from '@/features/chat/settings';
@@ -36,34 +30,27 @@ import {
   clearRunApprovalItems,
   dispatchRunEvent,
   findResumableRun,
+  reconcileSettledRunMessages,
   removeRunApprovals,
   replaceRunApprovalItems,
-  runsAsAgent,
   toRunMessages,
   upsertPlanMessage,
   upsertRunApprovalItem,
   upsertToolResultMessage,
   type RunApprovalItem,
 } from '@/features/chat/projectRun';
-import { parseToolCallArguments } from '@/lib/ported/chatTools';
-import type { ToolPreview } from '@/features/chat/useToolPreviews';
 import type { RunApprovalDecisionInput } from '@/components/chat/RunApprovalPanel';
 import {
   normalizeKnowledgeIds,
   primaryKnowledgeBaseId,
 } from '@/features/chat/knowledgeSelection';
-import { classifyAttachmentContent } from '@/lib/ported/attachments';
 import { createRequestGate } from '@/lib/requestGate';
-import { CHAT_TOOLS_NEEDING_ROOT, TOOL_RISK } from '@/lib/ported/chatTools';
-import type { StreamRequest } from '@/features/chat/useChatStream';
 import {
   normalizePermissionLevel,
-  requiresApproval,
   type PermissionLevel,
 } from '@/features/chat/permissions';
 import { ComposerPills } from '@/components/chat/ComposerPills';
 import { ChatInspector } from '@/features/chat/ChatInspector';
-import { useChatStream, type StreamOutcome } from '@/features/chat/useChatStream';
 import {
   agentKeys,
   chatKeys,
@@ -79,17 +66,6 @@ import { formatGibibytes } from '@/features/chat/agentCache';
 import { AgentCacheBanner } from '@/components/chat/AgentCacheBanner';
 import { Button } from '@/components/ui/Button';
 
-/**
- * Safety cap for the session-allowed auto-execution loop.
- *
- * "本会话总是允许此工具" means the model may keep calling that tool without a
- * fresh answer **for this turn** — but a misbehaving model looping on a tool must
- * hit a wall, not spin forever. Eight executions per user-initiated send is
- * generous for any legitimate chain (read → grep → read) while bounded; the loop
- * simply stops offering results past the cap and the model finishes without them.
- */
-const MAX_AUTO_TOOL_EXECUTIONS = 8;
-
 /** Key in `inlineErrors` for a brand-new (not yet persisted) conversation. */
 const NEW_CHAT_INLINE_KEY = '__new_chat__';
 
@@ -98,27 +74,16 @@ interface TurnContext {
   settings?: ResolvedChatSettings;
   toolRoot?: string | null;
   instance?: Instance | null;
-  /** Internal marker for an already-locked auto-continuation chain. */
-  chainedContinuation?: boolean;
 }
 
 type QueuedTurnItem = {
   text: string;
   conversationId: string;
-  attachments: StreamRequest['attachments'];
+  attachments: PendingAttachment[];
 };
 
-/**
- * Whether a tool changes something (write or command class).
- *
- * `TOOL_RISK` is the mirror of `agent_tools.RISK_LEVELS` for the 16 builtins.
- * Dynamic names (`mcp__*`, `tool_*`) are not in the table and are treated as
- * writes: an unknown third-party tool must never be assumed read-only.
- */
-function isWriteTool(name: string): boolean {
-  const risk = TOOL_RISK[name];
-  return risk === undefined ? true : risk !== 'normal';
-}
+const EMPTY_TOOL_RESULTS: Record<string, { ok: boolean; content: string }> = {};
+const noopToolAction = (): void => {};
 
 /**
  * The chat page.
@@ -230,9 +195,6 @@ export function ChatPage() {
   const [draftsByConversation, setDraftsByConversation] = useState<Record<string, string>>({});
   const [loadingConversation, setLoadingConversation] = useState(false);
   const [settings, setSettings] = useState<ResolvedChatSettings>(() => resolveChatSettings(null));
-  const [toolResults, setToolResults] = useState<
-    Record<string, { ok: boolean; content: string; artifact?: AgentArtifactMetadata }>
-  >({});
   const [toolRoot, setToolRoot] = useState<string | null>(null);
   /**
    * The id of the Agent run currently driving this conversation, if any.
@@ -254,6 +216,7 @@ export function ChatPage() {
   const activeRunId = activeId ? (runIdByConversation[activeId] ?? null) : null;
   const attachedViewRunId = useRef<string | null>(null);
   const subscriptionsRef = useRef<Set<() => void>>(new Set());
+  const activeRunSubscriptionsRef = useRef<Map<string, () => void>>(new Map());
   useEffect(() => {
     const subscriptions = subscriptionsRef.current;
     return () => {
@@ -313,43 +276,13 @@ export function ChatPage() {
    * state would re-render the page on every run start.
    */
   const activeRunDetach = useRef<(() => void) | null>(null);
-  /**
-   * The live buffer for a project run, kept **separate** from `useChatStream`'s.
-   *
-   * Two paths, two buffers, on purpose: the chat hook's `live` is fed by its own SSE
-   * parser and reset by its own `stop()`. Sharing one would mean a project run and a
-   * chat turn could overwrite each other's partial reply — and since the two can
-   * never be active at once, the only effect of sharing is that bug.
-   */
+  /** Live text buffer fed by the active conversation's server-run `assistant_delta` events. */
   const [runLive, setRunLive] = useState<{ content: string; reasoning: string }>({
     content: '',
     reasoning: '',
   });
   /** Full conversation row, needed by the inspector (params, instance, knowledge). */
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
-  /**
-   * Tools the user approved **for this conversation session** (the third
-   * decision on an approval card).
-   *
-   * Deliberately in-memory and deliberately per conversation:
-   * - Reset when `activeId` changes — a grant made in one chat must not carry
-   *   into another; the workbench's `allow_session` has the same scope.
-   * - Reset when the page reloads (a browser refresh is a new session). This is
-   *   **not** a persistence bug: the grant says "I trust this tool *right now, in
-   *   this sitting*", and persisting it would silently age a one-off decision
-   *   into a standing authorization. The durable knob (per-conversation
-   *   `enabled_tools`, per-call approval) lives in the tools pill and the card.
-   * - Only skips the per-call approval UI; every call still goes through
-   *   `chatApi.executeTool`, whose backend gate re-checks the path sandbox, so
-   *   the human's grant cannot widen what the call itself may touch.
-   */
-  const [sessionAllowedTools, setSessionAllowedTools] = useState<ReadonlySet<string>>(new Set());
-  const sessionAllowedRef = useRef<Set<string>>(new Set());
-  const inFlightToolCallIds = useRef<Set<string>>(new Set());
-  const [toolBusyIds, setToolBusyIds] = useState<ReadonlySet<string>>(new Set());
-  const previewCacheRef = useRef<Map<string, { ok: boolean; summary: string; reason?: string; risk: string }>>(new Map());
-  const [turnToolPreviews, setTurnToolPreviews] = useState<Record<string, ToolPreview>>({});
-  const continuingTurnRef = useRef<Set<string>>(new Set());
   /**
    * The consent dial, read from config and **frozen for this render pass**.
    *
@@ -363,12 +296,6 @@ export function ChatPage() {
    * the product's only outbound channel keeps per-call consent at every level.
    */
   const permissionLevel = normalizePermissionLevel(config.data?.agent_tool_permission);
-  useEffect(() => {
-    // New conversation ⇒ new session (ref and state cleared together so a turn
-    // that starts immediately cannot read the previous chat's grant).
-    sessionAllowedRef.current = new Set();
-    setSessionAllowedTools(new Set());
-  }, [activeId]);
   /**
    * Messages typed while a reply was streaming, in order.
    *
@@ -385,7 +312,17 @@ export function ChatPage() {
   const inspectorWidth = useUiStore((state) => state.inspectorWidth);
   const navigate = useUiStore((state) => state.navigate);
   const composerRef = useRef<{ focus: () => void; clear: () => void; insertText: (text: string) => void } | null>(null);
-  const { live, liveConversationId, elapsed, run, stop, executeTool } = useChatStream();
+  const [runElapsed, setRunElapsed] = useState(0);
+  useEffect(() => {
+    if (!activeRunId) {
+      setRunElapsed(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setRunElapsed(0);
+    const timer = setInterval(() => setRunElapsed(Date.now() - startedAt), 1000);
+    return () => clearInterval(timer);
+  }, [activeRunId]);
 
   /*
     `send` is declared far below (it closes over `activeInstance`, the settings and
@@ -459,8 +396,7 @@ export function ChatPage() {
   /** Only an instance whose status is truly `running` can serve a lightweight chat turn. */
   const runningInstance = activeInstance && activeInstance.status === 'running' ? activeInstance : null;
   const hasBoundModel = boundModelAvailable({ model: settings.model });
-  const agentModelReady =
-    Boolean(activeId) && hasBoundModel && runsAsAgent({ projectId: settings.projectId, toolRoot });
+  const agentModelReady = Boolean(activeId) && hasBoundModel;
   const agentRunTarget = agentModelReady
     ? selectAgentRunTarget({
         binding: { model: settings.model, modelKey: settings.modelKey },
@@ -541,7 +477,6 @@ export function ChatPage() {
       setSettings(resolveChatSettings(detail));
       setActiveConversation(detail);
       setToolRoot(detail.tool_root ?? null);
-      setToolResults({});
       /*
         Read the conversation's latest persisted plan **after** the transcript, and
         append it as the same stable `agent-plan-${run_id}` row live plan events
@@ -613,12 +548,12 @@ export function ChatPage() {
     attachedViewRunId.current = null;
     setRunLive({ content: '', reasoning: '' });
     setModelLoadNotice(null);
-    setTurnToolPreviews({});
     if (activeId) void loadConversation(activeId);
     else {
       // Nothing selected: invalidate any in-flight detail load so it cannot write
       // into the page the user just emptied.
       loadGate.current.cancel();
+      convMessagesRef.current.set(activeIdRef.current ?? NEW_CHAT_INLINE_KEY, []);
       setMessages([]);
     }
   }, [activeId, loadConversation]);
@@ -672,7 +607,6 @@ export function ChatPage() {
     activeIdRef.current = null;
     convMessagesRef.current.set(NEW_CHAT_INLINE_KEY, []);
     setMessages([]);
-    setToolResults({});
     setDraft('');
     composerRef.current?.focus();
   }, [newChatRequested, takeNewChat]);
@@ -740,406 +674,7 @@ export function ChatPage() {
    * - `web_search` / `web_fetch` are the app's only network egress; their consent
    *   contract is **per call**, and a standing grant would contradict it.
    */
-  /** Narrow session grant: routine directory file writes only, and only with a root. */
-  const canSessionAllowTool = useCallback(
-    (name: string) => canSessionAllowToolName(name, toolRoot),
-    [toolRoot],
-  );
-
-  /** Synchronous per-conversation list updater so rapid tool clicks never read stale closures. */
-  const updateConvList = useCallback(
-    (conversationId: string, compute: (current: ChatMessage[]) => ChatMessage[]): ChatMessage[] => {
-      const current =
-        convMessagesRef.current.get(conversationId) ??
-        (activeIdRef.current === conversationId ? messagesRef.current : []);
-      const next = compute(current);
-      convMessagesRef.current.set(conversationId, next);
-      if (activeIdRef.current === conversationId) setMessages(next);
-      return next;
-    },
-    [],
-  );
-
-  const appendToolRowOnce = useCallback(
-    async (
-      conversationId: string,
-      base: ChatMessage[],
-      callId: string,
-      content: string,
-      ok: boolean,
-      extraStats: Record<string, unknown> = {},
-    ): Promise<ChatMessage[]> => {
-      const currentBase = convMessagesRef.current.get(conversationId) ?? base;
-      if (findToolResultMessage(currentBase, callId)) return currentBase;
-      let saved: ChatMessage;
-      try {
-        saved = await chatsApi.appendMessage(conversationId, {
-          role: 'tool',
-          content,
-          tool_call_id: callId,
-          stats: { ok, ...extraStats },
-        });
-      } catch (error) {
-        toast.error(
-          translate('chat.toolSaveFailed') +
-            ': ' +
-            localizeBackendError(error instanceof Error ? error.message : error),
-        );
-        saved = {
-          id: `local-tool-${callId}`,
-          conversation_id: conversationId,
-          role: 'tool',
-          content,
-          reasoning: '',
-          tool_call_id: callId,
-          stats: { ok, ...extraStats },
-          created_at: Date.now() / 1000,
-          attachments: [],
-        };
-      }
-      return updateConvList(conversationId, (current) => appendUniqueMessage(current, saved));
-    },
-    [updateConvList],
-  );
-
-  /**
-   * Execute one call and persist its result as a paired `role: 'tool'` row.
-   *
-   * Idempotent per `call.id`: an existing result row is reused without executing
-   * again, and an in-flight Set blocks concurrent double-clicks on the same card.
-   */
-  const executeAndPersistToolCall = useCallback(
-    async (
-      conversationId: string,
-      base: ChatMessage[],
-      call: ChatToolCall,
-      options: {
-        permissionLevel?: PermissionLevel;
-        toolRoot?: string | null;
-        params?: Record<string, unknown>;
-      } = {},
-    ): Promise<ChatMessage[]> => {
-      const callId = call.id;
-      if (!callId) return base;
-      const currentBase = convMessagesRef.current.get(conversationId) ?? base;
-      if (findToolResultMessage(currentBase, callId)) return currentBase;
-      if (inFlightToolCallIds.current.has(callId)) return currentBase;
-      inFlightToolCallIds.current.add(callId);
-      setToolBusyIds(new Set(inFlightToolCallIds.current));
-      try {
-        const params = options.params ?? settings.params;
-        const root = options.toolRoot !== undefined ? options.toolRoot : toolRoot;
-        const mcpBinding = Array.isArray(params.enabled_mcp_servers)
-          ? (params.enabled_mcp_servers as unknown[]).filter(
-              (item): item is string => typeof item === 'string',
-            )
-          : null;
-        const result = await executeTool(call, root ?? '', {
-          enabledMcpServers: mcpBinding,
-          permissionLevel: options.permissionLevel ?? permissionLevel,
-          conversationId,
-          enabledTools: enabledToolsParam(params),
-        });
-        setToolResults((current) => ({ ...current, [callId]: result }));
-        return await appendToolRowOnce(conversationId, currentBase, callId, result.content, result.ok);
-      } finally {
-        inFlightToolCallIds.current.delete(callId);
-        setToolBusyIds(new Set(inFlightToolCallIds.current));
-      }
-    },
-    [appendToolRowOnce, executeTool, permissionLevel, settings.params, toolRoot],
-  );
-
-  const streamTurnRef = useRef<
-    (
-      conversationId: string,
-      transcript: ChatMessage[],
-      autoBudget?: number,
-      turnContext?: TurnContext,
-    ) => Promise<StreamOutcome | null>
-  >(async () => null);
-
-  /**
-   * Continue the model turn **only** when every call of the latest tool-calling
-   * assistant row has a paired `role: 'tool'` row (real result, denied or skipped).
-   */
-  const maybeContinueTurn = useCallback(
-    async (
-      conversationId: string,
-      transcript: ChatMessage[],
-      autoBudget: number = MAX_AUTO_TOOL_EXECUTIONS,
-      turnContext?: TurnContext,
-    ): Promise<StreamOutcome | null> => {
-      if (unansweredToolCallIds(transcript).length > 0) return null;
-      // Internal steps of one continuation chain share the outer lock; only an
-      // independent human-triggered continuation must be rejected while busy.
-      if (turnContext?.chainedContinuation) {
-        return streamTurnRef.current(conversationId, transcript, autoBudget, turnContext);
-      }
-      if (continuingTurnRef.current.has(conversationId)) return null;
-      continuingTurnRef.current.add(conversationId);
-      try {
-        return await streamTurnRef.current(conversationId, transcript, autoBudget, {
-          ...turnContext,
-          chainedContinuation: true,
-        });
-      } finally {
-        continuingTurnRef.current.delete(conversationId);
-      }
-    },
-    [],
-  );
-
-  /**
-   * Stream one lightweight chat completion, then settle its tool calls.
-   *
-   * Pairing rule: when only part of a turn's calls are auto-allowed, execute and
-   * persist those results but do NOT recurse `streamTurn` — `maybeContinueTurn`
-   * stops until the remaining calls are approved or denied by the human.
-   */
-  const streamTurn = useCallback(
-    async (
-      conversationId: string,
-      transcript: ChatMessage[],
-      autoBudget: number = MAX_AUTO_TOOL_EXECUTIONS,
-      turnContext?: TurnContext,
-    ): Promise<StreamOutcome | null> => {
-      const inst =
-        turnContext?.instance !== undefined ? turnContext.instance : runningInstance;
-      const root = turnContext?.toolRoot !== undefined ? turnContext.toolRoot : toolRoot;
-      const turnSettings = turnContext?.settings ?? settings;
-      if (!inst || inst.status !== 'running') {
-        const message = translate('chat.instanceNotRunning');
-        reportInlineError(conversationId, message);
-        toast.error(message);
-        return null;
-      }
-
-      markStreamStart(conversationId);
-      try {
-        // Protocol-valid history: never send orphan tool rows or unanswered tool_calls.
-        const history = sanitizeOutboundMessages(transcript);
-        const lastUser = [...transcript].reverse().find((message) => message.role === 'user');
-        const attachments = (lastUser?.attachments ?? []).map((attachment) => ({
-          name: attachment.name,
-          content: attachment.content,
-          kind: classifyAttachmentContent(attachment.content),
-        }));
-
-        const outcome = await run({
-          conversationId,
-          instanceId: inst.id,
-          messages: history,
-          attachments,
-          params: turnSettings.params,
-          systemPrompt: turnSettings.systemPrompt,
-          knowledgeBaseIds: turnSettings.knowledgeBaseIds,
-          toolRoot: root,
-          declaredTools: inst.declared_tools ?? [],
-          supportsVision: Boolean(inst.supports_vision),
-          thinking: turnSettings.thinking,
-          locale: useUiStore.getState().locale,
-          enabledTools: enabledToolsParam(turnSettings.params),
-          webSearchEnabled:
-            Boolean(config.data?.web_search_enabled) &&
-            (turnContext?.settings
-              ? turnContext.settings.params.web_search === true
-              : settings.params.web_search === true),
-          webSearchAvailable,
-          memory: turnSettings.params.memory === true,
-          memoryScope:
-            typeof turnSettings.params.memory_scope === 'string'
-              ? turnSettings.params.memory_scope
-              : undefined,
-          skillId:
-            typeof turnSettings.params.skill_id === 'string'
-              ? turnSettings.params.skill_id
-              : null,
-        });
-
-        if (outcome.error) {
-          reportInlineError(conversationId, localizeBackendError(outcome.error));
-          toast.error(localizeBackendError(outcome.error));
-        } else {
-          dismissInlineError(conversationId);
-        }
-        if (outcome.droppedTurns > 0) {
-          toast.warning(translate('chat.droppedTurns', { count: outcome.droppedTurns }));
-        }
-        if (outcome.contextNotes.length > 0) {
-          const reason = outcome.contextNotes
-            .map((note) =>
-              note === 'no-compression-model'
-                ? translate('chat.contextNoCompressModel')
-                : note,
-            )
-            .join('; ');
-          toast.warning(translate('chat.contextDegraded', { reason }));
-        }
-        if (outcome.thinkingExhausted) {
-          toast.warning(translate('chat.thinkingExhaustedShort'));
-        }
-
-        // Persist partial output on Stop and an explicit error row on failure.
-        if (
-          outcome.content ||
-          outcome.reasoning ||
-          outcome.toolCalls.length ||
-          outcome.stopped ||
-          outcome.error
-        ) {
-          const stats: Record<string, unknown> = { ...outcome.stats };
-          // Unexecuted tool_calls on stop/error must not be persisted as orphans.
-          if (outcome.stopped || outcome.error) delete stats.tool_calls;
-          else if (outcome.toolCalls.length > 0) stats.tool_calls = outcome.toolCalls;
-          if (outcome.stopped) stats.stopped = true;
-          if (outcome.error) stats.error = outcome.error;
-          if (outcome.stopped || outcome.error) stats.partial = Boolean(outcome.content);
-
-          let assistant: ChatMessage;
-          try {
-            assistant = await chatsApi.appendMessage(conversationId, {
-              role: 'assistant',
-              content: outcome.content,
-              reasoning: outcome.reasoning,
-              stats,
-            });
-          } catch (error) {
-            const message = localizeBackendError(error instanceof Error ? error.message : error);
-            reportInlineError(conversationId, message);
-            toast.error(message);
-            assistant = {
-              id: `local-assistant-${Date.now()}`,
-              conversation_id: conversationId,
-              role: 'assistant',
-              content: outcome.content,
-              reasoning: outcome.reasoning,
-              tool_call_id: null,
-              stats: { ...stats },
-              created_at: Date.now() / 1000,
-              attachments: []
-            };
-          }
-          const persistedList = updateConvList(conversationId, (current) =>
-            appendUniqueMessage(current, assistant),
-          );
-
-          if (assistant && !outcome.stopped && !outcome.error && outcome.toolCalls.length > 0) {
-            let extended = persistedList;
-            let budget = autoBudget;
-            const serverPreviews: Record<string, ToolPreview> = {};
-            const risks = await Promise.all(
-              outcome.toolCalls.map(async (call) => {
-                const name = call.function?.name ?? '';
-                const cached = call.id ? previewCacheRef.current.get(call.id) : undefined;
-                if (cached) return cached;
-                let preview: { ok: boolean; summary: string; reason?: string; risk: string };
-                try {
-                  if (typeof chatApi?.previewTool !== 'function') {
-                    preview = { ok: false, summary: '', risk: 'high' };
-                  } else {
-                    const res = await chatApi.previewTool({
-                      name,
-                      arguments: parseToolCallArguments(call.function.arguments) ?? {},
-                      root: root ?? '',
-                      permission_level: permissionLevel,
-                    });
-                    preview = {
-                      ok: Boolean(res.ok),
-                      summary: String(res.summary ?? res.target ?? ''),
-                      ...(res.reason ? { reason: res.reason } : {}),
-                      risk: typeof res.risk === 'string' ? res.risk : 'high',
-                    };
-                  }
-                } catch {
-                  // Preview unreachable: fail closed to 'high' (never guess 'write'/'normal').
-                  preview = { ok: false, summary: '', risk: 'high' };
-                }
-                if (call.id) previewCacheRef.current.set(call.id, preview);
-                return preview;
-              }),
-            );
-            outcome.toolCalls.forEach((call, index) => {
-              const p = risks[index];
-              if (call.id && p) {
-                serverPreviews[call.id] = {
-                  ok: p.ok,
-                  summary: p.summary,
-                  risk: p.risk,
-                  ...(p.reason ? { reason: p.reason } : {}),
-                };
-              }
-            });
-            if (activeIdRef.current === conversationId) {
-              setTurnToolPreviews((current) => ({ ...current, ...serverPreviews }));
-            }
-
-            for (let index = 0; index < outcome.toolCalls.length; index += 1) {
-              const call = outcome.toolCalls[index]!;
-              const name = call.function?.name ?? '';
-              if (!name || !call.id) continue;
-              const risk = risks[index]?.risk ?? 'high';
-              const granted =
-                sessionAllowedRef.current.has(name) && canSessionAllowToolName(name, root);
-              const autoByLevel = !requiresApproval(permissionLevel, {
-                isWrite: isWriteTool(name),
-                risk,
-                tool: name,
-              });
-              if (!granted && !autoByLevel) continue; // leave for human approval card
-              if (budget <= 0) {
-                // Budget exhausted: close pairing with a skipped tool result row.
-                extended = await appendToolRowOnce(
-                  conversationId,
-                  extended,
-                  call.id,
-                  JSON.stringify({ skipped: true, reason: 'turn tool budget exhausted' }),
-                  false,
-                  { skipped: true },
-                );
-                continue;
-              }
-              budget -= 1;
-              extended = await executeAndPersistToolCall(conversationId, extended, call, {
-                permissionLevel,
-                toolRoot: root,
-                params: turnSettings.params,
-              });
-            }
-            // Continue only when ALL calls (including manual ones) have results.
-            // When this round started with zero budget, stop after closing rows so a
-            // looping model cannot spin forever.
-            if (autoBudget > 0) {
-              return maybeContinueTurn(conversationId, extended, budget, turnContext);
-            }
-          }
-        }
-        return outcome;
-      } finally {
-        markStreamEnd(conversationId);
-      }
-    },
-    [
-      config.data?.web_search_enabled,
-      dismissInlineError,
-      executeAndPersistToolCall,
-      appendToolRowOnce,
-      markStreamEnd,
-      markStreamStart,
-      maybeContinueTurn,
-      permissionLevel,
-      reportInlineError,
-      run,
-      runningInstance,
-      settings,
-      toolRoot,
-      updateConvList,
-      webSearchAvailable,
-    ],
-  );
-  useEffect(() => {
-    streamTurnRef.current = streamTurn;
-  }, [streamTurn]);
+  /* All tool execution and multi-turn continuation run on the server loop. */
 
   /*
     **The Agent-workbench driver for a project conversation** (2026-12-06).
@@ -1169,6 +704,22 @@ export function ChatPage() {
     `setRunLive` is called once per fragment only because the render is cheap here;
     the accumulated text is what the bubble shows.
   */
+  const updateConvList = useCallback(
+    (
+      conversationId: string,
+      compute: (current: ChatMessage[]) => ChatMessage[],
+    ): ChatMessage[] => {
+      const current =
+        convMessagesRef.current.get(conversationId) ??
+        (activeIdRef.current === conversationId ? messagesRef.current : []);
+      const next = compute(current);
+      convMessagesRef.current.set(conversationId, next);
+      if (activeIdRef.current === conversationId) setMessages(next);
+      return next;
+    },
+    [],
+  );
+
   const hydrateRunApprovals = useCallback(async (runId: string) => {
     try {
       const snap = await agentApi.getRun(runId);
@@ -1184,10 +735,51 @@ export function ChatPage() {
     }
   }, []);
 
+  /**
+   * Align the finished run's live echo rows with persisted rows from
+   * `GET /api/chats/{id}` so ids, tool pairing and `stats` usage tokens are real.
+   * Never overwrites a newer run that has already started on this conversation.
+   */
+  const syncSettledTranscript = useCallback(
+    async (conversationId: string, localEchoIds: ReadonlySet<string>) => {
+      try {
+        const detail = await chatsApi.detail(conversationId);
+        if (runIdsByConvRef.current[conversationId]) return;
+        const current =
+          convMessagesRef.current.get(conversationId) ??
+          (activeIdRef.current === conversationId ? messagesRef.current : []);
+        const merged = reconcileSettledRunMessages(
+          current,
+          detail.messages ?? [],
+          localEchoIds,
+        );
+        if (!merged) return;
+        convMessagesRef.current.set(conversationId, merged);
+        if (activeIdRef.current === conversationId) setMessages(merged);
+      } catch {
+        // Keep the live echo transcript; reopening the chat refetches detail.
+      }
+    },
+    [],
+  );
+
   const subscribeToRun = useCallback(
     (runId: string, conversationId: string, after = 0) => {
+      const already = activeRunSubscriptionsRef.current.get(runId);
+      if (already) {
+        if (activeIdRef.current === conversationId) {
+          activeRunDetach.current = already;
+          attachedViewRunId.current = runId;
+        }
+        return already;
+      }
       let buffer = '';
       let reasoningBuffer = '';
+      let currentTurnNumber = 0;
+      let activeTurnEpoch = 1;
+      let committedTurnEpoch = 0;
+      let localRowCounter = 0;
+      const localEchoIds = new Set<string>();
       let ended = false;
       let detachStream: () => void = () => {};
       let hydrateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1210,6 +802,7 @@ export function ChatPage() {
           setRunIdForConversation(conversationId, null);
         }
         subscriptionsRef.current.delete(detachStream);
+        activeRunSubscriptionsRef.current.delete(runId);
         if (attachedViewRunId.current === runId) {
           attachedViewRunId.current = null;
           activeRunDetach.current = null;
@@ -1225,6 +818,7 @@ export function ChatPage() {
         }
         refreshAgentState(conversationId);
         detachStream();
+        void syncSettledTranscript(conversationId, localEchoIds);
       };
 
       const rawDetach = followRun(
@@ -1232,17 +826,35 @@ export function ChatPage() {
         {
           onEvent: (event) =>
             dispatchRunEvent(event as unknown as Record<string, unknown> & { type: string }, {
+              onTurnStart: (turn) => {
+                activeTurnEpoch += 1;
+                currentTurnNumber = turn > 0 ? turn : currentTurnNumber + 1;
+                buffer = '';
+                reasoningBuffer = '';
+                if (isForeground()) setRunLive({ content: '', reasoning: '' });
+              },
               onDelta: (kind, text) => {
                 if (kind === 'reasoning') reasoningBuffer += text;
                 else buffer += text;
                 if (isForeground()) setRunLive({ content: buffer, reasoning: reasoningBuffer });
               },
               onAssistant: (content, reasoning, toolCalls) => {
-                buffer = content;
-                reasoningBuffer = reasoning;
+                // One persisted row per turn: a replayed assistant_message for the
+                // same turn must not append a second bubble, and the next turn's
+                // deltas must NOT start from this turn's text.
+                const duplicateTurn = committedTurnEpoch === activeTurnEpoch;
+                committedTurnEpoch = activeTurnEpoch;
+                buffer = '';
+                reasoningBuffer = '';
+                if (duplicateTurn) {
+                  if (isForeground()) setRunLive({ content: '', reasoning: '' });
+                  return;
+                }
+                const rowId = `agent-reply-${runId}-${++localRowCounter}`;
+                localEchoIds.add(rowId);
                 const prevList = convMessagesRef.current.get(conversationId) ?? [];
                 const row = {
-                  id: `agent-reply-${Date.now()}-${prevList.length}`,
+                  id: rowId,
                   conversation_id: conversationId,
                   role: 'assistant',
                   content,
@@ -1274,42 +886,38 @@ export function ChatPage() {
                 );
               },
               onPlanProposed: (plan) => {
-                if (isForeground()) {
-                  updateConvList(conversationId, (current) =>
-                    upsertPlanMessage(
-                      current,
-                      {
-                        runId,
-                        goal: plan.goal,
-                        steps: plan.steps,
-                        status: plan.status,
-                        done: plan.done,
-                        total: plan.total,
-                        updatedAt: Date.now(),
-                      },
-                      conversationId,
-                    ),
-                  );
-                }
+                updateConvList(conversationId, (current) =>
+                  upsertPlanMessage(
+                    current,
+                    {
+                      runId,
+                      goal: plan.goal,
+                      steps: plan.steps,
+                      status: plan.status,
+                      done: plan.done,
+                      total: plan.total,
+                      updatedAt: Date.now(),
+                    },
+                    conversationId,
+                  ),
+                );
               },
               onPlanUpdated: (plan) => {
-                if (isForeground()) {
-                  updateConvList(conversationId, (current) =>
-                    upsertPlanMessage(
-                      current,
-                      {
-                        runId,
-                        goal: plan.goal,
-                        steps: plan.steps,
-                        status: plan.status,
-                        done: plan.done,
-                        total: plan.total,
-                        updatedAt: Date.now(),
-                      },
-                      conversationId,
-                    ),
-                  );
-                }
+                updateConvList(conversationId, (current) =>
+                  upsertPlanMessage(
+                    current,
+                    {
+                      runId,
+                      goal: plan.goal,
+                      steps: plan.steps,
+                      status: plan.status,
+                      done: plan.done,
+                      total: plan.total,
+                      updatedAt: Date.now(),
+                    },
+                    conversationId,
+                  ),
+                );
               },
               onToolResult: (result) => {
                 if (result.callId) {
@@ -1317,17 +925,15 @@ export function ChatPage() {
                     removeRunApprovals(prev, runId, (item) => item.callId === result.callId),
                   );
                 }
-                if (isForeground()) {
-                  updateConvList(conversationId, (current) =>
-                    upsertToolResultMessage(current, conversationId, {
-                      callId: result.callId,
-                      tool: result.tool,
-                      ok: result.ok,
-                      output: result.output,
-                      artifact: result.artifact,
-                    }),
-                  );
-                }
+                updateConvList(conversationId, (current) =>
+                  upsertToolResultMessage(current, conversationId, {
+                    callId: result.callId,
+                    tool: result.tool,
+                    ok: result.ok,
+                    output: result.output,
+                    artifact: result.artifact,
+                  }),
+                );
                 scheduleHydrate();
               },
               onToolDenied: (result) => {
@@ -1336,16 +942,14 @@ export function ChatPage() {
                     removeRunApprovals(prev, runId, (item) => item.callId === result.callId),
                   );
                 }
-                if (isForeground()) {
-                  updateConvList(conversationId, (current) =>
-                    upsertToolResultMessage(current, conversationId, {
-                      callId: result.callId,
-                      tool: result.tool,
-                      ok: false,
-                      output: translate('chat.piBlocked'),
-                    }),
-                  );
-                }
+                updateConvList(conversationId, (current) =>
+                  upsertToolResultMessage(current, conversationId, {
+                    callId: result.callId,
+                    tool: result.tool,
+                    ok: false,
+                    output: translate('chat.piBlocked'),
+                  }),
+                );
                 scheduleHydrate();
               },
               onGap: () => {
@@ -1398,9 +1002,18 @@ export function ChatPage() {
         },
         { after },
       );
-      detachStream = typeof rawDetach === 'function' ? rawDetach : () => {};
+      const rawFn = typeof rawDetach === 'function' ? rawDetach : () => {};
+      let detached = false;
+      detachStream = () => {
+        if (detached) return;
+        detached = true;
+        activeRunSubscriptionsRef.current.delete(runId);
+        subscriptionsRef.current.delete(detachStream);
+        rawFn();
+      };
 
       subscriptionsRef.current.add(detachStream);
+      activeRunSubscriptionsRef.current.set(runId, detachStream);
       if (isForeground()) {
         activeRunDetach.current?.();
         activeRunDetach.current = detachStream;
@@ -1409,7 +1022,7 @@ export function ChatPage() {
       void hydrateRunApprovals(runId);
       return detachStream;
     },
-    [client, hydrateRunApprovals, refreshAgentState, reportInlineError, setRunIdForConversation, updateConvList],
+    [client, hydrateRunApprovals, refreshAgentState, reportInlineError, setRunIdForConversation, syncSettledTranscript, updateConvList],
   );
 
   const attachExistingRun = useCallback(
@@ -1447,20 +1060,17 @@ export function ChatPage() {
   );
   attachRunRef.current = attachExistingRun;
 
+  /** Unified server-run entry for every chat (project folder or rootless chat). */
   const startProjectRun = useCallback(
     async (
       conversationId: string,
       history: ChatMessage[],
       turnContext?: TurnContext,
     ): Promise<void> => {
-      const root = turnContext?.toolRoot !== undefined ? turnContext.toolRoot : toolRoot;
+      const rawRoot = turnContext?.toolRoot !== undefined ? turnContext.toolRoot : toolRoot;
+      const root = typeof rawRoot === 'string' && rawRoot.trim() ? rawRoot : '';
       const s = turnContext?.settings ?? settings;
       const inst = turnContext?.instance !== undefined ? turnContext.instance : runningInstance;
-      if (!root) {
-        toast.error(translate('chat.newChatNeedsInstance'));
-        reportInlineError(conversationId, translate('chat.newChatNeedsInstance'));
-        return;
-      }
       const target = selectAgentRunTarget({
         binding: { model: s.model, modelKey: s.modelKey },
         activeInstance: inst,
@@ -1472,6 +1082,7 @@ export function ChatPage() {
       }
 
       let runId: string;
+      markStreamStart(conversationId);
       try {
         const started = await agentApi.start({
           conversationId,
@@ -1501,6 +1112,8 @@ export function ChatPage() {
         reportInlineError(conversationId, message);
         toast.error(message);
         return;
+      } finally {
+        markStreamEnd(conversationId);
       }
 
       setRunIdForConversation(conversationId, runId);
@@ -1512,11 +1125,13 @@ export function ChatPage() {
         activeRunDetach.current = null;
         attachedViewRunId.current = null;
         setRunLive({ content: '', reasoning: '' });
-        subscribeToRun(runId, conversationId, 0);
       }
+      subscribeToRun(runId, conversationId, 0);
     },
     [
       client,
+      markStreamEnd,
+      markStreamStart,
       permissionLevel,
       reportInlineError,
       runningInstance,
@@ -1578,23 +1193,19 @@ export function ChatPage() {
   }, [activeRunId, client, resumableRun, resumingRunId, setRunIdForConversation, subscribeToRun]);
 
   const send = useCallback(
-    async (
-      attachments: Parameters<typeof run>[0]['attachments'],
-      explicitText?: string,
-    ) => {
-      const agentContext = runsAsAgent({ projectId: settings.projectId, toolRoot });
+    async (attachments: PendingAttachment[], explicitText?: string) => {
       // Dead-instance guard: block BEFORE persisting the user row so a non-running
-      // instance never swallows a user message with a fake ready state.
+      // instance never swallows a user message with a fake ready state. A bound
+      // model with no instance object at all may start via server residency.
       if (!runningInstance) {
-        if (agentContext) {
-          if (!agentModelReady) {
-            const message = translate('chat.agentNeedsModel');
-            reportInlineError(activeId, message);
-            toast.error(message);
-            return;
-          }
-        } else {
+        if (activeInstance && activeInstance.status !== 'running') {
           const message = translate('chat.instanceNotRunning');
+          reportInlineError(activeId, message);
+          toast.error(message);
+          return;
+        }
+        if (!hasBoundModel) {
+          const message = translate('chat.agentNeedsModel');
           reportInlineError(activeId, message);
           toast.error(message);
           return;
@@ -1602,9 +1213,11 @@ export function ChatPage() {
       }
 
       let conversationId = activeId;
+      let createdConversation: Conversation | null = null;
       if (!conversationId) {
         const created = await createConversation();
         if (!created) return;
+        createdConversation = created;
         conversationId = created.id;
         activeIdRef.current = created.id;
       }
@@ -1618,12 +1231,7 @@ export function ChatPage() {
           role: 'user',
           content: text,
           ...(attachments.length
-            ? {
-                attachments: attachments.map((attachment) => ({
-                  name: attachment.name,
-                  content: attachment.content,
-                })),
-              }
+            ? { attachments: attachments.map(({ name, content }) => ({ name, content })) }
             : {}),
         });
       } catch (error) {
@@ -1638,28 +1246,25 @@ export function ChatPage() {
         appendUniqueMessage(current, userMessage),
       );
 
-      if (runsAsAgent({ projectId: settings.projectId, toolRoot })) {
-        if (attachments.length > 0) {
-          toast.error(translate('chat.agentAttachmentsUnsupported'));
-          return;
-        }
-        return startProjectRun(conversationId, nextHistory);
+      if (createdConversation) {
+        return startProjectRun(conversationId, nextHistory, {
+          settings: resolveChatSettings(createdConversation),
+          toolRoot: createdConversation.tool_root ?? null,
+          instance: runningInstance,
+        });
       }
-
-      return streamTurn(conversationId, nextHistory);
+      return startProjectRun(conversationId, nextHistory);
     },
     [
       activeId,
-      agentModelReady,
+      activeInstance,
       createConversation,
       dismissInlineError,
       draft,
+      hasBoundModel,
       reportInlineError,
       runningInstance,
-      settings.projectId,
-      streamTurn,
       startProjectRun,
-      toolRoot,
       updateConvList,
     ],
   );
@@ -1676,20 +1281,10 @@ export function ChatPage() {
         const s = resolveChatSettings(detail);
         const root = detail.tool_root ?? null;
         const inst = instanceList.find((row) => row.status === 'running') ?? null;
-        const agentContext = runsAsAgent({ projectId: s.projectId, toolRoot: root });
-        if (!agentContext && !inst) {
+        if (!inst && !boundModelAvailable({ model: s.model })) {
           const message = translate('chat.instanceNotRunning');
           reportInlineError(targetConversationId, message);
           toast.error(message);
-          return;
-        }
-        if (agentContext && !inst && !boundModelAvailable({ model: s.model })) {
-          reportInlineError(targetConversationId, translate('chat.agentNeedsModel'));
-          toast.error(translate('chat.agentNeedsModel'));
-          return;
-        }
-        if (agentContext && item.attachments.length > 0) {
-          toast.error(translate('chat.agentAttachmentsUnsupported'));
           return;
         }
         const userMessage = await chatsApi.appendMessage(targetConversationId, {
@@ -1697,9 +1292,9 @@ export function ChatPage() {
           content: item.text,
           ...(item.attachments.length
             ? {
-                attachments: item.attachments.map((attachment) => ({
-                  name: attachment.name,
-                  content: attachment.content,
+                attachments: item.attachments.map(({ name, content }) => ({
+                  name,
+                  content,
                 })),
               }
             : {}),
@@ -1709,15 +1304,7 @@ export function ChatPage() {
           ...(current.length ? current : base),
           ...(current.some((row) => row.id === userMessage.id) ? [] : [userMessage]),
         ]);
-        if (runsAsAgent({ projectId: s.projectId, toolRoot: root })) {
-          await startProjectRun(targetConversationId, nextHistory, {
-            settings: s,
-            toolRoot: root,
-            instance: inst,
-          });
-          return;
-        }
-        await streamTurn(targetConversationId, nextHistory, MAX_AUTO_TOOL_EXECUTIONS, {
+        await startProjectRun(targetConversationId, nextHistory, {
           settings: s,
           toolRoot: root,
           instance: inst,
@@ -1728,7 +1315,7 @@ export function ChatPage() {
         toast.error(message);
       }
     },
-    [instanceList, reportInlineError, startProjectRun, streamTurn, updateConvList],
+    [instanceList, reportInlineError, startProjectRun, updateConvList],
   );
 
   const isConvBusy = useCallback((conversationId: string): boolean => {
@@ -1821,75 +1408,15 @@ export function ChatPage() {
           await hydrateRunApprovals(targetRunId);
         }
               } catch (error) {
-                // Fallback for a single decision against a server without batch support.
-                if (decisions.length === 1 && decisions[0]) {
-                  const single = decisions[0];
-                  try {
-                    const one = await agentApi.approve(
-                      targetRunId,
-                      single.approval_id,
-                      single.decision,
-                    );
-                    if (one && (one as { resolved?: boolean }).resolved !== false) {
-                      setRunApprovals((prev) =>
-                        removeRunApprovals(
-                          prev,
-                          targetRunId,
-                          (item) => item.approvalId === single.approval_id,
-                        ),
-                      );
-                      if (
-                        single.decision === 'allow_session' &&
-                        (one as { applied_decision?: string }).applied_decision === 'allow_once'
-                      ) {
-                        toast.info(translate('chat.toolAllowSessionFallback'));
-                      }
-                      return;
-                    }
-                  } catch {
-                    // Report the original batch failure below.
-                  }
-                }
-                const message = localizeBackendError(error instanceof Error ? error.message : error);
-                toast.error(message);
-                await hydrateRunApprovals(targetRunId);
-              } finally {
+        const message = localizeBackendError(error instanceof Error ? error.message : error);
+        toast.error(message);
+        await hydrateRunApprovals(targetRunId);
+      } finally {
         approvalBatchLockRef.current = null;
         setApprovalBusyRunId((current) => (current === targetRunId ? null : current));
       }
     },
     [activeId, hydrateRunApprovals],
-  );
-
-  /** Lightweight path ONLY: run one approved call, continue only when all paired. */
-  const approveToolCall = useCallback(
-    async (call: ChatToolCall) => {
-      if (!activeId) return;
-      if (runIdsByConvRef.current[activeId]) return; // server runs use RunApprovalPanel
-      if (CHAT_TOOLS_NEEDING_ROOT.has(call.function?.name ?? '') && !toolRoot) {
-        toast.error(translate('chat.toolNoRoot'));
-        return;
-      }
-      const base = convMessagesRef.current.get(activeId) ?? messages;
-      const nextMessages = await executeAndPersistToolCall(activeId, base, call, {
-        toolRoot,
-        params: settings.params,
-      });
-      await maybeContinueTurn(activeId, nextMessages);
-    },
-    [activeId, executeAndPersistToolCall, maybeContinueTurn, messages, settings.params, toolRoot],
-  );
-
-  /** Lightweight session grant: update ref first (no stale closure), narrow scope. */
-  const allowToolForSession = useCallback(
-    async (call: ChatToolCall) => {
-      const name = call.function?.name ?? '';
-      if (!canSessionAllowTool(name)) return;
-      sessionAllowedRef.current.add(name);
-      setSessionAllowedTools(new Set(sessionAllowedRef.current));
-      await approveToolCall(call);
-    },
-    [approveToolCall, canSessionAllowTool],
   );
 
   /**
@@ -1969,39 +1496,6 @@ export function ChatPage() {
     },
     [activeId, loadConversation],
   );
-
-  /** Lightweight denial: persist a paired denied tool row, then maybe continue. */
-  const denyToolCall = useCallback(
-    async (call: ChatToolCall) => {
-      if (!activeId || !call.id) return;
-      if (runIdsByConvRef.current[activeId]) return; // server runs use RunApprovalPanel
-      const payload = JSON.stringify({
-        denied: true,
-        reason: 'the user denied this call',
-        instruction:
-          'This action was denied by the user and was NOT executed. Tell the user honestly that it did not run; never claim a file was created, modified, or a command ran.',
-      });
-      const base = convMessagesRef.current.get(activeId) ?? messages;
-      const nextMessages = await appendToolRowOnce(
-        activeId,
-        base,
-        call.id,
-        payload,
-        false,
-        { denied: true },
-      );
-      setToolResults((current) => ({
-        ...current,
-        [call.id]: { ok: false, content: translate('chat.toolDeniedResult') },
-      }));
-      await maybeContinueTurn(activeId, nextMessages);
-    },
-    [activeId, appendToolRowOnce, maybeContinueTurn, messages],
-  );
-
-  const abort = useCallback(() => {
-    stop(activeId ?? undefined);
-  }, [activeId, stop]);
 
   /*
     The composer's pill row. Built here because every prop is page state: the
@@ -2107,7 +1601,7 @@ export function ChatPage() {
       permissionLevel={permissionLevel}
       onSetPermissionLevel={(level: PermissionLevel) => {
         // Written through the ordinary config PUT, optimistically: the pill has to
-        // reflect the choice immediately, and `useChatStream` reads the same query
+        // reflect the choice immediately, and the run/start path reads the same query
         // cache on the next turn. A failure re-reads the server's value.
         void systemApi
           .updateConfig({ agent_tool_permission: level })
@@ -2137,29 +1631,20 @@ export function ChatPage() {
         await chatsApi.updateMessage(activeId, message.id, {
           content,
           truncate_after: true,
-          // The stored reasoning belonged to the old prompt; keeping it would
-          // contradict the new one (the backend documents this exact case).
           reasoning: '',
         });
         const detail = await chatsApi.detail(activeId);
         const transcript = detail.messages ?? [];
-        setMessages(transcript);
-        await streamTurn(activeId, transcript);
+        updateConvList(activeId, () => transcript);
+        await startProjectRun(activeId, transcript);
       } catch (error) {
         toast.error(localizeBackendError(error instanceof Error ? error.message : error));
       }
     },
-    [activeId, streamTurn],
+    [activeId, startProjectRun, updateConvList],
   );
 
-  /**
-   * Regenerate the last assistant reply.
-   *
-   * Editing a message and regenerating are the same operation from two directions:
-   * drop the assistant turn, then re-run the transcript that precedes it. Doing
-   * it as "delete + insert" instead would leave an empty row if the model failed,
-   * whereas this leaves the previous answer in the database until a new one lands.
-   */
+  /** Regenerate the last assistant reply via a fresh server run on its prefix. */
   const regenerate = useCallback(async () => {
     if (!activeId) return;
     try {
@@ -2176,14 +1661,18 @@ export function ChatPage() {
         toast.error(translate('chat.noInstance'));
         return;
       }
-      // Re-send up to and including the last user turn; everything after it is the
-      // answer being replaced.
+      const lastUserRow = transcript[lastUser]!;
+      await chatsApi.updateMessage(activeId, lastUserRow.id, {
+        content: typeof lastUserRow.content === 'string' ? lastUserRow.content : '',
+        truncate_after: true,
+      });
       const prefix = transcript.slice(0, lastUser + 1);
-      await streamTurn(activeId, prefix);
+      updateConvList(activeId, () => prefix);
+      await startProjectRun(activeId, prefix);
     } catch (error) {
       toast.error(localizeBackendError(error instanceof Error ? error.message : error));
     }
-  }, [activeId, streamTurn]);
+  }, [activeId, startProjectRun, updateConvList]);
 
   return (
     <div
@@ -2289,18 +1778,7 @@ export function ChatPage() {
             the page shows the buffer that belongs to the active one — the run's wins
             because a stale chat buffer can still hold the previous turn's text.
           */
-          live={
-            activeRunId
-              ? {
-                  ...live,
-                  content: runLive.content,
-                  reasoning: runLive.reasoning,
-                  toolCalls: [],
-                }
-              : !liveConversationId || liveConversationId === activeId
-                ? live
-                : { ...live, content: '', reasoning: '', toolCalls: [] }
-          }
+          live={{ content: runLive.content, reasoning: runLive.reasoning, toolCalls: [] }}
           streaming={Boolean(activeId && (runningConvIds.has(activeId) || activeRunId !== null))}
           loading={loadingConversation}
           instance={runningInstance}
@@ -2330,7 +1808,7 @@ export function ChatPage() {
           }
           /* `chat_stats_mode`: `live` ticks during generation, `done` after. */
           statsMode={config.data?.chat_stats_mode === 'live' ? 'live' : 'done'}
-          liveElapsed={elapsed}
+          liveElapsed={runElapsed}
           threadWidth={
             config.data?.chat_width === 'narrow' ||
             config.data?.chat_width === 'wide' ||
@@ -2346,47 +1824,47 @@ export function ChatPage() {
             2026-11-27 (the checkbox was on, the folder empty, and nothing hinted
             that the two are connected).
           */
-          toolResults={toolResults}
+          toolResults={EMPTY_TOOL_RESULTS}
           identity={identity}
           draft={draft}
           onDraftChange={setDraft}
           onSend={async (attachments) => {
-            /*
-              Sending while a reply streams. `chat_queue_mode` decides:
-              - `steer`  — abort now, then send; the partial answer is still
-                           persisted by `streamTurn` (it saves whatever was
-                           produced), so nothing is lost.
-              - `queue`  — hold it and send once this turn settles. Two queued
-                           messages are concatenated in order; the composer stops
-                           accepting a third only because the list is capped at 8.
-
-              Before this, `onSend` was reachable only when not streaming, and
-              the button was disabled — the user's typed follow-up simply could
-              not be sent until they pressed Stop.
-            */
-            const mode = config.data?.chat_queue_mode === 'steer' ? 'steer' : 'queue';
+            // A server run owns its own loop: in `queue` mode follow-ups queue behind
+            // the active run; in `steer` mode the active run is cancelled first and
+            // the new message starts immediately once the slot is released.
             const convKey = activeId ?? NEW_CHAT_INLINE_KEY;
             if (activeId && isConvBusy(activeId)) {
-              if (mode === 'steer') {
-                if (runIdsByConvRef.current[activeId]) {
-                  // A server run owns its own loop: queue rather than kill it via SSE abort.
-                  setQueuedByConv((current) => {
-                    const list = current[convKey] ?? [];
-                    const item: QueuedTurnItem = { text: draft.trim(), attachments, conversationId: activeId };
-                    return list.length >= 8 ? current : { ...current, [convKey]: [...list, item] };
-                  });
-                  setDraft('');
-                  toast.info(translate('chat.queuedToast'));
-                  return;
+              if (config.data?.chat_queue_mode === 'steer') {
+                const busyRunId = runIdsByConvRef.current[activeId];
+                if (busyRunId) {
+                  try {
+                    await agentApi.cancel(busyRunId);
+                    const deadline = Date.now() + 8000;
+                    while (Date.now() < deadline) {
+                      try {
+                        const snap = await agentApi.getRun(busyRunId);
+                        if (snap.status !== 'running') break;
+                      } catch {
+                        break;
+                      }
+                      await new Promise((resolve) => setTimeout(resolve, 100));
+                    }
+                  } catch (error) {
+                    toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+                    return;
+                  }
                 }
-                stop(activeId);
                 await send(attachments);
                 return;
               }
               setQueuedByConv((current) => {
                 const list = current[convKey] ?? [];
                 if (list.length >= 8) return current;
-                const item: QueuedTurnItem = { text: draft.trim(), attachments, conversationId: activeId };
+                const item: QueuedTurnItem = {
+                  text: draft.trim(),
+                  attachments,
+                  conversationId: activeId,
+                };
                 return { ...current, [convKey]: [...list, item] };
               });
               setDraft('');
@@ -2395,31 +1873,17 @@ export function ChatPage() {
             }
             await send(attachments);
           }}
-          /*
-            One stop button, two backends. A chat turn aborts its fetch; a project
-            run must be cancelled **on the server**, because the loop keeps running
-            in its own worker thread — aborting the page's subscription would leave
-            it going, and the next reload would re-attach to a run the user thought
-            they had stopped.
-          */
           onStop={() => {
-            if (activeRunId) {
-              void agentApi
-                .cancel(activeRunId)
-                .catch((error: unknown) =>
-                  toast.error(
-                    localizeBackendError(
-                      error instanceof Error ? error.message : error,
-                    ),
-                  ),
-                );
-              return;
-            }
-            abort();
+            if (!activeRunId) return;
+            void agentApi
+              .cancel(activeRunId)
+              .catch((error: unknown) =>
+                toast.error(
+                  localizeBackendError(error instanceof Error ? error.message : error),
+                ),
+              );
           }}
-          serverRunManaged={runsAsAgent({ projectId: settings.projectId, toolRoot }) || activeRunId !== null}
-          busyToolCallIds={toolBusyIds}
-          toolPreviews={turnToolPreviews}
+          serverRunManaged={true}
           runApprovalItems={activeRunApprovals}
           runApprovalBusy={approvalBusyRunId !== null && approvalBusyRunId === activeRunId}
           onRunApprovalDecide={(decisions) => void decideRunApprovals(decisions)}
@@ -2487,12 +1951,9 @@ export function ChatPage() {
               toast.error(localizeBackendError(error instanceof Error ? error.message : error));
             }
           }}
-          onApproveTool={approveToolCall}
-          onDenyTool={denyToolCall}
-          sessionAllowedNames={sessionAllowedTools}
-          canSessionAllowTool={canSessionAllowTool}
+          onApproveTool={noopToolAction}
+          onDenyTool={noopToolAction}
           permissionLevel={permissionLevel}
-          onSessionAllowTool={allowToolForSession}
           composerPills={composerPills}
           onBranchMessage={async (message) => {
             if (!activeId) return;

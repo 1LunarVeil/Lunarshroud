@@ -19,7 +19,9 @@ class Turn:
     """One message in the transcript. Immutable by construction."""
 
     role: str
-    content: str = ""
+    # User turns may carry OpenAI multimodal content blocks (`image_url` + `text`);
+    # assistant/system/tool turns stay plain strings.
+    content: str | list[dict[str, Any]] = ""
     reasoning: str = ""
     tool_call_id: str | None = None
     tool_calls: tuple[dict[str, Any], ...] = field(default_factory=tuple)
@@ -33,7 +35,7 @@ class Turn:
         return message
 
 
-def user_turn(content: str) -> Turn:
+def user_turn(content: str | list[dict[str, Any]]) -> Turn:
     """A message the user typed. The loop starts every run with one of these."""
     return Turn(role="user", content=content)
 

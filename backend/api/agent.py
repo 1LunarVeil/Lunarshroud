@@ -20,8 +20,12 @@ learn the answer without waiting for the client to reconnect.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import re
+from dataclasses import replace
+from typing import Any
 
 from core import tool_permissions
 from fastapi import APIRouter, HTTPException
@@ -33,9 +37,105 @@ router = APIRouter()
 # feels live, long enough that an idle run costs almost nothing.
 POLL_SECONDS = 0.1
 # A run with no events for this long is treated as stalled by the stream reader, which
-# then ends the response. The run itself keeps its own wall-clock budget; this only
-# stops a hung HTTP connection from pinning a worker.
-IDLE_TIMEOUT_SECONDS = 120
+# then ends the response. Raised from 120s to 1800s: long prefill, long commands and
+# long tool executions legitimately go minutes without an event, and closing the
+# stream at 120s cut them off. The run itself keeps its own wall-clock budget; this
+# only stops a hung HTTP connection from pinning a worker. Terminal `end` frames are
+# still emitted within one `POLL_SECONDS` tick after `run.finished()`.
+IDLE_TIMEOUT_SECONDS = 1800
+# Quiet interval before emitting an SSE comment heartbeat (`: keep-alive\n\n`).
+# Comment lines have no `data:` field, so SSE clients ignore them.
+KEEPALIVE_SECONDS = 15
+_IMAGE_DATA_PREFIX_RE = re.compile(
+    r"^data:image/(?:png|jpeg|jpg|webp|gif|bmp);base64,", re.I
+)
+
+
+def _user_payload_content(content: str, attachments: object) -> str | list[dict[str, Any]]:
+    """Turn stored user attachments into model content blocks when needed.
+
+    Mirrors `buildMessagePayloadContent` in `ui/src/lib/ported/attachments.ts`:
+    kind is derived from the `data:image/...` prefix (the DB stores no `kind`), text
+    files are inlined inside explicit delimiters, and images become OpenAI
+    `image_url` parts. Validated with `chat_proxy._normalize_content` here so an
+    oversize/invalid attachment fails fast with 400 before a run is created.
+    """
+    if not attachments:
+        return content
+    if not isinstance(attachments, list):
+        raise HTTPException(400, "attachments must be a list")
+    if len(attachments) > 5:
+        raise HTTPException(400, "too many attachments")
+    texts: list[str] = []
+    images: list[dict[str, Any]] = []
+    for item in attachments:
+        if not isinstance(item, dict):
+            raise HTTPException(400, "attachment must be an object")
+        name = item.get("name")
+        raw = item.get("content")
+        if not isinstance(name, str) or not isinstance(raw, str):
+            raise HTTPException(400, "attachment name and content must be strings")
+        if not raw:
+            continue
+        clean_name = name.replace("\\", "/").split("/")[-1].strip()[:120] or "file"
+        if _IMAGE_DATA_PREFIX_RE.match(raw):
+            images.append({"type": "image_url", "image_url": {"url": raw}})
+        else:
+            if raw.startswith("data:"):
+                raise HTTPException(400, "unsupported data URL attachment")
+            texts.append(f"--- Attached file: {clean_name} ---\n{raw}\n--- End of {clean_name} ---")
+
+    text_part = "\n\n".join(part for part in [content, *texts] if part and part.strip())
+    built: str | list[dict[str, Any]]
+    if not images:
+        built = text_part
+    else:
+        blocks: list[dict[str, Any]] = []
+        if text_part.strip():
+            blocks.append({"type": "text", "text": text_part})
+        blocks.extend(images)
+        built = blocks
+
+    from core import chat_proxy
+
+    clean, _chars = chat_proxy._normalize_content(built, "user", {"image_chars": 0})
+    return clean
+
+
+def _decode_header_json(raw: object):
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        return json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except Exception:  # noqa: BLE001 - a malformed header must never break a turn
+        return None
+
+
+def _knowledge_context_meta(kb_headers: dict[str, str]) -> dict[str, object]:
+    """Extract citations and skipped-base notes from `_inject_knowledge_context` headers.
+
+    Unified runs persist these into assistant `stats` (`sources` / `knowledge_notes`)
+    rather than HTTP response headers, keeping §2.25's response contract intact.
+    """
+    meta: dict[str, object] = {}
+    sources = _decode_header_json(kb_headers.get("X-LunarShroud-Sources"))
+    if isinstance(sources, list):
+        # Keep well under `chat_store.MAX_STATS_BYTES` (16 KiB) alongside tool stats:
+        # the header itself may carry up to ~18 KiB of JSON.
+        clean = [
+            {**item, "snippet": str(item.get("snippet") or "")[:200]}
+            for item in sources
+            if isinstance(item, dict)
+        ][:8]
+        if clean:
+            meta["sources"] = clean
+    notes_payload = _decode_header_json(kb_headers.get("X-LunarShroud-Knowledge-Notes"))
+    if isinstance(notes_payload, dict) and isinstance(notes_payload.get("notes"), list):
+        notes = [n[:300] for n in notes_payload["notes"] if isinstance(n, str)][:16]
+        if notes:
+            meta["knowledge_notes"] = notes
+    return meta
 
 
 def _run_or_404(run_id: str):
@@ -55,7 +155,7 @@ async def _project_context(
     body: dict,
     turns: list,
     conversation_id: str,
-) -> tuple[str, dict | None]:
+) -> tuple[str, dict | None, dict[str, str]]:
     """Merge knowledge / memory / skill / global prompt into one system string.
 
     The four injectors live in `api/chat.py` and operate on OpenAI-shaped
@@ -88,7 +188,7 @@ async def _project_context(
     # prepends, the resulting string reads global → skill → memory → knowledge
     # → the conversation's own prompt. Keep the calls in proxy order so the
     # two paths cannot disagree on precedence.
-    await chat_api._inject_knowledge_context(payload, body)
+    kb_headers = await chat_api._inject_knowledge_context(payload, body)
     await chat_api._inject_memory_context(payload, body)
     skill = await chat_api._inject_skill_context(payload, body, payload["messages"])
     chat_api._inject_global_system_prompt(payload)
@@ -97,8 +197,8 @@ async def _project_context(
     # leading system turn, so the first element is it when anything was injected.
     head = payload["messages"][0] if payload["messages"] else None
     if isinstance(head, dict) and head.get("role") == "system":
-        return str(head.get("content") or ""), skill
-    return system_prompt, skill
+        return str(head.get("content") or ""), skill, kb_headers
+    return system_prompt, skill, kb_headers
 
 
 async def _with_project_context(
@@ -108,7 +208,7 @@ async def _with_project_context(
     conversation_id: str,
 ) -> str:
     """Backward-compatible string-only wrapper for tests and internal callers."""
-    merged, _skill = await _project_context(system_prompt, body, turns, conversation_id)
+    merged, _skill, _headers = await _project_context(system_prompt, body, turns, conversation_id)
     return merged
 
 
@@ -140,9 +240,70 @@ def _agent_sampling_params(raw: object, thinking: object) -> dict:
     return params
 
 
+def _kb_ids_from_value(raw: object) -> list[str]:
+    """Normalize a KB list column (list or JSON-array string) to clean ids."""
+    if isinstance(raw, str) and raw.strip().startswith("["):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(raw, list):
+        return []
+    result: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip() and item.strip() not in result:
+            result.append(item.strip())
+    return result
+
+
+def _single_kb_id(raw: object) -> list[str]:
+    return [raw.strip()] if isinstance(raw, str) and raw.strip() else []
+
+
+def _conversation_knowledge_base_ids(conversation: dict, params: dict) -> list[str]:
+    """Resolve bound KB ids from list/JSON column, legacy mirror, then params."""
+    for ids in (
+        _kb_ids_from_value(conversation.get("knowledge_base_ids")),
+        _single_kb_id(conversation.get("knowledge_base_id")),
+        _kb_ids_from_value(params.get("knowledge_base_ids")),
+        _single_kb_id(params.get("knowledge_base_id")),
+    ):
+        if ids:
+            return ids
+    return []
+
+
+def _without_root_required(tools: list[str]) -> list[str]:
+    from core import agent_declarations
+
+    forbidden = set(agent_declarations.ROOT_REQUIRED_BUILTIN_TOOLS) | {"sub_agent"}
+    return [name for name in tools if name not in forbidden]
+
+
+def _start_run_extra_kwargs(extra: dict) -> dict:
+    """Pass optional kwargs only when `agent_registry.start_run` accepts them."""
+    import inspect
+
+    from core import agent_registry
+
+    try:
+        parameters = inspect.signature(agent_registry.start_run).parameters
+    except (TypeError, ValueError):
+        return {}
+    accepts_kwargs = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+    )
+    return {
+        key: value
+        for key, value in extra.items()
+        if accepts_kwargs or key in parameters
+    }
+
+
 def _resolved_tool_policy(
     conversation: dict,
     active_skill: dict | None,
+    root: str = "",
 ) -> dict:
     """Derive the run's tool authority from stored records, never the request.
 
@@ -150,19 +311,25 @@ def _resolved_tool_policy(
     ``enabled_tools`` / MCP bindings / web-search choice come from the
     conversation row. A client can ask for different values in ``params`` but
     none of them reaches this function.
+
+    ``root`` is the run's authorized folder (``""`` for a rootless chat run):
+    explicit ``params.enabled_tools`` lists are narrowed of root-required tools
+    and ``sub_agent`` when rootless; otherwise a skill allow-list yields
+    ``enabled_tools=None`` (skill whitelist governs) and an unrestricted chat
+    gets the scenario's minimal default set via `default_chat_enabled_tools`.
+    Tool packs are opt-in only (``params.include_tool_packs is True`` or a
+    non-empty ``params.enabled_tool_packs`` list), never auto-injected because
+    pack files exist on disk.
     """
     from config import get_config
+    from core import agent_declarations
     from core import skills as skills_module
-    from core import tools_dir
 
     params = conversation.get("params")
     params = params if isinstance(params, dict) else {}
+    has_root = bool(root)
     stored_tools = params.get("enabled_tools")
-    enabled_tools = (
-        [str(item) for item in stored_tools]
-        if isinstance(stored_tools, list)
-        else None
-    )
+    allowed_tools = skills_module.allowed_tools(active_skill)
     stored_mcp = params.get("enabled_mcp_servers")
     mcp_server_ids = (
         [str(item) for item in stored_mcp] if isinstance(stored_mcp, list) else []
@@ -173,12 +340,30 @@ def _resolved_tool_policy(
         )
     except Exception:  # noqa: BLE001 - a broken config must fail closed
         web_search_enabled = False
-    try:
-        include_tool_packs = bool(tools_dir.pack_tool_declarations())
-    except Exception:  # noqa: BLE001 - unavailable packs simply stay undeclared
-        include_tool_packs = False
+    if isinstance(stored_tools, list):
+        enabled_tools = [str(item) for item in stored_tools]
+        if not has_root:
+            enabled_tools = _without_root_required(enabled_tools)
+    elif isinstance(allowed_tools, list):
+        enabled_tools = None
+    else:
+        enabled_tools = list(
+            agent_declarations.default_chat_enabled_tools(
+                has_root=has_root,
+                knowledge_base_ids=_conversation_knowledge_base_ids(
+                    conversation, params
+                ),
+                web_search_enabled=web_search_enabled,
+            )
+        )
+        if not has_root:
+            enabled_tools = _without_root_required(enabled_tools)
+    enabled_packs = params.get("enabled_tool_packs")
+    include_tool_packs = params.get("include_tool_packs") is True or (
+        isinstance(enabled_packs, list) and bool(enabled_packs)
+    )
     return {
-        "allowed_tools": skills_module.allowed_tools(active_skill),
+        "allowed_tools": allowed_tools,
         "enabled_tools": enabled_tools,
         "web_search_enabled": web_search_enabled,
         "mcp_server_ids": mcp_server_ids,
@@ -251,8 +436,11 @@ async def api_start_agent_run(body: dict):
     if instance_id is not None and not isinstance(instance_id, str):
         raise HTTPException(400, "instance_id must be a string")
     instance_id = instance_id.strip() if isinstance(instance_id, str) else ""
-    if not isinstance(root, str) or not root.strip():
-        raise HTTPException(400, "an authorized folder is required")
+    if root is not None and not isinstance(root, str):
+        raise HTTPException(400, "root must be a string")
+    # Empty / omitted / None root is a legal rootless chat run; non-empty roots
+    # keep their existing authorized-folder semantics.
+    root = root.strip() if isinstance(root, str) else ""
 
     raw_model = body.get("model")
     raw_model_key = body.get("model_key")
@@ -325,6 +513,7 @@ async def api_start_agent_run(body: dict):
         raise HTTPException(400, "messages must be a non-empty list")
 
     turns: list[agent_transcript.Turn] = []
+    attachment_payloads: dict[int, str | list[dict[str, Any]]] = {}
     known_calls: set[str] = set()
     answered_calls: set[str] = set()
     for item in raw_messages:
@@ -338,6 +527,12 @@ async def api_start_agent_run(body: dict):
             )
         if not isinstance(content, str):
             raise HTTPException(400, "message content must be a string")
+        if item.get("attachments") and role != "user":
+            raise HTTPException(400, "only user messages can carry attachments")
+        if role == "user" and item.get("attachments"):
+            attachment_payloads[len(turns)] = _user_payload_content(
+                content, item["attachments"]
+            )
         if role == "tool":
             call_id = item.get("tool_call_id")
             if not isinstance(call_id, str) or not call_id.strip():
@@ -376,10 +571,22 @@ async def api_start_agent_run(body: dict):
     # conversation so a reconnecting or narrow client does not silently lose the
     # bindings the user configured. The allow-list is resolved separately below.
     context_body = dict(body)
-    if not context_body.get("knowledge_base_ids") and not context_body.get("knowledge_base_id"):
-        stored_ids = conversation.get("knowledge_base_ids")
-        if isinstance(stored_ids, list) and stored_ids:
-            context_body["knowledge_base_ids"] = list(stored_ids)
+    # Accept camelCase aliases sent by the unified frontend client for context
+    # injection only (never for tool policy, which stays store-authoritative).
+    if not context_body.get("knowledge_base_ids") and isinstance(
+        body.get("knowledgeBaseIds"), list
+    ):
+        context_body["knowledge_base_ids"] = body["knowledgeBaseIds"]
+    if not context_body.get("memory_scope") and isinstance(
+        body.get("memoryScope"), str
+    ):
+        context_body["memory_scope"] = body["memoryScope"]
+    if not context_body.get("skill_id") and isinstance(body.get("skillId"), str):
+        context_body["skill_id"] = body["skillId"]
+    if not context_body.get("knowledge_base_ids"):
+        stored_kb_ids = _conversation_knowledge_base_ids(conversation, policy_params)
+        if stored_kb_ids:
+            context_body["knowledge_base_ids"] = stored_kb_ids
     if "memory" not in context_body and "memory" in policy_params:
         context_body["memory"] = policy_params.get("memory") is True
     if not context_body.get("memory_scope") and isinstance(
@@ -415,10 +622,15 @@ async def api_start_agent_run(body: dict):
     # They operate on OpenAI-shaped `payload["messages"]`, so the transcript is
     # converted in and the merged system message is lifted back out: the loop takes
     # `system_prompt` separately and re-attaches it per turn.
-    system_prompt, active_skill = await _project_context(
+    system_prompt, active_skill, kb_headers = await _project_context(
         system_prompt, context_body, turns, conversation_id
     )
-    policy = _resolved_tool_policy(conversation, active_skill)
+    context_meta = _knowledge_context_meta(kb_headers)
+    # Multimodal blocks are attached **after** the text injectors have produced the
+    # system prompt: memory/knowledge/skill injectors expect string user content.
+    for index, payload_content in attachment_payloads.items():
+        turns[index] = replace(turns[index], content=payload_content)
+    policy = _resolved_tool_policy(conversation, active_skill, root=root)
 
     # Per-run override of the configured consent level. `normalize` inside
     # `start_run` raises on an unknown value rather than coercing it — a typo must
@@ -460,11 +672,13 @@ async def api_start_agent_run(body: dict):
             # Request-level binding fields are validated above for API
             # compatibility, but the run's authority is the stored policy.
             mcp_server_ids=policy["mcp_server_ids"],
-            include_tool_packs=policy["include_tool_packs"],
+            include_tool_packs=policy["include_tool_packs"] or include_tool_packs,
             allowed_tools=policy["allowed_tools"],
             enabled_tools=policy["enabled_tools"],
             web_search_enabled=policy["web_search_enabled"],
             persist=True,
+            context_meta=context_meta,
+            **_start_run_extra_kwargs({"sub_agent_allowed": bool(root)}),
         )
     except tool_permissions.UnknownLevel as error:
         raise HTTPException(400, str(error)) from error
@@ -624,7 +838,12 @@ def _resume_transcript(record: dict) -> list:
                 )
             )
         elif role in ("user", "system"):
-            turns.append(agent_transcript.Turn(role=role, content=content))
+            payload_content: str | list[dict[str, Any]] = content
+            if role == "user" and message.get("attachments"):
+                payload_content = _user_payload_content(
+                    content, message.get("attachments")
+                )
+            turns.append(agent_transcript.Turn(role=role, content=payload_content))
         else:
             raise HTTPException(
                 409, "the saved transcript contains a message role that cannot be resumed"
@@ -691,9 +910,10 @@ async def api_resume_agent_run(run_id: str, body: dict | None = None):
     config = record.get("config")
     if not isinstance(config, dict):
         raise HTTPException(409, "this run has no saved configuration to resume")
-    root = config.get("root")
-    if not isinstance(root, str) or not root.strip():
-        raise HTTPException(409, "this run has no authorized folder to resume")
+    raw_root = config.get("root")
+    if raw_root is not None and not isinstance(raw_root, str):
+        raise HTTPException(409, "this run has an invalid saved folder")
+    root = raw_root.strip() if isinstance(raw_root, str) else ""
     try:
         conversation = await asyncio.to_thread(
             chat_store.get_conversation, record["conversation_id"]
@@ -735,9 +955,7 @@ async def api_resume_agent_run(run_id: str, body: dict | None = None):
 
     params = config.get("params") if isinstance(config.get("params"), dict) else {}
     allowed = config.get("allowed_tools")
-    enabled = config.get("enabled_tools")
-    stored_mcp = config.get("mcp_server_ids")
-    stored_mcp = [str(item) for item in stored_mcp] if isinstance(stored_mcp, list) else []
+    policy = _resolved_tool_policy(conversation, None, root=root)
     try:
         run = agent_registry.start_run(
             conversation_id=record["conversation_id"],
@@ -754,13 +972,15 @@ async def api_resume_agent_run(run_id: str, body: dict | None = None):
             permission_level=config.get("permission_level")
             if isinstance(config.get("permission_level"), str)
             else None,
-            mcp_server_ids=stored_mcp,
-            include_tool_packs=bool(config.get("include_tool_packs", False)),
+            mcp_server_ids=policy["mcp_server_ids"],
+            include_tool_packs=bool(config.get("include_tool_packs", False))
+            or policy["include_tool_packs"],
             allowed_tools=list(allowed) if isinstance(allowed, list) else None,
-            enabled_tools=list(enabled) if isinstance(enabled, list) else None,
-            web_search_enabled=bool(config.get("web_search_enabled", False)),
+            enabled_tools=policy["enabled_tools"],
+            web_search_enabled=policy["web_search_enabled"],
             persist=True,
             restarted_from=run_id,
+            **_start_run_extra_kwargs({"sub_agent_allowed": bool(root)}),
         )
     except tool_permissions.UnknownLevel as error:
         raise HTTPException(400, str(error)) from error
@@ -899,6 +1119,7 @@ async def api_agent_run_events(run_id: str, after: int = 0):
     async def events():
         cursor = max(0, after)
         idle = 0.0
+        heartbeat_idle = 0.0
         last_gap: tuple[int, int] | None = None
         while True:
             trimmed = run.state.trimmed_before
@@ -907,6 +1128,7 @@ async def api_agent_run_events(run_id: str, after: int = 0):
                 # explicitly; returning only the surviving suffix would make a
                 # missing approval look like it never existed.
                 idle = 0.0
+                heartbeat_idle = 0.0
                 gap = {
                     "type": "gap",
                     "requested_after": cursor,
@@ -919,6 +1141,7 @@ async def api_agent_run_events(run_id: str, after: int = 0):
             pending = run.state.events_after(cursor)
             if pending:
                 idle = 0.0
+                heartbeat_idle = 0.0
                 for event in pending:
                     cursor = event.seq
                     payload = json.dumps(event.to_dict(), ensure_ascii=False)
@@ -926,11 +1149,16 @@ async def api_agent_run_events(run_id: str, after: int = 0):
             else:
                 await asyncio.sleep(POLL_SECONDS)
                 idle += POLL_SECONDS
+                heartbeat_idle += POLL_SECONDS
             if run.finished() and not run.state.events_after(cursor):
                 # A terminal frame the client can act on without polling again.
+                # Checked every POLL_SECONDS tick, never delayed by heartbeats.
                 final = json.dumps({"type": "end", "status": run.state.status})
                 yield f"data: {final}\n\n"
                 return
+            if heartbeat_idle >= KEEPALIVE_SECONDS:
+                yield ": keep-alive\n\n"
+                heartbeat_idle = 0.0
             if idle > IDLE_TIMEOUT_SECONDS:
                 # Stop holding the connection open; the run keeps its own budget.
                 return

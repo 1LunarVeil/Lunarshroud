@@ -1226,6 +1226,19 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'tools.groupPlan': '思考与计划',
   'tools.groupWeb': '联网检索',
   'tools.groupWrite': '文件写入与修改',
+  // Stage A 修复新增文案
+  'chat.agentRunAttachmentsUnsupported': '统一服务端 Agent 运行暂不支持图片与文件附件，请先移除附件后再发送。',
+  'chat.pillToolsMasterHint': '主开关恢复“智能默认”（enabled_tools 写 null，由服务端按目录与知识库精简），不等于强制全选 24 项；精确名单请用上方预设或下方逐行勾选。',
+  'chat.runApprovalAllowOnceAll': '全部允许本次',
+  'chat.runApprovalSessionScopeHint': '常规目录写入（write_file/edit_file/create_directory）在本会话内免再问；命令、联网与其余工具本次允许，联网仍会逐次询问。',
+  'chat.toolPresetChatOnly': '纯对话',
+  'chat.toolPresetFileCore': '文件核心',
+  'chat.toolPresetHintChatOnly': '关闭全部内置工具（enabled_tools 为 []），模型只做纯文本对话，不声明联网工具。',
+  'chat.toolPresetHintCustom': '当前为自定义显式工具名单；可逐行勾选修改，或点上方预设恢复。',
+  'chat.toolPresetHintFileCore': '固定声明 7 件核心文件与命令工具（读写、搜索、目录列表、run_command）；目录类工具仍需已授权目录。',
+  'chat.toolPresetHintSmart': '按目录、绑定知识库与联网开关自动精简默认工具集，无需手动维护长名单。',
+  'chat.toolPresetSmart': '智能默认',
+  'chat.toolPresetTitle': '场景预设',
 };
 
 export const EN_US_EXTRA: Record<string, string> = {
@@ -2498,4 +2511,17 @@ export const EN_US_EXTRA: Record<string, string> = {
   'tools.groupPlan': 'Thinking & planning',
   'tools.groupWeb': 'Web & network',
   'tools.groupWrite': 'Write & modify files',
+  // Stage A 修复新增文案
+  'chat.agentRunAttachmentsUnsupported': 'Server-side Agent runs do not support image or file attachments yet. Remove attachments before sending.',
+  'chat.pillToolsMasterHint': 'The master switch restores Smart default (writes enabled_tools: null so the server picks a minimal set by folder and knowledge bases), not all 24 tools. Use presets above or row checkboxes for an explicit list.',
+  'chat.runApprovalAllowOnceAll': 'Allow all once',
+  'chat.runApprovalSessionScopeHint': 'Routine folder writes (write_file/edit_file/create_directory) are trusted for this session; commands, web tools and other tools are allowed once. Web tools always ask again.',
+  'chat.toolPresetChatOnly': 'Chat only',
+  'chat.toolPresetFileCore': 'File core',
+  'chat.toolPresetHintChatOnly': 'Turns off all built-in tools (enabled_tools = []): the model chats in plain text and no web tools are declared.',
+  'chat.toolPresetHintCustom': 'Custom explicit tool list in effect; toggle individual rows below or pick a preset above.',
+  'chat.toolPresetHintFileCore': 'Declares the 7 core file and command tools (read/write, search, directory list, run_command); folder tools still need an authorized folder.',
+  'chat.toolPresetHintSmart': 'Picks a minimal default tool set from the folder, bound knowledge bases, and web-search toggle — no manual long list needed.',
+  'chat.toolPresetSmart': 'Smart default',
+  'chat.toolPresetTitle': 'Presets',
 };

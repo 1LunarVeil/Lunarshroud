@@ -19,7 +19,7 @@ import { boot, collectEvidence, goTo } from './helpers';
  * configured `baseURL` is the backend under test, so no host is assembled here.
  */
 
-test('chat shows an approval bar and does not run the tool on render', async ({ page, request }) => {
+test('chat does not run a persisted tool call on render and shows no local approval buttons outside a live run', async ({ page, request }) => {
   const evidence = collectEvidence(page);
 
   const created = await request.post('/api/chats', {
@@ -71,24 +71,34 @@ test('chat shows an approval bar and does not run the tool on render', async ({ 
   await page.getByRole('button', { name: /Please read notes\.txt for me\./ }).first().click();
   await page.getByText('Let me look at that file.').first().waitFor({ timeout: 15_000 });
 
-  // The call is visible with its resolved target, and it is still pending.
-  const toolCalls = page.locator('[data-testid="tool-calls"]');
-  await expect(toolCalls).toBeVisible();
-  await expect(toolCalls).toContainText('read_file');
+  // Persisted calls render inside a collapsed ThinkingRun block (§2.75); expand it
+  // to inspect the call row without a live run driving it.
+  const runHeader = page.getByRole('button').filter({ hasText: 'read_file' }).first();
+  await runHeader.click();
+  await expect(runHeader).toHaveAttribute('aria-expanded', 'true');
 
-  // No result block exists: the tool has not run.
+  // Under `serverRunManaged` non-live calls render as compact `run-call` rows.
+  const callRow = page.locator('[data-testid="run-call"][data-tool="read_file"]');
+  await expect(callRow).toBeVisible();
+  await expect(callRow).toContainText('read_file');
+  await expect(callRow).toContainText('notes.txt');
+
+  // No result block exists: the tool has not run (and no fake "No output" either).
   await expect(page.locator('[data-testid="tool-result"]')).toHaveCount(0);
+  await expect(callRow.getByTestId('tool-output')).toHaveCount(0);
 
-  // Both decisions are offered. Without them the bar was previously dead markup.
   /*
-    `exact: true` because the approval card now offers three decisions and
-    "本会话总是允许此工具" also contains the word "允许" — a substring match resolves
-    to two buttons (measured: Playwright strict-mode violation).
+    Stage B §2.4 (`serverRunManaged={true}`): persisted tool calls belong to the
+    server-side Agent loop. Without an active run attached to this conversation,
+    the page must neither offer local Allow/Deny buttons (which used to call
+    `/api/chat/tools/execute`) nor fabricate a `run-approval-panel`. Live-run
+    approvals are answered on `run-approval-panel` above the composer via
+    `/api/agent/runs/{id}/approve-batch`.
   */
-  await expect(
-    toolCalls.getByRole('button', { name: /^(允许执行|Allow)$/ }),
-  ).toBeVisible();
-  await expect(toolCalls.getByRole('button', { name: /拒绝|Deny/ })).toBeVisible();
+  await expect(callRow.getByTestId('tool-allow-once')).toHaveCount(0);
+  await expect(callRow.getByTestId('tool-deny-refused')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^(允许执行|Allow)$/ })).toHaveCount(0);
+  await expect(page.getByTestId('run-approval-panel')).toHaveCount(0);
 
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors)).toEqual([]);
 });

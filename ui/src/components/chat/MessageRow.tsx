@@ -318,6 +318,10 @@ export const MessageRow = memo(function MessageRow({
         .filter((note): note is string => typeof note === 'string' && note.trim().length > 0)
         .slice(0, 16)
     : [];
+  const droppedTurns =
+    typeof message.stats?.dropped_turns === 'number' && message.stats.dropped_turns > 0
+      ? Math.floor(message.stats.dropped_turns)
+      : 0;
   const durationMs =
     typeof message.stats?.elapsed_ms === 'number' ? (message.stats.elapsed_ms as number) : null;
 
@@ -618,6 +622,11 @@ export const MessageRow = memo(function MessageRow({
         ) : null}
         {knowledgeNotes.length ? <KnowledgeNotes notes={knowledgeNotes} /> : null}
         {sources.length ? <Citations sources={sources} /> : null}
+        {droppedTurns > 0 ? (
+          <div className="mt-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+            {translate('chat.droppedTurns', { count: droppedTurns })}
+          </div>
+        ) : null}
         {/*
           Per-message statistics, restored from 1.0: tokens · tok/s · elapsed.
           The keys already existed in both dictionaries (`chat.statsTokens`,

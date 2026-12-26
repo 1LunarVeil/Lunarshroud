@@ -46,12 +46,13 @@ The static catalogue holds **20 tools**; `web_search` / `web_fetch` join it when
 the egress gate is open, and `mcp_resource_list` / `mcp_resource_read` join it when
 `mcp_enabled` is on with at least one bound server. The catalogue API (not this
 table) is the authority for what ships in a given build.
-The backend declares them in
-`backend/core/agent_declarations.py`; the frontend mirrors the same name set in
-`ui/src/lib/ported/chatTools.ts`, and a test
-(`test_the_frontend_and_backend_agree_on_the_tool_catalogue`) fails the moment the
-two drift. Risk and approval below are the catalogue's own values — the Tools page
-renders what `GET /api/tools/catalog` sends, never a hard-coded copy:
+`backend/core/agent_declarations.py` is the **single source** of tool schemas for
+every chat turn: project runs and plain rootless chats all execute on the server
+agent loop (`/api/agent/runs`). The browser keeps no hand-copied schema tables and
+declares no tools itself — `test_the_frontend_and_backend_agree_on_the_tool_catalogue`
+fails if one comes back. Risk and approval below are the catalogue's own values — the
+Tools page and the composer tool list render what `GET /api/tools/catalog` sends,
+never a hard-coded copy:
 
 | Tool | Risk | Approval | What it can reach |
 |---|---|---|---|
@@ -88,7 +89,14 @@ skill's allow-list, from stored records rather than from request-supplied policy
 fields. The same lists narrow both the declarations and dispatch, so a stale or
 invented tool name is refused even when the model echoes it. A fixed skill's
 `allowed_tools=[]` and a conversation's `enabled_tools=[]` both mean "no tools".
-Enabled tool packs are merged only while they survive those filters.
+When `enabled_tools` is **unset**, the server picks a minimal scenario default
+(`default_chat_enabled_tools`): the seven core file/command tools with an authorized
+folder, plus `kb_list`/`kb_search`/`kb_read` when knowledge bases are bound and
+`web_search`/`web_fetch` when the global and per-conversation search switches are
+both on; without a folder root-required tools and `sub_agent` are excluded. Tool
+packs are **opt-in** (`include_tool_packs` / `enabled_tool_packs`), never injected
+merely because pack files exist on disk. Rootless runs are supported (`root` may be
+`""`) and cannot spawn `sub_agent`.
 
 Project runs receive the same server-side context as plain chat: bound knowledge
 bases, persistent memory when enabled, the active skill's instructions, the global
@@ -240,22 +248,22 @@ flight (300 ms debounce so a fast call never flashes, `aria-live="polite"` for
 screen readers). It is purely informative — every decision still lives in the
 transcript's approval cards.
 
-Those cards offer a third decision: **"本会话总是允许此工具"** — in-memory, per
-conversation. It is offered **only for the static built-ins** (never `sub_agent`):
-MCP and pack
-names are never eligible, and neither are `web_search` / `web_fetch`, whose
-consent contract is per call. The auto-run loop it unlocks is capped at **8**
-executions per send and aborts on Stop — a misbehaving model hits a wall instead
-of spinning on a grant you clicked once.
+Pending approvals are submitted through the batch panel to
+`/api/agent/runs/{id}/approve-batch`, and calls in one batch are pre-registered so
+several pending calls can be answered in one click.
 
-**Scope of that grant, stated precisely** (third-party audit, 2026-12-08): the
-*workbench* loop's `allow_session` is keyed on the tool **plus the resolved
-scope** — target path, argv, server and arguments (`agent_approvals._scope_key`),
-so approving `write_file a.txt` does not approve `write_file b.exe`. The chat page
-keeps its own per-tool-name set for the auto-run loop described above, which is
-narrower in a different direction (one name, any target) but only ever covers the
-static built-ins. The two are not the same mechanism, and this document used
-to describe only the name-based one.
+**Scope of `allow_session`, stated precisely**: a remembered grant is keyed on the
+tool **plus the resolved scope** — target path, argv and arguments
+(`agent_approvals._scope_key`), so approving `write_file a.txt` does not approve
+`write_file b.exe`. Exact scopes are remembered for the current run. In addition,
+routine non-high-risk file writes (`write_file`, `edit_file`, `create_directory`)
+are remembered per `conversation_id`, so ordinary writes to the same scope in
+later runs of that conversation do not ask again. Forced MCP entries
+(`disabled_auto_approve_tools`) and the network pair (`web_search`, `web_fetch`)
+never take a session or conversation shortcut. When a grant cannot be remembered,
+the server honestly falls back to `allow_once` (`scope_remembered=false`).
+Tool calls per run stay bounded by the run's tool budget, and four consecutive
+tool failures stop the run with an explicit error.
 
 ## How a turn is drawn in the transcript
 

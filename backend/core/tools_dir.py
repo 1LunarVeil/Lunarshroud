@@ -376,10 +376,23 @@ def _build_index() -> dict[str, dict[str, Any]]:
     return index
 
 
-def pack_tool_declarations() -> list[dict[str, Any]]:
-    """已启用包的工具声明。参数恒为空 object（docstring 第 2 条）。"""
+def pack_tool_declarations(
+    pack_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """已启用包的工具声明。参数恒为空 object（docstring 第 2 条）。
+
+    ``pack_ids`` 为 None 时保持历史行为（全部已启用包）；给出列表时只返回
+    包 id（或 wire 名）在列表中的包，供按会话显式绑定工具包使用。
+    """
+    selected = (
+        {str(item) for item in pack_ids if str(item).strip()}
+        if pack_ids is not None
+        else None
+    )
     declarations: list[dict[str, Any]] = []
     for wire, pack in _build_index().items():
+        if selected is not None and pack["id"] not in selected and wire not in selected:
+            continue
         description = str(pack.get("description") or "").strip()
         declarations.append(
             {

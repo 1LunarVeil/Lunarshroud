@@ -138,6 +138,9 @@ PARAM_KEYS = {
     # 过滤：不存在的名字天然不会出现在 tool_declarations 的合并结果里。
     "enabled_tools",
     "enabled_mcp_servers",
+    # 本地工具包显式开关：默认关闭（不因本地有包文件就全局注入）。
+    "include_tool_packs",
+    "enabled_tool_packs",
     # `engine_id` was removed on 2026-12-08 together with the multi-engine channel
     # (AGENTS §2.38). It had stayed in this set after the registry was deleted, so a
     # client could still write a per-conversation `engine_id` into `params_json`: a
@@ -549,7 +552,7 @@ def _normalize_params(params: Any) -> dict[str, Any]:
             if not isinstance(value, str) or value not in {"on", "off", "auto"}:
                 raise ValueError("thinking must be 'on', 'off' or 'auto'")
             clean[key] = value
-        elif key in {"web_search", "memory"}:
+        elif key in {"web_search", "memory", "include_tool_packs"}:
             # 必须是真布尔。`"false"` 在 Python 里为真，一个手改的
             # `"web_search": "false"` 就会静默打开出站搜索 —— 这些键的语义恰好是
             # "要不要把某个能力交给模型"，用真值判断等于把字符串拼写变成一个
@@ -568,21 +571,22 @@ def _normalize_params(params: Any) -> dict[str, Any]:
             if not isinstance(value, str):
                 raise ValueError("skill_id must be a string")
             clean[key] = value[:64] or None
-        elif key in {"enabled_tools", "enabled_mcp_servers"}:
-            # 工具/MCP 白名单：字符串列表。形状在这里收口，**名字不在这里验真**
+        elif key in {"enabled_tools", "enabled_mcp_servers", "enabled_tool_packs"}:
+            # 工具/MCP/工具包白名单：字符串列表。形状在这里收口，**名字不在这里验真**
             # （键注释里写了为什么）。空列表是合法语义 = "什么都不勾"。
             if value is None:
                 continue
             if not isinstance(value, list):
                 raise ValueError(f"{key} must be a list of strings")
+            max_chars = 128 if key == "enabled_tool_packs" else MAX_ENABLED_TOOL_NAME_CHARS
             names: list[str] = []
             for item in value:
                 if not isinstance(item, str) or not item.strip():
                     raise ValueError(f"{key} entries must be non-empty strings")
-                if len(item) > MAX_ENABLED_TOOL_NAME_CHARS:
+                if len(item) > max_chars:
                     raise ValueError(
                         f"{key} entries must be at most "
-                        f"{MAX_ENABLED_TOOL_NAME_CHARS} characters"
+                        f"{max_chars} characters"
                     )
                 names.append(item)
             if len(names) > MAX_ENABLED_TOOL_ENTRIES:

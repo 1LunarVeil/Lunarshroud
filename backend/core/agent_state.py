@@ -173,8 +173,11 @@ class RunState:
     #: are serial and in-memory: the child is never registered as a second
     #: conversation transcript and only its final answer is returned to the parent.
     parent_run_id: str | None = None
-    #: Whether this run may call the sub-agent tool. False for sub-runs by design.
+    #: Whether this run may call the sub-agent tool. False for sub-runs and rootless runs.
     sub_agent_allowed: bool = True
+    #: Pre-run context metadata (knowledge citations / skipped-base notes) merged
+    #: into assistant message `stats` so unified runs keep §2.25 citations.
+    context_meta: dict[str, Any] = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
     ended_at: float | None = None
     #: Absolute wall-clock deadline. The registry sets this from `MAX_SECONDS`;
@@ -198,6 +201,10 @@ class RunState:
     #: owns the signature and updates this map; keeping it here is what makes a
     #: repeated call in turn two visible to the same guard.
     repeated_calls: dict[tuple[str, str], int] = field(default_factory=dict)
+    #: Consecutive tool results with `ok=False` (arguments/preview/policy/exec
+    #: errors; user denials do not count). Reset to 0 on any `ok=True` result;
+    #: `agent_batch` trips `ToolFailureStreak` at its limit. In-memory only.
+    consecutive_tool_errors: int = 0
     cancel: CancelFlag = field(default_factory=CancelFlag)
     events: list[RunEvent] = field(default_factory=list)
     seq: int = 0

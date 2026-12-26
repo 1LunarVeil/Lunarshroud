@@ -15,6 +15,67 @@ from typing import Any
 
 from core import agent_commands
 
+# Tools that read/write the authorized folder, run commands in it, or ingest local
+# files into knowledge bases. Never declared or executed for a rootless run.
+ROOT_REQUIRED_BUILTIN_TOOLS: frozenset[str] = frozenset({
+    "read_file",
+    "file_glob_search",
+    "grep_search",
+    "list_directory",
+    "get_file_info",
+    "write_file",
+    "edit_file",
+    "create_directory",
+    "move_path",
+    "run_command",
+    "kb_manage",
+})
+
+# Minimal default set for a chat with an authorized folder. `write_file` (like
+# `move_path`) creates missing parent directories inside the root on its own
+# (`agent_writes.write_file`), so `create_directory` is not needed by default.
+CORE_DEFAULT_ROOT_TOOLS: tuple[str, ...] = (
+    "read_file",
+    "grep_search",
+    "file_glob_search",
+    "list_directory",
+    "write_file",
+    "edit_file",
+    "run_command",
+)
+
+
+def default_chat_enabled_tools(
+    *,
+    has_root: bool,
+    knowledge_base_ids: list[str] | None,
+    web_search_enabled: bool,
+) -> list[str]:
+    """Minimal default `enabled_tools` for a chat, deduplicated preserving order.
+
+    Root gives the 7 core file/command tools; bound knowledge bases add read-only
+    `kb_list`/`kb_search`/`kb_read` (never `kb_manage`); network egress adds
+    `web_search`/`web_fetch` only when enabled. Thinking/plan/memory/sub-agent
+    tools are never defaulted.
+    """
+    names: list[str] = list(CORE_DEFAULT_ROOT_TOOLS) if has_root else []
+    kb_ids = [
+        str(item).strip()
+        for item in (knowledge_base_ids or [])
+        if item is not None and str(item).strip()
+    ]
+    if kb_ids:
+        names.extend(["kb_list", "kb_search", "kb_read"])
+    if web_search_enabled:
+        names.extend(["web_search", "web_fetch"])
+    seen: set[str] = set()
+    result: list[str] = []
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            result.append(name)
+    return result
+
 
 def _read_only_declarations() -> list[dict[str, Any]]:
     return [
@@ -585,6 +646,7 @@ def tool_declarations(
     mcp_server_ids: list[str] | None = None,
     include_packs: bool = False,
     sub_agent_allowed: bool = True,
+    has_root: bool = True,
 ) -> list[dict[str, Any]]:
     """Every tool the workbench may offer the model, in a stable order.
 
@@ -609,6 +671,12 @@ def tool_declarations(
 
     `include_packs` merges the enabled tool-directory packs (`tool_<name>`
     dynamic names, same "not in the static mirror" rule).
+
+    `has_root=False` drops every `ROOT_REQUIRED_BUILTIN_TOOLS` entry plus
+    `sub_agent` unconditionally — even an explicit `enabled_tools` selection
+    cannot offer a file/command tool when there is no authorized folder. The
+    `/api/tools/catalog` 24-builtin catalogue is unaffected; callers that omit
+    `has_root` keep the historical behaviour.
 
     **The filter is applied here, not at the executor.** A declaration the
     executor would refuse is worse than no declaration: the model spends a turn
@@ -662,5 +730,12 @@ def tool_declarations(
             declaration
             for declaration in declarations
             if declaration["function"]["name"] in permitted
+        ]
+    if not has_root:
+        forbidden = ROOT_REQUIRED_BUILTIN_TOOLS | {"sub_agent"}
+        declarations = [
+            declaration
+            for declaration in declarations
+            if declaration["function"]["name"] not in forbidden
         ]
     return declarations

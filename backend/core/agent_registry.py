@@ -118,6 +118,8 @@ def start_run(
     persist: bool = False,
     parent_run_id: str | None = None,
     restarted_from: str | None = None,
+    sub_agent_allowed: bool | None = None,
+    context_meta: dict[str, Any] | None = None,
 ) -> AgentRun:
     """Create a run and start it on a worker thread.
 
@@ -134,8 +136,10 @@ def start_run(
     write into whatever id it was handed, and the unit tests drive this loop with
     throwaway ids on purpose. The HTTP route opts in after validating the row.
     """
-    if not root:
-        raise agent_progress.AgentLoopError("an authorized folder is required to run tools")
+    # Rootless chat runs (`root == ""`) are legitimate: tool policy and declaration
+    # layers offer only rootless tools there, and the batch dispatcher refuses
+    # root-required tools without an authorized folder.
+    root = root or ""
 
     # **One conversation, one run.** See `_running_for_conversation`: two loops on
     # the same conversation interleave their writes and neither can be stopped by the
@@ -167,7 +171,11 @@ def start_run(
             enabled_tools=list(enabled_tools) if enabled_tools is not None else None,
             web_search_enabled=bool(web_search_enabled),
             parent_run_id=parent_run_id,
-            sub_agent_allowed=parent_run_id is None,
+            sub_agent_allowed=(
+                (parent_run_id is None if sub_agent_allowed is None else bool(sub_agent_allowed))
+                and bool(root)
+            ),
+            context_meta=dict(context_meta) if isinstance(context_meta, dict) else {},
             restarted_from=restarted_from,
             model_binding=model_binding,
             model_key=model_key,

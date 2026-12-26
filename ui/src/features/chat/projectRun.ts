@@ -87,29 +87,22 @@ export function replaceRunApprovalItems(
 }
 
 /**
- * Project-mode agent run: the "Agent workbench" half of the product.
+ * Unified chat server-run driver (all conversations, with or without a folder).
  *
- * **Why this is a separate module and not a branch inside `streamTurn`.**
- *
- * The two paths answer different questions. A plain chat is a chatbox: stream one
- * reply, show it, done. A conversation inside a project is a workbench: it may run
- * for 24 turns, ask for approval mid-flight, spawn sub-agents. Their budgets,
- * approval timing and stop semantics all differ, and the server already implements
- * the second one properly (`agent_progress` + `agent_batch`, with the four-tier
- * permission dial and persisted turns).
- *
- * Folding them into one function would mean one function that has to ask "which
- * product am I right now" at a dozen points — which is exactly how the two paths
- * drifted apart before. Keeping the workbench logic here means `streamTurn` stays
- * a chat loop and this stays a run driver.
+ * Stage B retired the `runsAsAgent` split: every chat turn runs on the server-side
+ * loop (`agent_progress` + `agent_batch`, with the four-tier permission dial and
+ * persisted turns). This module relays run events to the page, while tool
+ * execution itself stays entirely on the server worker thread.
  *
  * **What is deliberately NOT here:** tool execution. The run's worker thread
- * executes tools; this module only starts the run, relays events to the page, and
- * forwards the two things the user decides — approve and cancel.
+ * executes tools; this module only starts/relays a run and forwards the two things
+ * the user decides — approve and cancel.
  */
 
 /** What the page needs to render one run without knowing the event schema. */
 export interface ProjectRunHandlers {
+  /** A new model turn started in the run loop; any previous turn is already committed. */
+  onTurnStart?: (turn: number) => void;
   /** Incremental assistant text (content or reasoning), appended in arrival order. */
   onDelta?: (kind: 'content' | 'reasoning', text: string) => void;
   /**
@@ -287,6 +280,10 @@ function readToolCalls(value: unknown): ChatToolCall[] {
  */
 export function dispatchRunEvent(event: RunEvent, handlers: ProjectRunHandlers): void {
   switch (event.type) {
+    case 'turn_started': {
+      handlers.onTurnStart?.(typeof event.turn === 'number' ? event.turn : 0);
+      return;
+    }
     case 'assistant_delta': {
       const kind = event.kind === 'reasoning' ? 'reasoning' : 'content';
       const text = typeof event.text === 'string' ? event.text : '';
@@ -463,8 +460,8 @@ export function dispatchRunEvent(event: RunEvent, handlers: ProjectRunHandlers):
       return;
     }
     default:
-      // `turn_started`, `tool_call`, `tool_started` and any future type: the page
-      // has no separate rendering for them.
+      // `tool_call`, `tool_started` and any future type: the page has no separate
+      // rendering for them.
       return;
   }
 }
@@ -498,7 +495,14 @@ export function toRunMessages(
   for (const message of messages) {
     if (message.role === 'user') {
       const content = typeof message.content === 'string' ? message.content : '';
-      if (content.trim().length > 0) result.push({ role: 'user', content });
+      const attachments = Array.isArray(message.attachments)
+        ? message.attachments
+            .filter((item) => item && typeof item.content === 'string' && item.content.length > 0)
+            .map((item) => ({ name: String(item.name || 'file'), content: item.content }))
+        : [];
+      if (content.trim().length > 0 || attachments.length > 0) {
+        result.push(attachments.length > 0 ? { role: 'user', content, attachments } : { role: 'user', content });
+      }
       continue;
     }
     if (message.role === 'assistant') {
@@ -651,17 +655,61 @@ export function upsertPlanMessage(
 }
 
 /**
- * Whether a conversation belongs to the Agent-workbench path.
+ * Reconcile a finished run's optimistic live echo rows against the persisted
+ * conversation detail returned by `GET /api/chats/{id}`.
  *
- * One predicate, not an inline truthiness check at each call site: the rule is the
- * product's mode switch, and a page that tested `projectId` in two places would
- * eventually disagree with itself.
+ * Returns `null` (keep the live list) when the persisted read does not yet contain
+ * every assistant turn this run echoed — e.g. a test double returning a static
+ * detail, or a read that raced the worker's final commit. Once every local echo
+ * assistant matches a persisted assistant row (by content and `tool_calls` ids),
+ * the persisted list is authoritative: it carries real DB ids and `stats` usage
+ * tokens, and replacing the echo rows prevents duplicate bubbles and zero-token
+ * stats. Synthetic `agent-plan-*` rows (UI-only) and any non-echo local rows not in
+ * the persisted read are preserved.
  */
-export function runsAsAgent(settings: { projectId: string | null; toolRoot: string | null }): boolean {
-  // A project **without** a working folder is grouping only — no files, no commands,
-  // so there is nothing for the workbench loop to do that the chat loop cannot. That
-  // is the documented meaning of `working_folder: null`.
-  return Boolean(settings.projectId) && Boolean(settings.toolRoot);
+export function reconcileSettledRunMessages(
+  current: readonly ChatMessage[],
+  persisted: readonly ChatMessage[],
+  localEchoIds: ReadonlySet<string>,
+): ChatMessage[] | null {
+  const localAssistants = current.filter(
+    (row) => row.role === 'assistant' && localEchoIds.has(String(row.id)),
+  );
+  const persistedAssistants = persisted.filter((row) => row.role === 'assistant');
+  if (persistedAssistants.length < localAssistants.length) return null;
+
+  const used = new Set<number>();
+  for (const local of localAssistants) {
+    const localCalls = readToolCalls(local.stats?.tool_calls);
+    const localIds = localCalls.map((call) => call.id).sort().join(',');
+    const localContent = typeof local.content === 'string' ? local.content : '';
+    const matchIndex = persistedAssistants.findIndex((candidate, index) => {
+      if (used.has(index)) return false;
+      const candidateIds = readToolCalls(candidate.stats?.tool_calls)
+        .map((call) => call.id)
+        .sort()
+        .join(',');
+      const candidateContent = typeof candidate.content === 'string' ? candidate.content : '';
+      return candidateIds === localIds && candidateContent === localContent;
+    });
+    if (matchIndex === -1) return null;
+    used.add(matchIndex);
+  }
+
+  const persistedIds = new Set(persisted.map((row) => row.id));
+  const persistedToolCallIds = new Set(
+    persisted
+      .filter((row) => row.role === 'tool' && row.tool_call_id)
+      .map((row) => row.tool_call_id),
+  );
+  const extras: ChatMessage[] = [];
+  for (const row of current) {
+    if (persistedIds.has(row.id)) continue;
+    if (localEchoIds.has(String(row.id)) && row.role === 'assistant') continue;
+    if (row.role === 'tool' && row.tool_call_id && persistedToolCallIds.has(row.tool_call_id)) continue;
+    extras.push(row);
+  }
+  return [...persisted, ...extras];
 }
 
 /**
