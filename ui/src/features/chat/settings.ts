@@ -1,4 +1,4 @@
-import type { Conversation } from '@/lib/api/types';
+import type { ChatMessage, ChatToolCall, Conversation } from '@/lib/api/types';
 import { normalizeKnowledgeIds } from '@/features/chat/knowledgeSelection';
 
 /**
@@ -162,4 +162,182 @@ export function applyParamChanges(
 export function thinkingTemplateArgs(thinking: ThinkingMode): Record<string, unknown> {
   if (thinking === 'auto') return {};
   return { chat_template_kwargs: { enable_thinking: thinking === 'on' } };
+}
+
+/** Tools eligible for a lightweight in-memory "allow for this session" grant. */
+export const SESSION_ALLOW_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'write_file',
+  'edit_file',
+  'create_directory',
+]);
+
+/**
+ * Whether "allow for this session" may be offered for a tool name.
+ *
+ * Narrowed to routine directory file writes only, and only when an authorized
+ * folder (`toolRoot`) exists. Commands, web egress, MCP, memory/knowledge writes
+ * and sub-agents are always per-call decisions.
+ */
+export function canSessionAllowToolName(name: string, toolRoot: string | null): boolean {
+  return Boolean(toolRoot && toolRoot.trim()) && SESSION_ALLOW_TOOL_NAMES.has(name);
+}
+
+/** Read well-formed `tool_calls` from an assistant row's persisted `stats`. */
+export function toolCallsFromStats(message: ChatMessage | null | undefined): ChatToolCall[] {
+  if (!message || message.role !== 'assistant') return [];
+  const raw = message.stats?.tool_calls;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (call): call is ChatToolCall =>
+      Boolean(call && typeof call.id === 'string' && call.id && call.function?.name),
+  );
+}
+
+/** The last assistant turn in `messages` that declared tool calls, if any. */
+export function lastAssistantWithToolCalls(
+  messages: readonly ChatMessage[],
+): ChatMessage | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message?.role === 'assistant' && toolCallsFromStats(message).length > 0) return message;
+  }
+  return null;
+}
+
+function indexOfMessage(messages: readonly ChatMessage[], target: ChatMessage): number {
+  const byRef = messages.indexOf(target);
+  if (byRef >= 0) return byRef;
+  if (target.id !== undefined && target.id !== null) {
+    const byId = messages.findIndex((message) => message.id === target.id);
+    if (byId >= 0) return byId;
+  }
+  return -1;
+}
+
+/**
+ * Call ids on `assistant` (or the last tool-calling assistant in `messages`) that
+ * do not yet have a paired `role: 'tool'` row following them.
+ */
+export function unansweredToolCallIds(
+  messages: readonly ChatMessage[],
+  assistant?: ChatMessage | null,
+): string[] {
+  const target = assistant ?? lastAssistantWithToolCalls(messages);
+  if (!target) return [];
+  const calls = toolCallsFromStats(target);
+  if (!calls.length) return [];
+  const at = indexOfMessage(messages, target);
+  const answered = new Set<string>();
+  for (let i = at >= 0 ? at + 1 : 0; i < messages.length; i += 1) {
+    const row = messages[i];
+    if (row?.role === 'tool' && row.tool_call_id) answered.add(row.tool_call_id);
+  }
+  const seen = new Set<string>();
+  const pending: string[] = [];
+  for (const call of calls) {
+    if (!answered.has(call.id) && !seen.has(call.id)) {
+      seen.add(call.id);
+      pending.push(call.id);
+    }
+  }
+  return pending;
+}
+
+/** Find the persisted (or optimistic) `role: 'tool'` row for one call id. */
+export function findToolResultMessage(
+  messages: readonly ChatMessage[],
+  callId: string,
+): ChatMessage | undefined {
+  if (!callId) return undefined;
+  return messages.find((row) => row.role === 'tool' && row.tool_call_id === callId);
+}
+
+export interface OutboundChatMessage {
+  role: string;
+  content: string;
+  reasoning?: string;
+  tool_call_id?: string;
+  tool_calls?: ChatToolCall[];
+}
+
+/**
+ * Produce a protocol-valid message list for `/chat/completions`.
+ *
+ * - UI-only approval preview rows are skipped.
+ * - Orphan `role: 'tool'` rows (no matching earlier assistant call, or duplicate)
+ *   are dropped.
+ * - An assistant `tool_calls` array is narrowed to calls that actually have a
+ *   contiguous following `role: 'tool'` result; calls without results are not sent.
+ * - An assistant whose `tool_calls` are all unanswered and whose `content` is empty
+ *   is omitted entirely (along with its tool rows); non-empty text is kept as a
+ *   plain assistant message.
+ */
+export function sanitizeOutboundMessages(
+  messages: readonly ChatMessage[],
+): OutboundChatMessage[] {
+  const out: OutboundChatMessage[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const message = messages[i]!;
+    if (message.role === 'assistant') {
+      if (message.stats?.approvalPreview === true) continue;
+      const content = typeof message.content === 'string' ? message.content : '';
+      const reasoning = typeof message.reasoning === 'string' ? message.reasoning : '';
+      const reasoningField = reasoning ? { reasoning } : {};
+      const calls = toolCallsFromStats(message);
+      if (calls.length) {
+        const toolRowsByCallId = new Map<string, ChatMessage>();
+        let j = i + 1;
+        while (j < messages.length && messages[j]?.role === 'tool') {
+          const row = messages[j]!;
+          if (row.tool_call_id && !toolRowsByCallId.has(row.tool_call_id)) {
+            toolRowsByCallId.set(row.tool_call_id, row);
+          }
+          j += 1;
+        }
+        const answeredCalls = calls.filter((call) => toolRowsByCallId.has(call.id));
+        if (answeredCalls.length > 0) {
+          out.push({ role: 'assistant', content, ...reasoningField, tool_calls: answeredCalls });
+          for (const call of answeredCalls) {
+            const row = toolRowsByCallId.get(call.id)!;
+            out.push({
+              role: 'tool',
+              content: typeof row.content === 'string' ? row.content : '',
+              tool_call_id: call.id,
+            });
+          }
+        } else if (content.trim().length > 0) {
+          out.push({ role: 'assistant', content, ...reasoningField });
+        }
+        i = j - 1;
+        continue;
+      }
+      if (content.trim().length > 0) {
+        out.push({ role: 'assistant', content, ...reasoningField });
+      }
+      continue;
+    }
+    if (message.role === 'tool') continue;
+    if (message.role === 'user') {
+      out.push({
+        role: 'user',
+        content: typeof message.content === 'string' ? message.content : '',
+      });
+    }
+  }
+  return out;
+}
+
+/** Append a row unless a row with the same id (or same tool result call id) exists. */
+export function appendUniqueMessage(
+  list: readonly ChatMessage[],
+  row: ChatMessage,
+): ChatMessage[] {
+  if (row.role === 'tool' && row.tool_call_id) {
+    if (list.some((item) => item.role === 'tool' && item.tool_call_id === row.tool_call_id)) {
+      return list.slice();
+    }
+  } else if (list.some((item) => item.id === row.id)) {
+    return list.slice();
+  }
+  return [...list, row];
 }

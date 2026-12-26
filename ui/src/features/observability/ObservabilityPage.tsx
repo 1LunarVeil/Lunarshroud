@@ -38,7 +38,7 @@ export function ObservabilityPage() {
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="border-b border-[var(--border)] px-5 pt-4">
-        <SectionHeader title={translate('observability.title')} description={translate('observability.subtitle')} />
+        <SectionHeader title={translate('nav.observability')} description={translate('observability.subtitle')} />
         <div role="tablist" aria-label={translate('nav.observability')} className="mt-3 flex gap-1">
           {(
             [
@@ -133,7 +133,7 @@ function InstancesPanel() {
                   {instance.name}
                 </span>
                 <Badge tone={instance.status === 'running' ? 'success' : 'neutral'} dot>
-                  {translate(`status.${instance.status}`)}
+                  {translate(`badge.${instance.status}`)}
                 </Badge>
                 <span className="tnum text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
                   {instance.host}:{instance.port}

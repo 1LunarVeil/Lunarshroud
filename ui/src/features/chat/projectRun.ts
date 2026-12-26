@@ -1,5 +1,90 @@
 import type { AgentArtifactMetadata, ChatMessage, ChatToolCall } from '@/lib/api/types';
-import type { RunMessage } from '@/lib/agent/client';
+import type { RunMessage, RunPendingApproval } from '@/lib/agent/client';
+
+/** One item rendered by the server-run approval panel (`RunApprovalPanel`). */
+export interface RunApprovalItem {
+  approvalId: string;
+  runId: string;
+  tool: string;
+  summary: string;
+  arguments: Record<string, unknown>;
+  risk: string;
+  callId?: string;
+  preview?: Record<string, unknown>;
+  createdAt?: number;
+}
+
+export function runApprovalItemFromPending(item: RunPendingApproval, fallbackRunId: string): RunApprovalItem {
+  return {
+    approvalId: item.approval_id,
+    runId: item.run_id || fallbackRunId,
+    tool: item.tool,
+    summary: item.summary || item.tool,
+    arguments:
+      item.arguments && typeof item.arguments === 'object' && !Array.isArray(item.arguments)
+        ? item.arguments
+        : {},
+    risk: item.risk || 'high',
+    ...(item.call_id ? { callId: item.call_id } : {}),
+    ...(item.preview && typeof item.preview === 'object' ? { preview: item.preview } : {}),
+    ...(typeof item.created_at === 'number' ? { createdAt: item.created_at } : {}),
+  };
+}
+
+export function upsertRunApprovalItem(
+  map: Record<string, Record<string, RunApprovalItem>>,
+  item: RunApprovalItem,
+): Record<string, Record<string, RunApprovalItem>> {
+  const bucket = map[item.runId] ?? {};
+  const existing = bucket[item.approvalId];
+  return {
+    ...map,
+    [item.runId]: {
+      ...bucket,
+      [item.approvalId]: { ...item, createdAt: item.createdAt ?? existing?.createdAt },
+    },
+  };
+}
+
+export function removeRunApprovals(
+  map: Record<string, Record<string, RunApprovalItem>>,
+  runId: string,
+  predicate: (item: RunApprovalItem) => boolean,
+): Record<string, Record<string, RunApprovalItem>> {
+  const bucket = map[runId];
+  if (!bucket) return map;
+  const next: Record<string, RunApprovalItem> = {};
+  for (const [id, item] of Object.entries(bucket)) {
+    if (!predicate(item)) next[id] = item;
+  }
+  if (Object.keys(next).length === Object.keys(bucket).length) return map;
+  return { ...map, [runId]: next };
+}
+
+export function clearRunApprovalItems(
+  map: Record<string, Record<string, RunApprovalItem>>,
+  runId: string,
+): Record<string, Record<string, RunApprovalItem>> {
+  if (!(runId in map)) return map;
+  const next = { ...map };
+  delete next[runId];
+  return next;
+}
+
+export function replaceRunApprovalItems(
+  map: Record<string, Record<string, RunApprovalItem>>,
+  runId: string,
+  pending: readonly RunPendingApproval[],
+): Record<string, Record<string, RunApprovalItem>> {
+  const bucket: Record<string, RunApprovalItem> = {};
+  for (const entry of pending) {
+    if (!entry || typeof entry.approval_id !== 'string' || !entry.approval_id) continue;
+    const item = runApprovalItemFromPending(entry, runId);
+    item.runId = runId;
+    bucket[item.approvalId] = item;
+  }
+  return { ...map, [runId]: bucket };
+}
 
 /**
  * Project-mode agent run: the "Agent workbench" half of the product.
@@ -38,10 +123,13 @@ export interface ProjectRunHandlers {
   /** A tool the run wants to execute; the page renders an approval card. */
   onApprovalRequested?: (request: {
     approvalId: string;
+    runId?: string;
+    callId?: string;
     tool: string;
     summary: string;
     arguments: Record<string, unknown>;
     risk: string;
+    preview?: Record<string, unknown>;
   }) => void;
   /** A tool finished, with its already-truncated output and optional cache metadata. */
   onToolResult?: (call: {
@@ -223,17 +311,48 @@ export function dispatchRunEvent(event: RunEvent, handlers: ProjectRunHandlers):
       */
       const approvalId =
         typeof event.approval_id === 'string' ? event.approval_id : '';
-      const preview = (event.preview ?? {}) as Record<string, unknown>;
+      const preview =
+        event.preview && typeof event.preview === 'object' && !Array.isArray(event.preview)
+          ? (event.preview as Record<string, unknown>)
+          : {};
       if (!approvalId) {
         handlers.onError?.('approval event without an id');
         return;
       }
+      const eventArgs =
+        event.arguments && typeof event.arguments === 'object' && !Array.isArray(event.arguments)
+          ? (event.arguments as Record<string, unknown>)
+          : null;
+      const previewArgs =
+        preview.arguments && typeof preview.arguments === 'object' && !Array.isArray(preview.arguments)
+          ? (preview.arguments as Record<string, unknown>)
+          : {};
+      const summary =
+        typeof event.summary === 'string' && event.summary
+          ? event.summary
+          : typeof preview.summary === 'string' && preview.summary
+            ? preview.summary
+            : typeof event.tool === 'string'
+              ? event.tool
+              : '';
       handlers.onApprovalRequested?.({
         approvalId,
+        ...(typeof event.run_id === 'string' ? { runId: event.run_id } : {}),
+        ...(typeof event.call_id === 'string'
+          ? { callId: event.call_id }
+          : typeof preview.call_id === 'string'
+            ? { callId: preview.call_id }
+            : {}),
         tool: typeof event.tool === 'string' ? event.tool : '',
-        summary: typeof preview.summary === 'string' ? preview.summary : '',
-        arguments: (preview.arguments ?? {}) as Record<string, unknown>,
-        risk: typeof preview.risk === 'string' ? preview.risk : 'normal',
+        summary,
+        arguments: eventArgs ?? previewArgs,
+        risk:
+          typeof preview.risk === 'string'
+            ? preview.risk
+            : typeof event.risk === 'string'
+              ? event.risk
+              : 'high',
+        preview,
       });
       return;
     }
@@ -320,6 +439,12 @@ export function dispatchRunEvent(event: RunEvent, handlers: ProjectRunHandlers):
       );
       return;
     }
+    case 'done':
+    case 'failed':
+    case 'cancelled': {
+      handlers.onEnd?.(event.type);
+      return;
+    }
     case 'turn_retry': {
       handlers.onRetry?.({
         attempt: typeof event.attempt === 'number' ? event.attempt : 1,
@@ -338,8 +463,8 @@ export function dispatchRunEvent(event: RunEvent, handlers: ProjectRunHandlers):
       return;
     }
     default:
-      // `turn_started`, `tool_call`, `tool_started`, `done`, `cancelled` and any
-      // future type: the page has no separate rendering for them.
+      // `turn_started`, `tool_call`, `tool_started` and any future type: the page
+      // has no separate rendering for them.
       return;
   }
 }

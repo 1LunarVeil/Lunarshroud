@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clearRunApprovalItems,
   dispatchRunEvent,
   findResumableRun,
+  removeRunApprovals,
+  replaceRunApprovalItems,
   runsAsAgent,
   toRunMessages,
   upsertPlanMessage,
+  upsertRunApprovalItem,
   upsertToolResultMessage,
 } from '@/features/chat/projectRun';
 import type { ChatMessage, ChatToolCall } from '@/lib/api/types';
@@ -260,96 +264,74 @@ describe('dispatchRunEvent', () => {
   });
 });
 
-describe('an approval card can be answered', () => {
-  /**
-   * A rendered card that cannot be answered is worse than no card: the run's worker
-   * thread is **parked** waiting for a decision, so an unanswered card is a run that
-   * hangs until its 900 s budget expires, with the user believing they already
-   * approved.
-   *
-   * The page classifies cards by their content (the JSON `startProjectRun` writes),
-   * so this pins the round trip: what the driver emits is what the page can parse
-   * back into an `approvalId`.
-   */
-  it('round-trips the approval id from the event into the card payload', () => {
-    // 1. The event arrives.
-    let approvalId = '';
+describe('run approval items (server-managed, never fake transcript rows)', () => {
+  it('carries runId, callId, event arguments (over preview.arguments) and preview into the item', () => {
+    const seen: Array<Record<string, unknown>> = [];
     dispatchRunEvent(
       {
         type: 'approval_requested',
-        approval_id: 'apr_round',
-        tool: 'write_file',
-        arguments: { path: 'a.txt' },
-        preview: { summary: 'Write a.txt', risk: 'write' },
-      },
-      { onApprovalRequested: (request) => (approvalId = request.approvalId) },
+        approval_id: 'apr_full',
+        run_id: 'run_9',
+        call_id: 'call_9',
+        tool: 'run_command',
+        summary: 'Run tests',
+        arguments: { command: 'pytest -q' },
+        risk: 'command',
+        preview: { summary: 'Preview summary', risk: 'command', arguments: { command: 'wrong' } },
+      } as never,
+      { onApprovalRequested: (request) => seen.push(request as unknown as Record<string, unknown>) },
     );
-    expect(approvalId).toBe('apr_round');
-
-    // 2. The card is built from it, in the shape `startProjectRun` writes.
-    const card = JSON.stringify({
-      awaitingApproval: true,
-      approvalId,
-      tool: 'write_file',
-      summary: 'Write a.txt',
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      approvalId: 'apr_full',
+      runId: 'run_9',
+      callId: 'call_9',
+      tool: 'run_command',
+      summary: 'Run tests',
+      arguments: { command: 'pytest -q' },
+      risk: 'command',
     });
-
-    // 3. The page's classifier has to find it again — this is the step that breaks
-    //    silently if the two sides ever change key names independently.
-    expect(card).toContain('awaitingApproval');
-    const parsed = JSON.parse(card) as { awaitingApproval: boolean; approvalId: string };
-    expect(parsed.awaitingApproval).toBe(true);
-    expect(parsed.approvalId).toBe('apr_round');
+    expect((seen[0]?.preview as { arguments: unknown })?.arguments).toEqual({ command: 'wrong' });
   });
-  it('publishes the approval request as a tool-call row that can render decisions', () => {
-    /*
-      **The regression this pins.** `onApprovalRequested` used to append a
-      `role: 'tool'` message carrying the request JSON in `content`. `MessageRow`
-      routes every `role: 'tool'` row to `ToolResultBlock` (a read-only
-      `<details>`), while the Allow/Deny/Allow-session buttons live in
-      `ToolCallBlock`, which only renders when `stats.tool_calls` is non-empty.
-      The row had no `stats`, so no control was ever drawn: the run parked for the
-      backend's 600 s timeout and was auto-denied.
 
-      The round-trip test above could not catch this — it JSON-serialises and
-      parses a literal and never looks at the message the page actually appends.
-      This one asserts the two properties rendering depends on: `role` is not
-      `'tool'`, and `stats.tool_calls[0].function.arguments` carries the marker
-      that `parseProjectApproval` scans for.
-    */
-    const build = (run: { approvalId: string; tool: string }) => ({
-      id: `agent-approval-${run.approvalId}`,
-      role: 'assistant' as const,
-      content: '',
-      stats: {
-        tool_calls: [
-          {
-            id: `agent-approval-${run.approvalId}`,
-            type: 'function' as const,
-            function: {
-              name: run.tool,
-              arguments: JSON.stringify({ awaitingApproval: true, approvalId: run.approvalId }),
-            },
-          },
-        ],
-      },
+  it('fails closed on unknown risk when neither preview nor event supplies it', () => {
+    let risk = '';
+    dispatchRunEvent(
+      { type: 'approval_requested', approval_id: 'apr_r', tool: 'custom_tool' } as never,
+      { onApprovalRequested: (request) => (risk = request.risk) },
+    );
+    expect(risk).toBe('high');
+  });
+
+  it('upserts, removes by call_id and clears per run without touching other runs', () => {
+    let map = upsertRunApprovalItem({}, {
+      approvalId: 'a1', runId: 'r1', tool: 'write_file', summary: 'w', arguments: {}, risk: 'write', callId: 'c1',
     });
+    map = upsertRunApprovalItem(map, {
+      approvalId: 'a2', runId: 'r1', tool: 'read_file', summary: 'r', arguments: {}, risk: 'normal', callId: 'c2',
+    });
+    map = upsertRunApprovalItem(map, {
+      approvalId: 'b1', runId: 'r2', tool: 'write_file', summary: 'other run', arguments: {}, risk: 'write',
+    });
+    map = upsertRunApprovalItem(map, {
+      approvalId: 'a1', runId: 'r1', tool: 'write_file', summary: 'updated', arguments: { path: 'b' }, risk: 'write', callId: 'c1',
+    });
+    expect(Object.keys(map.r1 ?? {})).toEqual(['a1', 'a2']);
+    expect(map.r1?.a1?.summary).toBe('updated');
 
-    const message = build({ approvalId: 'apr_1', tool: 'write_file' });
+    map = removeRunApprovals(map, 'r1', (item) => item.callId === 'c1');
+    expect(map.r1?.a1).toBeUndefined();
+    expect(map.r1?.a2?.approvalId).toBe('a2');
 
-    // 1. Not a plain tool result, or MessageRow takes the read-only branch.
-    expect(message.role).not.toBe('tool');
+    map = replaceRunApprovalItems(map, 'r1', [
+      { approval_id: 'a3', run_id: 'r1', tool: 'write_file', summary: 'hydrated', arguments: { path: 'x' }, risk: 'write' },
+    ]);
+    expect(Object.keys(map.r1 ?? {})).toEqual(['a3']);
+    expect(map.r2?.b1?.summary).toBe('other run');
 
-    // 2. A tool call must be present, or ToolCallBlock is skipped entirely.
-    const calls = message.stats.tool_calls;
-    expect(calls).toHaveLength(1);
-
-    // 3. The classifier must find the id in `arguments` (not in `content`).
-    const args = calls[0]!.function.arguments;
-    expect(args).toContain('awaitingApproval');
-    const parsed = JSON.parse(args) as { awaitingApproval: boolean; approvalId: string };
-    expect(parsed.awaitingApproval).toBe(true);
-    expect(parsed.approvalId).toBe('apr_1');
+    map = clearRunApprovalItems(map, 'r1');
+    expect(map.r1).toBeUndefined();
+    expect(map.r2?.b1?.approvalId).toBe('b1');
   });
 });
 

@@ -23,8 +23,20 @@ interface PaletteAction {
   id: string;
   label: string;
   group: string;
+  /** Extra bilingual aliases so e.g. English `help` finds Getting started. */
+  keywords?: string[];
   run: () => void;
 }
+
+const PALETTE_NAV_KEYWORDS: Record<string, string[]> = {
+  chat: ['new chat', '新对话', '聊天'],
+  knowledge: ['knowledge', 'rag', '知识库'],
+  serving: ['api', 'server', 'gateway', '接入', '本地api'],
+  models: ['model', '模型库', '模型'],
+  observability: ['logs', 'monitor', '日志', '可观测性'],
+  params: ['load model', 'parameters', '参数', '加载模型', '启动模型'],
+  help: ['help', 'guide', 'getting started', '新手', '指南', '帮助', '入门'],
+};
 
 export function CommandPalette() {
   const open = useUiStore((state) => state.commandPaletteOpen);
@@ -35,6 +47,7 @@ export function CommandPalette() {
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
   const setSidebarCollapsed = useUiStore((state) => state.setSidebarCollapsed);
   const sidebarCollapsed = useUiStore((state) => state.sidebarCollapsed);
+  const locale = useUiStore((state) => state.locale);
   // The same derivation the sidebar renders from. Reading a raw constant here would
   // let Ctrl+K list a different order than the sidebar shows after a reorder.
   const navItems = useOrderedNavItems();
@@ -51,10 +64,15 @@ export function CommandPalette() {
   }, [open]);
 
   const actions = useMemo<PaletteAction[]>(() => {
+    // `locale` in the dependency list is load-bearing: translate() reads a
+    // module-level variable, so without this the resident palette kept the
+    // previous language's labels until a full page reload (audit P2-4).
+    void locale;
     const nav = navItems.map((item) => ({
       id: `nav-${item.id}`,
       label: translate(item.labelKey),
       group: translate('command.navigate'),
+      keywords: PALETTE_NAV_KEYWORDS[item.id] ?? [],
       run: () => navigate(item.id as PageId),
     }));
     return [
@@ -63,21 +81,27 @@ export function CommandPalette() {
         id: 'open-settings',
         label: translate('nav.settings'),
         group: translate('command.actions'),
+        keywords: ['settings', '设置'],
         run: () => setSettingsOpen(true),
       },
       {
         id: 'toggle-sidebar',
         label: translate(sidebarCollapsed ? 'sidebar.expand' : 'sidebar.collapse'),
         group: translate('command.actions'),
+        keywords: ['sidebar', '侧栏'],
         run: () => setSidebarCollapsed(!sidebarCollapsed),
       },
     ];
-  }, [navigate, navItems, setSettingsOpen, setSidebarCollapsed, sidebarCollapsed]);
+  }, [locale, navigate, navItems, setSettingsOpen, setSidebarCollapsed, sidebarCollapsed]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     if (!needle) return actions;
-    return actions.filter((action) => action.label.toLowerCase().includes(needle));
+    return actions.filter(
+      (action) =>
+        action.label.toLowerCase().includes(needle) ||
+        (action.keywords ?? []).some((word) => word.toLowerCase().includes(needle)),
+    );
   }, [actions, query]);
 
   useEffect(() => {

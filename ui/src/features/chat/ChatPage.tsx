@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useUiStore } from '@/lib/stores/ui';
 import { useHandoffStore } from '@/lib/stores/handoff';
 import { translate, localizeBackendError } from '@/lib/i18n';
-import { chatsApi, systemApi } from '@/lib/api';
+import { chatApi, chatsApi, systemApi } from '@/lib/api';
 import { pickPath } from '@/lib/api/client';
 import type {
   AgentArtifactMetadata,
@@ -20,17 +20,34 @@ import {
   resolveChatSettings,
   enabledToolsParam,
   applyParamChanges,
+  canSessionAllowToolName,
+  unansweredToolCallIds,
+  findToolResultMessage,
+  sanitizeOutboundMessages,
+  appendUniqueMessage,
   type ResolvedChatSettings,
 } from '@/features/chat/settings';
-import { agentApi, followRun, type AgentRunSummary } from '@/lib/agent/client';
 import {
+  agentApi,
+  followRun,
+  type AgentRunSummary,
+} from '@/lib/agent/client';
+import {
+  clearRunApprovalItems,
   dispatchRunEvent,
   findResumableRun,
+  removeRunApprovals,
+  replaceRunApprovalItems,
   runsAsAgent,
   toRunMessages,
   upsertPlanMessage,
+  upsertRunApprovalItem,
   upsertToolResultMessage,
+  type RunApprovalItem,
 } from '@/features/chat/projectRun';
+import { parseToolCallArguments } from '@/lib/ported/chatTools';
+import type { ToolPreview } from '@/features/chat/useToolPreviews';
+import type { RunApprovalDecisionInput } from '@/components/chat/RunApprovalPanel';
 import {
   normalizeKnowledgeIds,
   primaryKnowledgeBaseId,
@@ -38,6 +55,7 @@ import {
 import { classifyAttachmentContent } from '@/lib/ported/attachments';
 import { createRequestGate } from '@/lib/requestGate';
 import { CHAT_TOOLS_NEEDING_ROOT, TOOL_RISK } from '@/lib/ported/chatTools';
+import type { StreamRequest } from '@/features/chat/useChatStream';
 import {
   normalizePermissionLevel,
   requiresApproval,
@@ -71,6 +89,24 @@ import { Button } from '@/components/ui/Button';
  * simply stops offering results past the cap and the model finishes without them.
  */
 const MAX_AUTO_TOOL_EXECUTIONS = 8;
+
+/** Key in `inlineErrors` for a brand-new (not yet persisted) conversation. */
+const NEW_CHAT_INLINE_KEY = '__new_chat__';
+
+/** Per-conversation context override used when a queued turn drains to its own chat. */
+interface TurnContext {
+  settings?: ResolvedChatSettings;
+  toolRoot?: string | null;
+  instance?: Instance | null;
+  /** Internal marker for an already-locked auto-continuation chain. */
+  chainedContinuation?: boolean;
+}
+
+type QueuedTurnItem = {
+  text: string;
+  conversationId: string;
+  attachments: StreamRequest['attachments'];
+};
 
 /**
  * Whether a tool changes something (write or command class).
@@ -124,6 +160,8 @@ export function ChatPage() {
     [config.data],
   );
   const [activeId, setActiveId] = useState<string | null>(null);
+  const activeIdRef = useRef<string | null>(activeId);
+  activeIdRef.current = activeId;
   /*
     Agent-workbench server state. Notifications poll only while the page is
     visible; cache status and run history are refreshed after a run settles.
@@ -174,6 +212,10 @@ export function ChatPage() {
     if (activeId) void markNotificationsRead(activeId);
   }, [activeId, markNotificationsRead]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  messagesRef.current = messages;
+  /** Authoritative per-conversation working lists so background runs never write activeId's list. */
+  const convMessagesRef = useRef<Map<string, ChatMessage[]>>(new Map());
   /**
    * Draft text.
    *
@@ -199,7 +241,71 @@ export function ChatPage() {
    * that a second send would queue behind a live run. Kept in state (not a ref)
    * because the UI renders from it.
    */
-  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [runIdByConversation, setRunIdByConversation] = useState<Record<string, string>>({});
+  const runIdsByConvRef = useRef<Record<string, string>>({});
+  const setRunIdForConversation = useCallback((conversationId: string, runId: string | null) => {
+    const next = { ...runIdsByConvRef.current };
+    if (runId) next[conversationId] = runId;
+    else delete next[conversationId];
+    runIdsByConvRef.current = next;
+    setRunIdByConversation(next);
+  }, []);
+  /** Server run currently active in the open conversation (never another chat's run). */
+  const activeRunId = activeId ? (runIdByConversation[activeId] ?? null) : null;
+  const attachedViewRunId = useRef<string | null>(null);
+  const subscriptionsRef = useRef<Set<() => void>>(new Set());
+  useEffect(() => {
+    const subscriptions = subscriptionsRef.current;
+    return () => {
+      for (const detach of subscriptions) detach();
+      subscriptions.clear();
+    };
+  }, []);
+
+  /** Server-run pending approvals: runId -> (approvalId -> item). */
+  const [runApprovals, setRunApprovals] = useState<Record<string, Record<string, RunApprovalItem>>>({});
+  const [approvalBusyRunId, setApprovalBusyRunId] = useState<string | null>(null);
+  const approvalBatchLockRef = useRef<string | null>(null);
+  const [inlineErrors, setInlineErrors] = useState<Record<string, string>>({});
+  const reportInlineError = useCallback((conversationId: string | null, message: string) => {
+    const key = conversationId ?? NEW_CHAT_INLINE_KEY;
+    setInlineErrors((current) => ({ ...current, [key]: message }));
+  }, []);
+  const dismissInlineError = useCallback((conversationId: string | null) => {
+    const key = conversationId ?? NEW_CHAT_INLINE_KEY;
+    setInlineErrors((current) => {
+      if (!(key in current)) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  /** Lightweight stream liveness per conversation (reference-counted for steer). */
+  const [runningConvIds, setRunningConvIds] = useState<ReadonlySet<string>>(new Set());
+  const runningConvIdsRef = useRef<Set<string>>(new Set());
+  const streamCountsRef = useRef<Map<string, number>>(new Map());
+  const markStreamStart = useCallback((conversationId: string) => {
+    const counts = streamCountsRef.current;
+    counts.set(conversationId, (counts.get(conversationId) ?? 0) + 1);
+    if (!runningConvIdsRef.current.has(conversationId)) {
+      runningConvIdsRef.current.add(conversationId);
+      setRunningConvIds(new Set(runningConvIdsRef.current));
+    }
+  }, []);
+  const markStreamEnd = useCallback((conversationId: string) => {
+    const counts = streamCountsRef.current;
+    const nextCount = (counts.get(conversationId) ?? 1) - 1;
+    if (nextCount > 0) {
+      counts.set(conversationId, nextCount);
+      return;
+    }
+    counts.delete(conversationId);
+    if (runningConvIdsRef.current.has(conversationId)) {
+      runningConvIdsRef.current.delete(conversationId);
+      setRunningConvIds(new Set(runningConvIdsRef.current));
+    }
+  }, []);
   /**
    * The detach function for the active event subscription.
    *
@@ -238,6 +344,12 @@ export function ChatPage() {
    *   the human's grant cannot widen what the call itself may touch.
    */
   const [sessionAllowedTools, setSessionAllowedTools] = useState<ReadonlySet<string>>(new Set());
+  const sessionAllowedRef = useRef<Set<string>>(new Set());
+  const inFlightToolCallIds = useRef<Set<string>>(new Set());
+  const [toolBusyIds, setToolBusyIds] = useState<ReadonlySet<string>>(new Set());
+  const previewCacheRef = useRef<Map<string, { ok: boolean; summary: string; reason?: string; risk: string }>>(new Map());
+  const [turnToolPreviews, setTurnToolPreviews] = useState<Record<string, ToolPreview>>({});
+  const continuingTurnRef = useRef<Set<string>>(new Set());
   /**
    * The consent dial, read from config and **frozen for this render pass**.
    *
@@ -252,8 +364,9 @@ export function ChatPage() {
    */
   const permissionLevel = normalizePermissionLevel(config.data?.agent_tool_permission);
   useEffect(() => {
-    // New conversation ⇒ new session. Also covers the branch path, which swaps
-    // `activeId` and must not inherit the old chat's grants.
+    // New conversation ⇒ new session (ref and state cleared together so a turn
+    // that starts immediately cannot read the previous chat's grant).
+    sessionAllowedRef.current = new Set();
     setSessionAllowedTools(new Set());
   }, [activeId]);
   /**
@@ -265,15 +378,14 @@ export function ChatPage() {
    * attachments: a queued message with an image is not the same message once the
    * image is dropped.
    */
-  const [queued, setQueued] = useState<
-    Array<{ text: string; attachments: Parameters<typeof run>[0]['attachments'] }>
-  >([]);
+  const [queuedByConv, setQueuedByConv] = useState<Record<string, QueuedTurnItem[]>>({});
+  const drainingQueueRef = useRef<Set<string>>(new Set());
   const inspectorOpen = useUiStore((state) => state.inspectorOpen);
   const setInspectorOpen = useUiStore((state) => state.setInspectorOpen);
   const inspectorWidth = useUiStore((state) => state.inspectorWidth);
   const navigate = useUiStore((state) => state.navigate);
   const composerRef = useRef<{ focus: () => void; clear: () => void; insertText: (text: string) => void } | null>(null);
-  const { streaming, live, elapsed, run, stop, executeTool } = useChatStream();
+  const { live, liveConversationId, elapsed, run, stop, executeTool } = useChatStream();
 
   /*
     `send` is declared far below (it closes over `activeInstance`, the settings and
@@ -344,18 +456,29 @@ export function ChatPage() {
    * through residency. A plain chat still needs a live instance, and a brand-new
    * empty chat keeps the original first-run state.
    */
+  /** Only an instance whose status is truly `running` can serve a lightweight chat turn. */
+  const runningInstance = activeInstance && activeInstance.status === 'running' ? activeInstance : null;
   const hasBoundModel = boundModelAvailable({ model: settings.model });
   const agentModelReady =
     Boolean(activeId) && hasBoundModel && runsAsAgent({ projectId: settings.projectId, toolRoot });
   const agentRunTarget = agentModelReady
     ? selectAgentRunTarget({
         binding: { model: settings.model, modelKey: settings.modelKey },
-        activeInstance,
+        activeInstance: runningInstance,
       })
     : null;
   /** True when this Agent run will be served through residency (no matching instance). */
   const agentUsesResidency = agentModelReady && !agentRunTarget?.instanceId;
-  const composerModelReady = Boolean(activeInstance) || agentModelReady;
+  const composerModelReady = Boolean(runningInstance) || agentModelReady;
+  const activeRunApprovals = useMemo(
+    () =>
+      activeRunId
+        ? Object.values(runApprovals[activeRunId] ?? {}).sort(
+            (a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0),
+          )
+        : [],
+    [activeRunId, runApprovals],
+  );
 
   /**
    * The registered engine this conversation talks to, if any (2026-12-06).
@@ -413,6 +536,7 @@ export function ChatPage() {
     try {
       const detail = await chatsApi.detail(id);
       if (!loadGate.current.isCurrent(ticket)) return;
+      convMessagesRef.current.set(id, detail.messages ?? []);
       setMessages(detail.messages ?? []);
       setSettings(resolveChatSettings(detail));
       setActiveConversation(detail);
@@ -429,8 +553,8 @@ export function ChatPage() {
         if (!loadGate.current.isCurrent(ticket)) return;
         if (latest.plan) {
           const plan = latest.plan;
-          setMessages((current) =>
-            upsertPlanMessage(
+          setMessages((current) => {
+            const nextPlanMessages = upsertPlanMessage(
               current,
               {
                 runId: plan.run_id,
@@ -442,8 +566,10 @@ export function ChatPage() {
                 updatedAt: plan.updated_at,
               },
               id,
-            ),
-          );
+            );
+            convMessagesRef.current.set(id, nextPlanMessages);
+            return nextPlanMessages;
+          });
         }
       } catch {
         // Plan is supplementary; the transcript is still complete without it.
@@ -480,6 +606,14 @@ export function ChatPage() {
   }, []);
 
   useEffect(() => {
+    // Switching conversations detaches only the view's SSE subscription — never
+    // the server run — and drops per-conversation view state before loading.
+    activeRunDetach.current?.();
+    activeRunDetach.current = null;
+    attachedViewRunId.current = null;
+    setRunLive({ content: '', reasoning: '' });
+    setModelLoadNotice(null);
+    setTurnToolPreviews({});
     if (activeId) void loadConversation(activeId);
     else {
       // Nothing selected: invalidate any in-flight detail load so it cannot write
@@ -535,6 +669,8 @@ export function ChatPage() {
     if (!newChatRequested) return;
     takeNewChat();
     setActiveId(null);
+    activeIdRef.current = null;
+    convMessagesRef.current.set(NEW_CHAT_INLINE_KEY, []);
     setMessages([]);
     setToolResults({});
     setDraft('');
@@ -567,6 +703,8 @@ export function ChatPage() {
         // key carries the limit, so invalidate by the shared prefix.
         void client.invalidateQueries({ queryKey: ['chats', 'list'] });
         setActiveId(conversation.id);
+        activeIdRef.current = conversation.id;
+        convMessagesRef.current.set(conversation.id, []);
         setMessages([]);
         setSettings(resolveChatSettings(conversation));
         // The created chat may carry an inherited root; keeping the previous
@@ -602,272 +740,406 @@ export function ChatPage() {
    * - `web_search` / `web_fetch` are the app's only network egress; their consent
    *   contract is **per call**, and a standing grant would contradict it.
    */
-  const canSessionAllowTool = useCallback((name: string) => {
-    if (!name) return false;
-    if (name === 'web_search' || name === 'web_fetch') return false;
-    // The read-only sub-agent still spends a nested model loop on the user's
-    // behalf; it is high-risk and must be answered per call, never session-wide.
-    if (name === 'sub_agent') return false;
-    return Object.hasOwn(TOOL_RISK, name);
-  }, []);
+  /** Narrow session grant: routine directory file writes only, and only with a root. */
+  const canSessionAllowTool = useCallback(
+    (name: string) => canSessionAllowToolName(name, toolRoot),
+    [toolRoot],
+  );
+
+  /** Synchronous per-conversation list updater so rapid tool clicks never read stale closures. */
+  const updateConvList = useCallback(
+    (conversationId: string, compute: (current: ChatMessage[]) => ChatMessage[]): ChatMessage[] => {
+      const current =
+        convMessagesRef.current.get(conversationId) ??
+        (activeIdRef.current === conversationId ? messagesRef.current : []);
+      const next = compute(current);
+      convMessagesRef.current.set(conversationId, next);
+      if (activeIdRef.current === conversationId) setMessages(next);
+      return next;
+    },
+    [],
+  );
+
+  const appendToolRowOnce = useCallback(
+    async (
+      conversationId: string,
+      base: ChatMessage[],
+      callId: string,
+      content: string,
+      ok: boolean,
+      extraStats: Record<string, unknown> = {},
+    ): Promise<ChatMessage[]> => {
+      const currentBase = convMessagesRef.current.get(conversationId) ?? base;
+      if (findToolResultMessage(currentBase, callId)) return currentBase;
+      let saved: ChatMessage;
+      try {
+        saved = await chatsApi.appendMessage(conversationId, {
+          role: 'tool',
+          content,
+          tool_call_id: callId,
+          stats: { ok, ...extraStats },
+        });
+      } catch (error) {
+        toast.error(
+          translate('chat.toolSaveFailed') +
+            ': ' +
+            localizeBackendError(error instanceof Error ? error.message : error),
+        );
+        saved = {
+          id: `local-tool-${callId}`,
+          conversation_id: conversationId,
+          role: 'tool',
+          content,
+          reasoning: '',
+          tool_call_id: callId,
+          stats: { ok, ...extraStats },
+          created_at: Date.now() / 1000,
+          attachments: [],
+        };
+      }
+      return updateConvList(conversationId, (current) => appendUniqueMessage(current, saved));
+    },
+    [updateConvList],
+  );
 
   /**
-   * Execute one call and persist its result as a `role: "tool"` message.
+   * Execute one call and persist its result as a paired `role: 'tool'` row.
    *
-   * Shared by every path that runs a chat tool — the manual approval card, the
-   * session-allow grant, and the auto-run continuation — so "executed" and
-   * "persisted" can never drift apart again. Returns the **transcript to keep
-   * using**, built from the caller's base rather than from React state: the
-   * auto-run loop chains calls within one turn, and reading `messages` between
-   * two executions would see the closure's stale snapshot.
+   * Idempotent per `call.id`: an existing result row is reused without executing
+   * again, and an in-flight Set blocks concurrent double-clicks on the same card.
    */
   const executeAndPersistToolCall = useCallback(
     async (
       conversationId: string,
       base: ChatMessage[],
       call: ChatToolCall,
-      options: { permissionLevel?: PermissionLevel } = {},
+      options: {
+        permissionLevel?: PermissionLevel;
+        toolRoot?: string | null;
+        params?: Record<string, unknown>;
+      } = {},
     ): Promise<ChatMessage[]> => {
-      // The conversation's MCP binding travels with the call: `mcp__*` execution
-      // enforces the triple gate against it, and absent/empty keeps the legacy
-      // semantics for builtin tools.
-      const mcpBinding = Array.isArray(settings.params.enabled_mcp_servers)
-        ? (settings.params.enabled_mcp_servers as string[]).filter(
-            (item) => typeof item === 'string',
-          )
-        : null;
-      const result = await executeTool(call, toolRoot ?? '', {
-        enabledMcpServers: mcpBinding,
-        permissionLevel: options.permissionLevel ?? permissionLevel,
-      });
-      if (call.id) setToolResults((current) => ({ ...current, [call.id]: result }));
-      let next = base;
+      const callId = call.id;
+      if (!callId) return base;
+      const currentBase = convMessagesRef.current.get(conversationId) ?? base;
+      if (findToolResultMessage(currentBase, callId)) return currentBase;
+      if (inFlightToolCallIds.current.has(callId)) return currentBase;
+      inFlightToolCallIds.current.add(callId);
+      setToolBusyIds(new Set(inFlightToolCallIds.current));
       try {
-        const saved = await chatsApi.appendMessage(conversationId, {
-          role: 'tool',
-          content: result.content,
-          tool_call_id: call.id,
-          /*
-            **Persist the outcome, not just the text.** A `role: 'tool'` row used to
-            carry only `content`, so after a reload `ChatThread` had no way to tell a
-            successful read from a refusal and defaulted every persisted row to
-            `ok: true`. Measured 2026-12-09 in the user's own screenshots: a denied
-            call came back with a green `ok` pill *beside* its "该调用被拒绝" line.
-            `stats` is already a passthrough column on the append route
-            (`backend/api/chats.py`), so the flag rides there — no schema change.
-          */
-          stats: { ok: result.ok },
+        const params = options.params ?? settings.params;
+        const root = options.toolRoot !== undefined ? options.toolRoot : toolRoot;
+        const mcpBinding = Array.isArray(params.enabled_mcp_servers)
+          ? (params.enabled_mcp_servers as unknown[]).filter(
+              (item): item is string => typeof item === 'string',
+            )
+          : null;
+        const result = await executeTool(call, root ?? '', {
+          enabledMcpServers: mcpBinding,
+          permissionLevel: options.permissionLevel ?? permissionLevel,
+          conversationId,
+          enabledTools: enabledToolsParam(params),
         });
-        next = [...base, saved];
-        setMessages((current) => [...current, saved]);
-      } catch (error) {
-        // A persistence failure is not an execution failure: the tool did run, and
-        // telling the user it failed would make them approve it again.
-        toast.error(
-          translate('chat.toolSaveFailed') +
-            ': ' +
-            localizeBackendError(error instanceof Error ? error.message : error),
-        );
+        setToolResults((current) => ({ ...current, [callId]: result }));
+        return await appendToolRowOnce(conversationId, currentBase, callId, result.content, result.ok);
+      } finally {
+        inFlightToolCallIds.current.delete(callId);
+        setToolBusyIds(new Set(inFlightToolCallIds.current));
       }
-      return next;
     },
-    [executeTool, settings.params.enabled_mcp_servers, toolRoot, permissionLevel],
+    [appendToolRowOnce, executeTool, permissionLevel, settings.params, toolRoot],
+  );
+
+  const streamTurnRef = useRef<
+    (
+      conversationId: string,
+      transcript: ChatMessage[],
+      autoBudget?: number,
+      turnContext?: TurnContext,
+    ) => Promise<StreamOutcome | null>
+  >(async () => null);
+
+  /**
+   * Continue the model turn **only** when every call of the latest tool-calling
+   * assistant row has a paired `role: 'tool'` row (real result, denied or skipped).
+   */
+  const maybeContinueTurn = useCallback(
+    async (
+      conversationId: string,
+      transcript: ChatMessage[],
+      autoBudget: number = MAX_AUTO_TOOL_EXECUTIONS,
+      turnContext?: TurnContext,
+    ): Promise<StreamOutcome | null> => {
+      if (unansweredToolCallIds(transcript).length > 0) return null;
+      // Internal steps of one continuation chain share the outer lock; only an
+      // independent human-triggered continuation must be rejected while busy.
+      if (turnContext?.chainedContinuation) {
+        return streamTurnRef.current(conversationId, transcript, autoBudget, turnContext);
+      }
+      if (continuingTurnRef.current.has(conversationId)) return null;
+      continuingTurnRef.current.add(conversationId);
+      try {
+        return await streamTurnRef.current(conversationId, transcript, autoBudget, {
+          ...turnContext,
+          chainedContinuation: true,
+        });
+      } finally {
+        continuingTurnRef.current.delete(conversationId);
+      }
+    },
+    [],
   );
 
   /**
-   * Send the transcript to the model.
+   * Stream one lightweight chat completion, then settle its tool calls.
    *
-   * Shared by "send" and by "continue after a tool result". The transcript is
-   * passed in rather than read from state so a caller that just appended a tool
-   * message can send the exact list it wrote, without waiting a render.
-   *
-   * **Attachments are read from the transcript, not from a parameter.** The
-   * previous version passed `attachments: []` and said in a comment that "the
-   * pictures already live in the user message". They did live in the *database*,
-   * but this mapper only copied `content` — so no image ever reached
-   * `buildMessagePayloadContent`, and vision chat was dead end to end while the
-   * backend accepted content blocks all along. Deriving them here means a
-   * reloaded conversation and a fresh send take exactly the same path.
+   * Pairing rule: when only part of a turn's calls are auto-allowed, execute and
+   * persist those results but do NOT recurse `streamTurn` — `maybeContinueTurn`
+   * stops until the remaining calls are approved or denied by the human.
    */
   const streamTurn = useCallback(
     async (
       conversationId: string,
       transcript: ChatMessage[],
-      /**
-       * Remaining budget for session-allowed auto-executions on THIS turn chain.
-       * The first call gets the full cap; the recursive continuation inherits
-       * whatever is left, so the cap counts executions, not rounds.
-       */
       autoBudget: number = MAX_AUTO_TOOL_EXECUTIONS,
-    ): Promise<StreamOutcome> => {
-      // `stats.tool_calls` is what makes a tool result pairable: llama-server's
-      // template matches `role: "tool"` rows to the call id from the assistant
-      // message that requested them. Dropping it (2.0 did until this fix) sends a
-      // result with no originating call, and the model sees an unexplained blob of
-      // file content instead of a completed call.
-      const history = transcript.map((message) => {
-        const calls = Array.isArray(message.stats?.tool_calls)
-          ? (message.stats.tool_calls as ChatToolCall[])
-          : [];
-        return {
-          role: message.role,
-          content: message.content,
-          ...(message.reasoning ? { reasoning: message.reasoning } : {}),
-          ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}),
-          ...(calls.length ? { tool_calls: calls } : {}),
-        };
-      });
-
-      /*
-        The **last user turn** carries its own attachments. Earlier turns keep
-        their text only: re-sending every historical image would double the vision
-        payload on each round trip, and the model already answered from them.
-        `kind` is derived from content, because the backend stores no kind column
-        (a client-declared kind can lie) — see `ChatAttachment` in `types.ts`.
-      */
-      const lastUser = [...transcript].reverse().find((message) => message.role === 'user');
-      const attachments = (lastUser?.attachments ?? []).map((attachment) => ({
-        name: attachment.name,
-        content: attachment.content,
-        kind: classifyAttachmentContent(attachment.content),
-      }));
-
-      const outcome = await run({
-        conversationId,
-        instanceId: activeInstance?.id ?? '',
-        messages: history,
-        attachments,
-        params: settings.params,
-        systemPrompt: settings.systemPrompt,
-        knowledgeBaseIds: settings.knowledgeBaseIds,
-        toolRoot,
-        declaredTools: activeInstance?.declared_tools ?? [],
-        supportsVision: Boolean(activeInstance?.supports_vision),
-        thinking: settings.thinking,
-        locale: useUiStore.getState().locale,
-        // Write/command tools follow the authorized folder, not a mode switch
-        // (2026-11-28): a chat inside a project carries the project's folder, a
-        // plain chat carries none.
-        // The conversation's own tool allow-list: null = every gated tool, [] = none.
-        enabledTools: enabledToolsParam(settings.params),
-        webSearchEnabled:
-          Boolean(config.data?.web_search_enabled) && settings.params.web_search === true,
-        webSearchAvailable,
-        memory: settings.params.memory === true,
-        memoryScope:
-          typeof settings.params.memory_scope === 'string'
-            ? settings.params.memory_scope
-            : undefined,
-        skillId:
-          typeof settings.params.skill_id === 'string' ? settings.params.skill_id : null,
-      });
-
-      if (outcome.error) toast.error(localizeBackendError(outcome.error));
-      if (outcome.droppedTurns > 0) {
-        toast.warning(translate('chat.droppedTurns', { count: outcome.droppedTurns }));
-      }
-      if (outcome.contextNotes.length > 0) {
-        // Trimming is the floor, not a silent failure: say *why* the earlier
-        // turns are gone (today: no compression model is configured).
-        const reason = outcome.contextNotes
-          .map((note) =>
-            note === 'no-compression-model'
-              ? translate('chat.contextNoCompressModel')
-              : note,
-          )
-          .join('; ');
-        toast.warning(translate('chat.contextDegraded', { reason }));
-      }
-      if (outcome.thinkingExhausted) {
-        toast.warning(translate('chat.thinkingExhaustedShort'));
+      turnContext?: TurnContext,
+    ): Promise<StreamOutcome | null> => {
+      const inst =
+        turnContext?.instance !== undefined ? turnContext.instance : runningInstance;
+      const root = turnContext?.toolRoot !== undefined ? turnContext.toolRoot : toolRoot;
+      const turnSettings = turnContext?.settings ?? settings;
+      if (!inst || inst.status !== 'running') {
+        const message = translate('chat.instanceNotRunning');
+        reportInlineError(conversationId, message);
+        toast.error(message);
+        return null;
       }
 
-      // Persist whatever was produced, even a partial answer after Stop.
-      if (outcome.content || outcome.reasoning || outcome.toolCalls.length) {
-        let assistant: ChatMessage | null = null;
-        try {
-          assistant = await chatsApi.appendMessage(conversationId, {
-            role: 'assistant',
-            content: outcome.content,
-            reasoning: outcome.reasoning,
-            stats: outcome.stats,
-          });
-          setMessages((current) => [...current, assistant as ChatMessage]);
-        } catch (error) {
-          toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+      markStreamStart(conversationId);
+      try {
+        // Protocol-valid history: never send orphan tool rows or unanswered tool_calls.
+        const history = sanitizeOutboundMessages(transcript);
+        const lastUser = [...transcript].reverse().find((message) => message.role === 'user');
+        const attachments = (lastUser?.attachments ?? []).map((attachment) => ({
+          name: attachment.name,
+          content: attachment.content,
+          kind: classifyAttachmentContent(attachment.content),
+        }));
+
+        const outcome = await run({
+          conversationId,
+          instanceId: inst.id,
+          messages: history,
+          attachments,
+          params: turnSettings.params,
+          systemPrompt: turnSettings.systemPrompt,
+          knowledgeBaseIds: turnSettings.knowledgeBaseIds,
+          toolRoot: root,
+          declaredTools: inst.declared_tools ?? [],
+          supportsVision: Boolean(inst.supports_vision),
+          thinking: turnSettings.thinking,
+          locale: useUiStore.getState().locale,
+          enabledTools: enabledToolsParam(turnSettings.params),
+          webSearchEnabled:
+            Boolean(config.data?.web_search_enabled) &&
+            (turnContext?.settings
+              ? turnContext.settings.params.web_search === true
+              : settings.params.web_search === true),
+          webSearchAvailable,
+          memory: turnSettings.params.memory === true,
+          memoryScope:
+            typeof turnSettings.params.memory_scope === 'string'
+              ? turnSettings.params.memory_scope
+              : undefined,
+          skillId:
+            typeof turnSettings.params.skill_id === 'string'
+              ? turnSettings.params.skill_id
+              : null,
+        });
+
+        if (outcome.error) {
+          reportInlineError(conversationId, localizeBackendError(outcome.error));
+          toast.error(localizeBackendError(outcome.error));
+        } else {
+          dismissInlineError(conversationId);
+        }
+        if (outcome.droppedTurns > 0) {
+          toast.warning(translate('chat.droppedTurns', { count: outcome.droppedTurns }));
+        }
+        if (outcome.contextNotes.length > 0) {
+          const reason = outcome.contextNotes
+            .map((note) =>
+              note === 'no-compression-model'
+                ? translate('chat.contextNoCompressModel')
+                : note,
+            )
+            .join('; ');
+          toast.warning(translate('chat.contextDegraded', { reason }));
+        }
+        if (outcome.thinkingExhausted) {
+          toast.warning(translate('chat.thinkingExhaustedShort'));
         }
 
-        /*
-          Session-allowed tools run **without another human answer** — that is
-          what the grant promised. The call still goes through the same executor
-          and the result is persisted as a `role: "tool"` row, exactly like a
-          hand-approved one; then the turn continues, because the model asked for
-          that result in order to keep going. Skipped when the user pressed Stop
-          (an intervention beats a grant) or the stream errored (the calls may be
-          partial). The budget caps the loop so a looping model terminates.
-        */
-        if (assistant && !outcome.stopped && !outcome.error && autoBudget > 0) {
-          let extended = transcript;
-          let budget = autoBudget;
-          for (const call of outcome.toolCalls) {
-            if (budget <= 0) break;
-            const name = call.function?.name ?? '';
-            if (!name) continue;
-            /*
-              Two reasons a call may run without another answer:
-              - the user granted this tool for the session, or
-              - the **configured level** does not require approval for it (and it
-                is not one of the always-ask network tools).
-              Both go through the same executor and persist the same `tool` row;
-              the only difference is what the human was shown beforehand, and the
-              transcript still renders the card with its result.
+        // Persist partial output on Stop and an explicit error row on failure.
+        if (
+          outcome.content ||
+          outcome.reasoning ||
+          outcome.toolCalls.length ||
+          outcome.stopped ||
+          outcome.error
+        ) {
+          const stats: Record<string, unknown> = { ...outcome.stats };
+          // Unexecuted tool_calls on stop/error must not be persisted as orphans.
+          if (outcome.stopped || outcome.error) delete stats.tool_calls;
+          else if (outcome.toolCalls.length > 0) stats.tool_calls = outcome.toolCalls;
+          if (outcome.stopped) stats.stopped = true;
+          if (outcome.error) stats.error = outcome.error;
+          if (outcome.stopped || outcome.error) stats.partial = Boolean(outcome.content);
 
-              **`risk` is the conservative answer, not a literal `'write'`.**
-              This loop runs before any server preview exists, so the real
-              classification (`agent_preview.describe`) is not in hand. Passing
-              `'write'` made `delegate` treat every command as routine: measured
-              2026-12-08, `run_command(["python","x.py"])` is `high` on the
-              backend and `delegate` asks for it, while this loop computed "no
-              approval" and executed it. `'high'` makes the unknown fail closed —
-              at `delegate` it asks, which is what a call whose risk nobody has
-              classified must do.
-            */
-            const granted =
-              sessionAllowedTools.has(name) && canSessionAllowTool(name);
-            const autoByLevel = !requiresApproval(permissionLevel, {
-              isWrite: isWriteTool(name),
-              risk: 'high',
-              tool: name,
+          let assistant: ChatMessage;
+          try {
+            assistant = await chatsApi.appendMessage(conversationId, {
+              role: 'assistant',
+              content: outcome.content,
+              reasoning: outcome.reasoning,
+              stats,
             });
-            if (!granted && !autoByLevel) continue;
-            budget -= 1;
-            extended = await executeAndPersistToolCall(conversationId, extended, call, {
-              permissionLevel,
-            });
+          } catch (error) {
+            const message = localizeBackendError(error instanceof Error ? error.message : error);
+            reportInlineError(conversationId, message);
+            toast.error(message);
+            assistant = {
+              id: `local-assistant-${Date.now()}`,
+              conversation_id: conversationId,
+              role: 'assistant',
+              content: outcome.content,
+              reasoning: outcome.reasoning,
+              tool_call_id: null,
+              stats: { ...stats },
+              created_at: Date.now() / 1000,
+              attachments: []
+            };
           }
-          if (extended !== transcript) {
-            return streamTurnRef.current(conversationId, extended, budget);
+          const persistedList = updateConvList(conversationId, (current) =>
+            appendUniqueMessage(current, assistant),
+          );
+
+          if (assistant && !outcome.stopped && !outcome.error && outcome.toolCalls.length > 0) {
+            let extended = persistedList;
+            let budget = autoBudget;
+            const serverPreviews: Record<string, ToolPreview> = {};
+            const risks = await Promise.all(
+              outcome.toolCalls.map(async (call) => {
+                const name = call.function?.name ?? '';
+                const cached = call.id ? previewCacheRef.current.get(call.id) : undefined;
+                if (cached) return cached;
+                let preview: { ok: boolean; summary: string; reason?: string; risk: string };
+                try {
+                  if (typeof chatApi?.previewTool !== 'function') {
+                    preview = { ok: false, summary: '', risk: 'high' };
+                  } else {
+                    const res = await chatApi.previewTool({
+                      name,
+                      arguments: parseToolCallArguments(call.function.arguments) ?? {},
+                      root: root ?? '',
+                      permission_level: permissionLevel,
+                    });
+                    preview = {
+                      ok: Boolean(res.ok),
+                      summary: String(res.summary ?? res.target ?? ''),
+                      ...(res.reason ? { reason: res.reason } : {}),
+                      risk: typeof res.risk === 'string' ? res.risk : 'high',
+                    };
+                  }
+                } catch {
+                  // Preview unreachable: fail closed to 'high' (never guess 'write'/'normal').
+                  preview = { ok: false, summary: '', risk: 'high' };
+                }
+                if (call.id) previewCacheRef.current.set(call.id, preview);
+                return preview;
+              }),
+            );
+            outcome.toolCalls.forEach((call, index) => {
+              const p = risks[index];
+              if (call.id && p) {
+                serverPreviews[call.id] = {
+                  ok: p.ok,
+                  summary: p.summary,
+                  risk: p.risk,
+                  ...(p.reason ? { reason: p.reason } : {}),
+                };
+              }
+            });
+            if (activeIdRef.current === conversationId) {
+              setTurnToolPreviews((current) => ({ ...current, ...serverPreviews }));
+            }
+
+            for (let index = 0; index < outcome.toolCalls.length; index += 1) {
+              const call = outcome.toolCalls[index]!;
+              const name = call.function?.name ?? '';
+              if (!name || !call.id) continue;
+              const risk = risks[index]?.risk ?? 'high';
+              const granted =
+                sessionAllowedRef.current.has(name) && canSessionAllowToolName(name, root);
+              const autoByLevel = !requiresApproval(permissionLevel, {
+                isWrite: isWriteTool(name),
+                risk,
+                tool: name,
+              });
+              if (!granted && !autoByLevel) continue; // leave for human approval card
+              if (budget <= 0) {
+                // Budget exhausted: close pairing with a skipped tool result row.
+                extended = await appendToolRowOnce(
+                  conversationId,
+                  extended,
+                  call.id,
+                  JSON.stringify({ skipped: true, reason: 'turn tool budget exhausted' }),
+                  false,
+                  { skipped: true },
+                );
+                continue;
+              }
+              budget -= 1;
+              extended = await executeAndPersistToolCall(conversationId, extended, call, {
+                permissionLevel,
+                toolRoot: root,
+                params: turnSettings.params,
+              });
+            }
+            // Continue only when ALL calls (including manual ones) have results.
+            // When this round started with zero budget, stop after closing rows so a
+            // looping model cannot spin forever.
+            if (autoBudget > 0) {
+              return maybeContinueTurn(conversationId, extended, budget, turnContext);
+            }
           }
         }
+        return outcome;
+      } finally {
+        markStreamEnd(conversationId);
       }
-      return outcome;
     },
     [
-      activeInstance,
+      config.data?.web_search_enabled,
+      dismissInlineError,
+      executeAndPersistToolCall,
+      appendToolRowOnce,
+      markStreamEnd,
+      markStreamStart,
+      maybeContinueTurn,
+      permissionLevel,
+      reportInlineError,
       run,
+      runningInstance,
       settings,
       toolRoot,
-      sessionAllowedTools,
-      executeAndPersistToolCall,
-      canSessionAllowTool,
+      updateConvList,
       webSearchAvailable,
-      // The global switch lives on the same config query as availability; without
-      // this the callback keeps the flag from the render that created it, so a
-      // toggle in Settings would not reach the next message.
-      config.data?.web_search_enabled,
-      permissionLevel,
     ],
   );
+  useEffect(() => {
+    streamTurnRef.current = streamTurn;
+  }, [streamTurn]);
 
   /*
     **The Agent-workbench driver for a project conversation** (2026-12-06).
@@ -897,309 +1169,305 @@ export function ChatPage() {
     `setRunLive` is called once per fragment only because the render is cheap here;
     the accumulated text is what the bubble shows.
   */
+  const hydrateRunApprovals = useCallback(async (runId: string) => {
+    try {
+      const snap = await agentApi.getRun(runId);
+      if (snap && Array.isArray(snap.pending_approvals)) {
+        setRunApprovals((prev) =>
+          replaceRunApprovalItems(prev, runId, snap.pending_approvals ?? []),
+        );
+      }
+      return snap ?? null;
+    } catch {
+      // Snapshot hydration is best effort; SSE events continue to upsert items.
+      return null;
+    }
+  }, []);
+
   const subscribeToRun = useCallback(
     (runId: string, conversationId: string, after = 0) => {
       let buffer = '';
       let reasoningBuffer = '';
-      const pendingApprovals = new Map<string, { tool: string; summary: string }>();
+      let ended = false;
+      let detachStream: () => void = () => {};
+      let hydrateTimer: ReturnType<typeof setTimeout> | null = null;
+      const isForeground = () => activeIdRef.current === conversationId;
 
-      const detach = followRun(
+      const scheduleHydrate = () => {
+        if (hydrateTimer !== null) return;
+        hydrateTimer = setTimeout(() => {
+          hydrateTimer = null;
+          void hydrateRunApprovals(runId);
+        }, 120);
+      };
+
+      const settleRun = (status = 'done') => {
+        if (ended) return;
+        ended = true;
+        if (hydrateTimer !== null) clearTimeout(hydrateTimer);
+        setRunApprovals((prev) => clearRunApprovalItems(prev, runId));
+        if (runIdsByConvRef.current[conversationId] === runId) {
+          setRunIdForConversation(conversationId, null);
+        }
+        subscriptionsRef.current.delete(detachStream);
+        if (attachedViewRunId.current === runId) {
+          attachedViewRunId.current = null;
+          activeRunDetach.current = null;
+        }
+        if (isForeground()) {
+          setRunLive({ content: '', reasoning: '' });
+          setModelLoadNotice(null);
+          if (status === 'failed') {
+            void hydrateRunApprovals(runId).then((snap) => {
+              if (snap?.error) reportInlineError(conversationId, localizeBackendError(String(snap.error)));
+            });
+          }
+        }
+        refreshAgentState(conversationId);
+        detachStream();
+      };
+
+      const rawDetach = followRun(
         runId,
         {
-        onEvent: (event) =>
-          dispatchRunEvent(event as unknown as Record<string, unknown> & { type: string }, {
-            onDelta: (kind, text) => {
-              if (kind === 'reasoning') reasoningBuffer += text;
-              else buffer += text;
-              setRunLive({ content: buffer, reasoning: reasoningBuffer });
-            },
-            onAssistant: (content, reasoning, toolCalls) => {
-              buffer = content;
-              reasoningBuffer = reasoning;
-              /*
-                **Append the finished turn to the transcript here.** The loop persists
-                it (`persist=True` on the route), so this must not POST it again — but
-                it MUST land in `messages`. Before 2026-12-06 this only wrote
-                `runLive`, and `onEnd` then cleared that buffer: the reply appeared
-                for as long as the run was live and vanished the moment it finished.
-                Switching conversations looked like it "brought the reply back"
-                because `loadConversation` re-read the persisted row — the data was
-                always there, only the render path lost it.
-
-                The local id is optimistic and stable for this render; a reload
-                replaces it with the store's row via `loadConversation`.
-
-                A turn that only requested tools has empty `content` but non-empty
-                `toolCalls`. It must still land in the transcript: its
-                `stats.tool_calls` is what pairs the live tool-result rows with the
-                cards, and what `toRunMessages` sends as history to the next run.
-              */
-              if (content.trim().length > 0 || toolCalls.length > 0) {
-                setMessages((current) => [
-                  ...current,
-                  {
-                    id: `agent-reply-${Date.now()}-${current.length}`,
-                    conversation_id: conversationId,
-                    role: 'assistant',
-                    content,
-                    reasoning: reasoning || '',
-                    tool_call_id: null,
-                    stats: toolCalls.length > 0 ? { tool_calls: toolCalls } : {},
-                    created_at: Date.now(),
-                  } as ChatMessage,
-                ]);
-              }
-              setRunLive({ content: '', reasoning: '' });
-            },
-            onApprovalRequested: (request) => {
-              pendingApprovals.set(request.approvalId, {
-                tool: request.tool,
-                summary: request.summary,
-              });
-              /*
-                **The approval row must be a tool-call row, not a plain tool result.**
-
-                It used to be `role: 'tool'` with the request JSON in `content`.
-                `MessageRow` routes every `role: 'tool'` message to
-                `ToolResultBlock` — a read-only `<details>` — while the
-                Allow/Deny buttons live in `ToolCallBlock`, which renders only
-                when `stats.tool_calls` is non-empty. The row had no `stats`, so
-                no button was ever drawn, `approveToolCall`/`denyToolCall` were
-                unreachable, and `pendingApprovals` was written and never read.
-
-                Net effect (measured by tracing, 2026-12-08): every project-mode
-                write or command parked for the backend's 600 s timeout and was
-                then auto-denied, with a raw JSON blob on screen.
-
-                So the request is published as a **tool call** whose `arguments`
-                carry the `awaitingApproval` marker `parseProjectApproval` already
-                looks for. That makes the existing card, the three decisions and
-                the existing resolve path all work without a second UI.
-              */
-              setMessages((current) => [
-                ...current,
-                {
-                  id: `agent-approval-${request.approvalId}`,
+          onEvent: (event) =>
+            dispatchRunEvent(event as unknown as Record<string, unknown> & { type: string }, {
+              onDelta: (kind, text) => {
+                if (kind === 'reasoning') reasoningBuffer += text;
+                else buffer += text;
+                if (isForeground()) setRunLive({ content: buffer, reasoning: reasoningBuffer });
+              },
+              onAssistant: (content, reasoning, toolCalls) => {
+                buffer = content;
+                reasoningBuffer = reasoning;
+                const prevList = convMessagesRef.current.get(conversationId) ?? [];
+                const row = {
+                  id: `agent-reply-${Date.now()}-${prevList.length}`,
                   conversation_id: conversationId,
                   role: 'assistant',
-                  content: '',
-                  reasoning: '',
+                  content,
+                  reasoning: reasoning || '',
                   tool_call_id: null,
-                  stats: {
-                    // UI-only approval preview: toRunMessages skips this row so the
-                    // next run never replays the synthetic approval call as a real
-                    // tool call. The persisted assistant row carries the real calls.
-                    approvalPreview: true,
-                    tool_calls: [
-                      {
-                        id: `agent-approval-${request.approvalId}`,
-                        type: 'function',
-                        function: {
-                          name: request.tool,
-                          arguments: JSON.stringify({
-                            awaitingApproval: true,
-                            approvalId: request.approvalId,
-                            summary: request.summary,
-                            arguments: request.arguments,
-                            risk: request.risk,
-                          }),
-                        },
-                      },
-                    ],
-                  },
+                  stats: toolCalls.length > 0 ? { tool_calls: toolCalls } : {},
                   created_at: Date.now(),
                   attachments: [],
-                } as ChatMessage,
-              ]);
-            },
-            onPlanProposed: (plan) => {
-              /*
-                Render the plan as its own transcript row, keyed by the run id so a
-                later `plan_updated` (or a reload of the latest plan) replaces this
-                row instead of adding a second card.
-
-                `role: 'assistant'` with a structured block would need a new message
-                kind the store does not have; a `tool` row is the closest existing
-                shape and renders through the same card path. The JSON in `content`
-                is rebuilt from the persisted latest plan on reload, with the same
-                stable id and fields as this live row. The step list is what the
-                user actually approves, so it is stored as data rather than prose.
-              */
-              setMessages((current) =>
-                upsertPlanMessage(
-                  current,
-                  {
+                } as ChatMessage;
+                const nextList = [...prevList, row];
+                convMessagesRef.current.set(conversationId, nextList);
+                if (isForeground()) setMessages(nextList);
+                if (isForeground()) setRunLive({ content: '', reasoning: '' });
+              },
+              onApprovalRequested: (request) => {
+                // Server run approvals live ONLY in runApprovals (never fake transcript rows).
+                setRunApprovals((prev) =>
+                  upsertRunApprovalItem(prev, {
+                    approvalId: request.approvalId,
                     runId,
-                    goal: plan.goal,
-                    steps: plan.steps,
-                    status: plan.status,
-                    done: plan.done,
-                    total: plan.total,
-                    updatedAt: Date.now(),
-                  },
-                  conversationId,
-                ),
-              );
-            },
-            onPlanUpdated: (plan) => {
-              // Same run id ⇒ same row: progress replaces the proposed plan in
-              // place, keeping the transcript's user/assistant/tool order intact.
-              setMessages((current) =>
-                upsertPlanMessage(
-                  current,
-                  {
-                    runId,
-                    goal: plan.goal,
-                    steps: plan.steps,
-                    status: plan.status,
-                    done: plan.done,
-                    total: plan.total,
-                    updatedAt: Date.now(),
-                  },
-                  conversationId,
-                ),
-              );
-            },
-            onToolResult: (result) => {
-              /*
-                Append/update the paired tool row for this call. A live run used to
-                have no `role: 'tool'` row at all — the old code only searched for an
-                existing row whose content mentioned the call id — so the result was
-                invisible until a reload and absent from the next run's messages.
-                The row uses the same `tool_call_id` + `stats.ok` shape the database
-                reload produces, so the live card and the reloaded card match.
-              */
-              setMessages((current) =>
-                upsertToolResultMessage(current, conversationId, {
-                  callId: result.callId,
-                  tool: result.tool,
-                  ok: result.ok,
-                  output: result.output,
-                  artifact: result.artifact,
-                }),
-              );
-            },
-            onToolDenied: (result) => {
-              // A denial is a failed, paired result too (the backend persists the
-              // same row); without it the card would never get its outcome live.
-              setMessages((current) =>
-                upsertToolResultMessage(current, conversationId, {
-                  callId: result.callId,
-                  tool: result.tool,
-                  ok: false,
-                  output: translate('chat.piBlocked'),
-                }),
-              );
-            },
-            onGap: () => {
-              // Events were trimmed before our cursor. Tell the user the transcript
-              // may be missing incremental output, but keep handling the retained
-              // approvals and plan updates that follow this frame.
-              toast.error(translate('chat.agentEventsGap'));
-            },
-            onModelLoading: (info) =>
-              setModelLoadNotice({ phase: 'loading', model: info.model }),
-            onModelLoaded: () => {
-              setModelLoadNotice(null);
-              // Residency just created or reused an instance; refresh the list
-              // so the page can see it without a reload.
-              void client.invalidateQueries({ queryKey: chatKeys.instances() });
-            },
-            onError: (message) => toast.error(localizeBackendError(message)),
-            /*
-              A retry is a status, not an error: the loop is waiting out a backoff
-              before trying again, and staying silent would look like a hang. The
-              toast is `info` rather than `error` because the attempt may succeed.
-            */
-            onRetry: (info) =>
-              toast.info(
-                translate('chat.agentRetrying', {
-                  attempt: info.attempt,
-                  seconds: info.delaySeconds,
-                }),
-              ),
-            onEnd: () => {
-              setActiveRunId(null);
-              setRunLive({ content: '', reasoning: '' });
-              setModelLoadNotice(null);
-              refreshAgentState(conversationId);
-            },
-          }),
-        onEnd: () => {
-          setActiveRunId(null);
-          setRunLive({ content: '', reasoning: '' });
-          setModelLoadNotice(null);
-          refreshAgentState(conversationId);
-        },
-        onTransportError: (message) => {
-          setActiveRunId(null);
-          setRunLive({ content: '', reasoning: '' });
-          setModelLoadNotice(null);
-          refreshAgentState(conversationId);
-          toast.error(localizeBackendError(message));
-        },
+                    tool: request.tool,
+                    summary: request.summary || request.tool,
+                    arguments: request.arguments,
+                    risk: request.risk,
+                    ...(request.callId ? { callId: request.callId } : {}),
+                    ...(request.preview ? { preview: request.preview } : {}),
+                    createdAt: Date.now(),
+                  }),
+                );
+              },
+              onPlanProposed: (plan) => {
+                if (isForeground()) {
+                  updateConvList(conversationId, (current) =>
+                    upsertPlanMessage(
+                      current,
+                      {
+                        runId,
+                        goal: plan.goal,
+                        steps: plan.steps,
+                        status: plan.status,
+                        done: plan.done,
+                        total: plan.total,
+                        updatedAt: Date.now(),
+                      },
+                      conversationId,
+                    ),
+                  );
+                }
+              },
+              onPlanUpdated: (plan) => {
+                if (isForeground()) {
+                  updateConvList(conversationId, (current) =>
+                    upsertPlanMessage(
+                      current,
+                      {
+                        runId,
+                        goal: plan.goal,
+                        steps: plan.steps,
+                        status: plan.status,
+                        done: plan.done,
+                        total: plan.total,
+                        updatedAt: Date.now(),
+                      },
+                      conversationId,
+                    ),
+                  );
+                }
+              },
+              onToolResult: (result) => {
+                if (result.callId) {
+                  setRunApprovals((prev) =>
+                    removeRunApprovals(prev, runId, (item) => item.callId === result.callId),
+                  );
+                }
+                if (isForeground()) {
+                  updateConvList(conversationId, (current) =>
+                    upsertToolResultMessage(current, conversationId, {
+                      callId: result.callId,
+                      tool: result.tool,
+                      ok: result.ok,
+                      output: result.output,
+                      artifact: result.artifact,
+                    }),
+                  );
+                }
+                scheduleHydrate();
+              },
+              onToolDenied: (result) => {
+                if (result.callId) {
+                  setRunApprovals((prev) =>
+                    removeRunApprovals(prev, runId, (item) => item.callId === result.callId),
+                  );
+                }
+                if (isForeground()) {
+                  updateConvList(conversationId, (current) =>
+                    upsertToolResultMessage(current, conversationId, {
+                      callId: result.callId,
+                      tool: result.tool,
+                      ok: false,
+                      output: translate('chat.piBlocked'),
+                    }),
+                  );
+                }
+                scheduleHydrate();
+              },
+              onGap: () => {
+                if (isForeground()) toast.error(translate('chat.agentEventsGap'));
+                void hydrateRunApprovals(runId);
+              },
+              onModelLoading: (info) => {
+                if (isForeground()) setModelLoadNotice({ phase: 'loading', model: info.model });
+              },
+              onModelLoaded: () => {
+                if (isForeground()) setModelLoadNotice(null);
+                void client.invalidateQueries({ queryKey: chatKeys.instances() });
+              },
+              onError: (message) => {
+                reportInlineError(conversationId, localizeBackendError(message));
+                if (isForeground()) toast.error(localizeBackendError(message));
+              },
+              onRetry: (info) => {
+                if (isForeground()) {
+                  toast.info(
+                    translate('chat.agentRetrying', {
+                      attempt: info.attempt,
+                      seconds: info.delaySeconds,
+                    }),
+                  );
+                }
+              },
+              onEnd: (status) => settleRun(status),
+            }),
+          onEnd: (status) => settleRun(status),
+          onTransportError: (message) => {
+            void hydrateRunApprovals(runId).then((snap) => {
+              if (snap && snap.status === 'running') {
+                // Server run is still alive; keep its Stop button and approvals visible.
+                reportInlineError(conversationId, localizeBackendError(message));
+                if (isForeground()) toast.error(localizeBackendError(message));
+                return;
+              }
+              settleRun(snap?.status ?? 'failed');
+              const reason = snap?.error
+                ? localizeBackendError(String(snap.error))
+                : localizeBackendError(message);
+              reportInlineError(conversationId, reason);
+              if (isForeground()) toast.error(localizeBackendError(message));
+            });
+          },
+          onReconnect: () => {
+            void hydrateRunApprovals(runId);
+          },
         },
         { after },
       );
+      detachStream = typeof rawDetach === 'function' ? rawDetach : () => {};
 
-      activeRunDetach.current = detach;
-      return detach;
+      subscriptionsRef.current.add(detachStream);
+      if (isForeground()) {
+        activeRunDetach.current?.();
+        activeRunDetach.current = detachStream;
+        attachedViewRunId.current = runId;
+      }
+      void hydrateRunApprovals(runId);
+      return detachStream;
     },
-    [client, refreshAgentState],
+    [client, hydrateRunApprovals, refreshAgentState, reportInlineError, setRunIdForConversation, updateConvList],
   );
 
-  /*
-    **Re-attach to a run this page did not start.**
-
-    `subscribeToRun` is cursor-based, so the same call serves "I just started this" and
-    "I reloaded while it was running". After a reload the transcript and latest plan
-    already came from the database, so the stream attaches at the summary's
-    `last_seq`: replaying from 0 would duplicate every rendered turn and, once the
-    server has trimmed its 400-event log, produce a spurious gap notice.
-
-    Only the newest live run is attached and the previous subscription is detached
-    first — one conversation has at most one run (`_running_for_conversation`), so a
-    second subscription would render the same deltas twice.
-  */
   const attachExistingRun = useCallback(
     async (conversationId: string): Promise<void> => {
-      if (activeRunId) return; // already attached
       try {
         const { runs } = await agentApi.list({ conversationId, activeOnly: true });
+        if (activeIdRef.current !== conversationId) return;
         const live = runs.find((run) => run.status === 'running');
-        if (!live) return;
+        if (!live) {
+          if (runIdsByConvRef.current[conversationId]) {
+            setRunIdForConversation(conversationId, null);
+          }
+          return;
+        }
+        if (attachedViewRunId.current === live.id && activeRunDetach.current) {
+          void hydrateRunApprovals(live.id);
+          return;
+        }
         activeRunDetach.current?.();
-        setActiveRunId(live.id);
+        activeRunDetach.current = null;
+        attachedViewRunId.current = null;
+        setRunIdForConversation(conversationId, live.id);
         setRunLive({ content: '', reasoning: '' });
+        if (Array.isArray(live.pending_approvals)) {
+          setRunApprovals((prev) =>
+            replaceRunApprovalItems(prev, live.id, live.pending_approvals ?? []),
+          );
+        }
         subscribeToRun(live.id, conversationId, live.last_seq);
       } catch {
-        // Re-attaching is a convenience: a failure here must not turn "open a
-        // conversation" into an error toast. The run is still visible in history.
+        // Re-attaching is a convenience; a failed read never breaks the transcript.
       }
     },
-    [activeRunId, subscribeToRun],
+    [hydrateRunApprovals, setRunIdForConversation, subscribeToRun],
   );
   attachRunRef.current = attachExistingRun;
 
   const startProjectRun = useCallback(
-    async (conversationId: string, history: ChatMessage[]): Promise<void> => {
-      /*
-        The run targets the conversation's explicit model binding when present.
-        A matching running instance is named only when it really is that model;
-        otherwise `instance_id` is omitted and the backend residency worker loads
-        the bound model on demand. Without a binding the legacy instance-only
-        shape is kept.
-      */
-      if (!toolRoot) {
+    async (
+      conversationId: string,
+      history: ChatMessage[],
+      turnContext?: TurnContext,
+    ): Promise<void> => {
+      const root = turnContext?.toolRoot !== undefined ? turnContext.toolRoot : toolRoot;
+      const s = turnContext?.settings ?? settings;
+      const inst = turnContext?.instance !== undefined ? turnContext.instance : runningInstance;
+      if (!root) {
         toast.error(translate('chat.newChatNeedsInstance'));
+        reportInlineError(conversationId, translate('chat.newChatNeedsInstance'));
         return;
       }
       const target = selectAgentRunTarget({
-        binding: { model: settings.model, modelKey: settings.modelKey },
-        activeInstance,
+        binding: { model: s.model, modelKey: s.modelKey },
+        activeInstance: inst,
       });
       if (!target) {
         toast.error(translate('chat.agentNeedsModel'));
+        reportInlineError(conversationId, translate('chat.agentNeedsModel'));
         return;
       }
 
@@ -1210,71 +1478,55 @@ export function ChatPage() {
           ...(target.instanceId ? { instanceId: target.instanceId } : {}),
           ...(target.model ? { model: target.model } : {}),
           ...(target.modelKey ? { modelKey: target.modelKey } : {}),
-          root: toolRoot,
+          root,
           messages: toRunMessages(history),
-          params: settings.params,
-          // The conversation's own prompt; the loop merges it with the global /
-          // skill / memory / knowledge sources on the server.
-          systemPrompt: settings.systemPrompt,
-          mcpServerIds: Array.isArray(settings.params.enabled_mcp_servers)
-            ? (settings.params.enabled_mcp_servers as string[]).filter(
+          params: s.params,
+          systemPrompt: s.systemPrompt,
+          mcpServerIds: Array.isArray(s.params.enabled_mcp_servers)
+            ? (s.params.enabled_mcp_servers as string[]).filter(
                 (item) => typeof item === 'string',
               )
             : undefined,
           permissionLevel,
-          /*
-            The same context sources the chat path sends (`streamTurn` above). The
-            server resolves knowledge/memory/skill/thinking injection and the
-            authoritative tool allow-list from these fields plus the conversation
-            record; the client never builds `allowed_tools` itself.
-          */
-          knowledgeBaseIds: settings.knowledgeBaseIds,
-          memory: settings.params.memory === true,
+          knowledgeBaseIds: s.knowledgeBaseIds,
+          memory: s.params.memory === true,
           memoryScope:
-            typeof settings.params.memory_scope === 'string'
-              ? settings.params.memory_scope
-              : undefined,
-          skillId:
-            typeof settings.params.skill_id === 'string' ? settings.params.skill_id : null,
-          thinking: settings.thinking,
+            typeof s.params.memory_scope === 'string' ? s.params.memory_scope : undefined,
+          skillId: typeof s.params.skill_id === 'string' ? s.params.skill_id : null,
+          thinking: s.thinking,
         });
         runId = started.run_id;
       } catch (error) {
-        toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+        const message = localizeBackendError(error instanceof Error ? error.message : error);
+        reportInlineError(conversationId, message);
+        toast.error(message);
         return;
       }
 
-      setActiveRunId(runId);
+      setRunIdForConversation(conversationId, runId);
       setResumableRun(null);
       void client.invalidateQueries({ queryKey: agentKeys.runs(conversationId) });
 
-      /*
-        The streamed text accumulates locally and is flushed as one bubble. The
-        loop also emits a complete `assistant_message`; when it arrives it replaces
-        the buffer, so a lost delta (transport hiccup) cannot leave the page showing
-        less than the run actually produced.
-      */
-      subscribeToRun(runId, conversationId);
+      if (activeIdRef.current === conversationId) {
+        activeRunDetach.current?.();
+        activeRunDetach.current = null;
+        attachedViewRunId.current = null;
+        setRunLive({ content: '', reasoning: '' });
+        subscribeToRun(runId, conversationId, 0);
+      }
     },
     [
-      activeInstance,
       client,
-      settings.model,
-      settings.modelKey,
-      toolRoot,
-      settings.knowledgeBaseIds,
-      settings.params,
-      settings.systemPrompt,
-      settings.thinking,
       permissionLevel,
-      // The subscriber owns the event mapping; without it in the list this callback
-      // keeps a stale one and a second run in the same page session would render
-      // through the first render's closures.
+      reportInlineError,
+      runningInstance,
+      setRunIdForConversation,
+      settings,
       subscribeToRun,
+      toolRoot,
     ],
   );
 
-  /** Manually clear the artifact cache after the user confirmed the dialog. */
   const clearAgentCache = useCallback(async (): Promise<boolean> => {
     if (clearingCache || cacheClearInFlight.current) return false;
     cacheClearInFlight.current = true;
@@ -1302,11 +1554,6 @@ export function ChatPage() {
     }
   }, [clearingCache, client]);
 
-  /**
-   * Resume the latest failed run as a new run and attach through the same
-   * cursor-based subscription every other run uses. No local run id is invented
-   * on failure; the banner simply stays available for a retry.
-   */
   const resumeRun = useCallback(async () => {
     if (!resumableRun || resumingRunId !== null || activeRunId !== null) return;
     const run = resumableRun;
@@ -1315,9 +1562,11 @@ export function ChatPage() {
       const resumed = await agentApi.resume(run.id);
       setResumableRun(null);
       setModelLoadNotice(null);
-      setActiveRunId(resumed.run_id);
-      setRunLive({ content: '', reasoning: '' });
-      subscribeToRun(resumed.run_id, run.conversation_id);
+      setRunIdForConversation(run.conversation_id, resumed.run_id);
+      if (activeIdRef.current === run.conversation_id) {
+        setRunLive({ content: '', reasoning: '' });
+        subscribeToRun(resumed.run_id, run.conversation_id);
+      }
       void client.invalidateQueries({ queryKey: agentKeys.runs(run.conversation_id) });
       void client.invalidateQueries({ queryKey: agentKeys.notifications() });
     } catch (error) {
@@ -1326,48 +1575,28 @@ export function ChatPage() {
     } finally {
       setResumingRunId(null);
     }
-  }, [activeRunId, client, resumableRun, resumingRunId, subscribeToRun]);
-
-  /*
-    Self-reference for the auto-run continuation. `streamTurn` is a `useCallback`
-    and cannot close over itself; the ref is refreshed after every render, and
-    every continuation call happens after at least one `await`, so it always
-    reads the identity of the render that owns the current settings.
-  */
-  const streamTurnRef = useRef(streamTurn);
-  useEffect(() => {
-    streamTurnRef.current = streamTurn;
-  }, [streamTurn]);
+  }, [activeRunId, client, resumableRun, resumingRunId, setRunIdForConversation, subscribeToRun]);
 
   const send = useCallback(
-    /**
-     * Send one turn.
-     *
-     * `explicitText` exists for the **queue drain**, and its absence was a silent
-     * data-loss bug (found by audit, 2026-11-29): `send` is a closure over the
-     * `draft` of the render that created it, so the drain's
-     * `setDraft(next.text); await send(...)` re-read the *previous* value — the one
-     * the last turn had already cleared to `''`. The queued message went out with
-     * its attachments only, an empty `role: "user"` row was persisted, and nothing
-     * reported an error.
-     *
-     * A caller that already holds the text passes it here instead of relying on
-     * state that has not rendered yet.
-     */
     async (
       attachments: Parameters<typeof run>[0]['attachments'],
       explicitText?: string,
     ) => {
-      // Plain chats still need a running local instance. A project (Agent)
-      // conversation may instead rely on its explicit model binding, which the
-      // backend acquires through residency; only "no binding at all" is an error.
-      if (!activeInstance) {
-        const agentContext =
-          Boolean(activeId) && runsAsAgent({ projectId: settings.projectId, toolRoot });
-        if (!agentContext || !agentModelReady) {
-          toast.error(
-            translate(agentContext ? 'chat.agentNeedsModel' : 'chat.newChatNeedsInstance'),
-          );
+      const agentContext = runsAsAgent({ projectId: settings.projectId, toolRoot });
+      // Dead-instance guard: block BEFORE persisting the user row so a non-running
+      // instance never swallows a user message with a fake ready state.
+      if (!runningInstance) {
+        if (agentContext) {
+          if (!agentModelReady) {
+            const message = translate('chat.agentNeedsModel');
+            reportInlineError(activeId, message);
+            toast.error(message);
+            return;
+          }
+        } else {
+          const message = translate('chat.instanceNotRunning');
+          reportInlineError(activeId, message);
+          toast.error(message);
           return;
         }
       }
@@ -1377,12 +1606,12 @@ export function ChatPage() {
         const created = await createConversation();
         if (!created) return;
         conversationId = created.id;
+        activeIdRef.current = created.id;
       }
 
       const text = (explicitText ?? draft).trim();
       setDraft('');
 
-      // Persist the user turn first so a crash mid-stream keeps the question.
       let userMessage: ChatMessage;
       try {
         userMessage = await chatsApi.appendMessage(conversationId, {
@@ -1398,206 +1627,266 @@ export function ChatPage() {
             : {}),
         });
       } catch (error) {
-        toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+        const message = localizeBackendError(error instanceof Error ? error.message : error);
+        reportInlineError(conversationId, message);
+        toast.error(message);
         setDraft(text);
         return;
       }
-      setMessages((current) => [...current, userMessage]);
+      dismissInlineError(conversationId);
+      const nextHistory = updateConvList(conversationId, (current) =>
+        appendUniqueMessage(current, userMessage),
+      );
 
-      /*
-        **Project conversations run on the Agent loop** (2026-12-06).
-
-        This is the product's mode switch, not an optimisation: a conversation
-        inside a project with a working folder is the "Agent workbench" half —
-        24 turns, plans, approval cards, turns persisted by the loop. An ungrouped
-        conversation stays a chatbox: one streamed reply, no run budget.
-
-        `runsAsAgent` owns the predicate (`ui/src/features/chat/projectRun.ts`) so
-        this call site cannot disagree with any future one.
-
-        **Attachments are refused here rather than silently dropped.** The run route
-        takes text-only messages (`api/agent.py` rejects non-string content), so a
-        project chat with an image would reach the model without it — the model
-        would answer about a picture it never saw. Saying so is the lesser defect.
-      */
       if (runsAsAgent({ projectId: settings.projectId, toolRoot })) {
         if (attachments.length > 0) {
           toast.error(translate('chat.agentAttachmentsUnsupported'));
           return;
         }
-        return startProjectRun(conversationId, [...messages, userMessage]);
+        return startProjectRun(conversationId, nextHistory);
       }
 
-      // Attachments travel with this turn only: they are already inside the user
-      // message the model receives, so the stream request carries none of its own.
-      return streamTurn(conversationId, [...messages, userMessage]);
+      return streamTurn(conversationId, nextHistory);
     },
     [
       activeId,
-      activeInstance,
       agentModelReady,
       createConversation,
+      dismissInlineError,
       draft,
-      messages,
-      streamTurn,
+      reportInlineError,
+      runningInstance,
       settings.projectId,
-      toolRoot,
+      streamTurn,
       startProjectRun,
+      toolRoot,
+      updateConvList,
     ],
   );
 
-  /*
-    Hand `send` to the dictation callback declared above.
-
-    `send` takes `(attachments, explicitText)`; a dictation result has no
-    attachments, and passing the text explicitly is required — the closure would
-    otherwise read the pre-render `draft`, which is empty in continuous mode.
-  */
   sendDictatedTurnRef.current = async (text: string) => {
     await send([], text);
   };
 
-  /**
-   * Drain the queue once the current turn settles.
-   *
-   * Deliberately one message per pass: `send` appends to `messages`, so draining
-   * two in the same tick would build the second one's history from a stale
-   * transcript and lose the first answer. The `streaming` guard also covers the
-   * self-triggered re-run — `send` sets `streaming` synchronously, so the effect
-   * that fires after it will see `true` and stop.
-   */
+  /** Deliver a queued item into its OWN conversation, never the current activeId. */
+  const sendQueuedToConversation = useCallback(
+    async (targetConversationId: string, item: QueuedTurnItem): Promise<void> => {
+      try {
+        const detail = await chatsApi.detail(targetConversationId);
+        const s = resolveChatSettings(detail);
+        const root = detail.tool_root ?? null;
+        const inst = instanceList.find((row) => row.status === 'running') ?? null;
+        const agentContext = runsAsAgent({ projectId: s.projectId, toolRoot: root });
+        if (!agentContext && !inst) {
+          const message = translate('chat.instanceNotRunning');
+          reportInlineError(targetConversationId, message);
+          toast.error(message);
+          return;
+        }
+        if (agentContext && !inst && !boundModelAvailable({ model: s.model })) {
+          reportInlineError(targetConversationId, translate('chat.agentNeedsModel'));
+          toast.error(translate('chat.agentNeedsModel'));
+          return;
+        }
+        if (agentContext && item.attachments.length > 0) {
+          toast.error(translate('chat.agentAttachmentsUnsupported'));
+          return;
+        }
+        const userMessage = await chatsApi.appendMessage(targetConversationId, {
+          role: 'user',
+          content: item.text,
+          ...(item.attachments.length
+            ? {
+                attachments: item.attachments.map((attachment) => ({
+                  name: attachment.name,
+                  content: attachment.content,
+                })),
+              }
+            : {}),
+        });
+        const base = convMessagesRef.current.get(targetConversationId) ?? detail.messages ?? [];
+        const nextHistory = updateConvList(targetConversationId, (current) => [
+          ...(current.length ? current : base),
+          ...(current.some((row) => row.id === userMessage.id) ? [] : [userMessage]),
+        ]);
+        if (runsAsAgent({ projectId: s.projectId, toolRoot: root })) {
+          await startProjectRun(targetConversationId, nextHistory, {
+            settings: s,
+            toolRoot: root,
+            instance: inst,
+          });
+          return;
+        }
+        await streamTurn(targetConversationId, nextHistory, MAX_AUTO_TOOL_EXECUTIONS, {
+          settings: s,
+          toolRoot: root,
+          instance: inst,
+        });
+      } catch (error) {
+        const message = localizeBackendError(error instanceof Error ? error.message : error);
+        reportInlineError(targetConversationId, message);
+        toast.error(message);
+      }
+    },
+    [instanceList, reportInlineError, startProjectRun, streamTurn, updateConvList],
+  );
+
+  const isConvBusy = useCallback((conversationId: string): boolean => {
+    return (
+      runningConvIdsRef.current.has(conversationId) ||
+      Boolean(runIdsByConvRef.current[conversationId])
+    );
+  }, []);
+
+  /*
+    Drain one queued item at a time to the conversation it was typed in. The
+    foreground branch keeps the explicit-text `send` path; a background item goes
+    through `sendQueuedToConversation` with its own stored conversationId.
+  */
+  const [queueDrainTick, setQueueDrainTick] = useState(0);
   useEffect(() => {
-    if (streaming || queued.length === 0) return;
-    const [next, ...rest] = queued;
-    setQueued(rest);
+    const order = activeId
+      ? [activeId, ...Object.keys(queuedByConv).filter((id) => id !== activeId)]
+      : Object.keys(queuedByConv);
+    const targetConvId = order.find(
+      (id) =>
+        Boolean(queuedByConv[id]?.length) &&
+        !isConvBusy(id) &&
+        !drainingQueueRef.current.has(id),
+    );
+    if (!targetConvId) return;
+    const list = queuedByConv[targetConvId] ?? [];
+    const [next, ...rest] = list;
     if (!next) return;
+    drainingQueueRef.current.add(targetConvId);
+    setQueuedByConv((current) => ({
+      ...current,
+      [targetConvId]: (current[targetConvId] ?? []).slice(1),
+    }));
     void (async () => {
-      // Pass the text explicitly: `setDraft` has not rendered yet, so `send` would
-      // otherwise read the stale closure value (see its `explicitText` note).
-      await send(next.attachments, next.text);
-      if (rest.length) {
-        toast.info(translate('chat.queuedToast', { count: rest.length }));
+      try {
+        if (targetConvId === activeIdRef.current) {
+          await send(next.attachments, next.text);
+        } else {
+          await sendQueuedToConversation(targetConvId, next);
+        }
+        if (rest.length) {
+          toast.info(translate('chat.queuedToast', { count: rest.length }));
+        }
+      } finally {
+        drainingQueueRef.current.delete(targetConvId);
+        setQueueDrainTick((tick) => tick + 1);
       }
     })();
-    // `send` is intentionally not a dependency: it changes identity on every
-    // draft/keystroke, and re-running this effect on that would dequeue early.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [streaming, queued]);
+  }, [activeId, queuedByConv, runningConvIds, runIdByConversation, queueDrainTick, isConvBusy]);
 
-  /**
-   * Run one tool call after the user pressed "Allow" in the transcript.
-   *
-   * Separate from `send` because the flow happens on a human timescale: the user
-   * may read the arguments, switch conversations, and come back. The result is
-   * persisted as a `role: "tool"` message so it survives a reload and stays
-   * pairable with its call id.
-   *
-   * **This is the only path that executes a chat tool.** 2.0 ran every requested
-   * call inline right after the reply, which made the approval bar decoration: a
-   * model could read any file in the authorized folder without a human seeing the
-   * call. Audit finding H5, 2026-11-23.
-   *
-   * The root gate is **per tool class**, not blanket: only the path tools need
-   * the authorized folder (the executor's own pre-flight refuses them without
-   * one). Web, memory, thinking and MCP calls are scoped by their own gates —
-   * refusing them here would make an MCP call unapprovable in a conversation
-   * that never authorized a folder.
-   */
-  /*
-    Turn a run approval card back into the decision the worker thread is waiting for.
-
-    The card's content is the JSON `startProjectRun` wrote (`{awaitingApproval,
-    approvalId, …}`), so the page can tell a run approval from an ordinary tool call
-    without a second store. Returns null for anything that is not a project approval,
-    which is how the chat path stays unchanged.
-  */
-  const parseProjectApproval = useCallback(
-    (call: ChatToolCall): { approvalId: string } | null => {
-      const raw = call.function?.arguments;
-      if (typeof raw !== 'string' || !raw.includes('awaitingApproval')) return null;
+  /** Server-run batch decision: ONLY talks to the server run approval route. */
+  const decideRunApprovals = useCallback(
+    async (decisions: RunApprovalDecisionInput[]) => {
+      const targetRunId = activeId ? (runIdsByConvRef.current[activeId] ?? null) : null;
+      if (!targetRunId || decisions.length === 0) return;
+      if (approvalBatchLockRef.current) return;
+      approvalBatchLockRef.current = targetRunId;
+      setApprovalBusyRunId(targetRunId);
       try {
-        const parsed = JSON.parse(raw) as { awaitingApproval?: boolean; approvalId?: string };
-        if (parsed.awaitingApproval && typeof parsed.approvalId === 'string') {
-          return { approvalId: parsed.approvalId };
+        const response = await agentApi.approveBatch(targetRunId, decisions);
+        const results = Array.isArray(response?.results) ? response.results : [];
+        const byId = new Map(results.map((item) => [item.approval_id, item]));
+        const resolvedIds = new Set<string>();
+        let fallbackToast = false;
+        let unresolvedCount = 0;
+        for (const decision of decisions) {
+          const result = byId.get(decision.approval_id);
+          if (result?.resolved === true) {
+            resolvedIds.add(decision.approval_id);
+            if (
+              decision.decision === 'allow_session' &&
+              result.applied_decision === 'allow_once'
+            ) {
+              fallbackToast = true;
+            }
+          } else {
+            unresolvedCount += 1;
+          }
         }
-      } catch {
-        return null;
+        if (resolvedIds.size > 0) {
+          setRunApprovals((prev) =>
+            removeRunApprovals(prev, targetRunId, (item) => resolvedIds.has(item.approvalId)),
+          );
+        }
+        if (fallbackToast) toast.info(translate('chat.toolAllowSessionFallback'));
+        if (unresolvedCount > 0) {
+          toast.warning(translate('chat.runApprovalUnresolved', { count: unresolvedCount }));
+          await hydrateRunApprovals(targetRunId);
+        }
+              } catch (error) {
+                // Fallback for a single decision against a server without batch support.
+                if (decisions.length === 1 && decisions[0]) {
+                  const single = decisions[0];
+                  try {
+                    const one = await agentApi.approve(
+                      targetRunId,
+                      single.approval_id,
+                      single.decision,
+                    );
+                    if (one && (one as { resolved?: boolean }).resolved !== false) {
+                      setRunApprovals((prev) =>
+                        removeRunApprovals(
+                          prev,
+                          targetRunId,
+                          (item) => item.approvalId === single.approval_id,
+                        ),
+                      );
+                      if (
+                        single.decision === 'allow_session' &&
+                        (one as { applied_decision?: string }).applied_decision === 'allow_once'
+                      ) {
+                        toast.info(translate('chat.toolAllowSessionFallback'));
+                      }
+                      return;
+                    }
+                  } catch {
+                    // Report the original batch failure below.
+                  }
+                }
+                const message = localizeBackendError(error instanceof Error ? error.message : error);
+                toast.error(message);
+                await hydrateRunApprovals(targetRunId);
+              } finally {
+        approvalBatchLockRef.current = null;
+        setApprovalBusyRunId((current) => (current === targetRunId ? null : current));
       }
-      return null;
     },
-    [],
+    [activeId, hydrateRunApprovals],
   );
 
-  const resolveProjectApproval = useCallback(
-    async (approvalId: string, decision: 'allow_once' | 'allow_session' | 'deny') => {
-      if (!activeRunId) return;
-      try {
-        await agentApi.approve(activeRunId, approvalId, decision);
-      } catch (error) {
-        toast.error(localizeBackendError(error instanceof Error ? error.message : error));
-      }
-    },
-    [activeRunId],
-  );
-
+  /** Lightweight path ONLY: run one approved call, continue only when all paired. */
   const approveToolCall = useCallback(
     async (call: ChatToolCall) => {
-      /*
-        **A project run's approval is answered on the run, not executed here**
-        (2026-12-06).
-
-        The run's approval card carries the `approval_id` inside its tool-call
-        `arguments` (see `onApprovalRequested`), and the decision must travel to the
-        worker thread that is parked waiting for it. Executing the tool in the page
-        would run it twice — once here, once when the loop resumes.
-      */
-      const projectApproval = parseProjectApproval(call);
-      if (projectApproval) {
-        await resolveProjectApproval(projectApproval.approvalId, 'allow_once');
-        return;
-      }
       if (!activeId) return;
+      if (runIdsByConvRef.current[activeId]) return; // server runs use RunApprovalPanel
       if (CHAT_TOOLS_NEEDING_ROOT.has(call.function?.name ?? '') && !toolRoot) {
         toast.error(translate('chat.toolNoRoot'));
         return;
       }
-      const nextMessages = await executeAndPersistToolCall(activeId, messages, call);
-      // Keep the answer going: the model asked for this result in order to
-      // continue, and making the user press send again reads as "approve did
-      // nothing".
-      await streamTurn(activeId, nextMessages);
+      const base = convMessagesRef.current.get(activeId) ?? messages;
+      const nextMessages = await executeAndPersistToolCall(activeId, base, call, {
+        toolRoot,
+        params: settings.params,
+      });
+      await maybeContinueTurn(activeId, nextMessages);
     },
-    [
-      activeId,
-      executeAndPersistToolCall,
-      messages,
-      streamTurn,
-      toolRoot,
-      // Both are needed: the first classifies the card, the second sends the
-      // decision. Leaving either out keeps the callback from the render that
-      // created it, so an approval after a run restart would target the old run id.
-      parseProjectApproval,
-      resolveProjectApproval,
-    ],
+    [activeId, executeAndPersistToolCall, maybeContinueTurn, messages, settings.params, toolRoot],
   );
 
-  /**
-   * The third decision: "always allow this tool for this session".
-   *
-   * Grants the **tool** (by name) for the rest of this in-memory session —
-   * subsequent calls skip the approval card and auto-execute inside
-   * `streamTurn` — and then runs this call now, exactly like "Allow": the user
-   * who pressed it asked for the call to proceed, not merely to be remembered.
-   */
+  /** Lightweight session grant: update ref first (no stale closure), narrow scope. */
   const allowToolForSession = useCallback(
     async (call: ChatToolCall) => {
       const name = call.function?.name ?? '';
-      if (!name || !canSessionAllowTool(name)) return;
-      setSessionAllowedTools((current) => {
-        const next = new Set(current);
-        next.add(name);
-        return next;
-      });
+      if (!canSessionAllowTool(name)) return;
+      sessionAllowedRef.current.add(name);
+      setSessionAllowedTools(new Set(sessionAllowedRef.current));
       await approveToolCall(call);
     },
     [approveToolCall, canSessionAllowTool],
@@ -1681,40 +1970,38 @@ export function ChatPage() {
     [activeId, loadConversation],
   );
 
-  /** A denial is persisted too, so the model can choose another approach. */
+  /** Lightweight denial: persist a paired denied tool row, then maybe continue. */
   const denyToolCall = useCallback(
     async (call: ChatToolCall) => {
-      // A project run's denial is a decision on the run, same as approval: the
-      // worker thread is parked and must be told, or the run waits forever.
-      const projectApproval = parseProjectApproval(call);
-      if (projectApproval) {
-        await resolveProjectApproval(projectApproval.approvalId, 'deny');
-        return;
-      }
       if (!activeId || !call.id) return;
-      const content = translate('chat.toolDeniedResult');
-      setToolResults((current) => ({ ...current, [call.id]: { ok: false, content } }));
-      let nextMessages = messages;
-      try {
-        const saved = await chatsApi.appendMessage(activeId, {
-          role: 'tool',
-          content,
-          tool_call_id: call.id,
-          // A denial is a failed call, and the persisted row has to say so or a
-          // reload paints it green. See the note on the execution path above.
-          stats: { ok: false },
-        });
-        nextMessages = [...messages, saved];
-        setMessages(nextMessages);
-      } catch (error) {
-        toast.error(localizeBackendError(error instanceof Error ? error.message : error));
-      }
-      await streamTurn(activeId, nextMessages);
+      if (runIdsByConvRef.current[activeId]) return; // server runs use RunApprovalPanel
+      const payload = JSON.stringify({
+        denied: true,
+        reason: 'the user denied this call',
+        instruction:
+          'This action was denied by the user and was NOT executed. Tell the user honestly that it did not run; never claim a file was created, modified, or a command ran.',
+      });
+      const base = convMessagesRef.current.get(activeId) ?? messages;
+      const nextMessages = await appendToolRowOnce(
+        activeId,
+        base,
+        call.id,
+        payload,
+        false,
+        { denied: true },
+      );
+      setToolResults((current) => ({
+        ...current,
+        [call.id]: { ok: false, content: translate('chat.toolDeniedResult') },
+      }));
+      await maybeContinueTurn(activeId, nextMessages);
     },
-    [activeId, messages, streamTurn, parseProjectApproval, resolveProjectApproval],
+    [activeId, appendToolRowOnce, maybeContinueTurn, messages],
   );
 
-  const abort = useCallback(() => stop(), [stop]);
+  const abort = useCallback(() => {
+    stop(activeId ?? undefined);
+  }, [activeId, stop]);
 
   /*
     The composer's pill row. Built here because every prop is page state: the
@@ -2010,11 +2297,13 @@ export function ChatPage() {
                   reasoning: runLive.reasoning,
                   toolCalls: [],
                 }
-              : live
+              : !liveConversationId || liveConversationId === activeId
+                ? live
+                : { ...live, content: '', reasoning: '', toolCalls: [] }
           }
-          streaming={streaming || activeRunId !== null}
+          streaming={Boolean(activeId && (runningConvIds.has(activeId) || activeRunId !== null))}
           loading={loadingConversation}
-          instance={activeInstance}
+          instance={runningInstance}
           modelReady={composerModelReady}
           boundModelLabel={agentModelReady ? settings.model : null}
           reasoningMode={reasoningMode}
@@ -2076,17 +2365,32 @@ export function ChatPage() {
               not be sent until they pressed Stop.
             */
             const mode = config.data?.chat_queue_mode === 'steer' ? 'steer' : 'queue';
-            if (streaming) {
+            const convKey = activeId ?? NEW_CHAT_INLINE_KEY;
+            if (activeId && isConvBusy(activeId)) {
               if (mode === 'steer') {
-                abort();
+                if (runIdsByConvRef.current[activeId]) {
+                  // A server run owns its own loop: queue rather than kill it via SSE abort.
+                  setQueuedByConv((current) => {
+                    const list = current[convKey] ?? [];
+                    const item: QueuedTurnItem = { text: draft.trim(), attachments, conversationId: activeId };
+                    return list.length >= 8 ? current : { ...current, [convKey]: [...list, item] };
+                  });
+                  setDraft('');
+                  toast.info(translate('chat.queuedToast'));
+                  return;
+                }
+                stop(activeId);
                 await send(attachments);
                 return;
               }
-              setQueued((current) =>
-                current.length >= 8 ? current : [...current, { text: draft.trim(), attachments }],
-              );
+              setQueuedByConv((current) => {
+                const list = current[convKey] ?? [];
+                if (list.length >= 8) return current;
+                const item: QueuedTurnItem = { text: draft.trim(), attachments, conversationId: activeId };
+                return { ...current, [convKey]: [...list, item] };
+              });
               setDraft('');
-              toast.info(translate('chat.queuedToast', { count: queued.length + 1 }));
+              toast.info(translate('chat.queuedToast'));
               return;
             }
             await send(attachments);
@@ -2112,6 +2416,41 @@ export function ChatPage() {
               return;
             }
             abort();
+          }}
+          serverRunManaged={runsAsAgent({ projectId: settings.projectId, toolRoot }) || activeRunId !== null}
+          busyToolCallIds={toolBusyIds}
+          toolPreviews={turnToolPreviews}
+          runApprovalItems={activeRunApprovals}
+          runApprovalBusy={approvalBusyRunId !== null && approvalBusyRunId === activeRunId}
+          onRunApprovalDecide={(decisions) => void decideRunApprovals(decisions)}
+          onCancelRun={() => {
+            if (!activeRunId) return;
+            void agentApi.cancel(activeRunId).catch((error: unknown) =>
+              toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
+            );
+          }}
+          inlineError={
+            activeId
+              ? (inlineErrors[activeId] ?? null)
+              : (inlineErrors[NEW_CHAT_INLINE_KEY] ?? null)
+          }
+          onDismissInlineError={() => dismissInlineError(activeId)}
+          inlineErrorActionLabel={
+            (activeId ? inlineErrors[activeId] : inlineErrors[NEW_CHAT_INLINE_KEY]) ===
+            translate('chat.instanceNotRunning')
+              ? translate('chat.instanceNotRunningAction')
+              : undefined
+          }
+          onInlineErrorAction={
+            (activeId ? inlineErrors[activeId] : inlineErrors[NEW_CHAT_INLINE_KEY]) ===
+            translate('chat.instanceNotRunning')
+              ? () => navigate('serving')
+              : undefined
+          }
+          onRetryInlineError={() => {
+            dismissInlineError(activeId);
+            if (activeId) void regenerate();
+            else void send([], draft.trim() || undefined);
           }}
           composerRef={composerRef}
           /*

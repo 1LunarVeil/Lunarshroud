@@ -13,7 +13,14 @@ import {
   toggledEnabledMcpServers,
   toggledEnabledTools,
 } from '@/features/chat/toolSelection';
-import { ROOTLESS_TOOL_NAMES } from '@/lib/ported/chatTools';
+import { CHAT_TOOLS_NEEDING_ROOT } from '@/lib/ported/chatTools';
+import {
+  TOOL_GROUP_LABEL_KEYS,
+  TOOL_GROUP_ORDER,
+  toolDisplay,
+  toolUnavailableText,
+  type ToolGroup,
+} from '@/features/tools/toolLabels';
 
 /**
  * The composer's pill row: the chat input becomes the first-class surface for
@@ -152,7 +159,9 @@ function PopoverSection({ title }: { title: string }) {
 
 function CheckRow({
   label,
+  description,
   hint,
+  onHintClick,
   badge,
   checked,
   disabled = false,
@@ -160,7 +169,9 @@ function CheckRow({
   testId,
 }: {
   label: string;
+  description?: string;
   hint?: string;
+  onHintClick?: () => void;
   badge?: React.ReactNode;
   checked: boolean;
   disabled?: boolean;
@@ -171,7 +182,9 @@ function CheckRow({
     <label
       className={cn(
         'flex items-start gap-2 px-2.5 py-1.5',
-        disabled ? 'cursor-not-allowed' : 'cursor-pointer hover:bg-[var(--hover)]',
+        disabled
+          ? 'cursor-not-allowed opacity-70'
+          : 'cursor-pointer hover:bg-[var(--hover)]',
       )}
     >
       <input
@@ -180,21 +193,59 @@ function CheckRow({
         checked={checked}
         disabled={disabled}
         onChange={() => onToggle()}
-        className="mt-0.5 accent-[var(--accent)]"
+        className="mt-0.5 shrink-0 accent-[var(--accent)]"
       />
       <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1.5">
-          <span className="truncate text-[length:var(--text-xs)] text-[var(--text)]">{label}</span>
+        <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span className="text-[length:var(--text-xs)] text-[var(--text)]">{label}</span>
           {badge}
         </span>
-        {hint ? (
-          <span className="mt-0.5 block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-            {hint}
+        {description ? (
+          <span className="mt-0.5 block text-[length:var(--text-2xs)] leading-[var(--leading-relaxed)] text-[var(--text-secondary)]">
+            {description}
           </span>
+        ) : null}
+        {hint ? (
+          onHintClick ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                // Inside a <label>: never toggle the checkbox when following the hint.
+                event.preventDefault();
+                event.stopPropagation();
+                onHintClick();
+              }}
+              className="mt-0.5 block text-start text-[length:var(--text-2xs)] text-[var(--accent-text)] hover:underline"
+            >
+              {hint}
+            </button>
+          ) : (
+            <span className="mt-0.5 block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+              {hint}
+            </span>
+          )
         ) : null}
       </span>
     </label>
   );
+}
+
+/**
+ * Root-folder gate for the tools popover. Mirrors the tools whose execution
+ * actually resolves against the authorized folder — never `risk !== 'normal'`
+ * (which wrongly disabled `memory_*`, `web_*` and `sub_agent`).
+ */
+const ROOT_GATED_TOOL_NAMES: ReadonlySet<string> = new Set(
+  [...CHAT_TOOLS_NEEDING_ROOT, 'kb_manage'].filter((name) => name !== 'sub_agent'),
+);
+
+/** Exported pure predicate so tests can pin the popover's disable rule. */
+export function toolPopoverGate(
+  tool: { name: string; available: boolean },
+  hasRoot: boolean,
+): { disabled: boolean; needsRoot: boolean } {
+  const needsRoot = !hasRoot && ROOT_GATED_TOOL_NAMES.has(tool.name);
+  return { disabled: !tool.available || needsRoot, needsRoot };
 }
 
 function riskBadge(risk: string): React.ReactNode {
@@ -239,7 +290,27 @@ function ToolsPopoverBody({
   const names = builtins.map((item) => item.name);
   const { allChecked, checked } = builtinCheckedState(params, names);
   const navigate = useUiStore((state) => state.navigate);
+  const locale = useUiStore((state) => state.locale);
   const hasRoot = Boolean(String(toolRoot ?? '').trim());
+  const [filter, setFilter] = useState('');
+
+  const readyCount = builtins.filter(
+    (tool) => !toolPopoverGate(tool, hasRoot).disabled,
+  ).length;
+  const needle = filter.trim().toLowerCase();
+  const filteredBuiltins = needle
+    ? builtins.filter((tool) => {
+        const display = toolDisplay(tool.name, locale);
+        return [tool.name, display.nameZh, display.nameEn, display.descZh, display.descEn]
+          .join(' ')
+          .toLowerCase()
+          .includes(needle);
+      })
+    : builtins;
+  const groupedBuiltins = TOOL_GROUP_ORDER.map((group) => ({
+    group,
+    items: filteredBuiltins.filter((tool) => toolDisplay(tool.name, locale).group === group),
+  })).filter((entry) => entry.items.length > 0);
 
   return (
     <>
@@ -285,7 +356,7 @@ function ToolsPopoverBody({
           </button>
         ) : null}
       </div>
-      <div className="min-h-0 max-h-[min(24rem,50vh)] overflow-y-auto" data-testid="pill-tools-panel">
+      <div className="min-h-0 max-h-[min(28rem,60vh)] overflow-y-auto" data-testid="pill-tools-panel">
         <PopoverSection title={translate('chat.pillSectionBuiltins')} />
         {catalog.isLoading ? (
           <p className="flex items-center gap-1.5 px-2.5 py-2 text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
@@ -293,6 +364,23 @@ function ToolsPopoverBody({
             {translate('common.loading')}
           </p>
         ) : null}
+        <p className="px-2.5 pt-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+          {translate('chat.pillToolsUsableCount', {
+            total: builtins.length,
+            ready: readyCount,
+          })}
+        </p>
+        <div className="px-2.5 pt-1.5">
+          <input
+            type="search"
+            data-testid="pill-tools-filter"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            placeholder={translate('chat.pillToolsFilterPlaceholder')}
+            aria-label={translate('chat.pillToolsFilterPlaceholder')}
+            className="h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-2xs)] outline-none placeholder:text-[var(--text-tertiary)] focus-visible:border-[var(--border-focus)]"
+          />
+        </div>
         <CheckRow
           testId="pill-tools-all"
           label={translate('chat.pillMasterAll')}
@@ -303,45 +391,70 @@ function ToolsPopoverBody({
             void onPatchParams({ enabled_tools: null });
           }}
         />
-        {builtins.map((tool) => {
-          const writeOrCommand = tool.risk !== 'normal';
-          const needsRootButNone =
-            writeOrCommand && !hasRoot && !ROOTLESS_TOOL_NAMES.has(tool.name);
-          const disabled = !tool.available || needsRootButNone;
-          const hint = !tool.available
-            ? (tool.unavailable_reason ?? '')
-            : needsRootButNone
-              ? translate('chat.pillToolsNeedRoot')
-              : undefined;
-          return (
-            <CheckRow
-              key={tool.name}
-              testId={`pill-tool-${tool.name}`}
-              label={tool.name}
-              hint={hint}
-              badge={
-                <>
-                  {riskBadge(tool.risk)}
-                  <span className="shrink-0 text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
-                    {translate(
-                      tool.approval === 'every_call'
-                        ? 'tools.approval.every_call'
-                        : tool.approval === 'per_dial'
-                          ? 'tools.approval.per_dial'
-                          : 'tools.approval.never',
-                    )}
-                  </span>
-                </>
-              }
-              checked={checked.has(tool.name)}
-              disabled={disabled}
-              onToggle={() => {
-                const next = toggledEnabledTools(params, tool.name, !checked.has(tool.name), names);
-                void onPatchParams({ enabled_tools: next });
-              }}
-            />
-          );
-        })}
+        {groupedBuiltins.map(({ group, items }) => (
+          <div key={group}>
+            <p className="bg-[var(--surface-sunken)] px-2.5 py-0.5 text-[length:var(--text-2xs)] font-medium text-[var(--text-tertiary)]">
+              {translate(TOOL_GROUP_LABEL_KEYS[group])}
+            </p>
+            {items.map((tool) => {
+              const { disabled, needsRoot } = toolPopoverGate(tool, hasRoot);
+              const display = toolDisplay(tool.name, locale);
+              const hint = !tool.available
+                ? (toolUnavailableText(tool.unavailable_reason, locale) ||
+                  translate('tools.unavailable'))
+                : needsRoot
+                  ? translate('chat.pillToolsNeedRootAbove')
+                  : undefined;
+              return (
+                <CheckRow
+                  key={tool.name}
+                  testId={`pill-tool-${tool.name}`}
+                  label={display.name}
+                  description={`${display.desc} (${tool.name})`}
+                  hint={hint}
+                  onHintClick={needsRoot ? () => void onChooseToolRoot() : undefined}
+                  badge={
+                    <>
+                      {group === 'web' ? (
+                        <span className="shrink-0 rounded-[var(--radius-pill)] bg-[var(--surface-sunken)] px-1.5 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                          {translate(TOOL_GROUP_LABEL_KEYS[group as ToolGroup])}
+                        </span>
+                      ) : (
+                        riskBadge(tool.risk)
+                      )}
+                      <span className="shrink-0 text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
+                        {translate(
+                          tool.approval === 'every_call'
+                            ? 'tools.approval.every_call'
+                            : tool.approval === 'per_dial'
+                              ? 'tools.approval.per_dial'
+                              : 'tools.approval.never',
+                        )}
+                      </span>
+                    </>
+                  }
+                  // A greyed-out row never shows a blue checkmark: it cannot run now.
+                  checked={!disabled && checked.has(tool.name)}
+                  disabled={disabled}
+                  onToggle={() => {
+                    const next = toggledEnabledTools(
+                      params,
+                      tool.name,
+                      !checked.has(tool.name),
+                      names,
+                    );
+                    void onPatchParams({ enabled_tools: next });
+                  }}
+                />
+              );
+            })}
+          </div>
+        ))}
+        {builtins.length > 0 && groupedBuiltins.length === 0 ? (
+          <p className="px-2.5 py-3 text-center text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+            {translate('chat.pillToolsNoMatch')}
+          </p>
+        ) : null}
 
         <PopoverSection title={translate('chat.pillSectionMcp')} />
         {!mcpEnabled ? (
@@ -669,7 +782,11 @@ export function ComposerPills({
         >
           <Wrench size={14} aria-hidden="true" />
         </PillShell>
-        <PillPopover open={toolsOpen} panelRef={toolsPanelRef}>
+        <PillPopover
+          open={toolsOpen}
+          panelRef={toolsPanelRef}
+          width="w-[min(26rem,calc(100vw-2rem))]"
+        >
           <ToolsPopoverBody
             params={params}
             onPatchParams={onPatchParams}
@@ -708,9 +825,9 @@ export function ComposerPills({
         active={webSearchOn && webSearchAvailable}
         onClick={() => {
           if (!webSearchAvailable) {
-            // 不可用时点击跳到设置里的搜索分区（provider / 端点 / 密钥 / 总开关
-            // 都在 System 分区的联网搜索小节）。
-            openSettings('system');
+            // 不可用时跳到设置里的 Web search 分区（provider / 端点 / 密钥 / 总开关
+            // 都在 `search` tab，System 早已只放硬件与运行时）。
+            openSettings('search');
             return;
           }
           void onPatchParams({ web_search: !webSearchOn });

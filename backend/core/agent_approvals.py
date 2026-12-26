@@ -35,6 +35,11 @@ from typing import Any, Literal
 
 Decision = Literal["allow_once", "allow_session", "deny"]
 
+#: Directory-local routine file writes that a conversation-level ``allow_session``
+#: grant may cover across runs in the same conversation. Never includes commands,
+#: memory/KB mutations, network egress, MCP or sub-agents.
+CONVERSATION_WRITE_TOOLS = frozenset({"write_file", "edit_file", "create_directory"})
+
 # A pending decision older than this is denied automatically. Long enough for a
 # user to read a diff, short enough that an abandoned run does not hold a worker
 # thread indefinitely.
@@ -71,8 +76,9 @@ def approval_scope(preview: dict[str, Any]) -> str:
     argv = preview.get("argv")
     if isinstance(argv, list) and argv:
         # A command's identity includes its arguments: `npm test` and
-        # `npm publish` are different commands.
-        parts.append("argv=" + "\u0001".join(str(item) for item in argv).lower())
+        # `npm publish` are different commands. Preserve case: `--Config` and
+        # `--config` or case-sensitive script paths are not interchangeable.
+        parts.append("argv=" + "\u0001".join(str(item) for item in argv))
     server = str(preview.get("server") or "").strip().lower()
     mcp_tool = str(preview.get("mcp_tool") or "").strip().lower()
     if server or mcp_tool:
@@ -95,7 +101,7 @@ def approval_scope(preview: dict[str, Any]) -> str:
             rendered = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
         except (TypeError, ValueError):
             rendered = repr(arguments)
-        parts.append("args=" + rendered.lower())
+        parts.append("args=" + rendered)
     if not parts:
         # Nothing resolved: refuse to produce a shared, empty identity. Callers treat
         # an empty scope as "always ask" (see `register`), which is the safe default.
@@ -113,17 +119,24 @@ class ApprovalRequest:
     created_at: float
     decision: Decision | None = None
     decided_at: float | None = None
+    conversation_id: str | None = None
+    timed_out: bool = False
     _event: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
-        """Payload for the event stream. Never includes the decision event itself."""
+        """Payload for the event stream. Never includes the decision event itself.
+
+        ``arguments`` is always the real tool arguments at the top level (never
+        `preview.arguments`, which most previews do not carry).
+        """
         return {
             "approval_id": self.id,
             "run_id": self.run_id,
             "tool": self.tool,
-            "arguments": self.arguments,
+            "arguments": dict(self.arguments),
             "preview": self.preview,
             "created_at": self.created_at,
+            "conversation_id": self.conversation_id,
         }
 
 
@@ -142,6 +155,9 @@ class ApprovalRegistry:
         # Approvals the user allowed for the remainder of a run: run_id ->
         # {scope}, where the scope is tool name + resolved target.
         self._session_allow: dict[str, set[str]] = {}
+        # Conversation-wide routine directory write trust: conversation_id -> {tool}.
+        # Only `CONVERSATION_WRITE_TOOLS` with non-high risk enter this set.
+        self._conversation_allow: dict[str, set[str]] = {}
         self._timeout = timeout_seconds
 
     @staticmethod
@@ -168,6 +184,8 @@ class ApprovalRegistry:
         tool: str,
         arguments: dict[str, Any],
         preview: dict[str, Any],
+        *,
+        conversation_id: str | None = None,
     ) -> ApprovalRequest:
         request = ApprovalRequest(
             id="appr_" + uuid.uuid4().hex[:16],
@@ -176,6 +194,7 @@ class ApprovalRegistry:
             arguments=arguments,
             preview=preview,
             created_at=time.time(),
+            conversation_id=conversation_id,
         )
         with self._lock:
             self._pending[request.id] = request
@@ -183,30 +202,92 @@ class ApprovalRegistry:
 
     # -- resolution --------------------------------------------------------
 
-    def resolve(self, approval_id: str, decision: str) -> bool:
-        """Record a human decision. Returns False for an unknown or settled id.
+    def _can_conversation_trust(self, tool: str, preview: Any) -> bool:
+        return (
+            isinstance(preview, dict)
+            and tool in CONVERSATION_WRITE_TOOLS
+            and preview.get("risk") != "high"
+            and preview.get("ok") is not False
+            and bool(preview.get("path"))
+        )
 
-        A repeated decision is not an error the caller must handle: the UI may
-        double-submit, and the second click must not flip an answer.
+    def resolve_with_info(
+        self, approval_id: str, decision: str
+    ) -> dict[str, Any] | None:
+        """Resolve and report the *applied* decision and whether scope was remembered.
+
+        Returns ``None`` for an unknown or already-settled id (callers map that to
+        409). When ``allow_session`` cannot be remembered (no stable scope and not a
+        routine conversation write), it degrades honestly to ``allow_once`` with
+        ``scope_remembered=False`` instead of silently lying to the UI.
         """
         if decision not in ("allow_once", "allow_session", "deny"):
             raise ValueError("invalid decision")
         with self._lock:
             request = self._pending.get(approval_id)
             if request is None or request.decision is not None:
-                return False
-            request.decision = decision  # type: ignore[assignment]
-            request.decided_at = time.time()
+                return None
+            applied = decision
+            scope_remembered = False
             if decision == "allow_session":
-                if self._rememberable(request.preview):
+                exact_ok = self._rememberable(request.preview)
+                conv_ok = bool(request.conversation_id) and self._can_conversation_trust(
+                    request.tool, request.preview
+                )
+                if exact_ok:
                     self._session_allow.setdefault(request.run_id, set()).add(
                         self._scope_key(request.tool, request.preview)
                     )
-                else:
+                if conv_ok and request.conversation_id:
+                    self._conversation_allow.setdefault(
+                        request.conversation_id, set()
+                    ).add(request.tool)
+                scope_remembered = bool(exact_ok or conv_ok)
+                if not scope_remembered:
                     # Degrade to this call only rather than granting a name-wide pass.
-                    request.decision = "allow_once"
+                    applied = "allow_once"
+            request.decision = applied  # type: ignore[assignment]
+            request.decided_at = time.time()
         request._event.set()
-        return True
+        return {
+            "applied_decision": applied,
+            "scope_remembered": scope_remembered,
+        }
+
+    def resolve(self, approval_id: str, decision: str) -> bool:
+        """Record a human decision. Returns False for an unknown or settled id.
+
+        A repeated decision is not an error the caller must handle: the UI may
+        double-submit, and the second click must not flip an answer.
+        """
+        return self.resolve_with_info(approval_id, decision) is not None
+
+    def wait_with_info(
+        self, approval_id: str, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Block for the decision, distinguishing timeout from an explicit deny.
+
+        ``wait`` below keeps its historical `"deny"` return for callers that only
+        understand the Decision literal; the agent batch uses this richer result so
+        a user walking away is reported to the model as ``approval_timeout`` rather
+        than a deliberate refusal.
+        """
+        with self._lock:
+            request = self._pending.get(approval_id)
+        if request is None:
+            return {"decision": "deny", "timed_out": False}
+
+        effective = self._timeout
+        if timeout is not None:
+            effective = min(effective, max(0.0, float(timeout)))
+        request._event.wait(timeout=effective)
+        with self._lock:
+            decision = request.decision
+        if decision is not None:
+            request.timed_out = False
+            return {"decision": decision, "timed_out": False}
+        request.timed_out = True
+        return {"decision": "deny", "timed_out": True}
 
     def wait(self, approval_id: str, timeout: float | None = None) -> Decision:
         """Block until the decision arrives or the timeout expires.
@@ -215,18 +296,7 @@ class ApprovalRegistry:
         ``timeout`` is an upper bound supplied by a caller with a run deadline;
         it can shorten the registry's own approval timeout, never extend it.
         """
-        with self._lock:
-            request = self._pending.get(approval_id)
-        if request is None:
-            return "deny"
-
-        effective = self._timeout
-        if timeout is not None:
-            effective = min(effective, max(0.0, float(timeout)))
-        request._event.wait(timeout=effective)
-        with self._lock:
-            decision = request.decision
-        return decision if decision is not None else "deny"
+        return self.wait_with_info(approval_id, timeout=timeout)["decision"]
 
     def session_allows(self, run_id: str, tool: str, preview: dict[str, Any] | None) -> bool:
         """Whether an identical call was already allowed for this run.
@@ -247,6 +317,33 @@ class ApprovalRegistry:
         key = self._scope_key(tool, preview)
         with self._lock:
             self._session_allow.setdefault(run_id, set()).add(key)
+
+    def conversation_allows(
+        self, conversation_id: str | None, tool: str, preview: dict[str, Any] | None
+    ) -> bool:
+        """Whether this conversation already trusts routine non-high directory writes."""
+        if not conversation_id or not self._can_conversation_trust(tool, preview):
+            return False
+        with self._lock:
+            return tool in self._conversation_allow.get(conversation_id, set())
+
+    def remember_conversation_allow(
+        self, conversation_id: str | None, tool: str, preview: dict[str, Any] | None
+    ) -> bool:
+        if not conversation_id or not self._can_conversation_trust(tool, preview):
+            return False
+        with self._lock:
+            self._conversation_allow.setdefault(conversation_id, set()).add(tool)
+        return True
+
+    def conversation_grants(self, conversation_id: str) -> list[str]:
+        with self._lock:
+            return sorted(self._conversation_allow.get(conversation_id, set()))
+
+    def clear_conversation(self, conversation_id: str) -> None:
+        """Revoke a conversation's routine write trust (e.g. on conversation delete)."""
+        with self._lock:
+            self._conversation_allow.pop(conversation_id, None)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -292,6 +389,7 @@ class ApprovalRegistry:
                     request._event.set()
             self._pending.clear()
             self._session_allow.clear()
+            self._conversation_allow.clear()
 
 
 _registry: ApprovalRegistry | None = None

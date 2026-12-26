@@ -209,12 +209,27 @@ test('an appearance profile exports and re-imports through the settings sheet', 
   expect(profile).not.toHaveProperty('llama_server_path');
   expect(profile).not.toHaveProperty('api_server_key');
 
-  // Import it back. It stages into the draft, so Save becomes available.
+  // Import it back with a changed accent. Importing identical bytes onto the
+  // current draft would leave the draft clean and Save disabled by design.
+  const cfgRes = await page.request.get('/api/system/config');
+  const currentAccent = String(((await cfgRes.json()) as Record<string, unknown>).accent_preset ?? 'blue');
+  const importedAccent = currentAccent === 'blue' ? 'teal' : 'blue';
+  const modifiedProfile = { ...profile, accent_preset: importedAccent };
   const input = sheet.locator('input[type="file"][accept*="json"]').last();
-  await input.setInputFiles(path as string);
-  await expect(
-    sheet.getByRole('button', { name: /保存|Save/ }),
-  ).toBeEnabled({ timeout: 10_000 });
+  await input.setInputFiles({
+    name: 'appearance-roundtrip.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(modifiedProfile), 'utf-8'),
+  });
+  const saveButton = sheet.getByRole('button', { name: /保存|Save/ });
+  await expect(saveButton).toBeEnabled({ timeout: 10_000 });
+  await saveButton.click();
+  await expect
+    .poll(async () => {
+      const res = await page.request.get('/api/system/config');
+      return ((await res.json()) as Record<string, unknown>).accent_preset;
+    }, { timeout: 10_000 })
+    .toBe(importedAccent);
 });
 
 /*

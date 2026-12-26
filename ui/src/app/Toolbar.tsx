@@ -30,7 +30,6 @@ import { LocaleToggle } from '@/app/LocaleToggle';
  * action a user reaches for *while chatting*.
  */
 export function Toolbar() {
-  const navigate = useUiStore((state) => state.navigate);
   const route = useUiStore((state) => state.route);
   const instances = useInstanceStore((state) => state.instances);
   const runningCount = useInstanceStore(selectRunningCount);
@@ -101,14 +100,11 @@ export function Toolbar() {
             type="button"
             data-testid="model-capsule"
             /*
-              Clicking the capsule opens the model picker (Ctrl+L) when nothing is
-              loaded, and the parameter editor when something is — it is the
-              "current model" control, so its click should act on that model.
+              The capsule carries a ChevronDown: its click must open the real
+              ModelPicker (same as Ctrl+L), never masquerade as a dropdown and
+              dump the user onto the parameter editor (chat-ux P1-6 / P3-20).
             */
-            onClick={() => {
-              if (active) navigate('params');
-              else setModelPickerOpen(true);
-            }}
+            onClick={() => setModelPickerOpen(true)}
             title={
               active ? active.model_path : `${translate('app.modelCapsuleIdle')} · Ctrl+L`
             }

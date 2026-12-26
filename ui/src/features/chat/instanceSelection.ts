@@ -52,3 +52,22 @@ export function selectChatInstance<T extends SelectableInstance>({
 
   return instances[0] ?? null;
 }
+
+/** True only for an instance whose status is actually `running` (not `starting`). */
+export function isRunningInstance<T extends { status?: string | null }>(
+  instance: T | null | undefined,
+): instance is T {
+  return Boolean(instance && instance.status === 'running');
+}
+
+/**
+ * A chat-ready instance: `selectChatInstance`'s winner, but only when its status
+ * is `running`. A `starting` handoff instance may be shown as a label, never sent
+ * `/chat/completions` before it is actually up (P1-11 dead-instance ready state).
+ */
+export function selectRunningChatInstance<
+  T extends SelectableInstance & { status?: string | null },
+>(options: ChatInstanceSelection<T>): T | null {
+  const selected = selectChatInstance(options);
+  return isRunningInstance(selected) ? selected : null;
+}

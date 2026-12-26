@@ -290,6 +290,11 @@ test('saving an unrelated setting does not undo a reorder', async ({ page }) => 
   await expect(sheet).toBeVisible({ timeout: 10_000 });
   await sheet.getByRole('button', { name: /外观|Appearance/ }).click();
   const saveButton = sheet.getByRole('button', { name: /保存|Save/ });
+  // Save only writes a real diff and stays disabled while clean, so make an
+  // unrelated appearance change first instead of clicking a clean no-op save.
+  const density = sheet.getByTestId('ui-density');
+  const currentDensity = await density.inputValue();
+  await density.selectOption(currentDensity === 'compact' ? 'comfortable' : 'compact');
   await saveButton.click();
   // Wait for the save to land, then dismiss. Asserting the button's post-save state
   // would be wrong: `save()` sets the draft to null, the tab swaps to its loading gate
@@ -310,6 +315,9 @@ test('saving an unrelated setting does not undo a reorder', async ({ page }) => 
   });
   // The reorder must have reached the backend, and the save must not have undone it.
   expect(stored, 'saving an unrelated setting reverted nav_order').toEqual(reordered);
+
+  // Restore density so this spec leaves no cross-test footprint on row heights.
+  await page.request.put('/api/system/config', { data: { ui_density: currentDensity } });
 
   expect(evidence.consoleErrors, evidence.consoleErrors.join('\n')).toEqual([]);
 });

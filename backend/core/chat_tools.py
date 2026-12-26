@@ -361,6 +361,23 @@ def file_glob_search(root: Any, pattern: Any, subpath: Any = None) -> dict[str, 
     }
 
 
+def resolve_grep_args(args: dict[str, Any]) -> tuple[Any, Any]:
+    """Normalize `grep_search` args to `(query, file_pattern)` for preview and execution.
+
+    `query` is the canonical search needle and `pattern` is the optional file-name
+    glob. Transitional callers that pass `pattern` as the needle without a `query`
+    are supported as a fallback (the needle then consumes `pattern` so it is not
+    also applied as a file glob). Both `agent_preview` and `execute_tool` go through
+    this helper so preview `ok: True` agrees with execution validation.
+    """
+    if not isinstance(args, dict):
+        args = {}
+    query = args.get("query")
+    if query is None or (isinstance(query, str) and not query.strip()):
+        return args.get("pattern"), None
+    return query, args.get("pattern")
+
+
 def grep_search(root: Any, query: Any, subpath: Any = None, pattern: Any = None) -> dict[str, Any]:
     base = _normalize_root(root)
     needle = str(query or "").strip()
@@ -526,7 +543,8 @@ def execute_tool(name: Any, arguments: dict[str, Any] | None, root: Any) -> dict
         return list_directory(root, args.get("path"))
     if tool == "get_file_info":
         return get_file_info(root, args.get("path"))
-    return grep_search(root, args.get("query"), args.get("path"), args.get("pattern"))
+    query_arg, filter_arg = resolve_grep_args(args)
+    return grep_search(root, query_arg, args.get("path"), filter_arg)
 
 
 # ---------------------------------------------------------------------------

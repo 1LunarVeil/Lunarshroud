@@ -10,6 +10,9 @@ import { translate } from '@/lib/i18n';
 import { basename, cn } from '@/lib/utils';
 import { contextUsage } from '@/lib/ported/chatStream';
 import { MessageRow, type ChatIdentity } from '@/components/chat/MessageRow';
+import { RunApprovalPanel, type RunApprovalDecisionInput } from '@/components/chat/RunApprovalPanel';
+import type { RunApprovalItem } from '@/features/chat/projectRun';
+import type { ToolPreview } from '@/features/chat/useToolPreviews';
 import { Composer, type ComposerHandle, type PendingAttachment } from '@/components/chat/Composer';
 import { ToolActivityStrip } from '@/components/chat/ToolActivityStrip';
 import { useToolActivity } from '@/features/chat/toolActivity';
@@ -101,6 +104,18 @@ export function ChatThread({
   pasteThreshold = 4000,
   showFirstRunGuide = false,
   onDismissIntro,
+  serverRunManaged = false,
+  busyToolCallIds,
+  toolPreviews,
+  runApprovalItems,
+  runApprovalBusy = false,
+  onRunApprovalDecide,
+  onCancelRun,
+  inlineError = null,
+  onDismissInlineError,
+  onRetryInlineError,
+  inlineErrorActionLabel,
+  onInlineErrorAction,
 }: {
   messages: ChatMessage[];
   live: LiveStreamShape;
@@ -175,6 +190,21 @@ export function ChatThread({
   onSessionAllowTool?: (call: ChatToolCall) => void;
   /** The composer's capability pill row; the page owns the state it writes. */
   composerPills?: React.ReactNode;
+  /** Project server-run mode: tool calls never render local Allow/Deny buttons. */
+  serverRunManaged?: boolean;
+  busyToolCallIds?: ReadonlySet<string>;
+  toolPreviews?: Record<string, ToolPreview>;
+  /** Pending approvals for the active server run, rendered above the composer. */
+  runApprovalItems?: RunApprovalItem[];
+  runApprovalBusy?: boolean;
+  onRunApprovalDecide?: (decisions: RunApprovalDecisionInput[]) => Promise<void> | void;
+  onCancelRun?: () => void;
+  /** Persistent inline error banner (send/stream failure), survives toast expiry. */
+  inlineError?: string | null;
+  onDismissInlineError?: () => void;
+  onRetryInlineError?: () => void;
+  inlineErrorActionLabel?: string;
+  onInlineErrorAction?: () => void;
 }) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
@@ -597,6 +627,9 @@ export function ChatThread({
                 canSessionAllowTool={canSessionAllowTool}
                 onSessionAllowTool={(call) => void onSessionAllowTool?.(call)}
                 permissionLevel={permissionLevel}
+                serverRunManaged={serverRunManaged}
+                busyToolCallIds={busyToolCallIds}
+                toolPreviews={toolPreviews}
                 editing={editingId === message.id}
                 onEditCancel={() => setEditingId(null)}
                 onEditSubmit={(content) => {
@@ -657,6 +690,7 @@ export function ChatThread({
                 toolRoot={toolRoot}
                 toolResults={resolvedToolResults}
                 identity={identity}
+                serverRunManaged={serverRunManaged}
               />
             ) : null}
           </div>
@@ -695,6 +729,61 @@ export function ChatThread({
             : cn('shrink-0', composerPosition === 'top' && 'order-first'),
         )}
       >
+        {runApprovalItems && runApprovalItems.length > 0 && onRunApprovalDecide ? (
+          <div className="px-[var(--thread-pad)]">
+            <RunApprovalPanel
+              items={runApprovalItems}
+              busy={runApprovalBusy}
+              onDecide={onRunApprovalDecide}
+              onCancelRun={onCancelRun}
+            />
+          </div>
+        ) : null}
+        {inlineError ? (
+          <div className="px-[var(--thread-pad)]">
+            <div
+              data-testid="chat-inline-error"
+              role="alert"
+              className="mx-auto mb-2 flex w-full max-w-[var(--thread-max)] flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-[var(--danger)]/40 bg-[var(--danger-subtle)] px-3 py-2"
+            >
+              <p className="min-w-0 flex-1 whitespace-pre-wrap break-anywhere text-[length:var(--text-xs)] text-[var(--danger)]">
+                {inlineError}
+              </p>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {onInlineErrorAction && inlineErrorActionLabel ? (
+                  <button
+                    type="button"
+                    data-testid="chat-inline-error-action"
+                    onClick={onInlineErrorAction}
+                    className="rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-2 py-1 text-[length:var(--text-2xs)] text-[var(--accent-text)]"
+                  >
+                    {inlineErrorActionLabel}
+                  </button>
+                ) : null}
+                {onRetryInlineError && !streaming ? (
+                  <button
+                    type="button"
+                    data-testid="chat-inline-error-retry"
+                    onClick={onRetryInlineError}
+                    className="rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-2 py-1 text-[length:var(--text-2xs)] text-[var(--text)]"
+                  >
+                    {translate('common.retry')}
+                  </button>
+                ) : null}
+                {onDismissInlineError ? (
+                  <button
+                    type="button"
+                    data-testid="chat-inline-error-dismiss"
+                    onClick={onDismissInlineError}
+                    className="rounded-[var(--radius-sm)] px-2 py-1 text-[length:var(--text-2xs)] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                  >
+                    {translate('common.close')}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        ) : null}
         {composerNode}
       </div>
 

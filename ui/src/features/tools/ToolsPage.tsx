@@ -22,6 +22,12 @@ import type {
   ToolsCatalogBuiltin,
 } from '@/lib/api/types';
 import { localizeBackendError, translate } from '@/lib/i18n';
+import { useUiStore } from '@/lib/stores/ui';
+import {
+  toolDisplay,
+  toolPackDescription,
+  toolUnavailableText,
+} from '@/features/tools/toolLabels';
 import { Badge, EmptyState, ErrorState, LoadingState, SectionHeader } from '@/components/ui/Feedback';
 import { Button } from '@/components/ui/Button';
 import { Field, Input, Switch } from '@/components/ui/Input';
@@ -112,6 +118,7 @@ function McpStatusBadge({ status }: { status: 'ok' | 'error' | 'unprobed' }) {
 // ---------------------------------------------------------------------------
 
 function BuiltinsSection({ builtins }: { builtins: ToolsCatalogBuiltin[] }) {
+  const locale = useUiStore((state) => state.locale);
   return (
     <section data-testid="tools-builtins">
       <SectionHeader
@@ -119,37 +126,48 @@ function BuiltinsSection({ builtins }: { builtins: ToolsCatalogBuiltin[] }) {
         description={translate('tools.builtins.subtitle')}
       />
       <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-        {builtins.map((tool) => (
-          <div
-            key={tool.name}
-            data-testid={`tools-builtin-${tool.name}`}
-            className="rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-3"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span
-                className="min-w-0 truncate font-mono text-[length:var(--text-xs)] text-[var(--text)]"
-                title={tool.name}
-              >
-                {tool.name}
-              </span>
-              <span className="flex shrink-0 items-center gap-1">
-                <RiskPill risk={tool.risk} />
-                <ApprovalPill approval={tool.approval} />
-              </span>
-            </div>
-            <p className="mt-1.5 text-[length:var(--text-2xs)] leading-[var(--leading-relaxed)] text-[var(--text-tertiary)]">
-              {tool.summary}
-            </p>
-            {tool.available ? null : (
-              <p
-                data-testid={`tools-builtin-unavailable-${tool.name}`}
-                className="mt-1.5 break-anywhere text-[length:var(--text-2xs)] text-[var(--warning)]"
-              >
-                {tool.unavailable_reason ?? translate('tools.unavailable')}
+        {builtins.map((tool) => {
+          const display = toolDisplay(tool.name, locale);
+          return (
+            <div
+              key={tool.name}
+              data-testid={`tools-builtin-${tool.name}`}
+              className="rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-3"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-1.5">
+                <div className="min-w-0">
+                  <p
+                    className="text-[length:var(--text-xs)] font-medium text-[var(--text)]"
+                    title={tool.name}
+                  >
+                    {display.known ? display.name : tool.name}
+                  </p>
+                  {display.known ? (
+                    <code className="mt-0.5 block font-mono text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
+                      {tool.name}
+                    </code>
+                  ) : null}
+                </div>
+                <span className="flex shrink-0 flex-wrap items-center gap-1">
+                  <RiskPill risk={tool.risk} />
+                  <ApprovalPill approval={tool.approval} />
+                </span>
+              </div>
+              <p className="mt-1.5 text-[length:var(--text-2xs)] leading-[var(--leading-relaxed)] text-[var(--text-tertiary)]">
+                {display.known ? display.desc : tool.summary}
               </p>
-            )}
-          </div>
-        ))}
+              {tool.available ? null : (
+                <p
+                  data-testid={`tools-builtin-unavailable-${tool.name}`}
+                  className="mt-1.5 break-anywhere text-[length:var(--text-2xs)] text-[var(--warning)]"
+                >
+                  {toolUnavailableText(tool.unavailable_reason, locale) ||
+                    translate('tools.unavailable')}
+                </p>
+              )}
+            </div>
+          );
+        })}
       </div>
     </section>
   );
@@ -703,6 +721,7 @@ function McpDeleteDialog({
 // ---------------------------------------------------------------------------
 
 export function ToolsPage() {
+  const locale = useUiStore((state) => state.locale);
   const client = useQueryClient();
   const [editorDraft, setEditorDraft] = useState<ServerDraft | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<McpServerCatalogEntry | null>(null);
@@ -1067,7 +1086,14 @@ export function ToolsPage() {
                           description={
                             pack.error
                               ? `${translate('tools.packError')}: ${pack.error}`
-                              : [pack.description, pack.command_display]
+                              : [
+                                    toolPackDescription(
+                                      pack.id,
+                                      pack.description,
+                                      locale,
+                                    ),
+                                    pack.command_display,
+                                  ]
                                   .filter(Boolean)
                                   .join(' · ')
                           }

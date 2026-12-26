@@ -83,16 +83,15 @@ CHAT_ALLOWED_FIELDS = frozenset({
 # 工具描述"这种玩法（那会把每次请求都撑成 MB 级，且 token 预算无从预估）。
 CHAT_MAX_TOOLS = 64
 CHAT_MAX_TOOLS_BYTES = 256 * 1024
-# 历史消息里单条工具调用的参数上限。模型生成的参数可能很长（整段文件内容），
-# 但它是**已经发生过的事实**，不能像工具声明那样直接拒绝整条请求 ——
-# 超长时截断，让对话继续。
+# 历史消息里单条工具调用 arguments 的**合法 JSON** 字符预算。
 #
-# **必须远小于 chat_store.MAX_STATS_BYTES（16 KiB）。**
-# 2026-11-02 实测缺陷：这里曾是 64 KiB，而前端把 `stats.tool_calls` 塞进
-# stats 持久化；一条 64 KiB 参数的调用算出 68,190 bytes > 16,384，于是
-# `append_message` 抛 `stats is too large`，**整条 assistant 消息不落库**
-# （用户看到的是回复消失）。4 KiB 让 3 条并行调用也放得进 16 KiB 预算。
-CHAT_MAX_TOOL_ARGS_CHARS = 4 * 1024
+# 注意这里只作用于转发给模型的历史消息，不是 ``stats.tool_calls`` 落库预算
+# （后者由 ``agent_history.assistant_turn_stats`` 在 16 KiB 内自行收缩）。
+# 底线：绝不按字符硬切 JSON 字符串 —— 超预算时保留结构与短标量（如 path），
+# 把超长文本字段换成带省略说明的占位，保证 ``json.loads`` 100% 可解析。
+CHAT_MAX_TOOL_ARGS_CHARS = 32 * 1024
+# 触发结构化收缩后，单个字符串字段最多保留的字符数（write_file content 等）。
+CHAT_TOOL_ARG_FIELD_CHARS = 4 * 1024
 # tool_choice 的合法形状。
 _TOOL_CHOICE_MODES = frozenset({"auto", "none", "required"})
 
@@ -233,16 +232,103 @@ def _normalize_tools(value: Any) -> list[dict[str, Any]]:
     return clean
 
 
-def _normalize_tool_calls_for_history(value: Any) -> list[dict[str, Any]]:
-    """校验并裁剪历史消息里 assistant 的 tool_calls。
+def _shrink_large_fields(data: dict[str, Any], field_limit: int) -> dict[str, Any]:
+    shrunk: dict[str, Any] = {}
+    for key, value in data.items():
+        if isinstance(value, str) and len(value) > field_limit:
+            omitted = len(value) - field_limit
+            label = str(key)[:40]
+            shrunk[key] = (
+                f"{value[:field_limit]}\n...[omitted {omitted} chars of '{label}' "
+                "for history size budget; original call already completed]"
+            )
+        elif isinstance(value, (dict, list)):
+            try:
+                sub = json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError):
+                shrunk[key] = "[value omitted for history budget]"
+                continue
+            if len(sub) > field_limit * 2:
+                shrunk[key] = (
+                    f"[{type(value).__name__} omitted: {len(sub)} chars "
+                    "exceeded history budget]"
+                )
+            else:
+                shrunk[key] = value
+        else:
+            shrunk[key] = value
+    return shrunk
 
-    与请求侧的 ``_normalize_tools`` 不是一回事：那里是**工具声明**（长什么样、
-    怎么调），这里是**已经发生过的调用**（叫什么、参数是什么、id 是多少）。
-    llama-server 的模板要靠 ``id`` 把随后的 tool 消息配对回来，所以 id 必须
-    原样保留；参数是模型当时生成的，不做语义校验，只限制体积。
+
+def _fit_tool_arguments_json(arguments: Any) -> str:
+    """Return a **valid JSON string** for a historical tool call's arguments.
+
+    Never slices raw JSON text: oversized arguments are shrunk structurally so
+    paths and small parameters survive and ``json.loads`` always succeeds.
+    """
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except (ValueError, RecursionError):
+            if len(arguments) <= CHAT_MAX_TOOL_ARGS_CHARS:
+                return json.dumps(arguments, ensure_ascii=False)
+            return json.dumps(
+                {
+                    "_truncated": True,
+                    "_note": "non-JSON arguments abbreviated for history budget",
+                    "_preview": arguments[:1024],
+                },
+                ensure_ascii=False,
+            )
+    elif isinstance(arguments, dict):
+        parsed = arguments
+    else:
+        return "{}"
+
+    try:
+        encoded = json.dumps(parsed, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return "{}"
+    if len(encoded) <= CHAT_MAX_TOOL_ARGS_CHARS:
+        return encoded
+
+    if isinstance(parsed, dict):
+        for field_limit in (CHAT_TOOL_ARG_FIELD_CHARS, 512, 64):
+            out = json.dumps(
+                _shrink_large_fields(parsed, field_limit), ensure_ascii=False
+            )
+            if len(out) <= CHAT_MAX_TOOL_ARGS_CHARS:
+                return out
+        minimal: dict[str, Any] = {
+            "_truncated": True,
+            "_note": "arguments omitted for history budget",
+        }
+        for key in ("path", "file_path"):
+            value = parsed.get(key)
+            if isinstance(value, str) and len(value) <= 1024:
+                minimal[key] = value
+        return json.dumps(minimal, ensure_ascii=False)
+
+    return json.dumps(
+        {
+            "_truncated": True,
+            "_note": f"{type(parsed).__name__} arguments omitted for history budget",
+        },
+        ensure_ascii=False,
+    )
+
+
+def normalize_tool_calls_history(value: Any) -> list[dict[str, Any]]:
+    """校验并裁剪历史消息里 assistant 的 tool_calls（保证合法 JSON）。
+
+    与请求侧的 ``_normalize_tools`` 不是一回事：那里是**工具声明**，这里是
+    **已经发生过的调用**。id 原样保留以便模板把随后的 tool 结果配对回来；
+    arguments 超预算时做结构化收缩，绝不产出非法 JSON；总字节超
+    ``CHAT_MAX_TOOLS_BYTES`` 时按完整 call 粒度从尾部缩减（配对的 ``tool``
+    行由 ``normalize_chat_payload`` / ``strip_unpaired_tool_messages`` 同步清理，
+    绝不留下孤儿 tool 行）。
 
     刻意**不抛 400**：这是历史记录，一条脏数据不该让用户整个会话都发不出去。
-    形状不认识就丢弃那一条，让对话继续。
     """
     if not isinstance(value, list):
         return []
@@ -252,7 +338,6 @@ def _normalize_tool_calls_for_history(value: Any) -> list[dict[str, Any]]:
             continue
         call_id = call.get("id")
         if not isinstance(call_id, str) or not call_id.strip():
-            # 没有 id 的调用无法与 tool 结果配对，留着只会让模板困惑。
             continue
         function = call.get("function")
         if not isinstance(function, dict):
@@ -260,24 +345,43 @@ def _normalize_tool_calls_for_history(value: Any) -> list[dict[str, Any]]:
         name = function.get("name")
         if not isinstance(name, str) or not name.strip():
             continue
-        entry: dict[str, Any] = {
-            "id": call_id.strip()[:128],
-            "type": "function",
-            "function": {"name": name.strip()[:64]},
-        }
-        arguments = function.get("arguments")
-        if isinstance(arguments, str):
-            entry["function"]["arguments"] = arguments[:CHAT_MAX_TOOL_ARGS_CHARS]
-        elif isinstance(arguments, dict):
-            encoded = json.dumps(arguments, ensure_ascii=False)
-            entry["function"]["arguments"] = encoded[:CHAT_MAX_TOOL_ARGS_CHARS]
-        else:
-            entry["function"]["arguments"] = "{}"
-        clean.append(entry)
-    encoded = json.dumps(clean, ensure_ascii=False)
-    if len(encoded.encode("utf-8")) > CHAT_MAX_TOOLS_BYTES:
-        return []
+        clean.append(
+            {
+                "id": call_id.strip()[:128],
+                "type": "function",
+                "function": {
+                    "name": name.strip()[:64],
+                    "arguments": _fit_tool_arguments_json(function.get("arguments")),
+                },
+            }
+        )
+    while clean:
+        encoded = json.dumps(clean, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) <= CHAT_MAX_TOOLS_BYTES:
+            break
+        clean.pop()
     return clean
+
+
+def _normalize_tool_calls_for_history(value: Any) -> list[dict[str, Any]]:
+    """Backward-compatible alias for ``normalize_tool_calls_history``."""
+    return normalize_tool_calls_history(value)
+
+
+def strip_unpaired_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """纯函数：剔除孤儿 ``tool`` 行并修复半配对的 ``tool_calls``。
+
+    与 ``chat_context.sanitize_tool_pairing`` 同一实现：任何输出的 ``tool`` 行
+    都紧跟在声明了它的 assistant ``tool_calls`` 之后，且该 assistant 的每个
+    call 都有配对结果（未应答的 call 从 ``tool_calls`` 中剔除）。
+    """
+    from core import chat_context
+
+    return chat_context.sanitize_tool_pairing(messages)
+
+
+# 让调用方也能直接从 chat_proxy 拿到同一个清洗函数。
+sanitize_tool_pairing = strip_unpaired_tool_messages
 
 
 def _normalize_tool_choice(value: Any) -> Any:
@@ -340,12 +444,24 @@ def normalize_chat_payload(body: Any) -> dict[str, Any]:
     normalized: list[dict[str, Any]] = []
     total = 0
     budget = {"image_chars": 0}
+    dropped_call_ids: set[str] = set()
     for item in messages:
         if not isinstance(item, dict):
             raise HTTPException(400, "each message must be an object")
         role = item.get("role")
         if role not in {"system", "user", "assistant", "tool"}:
             raise HTTPException(400, "unsupported message role")
+        # tool 角色必须带 tool_call_id：模型靠它把结果对回自己发起的调用。
+        # 缺了它，llama-server 的模板会把这条当成一段匿名文本混进上下文。
+        if role in _TOOL_ROLES:
+            call_id = item.get("tool_call_id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise HTTPException(400, "tool messages require a tool_call_id")
+            clean_id = call_id[:128]
+            if clean_id in dropped_call_ids:
+                # 这条结果回答的是上一条 assistant 刚被丢弃的超限/畸形 call；
+                # 同步丢弃，绝不制造孤儿 tool 行。
+                continue
         content = item.get("content")
         if content is None:
             content = ""
@@ -354,20 +470,24 @@ def normalize_chat_payload(body: Any) -> dict[str, Any]:
         if total > CHAT_MAX_TOTAL_CHARS:
             raise HTTPException(400, "conversation is too long")
         message: dict[str, Any] = {"role": role, "content": clean}
-        # tool 角色必须带 tool_call_id：模型靠它把结果对回自己发起的调用。
-        # 缺了它，llama-server 的模板会把这条当成一段匿名文本混进上下文。
         if role in _TOOL_ROLES:
-            call_id = item.get("tool_call_id")
-            if not isinstance(call_id, str) or not call_id.strip():
-                raise HTTPException(400, "tool messages require a tool_call_id")
-            message["tool_call_id"] = call_id[:128]
+            message["tool_call_id"] = clean_id
         # assistant 的 tool_calls 必须原样带回去。模型在下一轮靠它认出
         # "我刚才请求过哪个调用"，tool 结果也是按 call id 配对的；把这一段
         # 丢掉，工具结果就变成"一条没人认领的 tool 消息"，多轮工具链直接断。
         # 这里仍走与请求侧相同的形状校验（只认 function 调用、限制条数与字节），
         # 避免历史里的一条脏记录把整个请求打成 400。
         if role == "assistant" and item.get("tool_calls"):
+            raw_ids = {
+                str(call["id"]).strip()[:128]
+                for call in item["tool_calls"]
+                if isinstance(call, dict)
+                and isinstance(call.get("id"), str)
+                and call["id"].strip()
+            } if isinstance(item["tool_calls"], list) else set()
             calls = _normalize_tool_calls_for_history(item.get("tool_calls"))
+            kept_ids = {call["id"] for call in calls}
+            dropped_call_ids.update(raw_ids - kept_ids)
             if calls:
                 message["tool_calls"] = calls
         normalized.append(message)
@@ -472,7 +592,15 @@ async def open_chat_upstream(inst: Any, payload: dict[str, Any]):
 
     返回 ``(client, response)``；调用方负责关闭两者。``trust_env=False``：
     回环流量不得经过用户配置的 HTTP 代理（Clash/V2Ray 未启动时会超时）。
+
+    建连前最后跑一次 ``sanitize_tool_pairing``：即使上游裁剪/摘要路径中途
+    抛错或被调用方跳过，真正发上网络的 ``messages`` 也绝不含孤儿 tool 或未应答
+    的 tool_calls。
     """
+    from core import chat_context
+
+    if isinstance(payload.get("messages"), list):
+        payload["messages"] = chat_context.sanitize_tool_pairing(payload["messages"])
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
@@ -493,6 +621,10 @@ async def open_chat_upstream(inst: Any, payload: dict[str, Any]):
     except httpx.HTTPError as error:
         await client.aclose()
         raise HTTPException(502, f"llama-server unreachable: {error}") from error
+    except BaseException:
+        # CancelledError / 取消任务时也释放连接池与 socket。
+        await client.aclose()
+        raise
     return client, response
 
 
@@ -554,9 +686,12 @@ async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
     from core import chat_context
 
     cfg = get_config()
-    messages = payload["messages"]
+    original_messages = payload["messages"]
+    messages = chat_context.sanitize_tool_pairing(original_messages)
+    pairing_dropped = len(original_messages) - len(messages)
     max_messages = _config_int(cfg, "context_max_messages", 0, 0, CHAT_MAX_MESSAGES)
-    messages, dropped_messages = chat_context.limit_messages(messages, max_messages)
+    messages, limit_dropped = chat_context.limit_messages(messages, max_messages)
+    dropped_messages = pairing_dropped + limit_dropped
     payload["messages"] = messages
 
     context_size = chat_context.context_size_of(inst)
@@ -608,7 +743,7 @@ async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
                 inst, base, compress_model, payload["messages"]
             )
             if compressed is not None:
-                payload["messages"] = compressed
+                payload["messages"] = chat_context.sanitize_tool_pairing(compressed)
                 original = await chat_context.measure_messages(compressed, count_text)
                 if original <= effective_budget:
                     return dropped_messages
@@ -624,8 +759,8 @@ async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
                 f"this prompt alone needs about {final} tokens but the context window is "
                 f"{context_size}; raise ctx_size or shorten the message",
             )
-        payload["messages"] = kept
-        return dropped_messages + dropped
+        payload["messages"] = chat_context.sanitize_tool_pairing(kept)
+        return max(dropped_messages + dropped, len(original_messages) - len(payload["messages"]))
     finally:
         await client.aclose()
 

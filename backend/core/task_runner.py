@@ -106,6 +106,14 @@ def get_task(task_id: Any) -> dict[str, Any] | None:
     return task
 
 
+def _validate_once_future(
+    parsed: schedule_rules.Schedule, now_ms: float
+) -> None:
+    """A once schedule carrying `run_at` must point into the future."""
+    if parsed.kind == "once" and parsed.run_at > 0 and parsed.run_at <= now_ms:
+        raise ValueError("run_at must be in the future")
+
+
 def create_task(
     name: Any,
     prompt: Any,
@@ -113,11 +121,15 @@ def create_task(
     instance_id: Any = None,
     enabled: bool = True,
 ) -> dict[str, Any]:
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled must be a boolean")
     clean_name = " ".join(str(name or "").split())[:120]
     if not clean_name:
         raise ValueError("task name is required")
     text = _validate_prompt(prompt)
     parsed = schedule_rules.parse_schedule(schedule)
+    now_ms = time.time() * 1000
+    _validate_once_future(parsed, now_ms)
     if store.count_tasks() >= store.MAX_TASKS:
         raise ValueError("scheduled task limit reached: maximum is " + str(store.MAX_TASKS))
     task_id = "task_" + uuid.uuid4().hex[:20]
@@ -126,7 +138,7 @@ def create_task(
         clean_name,
         text,
         schedule if isinstance(schedule, dict) else {},
-        _first_run(parsed, time.time() * 1000),
+        _first_run(parsed, now_ms),
         str(instance_id)[:64] if instance_id else None,
         enabled,
     )
@@ -140,6 +152,10 @@ def update_task(task_id: Any, updates: Any) -> dict[str, Any]:
     unknown = set(updates) - allowed
     if unknown:
         raise ValueError("unsupported task field(s): " + ", ".join(sorted(unknown)))
+    # Validate strictly-typed fields *before* mutating any column so a rejected
+    # request never partially applies name/prompt/schedule changes.
+    if "enabled" in updates and not isinstance(updates["enabled"], bool):
+        raise ValueError("enabled must be a boolean")
 
     key = str(task_id)
     current = store.get_task(key)
@@ -155,18 +171,18 @@ def update_task(task_id: Any, updates: Any) -> dict[str, Any]:
         store.set_prompt(key, _validate_prompt(updates["prompt"]))
     if "schedule" in updates:
         parsed = schedule_rules.parse_schedule(updates["schedule"])
+        now_ms = time.time() * 1000
+        _validate_once_future(parsed, now_ms)
         store.set_schedule(
             key,
             updates["schedule"] if isinstance(updates["schedule"], dict) else {},
-            _first_run(parsed, time.time() * 1000),
+            _first_run(parsed, now_ms),
         )
     if "instance_id" in updates:
         raw = updates["instance_id"]
         store.set_instance(key, str(raw)[:64] if raw else None)
     if "enabled" in updates:
         value = updates["enabled"]
-        if not isinstance(value, bool):
-            raise ValueError("enabled must be a boolean")
         refreshed = store.get_task(key) or current
         next_run = None
         if value:

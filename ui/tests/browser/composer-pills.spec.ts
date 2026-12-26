@@ -249,12 +249,13 @@ test('the tools pill popover lists the real catalog and writes enabled_tools', a
     const master = panel.getByTestId('pill-tools-all');
     await expect(master).toBeChecked(); // absent params = no restriction
 
-    // Unchecking one row graduates the conversation to explicit-list semantics.
-    // The row's `data-testid` sits on the checkbox input itself, so the locator
-    // IS the input — no descendant `input[type="checkbox"]` to resolve.
-    const first = catalog.builtins[0];
-    if (!first) throw new Error('the backend reported no builtin tools');
-    await panel.getByTestId(`pill-tool-${first.name}`).click();
+    // Unchecking an enabled row graduates the conversation to explicit-list
+    // semantics. Without an authorized folder, filesystem tools are disabled
+    // with an inline reason, so pick a rootless builtin (`kb_list`) to toggle.
+    await expect(panel.getByTestId('pill-tool-read_file')).toBeDisabled();
+    await expect(panel.getByTestId('pill-tool-kb_list')).toBeEnabled();
+    const firstName = 'kb_list';
+    await panel.getByTestId(`pill-tool-${firstName}`).click();
 
     await expect
       .poll(async () => {
@@ -266,7 +267,7 @@ test('the tools pill popover lists the real catalog and writes enabled_tools', a
       .not.toBeNull();
     const written = (await readConversation(page, conversationId)).params
       .enabled_tools as string[];
-    expect(written).not.toContain(first.name);
+    expect(written).not.toContain(firstName);
     expect(written.length).toBe(catalog.builtins.length - 1);
 
     // The master row checked again writes the key away — "no restriction" is the

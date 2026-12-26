@@ -11,7 +11,6 @@ import { translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import {
   ATTACHMENT_ACCEPT,
-  AUDIO_EXTENSIONS,
   MAX_ATTACHMENT_CHARS,
   MAX_IMAGE_BYTES,
   MAX_MESSAGE_ATTACHMENT_CHARS,
@@ -179,9 +178,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     async (files: FileList | File[]) => {
       setError(null);
       const accepted = Array.from(files);
-      // 音频附件在 2026-12-07 随语音功能移除：没有转写引擎，所以这里直接跳过
-      // （`isAudioAttachmentName` 判断在下面的循环里）。静默把字节塞进去更糟——
-      // 模型读不到它。
+      // 语音功能已移除，没有转写引擎：音频不能作为附件。拖放/粘贴进来的音频
+      // 不能静默丢弃，必须给出明确的不支持提示。
       const next: PendingAttachment[] = [];
       let textTotal = attachments.reduce(
         (sum, attachment) => sum + (attachment.kind === 'text' ? attachment.content.length : 0),
@@ -189,7 +187,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       );
 
       for (const file of accepted) {
-        if (isAudioAttachmentName(file.name)) continue;
+        if (isAudioAttachmentName(file.name) || file.type.startsWith('audio/')) {
+          setError(translate('chat.attachAudioUnsupported', { name: file.name }));
+          continue;
+        }
         const verdict = classifyAttachmentFile({
           name: file.name,
           size: file.size,
@@ -465,7 +466,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               ref={fileRef}
               type="file"
               multiple
-              accept={`${ATTACHMENT_ACCEPT},image/png,image/jpeg,image/webp,image/gif,image/bmp,${AUDIO_EXTENSIONS.map((ext) => `.${ext}`).join(',')}`}
+              accept={`${ATTACHMENT_ACCEPT},image/png,image/jpeg,image/webp,image/gif,image/bmp`}
               onChange={(event) => {
                 if (event.target.files) void addFiles(event.target.files);
               }}

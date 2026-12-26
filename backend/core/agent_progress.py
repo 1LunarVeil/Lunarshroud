@@ -13,7 +13,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from core import agent_approvals, agent_batch, agent_history, agent_state, agent_turn
+from core import (
+    agent_approvals,
+    agent_batch,
+    agent_history,
+    agent_state,
+    agent_turn,
+    chat_collect,
+)
 from core.agent_transcript import assistant_turn
 
 LOGGER = logging.getLogger("lunarshroud.agent")
@@ -78,6 +85,12 @@ class RunProgress:
                 reason=str(error)[:300],
             )
 
+        # One handle per model turn, shared with `chat_collect.collect_reply` via
+        # a ContextVar (no extra kwargs on `agent_turn.request_reply`). `cancel()`
+        # from the HTTP thread aborts this handle's asyncio task in place.
+        stream_handle = chat_collect.StreamCancelHandle()
+        self.state.set_stream_handle(stream_handle)
+        handle_token = chat_collect.ACTIVE_STREAM_HANDLE.set(stream_handle)
         try:
             reply = agent_turn.request_reply_with_retry(
                 self.state.instance_id,
@@ -100,10 +113,39 @@ class RunProgress:
                 on_retry=on_retry,
             )
         except agent_turn.TurnError as error:
+            if self.state.cancel.tripped():
+                return False
             self.fail(str(error))
             return False
+        finally:
+            chat_collect.ACTIVE_STREAM_HANDLE.reset(handle_token)
+            self.state.clear_stream_handle(stream_handle)
 
-        if self.state.cancel.tripped():
+        if self.state.cancel.tripped() or reply.get("cancelled"):
+            # Partial assistant text must survive Stop: persist what arrived with
+            # `stats.stopped`, and do NOT record unexecuted `tool_calls` without
+            # matching `role:'tool'` rows (contract §4).
+            partial_content = str(reply.get("content") or "")
+            partial_reasoning = str(reply.get("reasoning") or "")
+            if partial_content or partial_reasoning:
+                try:
+                    self.state.record(
+                        assistant_turn(partial_content, partial_reasoning, []),
+                        role="assistant",
+                        content=partial_content,
+                        reasoning=partial_reasoning,
+                        stats={"stopped": True, "partial": True},
+                    )
+                except agent_state.RunPersistError as error:
+                    self.fail(str(error))
+                    return False
+                self.state.emit(
+                    "assistant_message",
+                    content=partial_content,
+                    reasoning=partial_reasoning,
+                    tool_calls=[],
+                    stopped=True,
+                )
             return False
         if self.state.remaining_seconds() <= 0:
             self.fail(
@@ -135,13 +177,17 @@ class RunProgress:
         # for chat.
         usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else {}
         stats = agent_history.assistant_turn_stats(usage, reply["tool_calls"])
-        self.state.record(
-            assistant_turn(reply["content"], reply["reasoning"], reply["tool_calls"]),
-            role="assistant",
-            content=reply["content"] or "",
-            reasoning=reply["reasoning"] or "",
-            stats=stats,
-        )
+        try:
+            self.state.record(
+                assistant_turn(reply["content"], reply["reasoning"], reply["tool_calls"]),
+                role="assistant",
+                content=reply["content"] or "",
+                reasoning=reply["reasoning"] or "",
+                stats=stats,
+            )
+        except agent_state.RunPersistError as error:
+            self.fail(str(error))
+            return False
 
         if not reply["tool_calls"]:
             return False
@@ -169,6 +215,9 @@ class RunProgress:
             self.fail(
                 "the run exceeded " + str(self.state.wall_clock_limit) + " seconds"
             )
+            return False
+        except agent_state.RunPersistError as error:
+            self.fail(str(error))
             return False
 
     def fail(self, message: str) -> None:
@@ -204,8 +253,9 @@ class AgentRun:
         self.progress = RunProgress(state, client)
 
     def cancel(self) -> None:
-        """Stop the run: trip the flag, then release any parked approval."""
+        """Stop the run: trip the flag, close the live upstream stream, release approvals."""
         self.state.cancel.trip()
+        self.state.cancel_stream()
         agent_approvals.get_registry().cancel_run(self.state.id)
 
     def finished(self) -> bool:
@@ -259,7 +309,7 @@ class AgentRun:
         except Exception as error:  # noqa: BLE001 - reported, never swallowed
             from core.model_residency import ResidencyError
 
-            if isinstance(error, ResidencyError):
+            if isinstance(error, (ResidencyError, agent_state.RunPersistError)):
                 self.progress.fail(str(error))
             else:
                 self.progress.fail(INTERNAL_ERROR.format(error))

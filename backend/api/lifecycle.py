@@ -261,7 +261,16 @@ async def lifespan(app):
     main.knowledge_services.stop_reaper()
     pm = main.get_process_manager()
     for inst in pm.list_instances():
-        if inst.status in (
+        # 除了正常活动状态，FAILED 等状态若底层 OS 子进程仍存活（poll() is None）
+        # 也必须回收——例如启动超时后终止失败、或 monitor 未收尾留下的进程树（BP-04）。
+        proc = getattr(inst, "process", None)
+        alive = False
+        if proc is not None:
+            try:
+                alive = proc.poll() is None
+            except Exception:  # noqa: BLE001 - 句柄异常时交给状态分支判断
+                alive = False
+        if alive or inst.status in (
             main.InstanceStatus.RUNNING,
             main.InstanceStatus.STARTING,
             main.InstanceStatus.STOPPING,
@@ -271,5 +280,21 @@ async def lifespan(app):
             except Exception:
                 main.LOGGER.exception(
                     "failed to stop instance during backend shutdown: %s", inst.id
+                )
+    # 兜底复查：stop_instance 未能杀掉的存活子进程再强杀一次，避免泄漏 llama-server。
+    for inst in pm.list_instances():
+        proc = getattr(inst, "process", None)
+        if proc is None:
+            continue
+        try:
+            still_alive = proc.poll() is None
+        except Exception:  # noqa: BLE001
+            still_alive = False
+        if still_alive:
+            try:
+                pm._terminate_process_tree(inst, force=True)
+            except Exception:
+                main.LOGGER.exception(
+                    "fallback process-tree cleanup failed during shutdown: %s", inst.id
                 )
     main.LOGGER.info("backend shutdown complete")

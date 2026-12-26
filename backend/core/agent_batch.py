@@ -268,12 +268,34 @@ def run_batch(
 
             forced = mcp_tools.auto_approve_blocked(tool)
         gate = gate or forced
-        if gate and (forced or not registry.session_allows(state.id, tool, preview)):
-            request = registry.register(state.id, tool, arguments, preview)
+        # Egress (`web_search`/`web_fetch`) always asks at every level and is never
+        # skipped by a session or conversation grant (§2.48). Routine directory
+        # writes may also be covered by conversation-wide trust (§1.5).
+        session_ok = (
+            tool not in tool_permissions.NETWORK_TOOLS
+            and (
+                registry.session_allows(state.id, tool, preview)
+                or registry.conversation_allows(
+                    getattr(state, "conversation_id", None), tool, preview
+                )
+            )
+        )
+        if gate and (forced or not session_ok):
+            request = registry.register(
+                state.id,
+                tool,
+                arguments,
+                preview,
+                conversation_id=getattr(state, "conversation_id", None),
+            )
             state.emit("approval_requested", **request.to_dict())
             remaining = max(0.0, state.remaining_seconds())
             try:
+                # Call the `wait` seam (kept for tests that monkeypatch it); real
+                # waits record timeout-vs-decided on the request itself so a
+                # timeout is not confused with a deliberate user refusal.
                 decision = registry.wait(request.id, timeout=remaining)
+                timed_out = bool(getattr(request, "timed_out", False))
             finally:
                 registry.discard(request.id)
             if state.cancel.tripped():
@@ -287,14 +309,47 @@ def run_batch(
                 )
                 raise ToolDeadlineExceeded
             if decision not in ("allow_once", "allow_session"):
-                state.emit("tool_denied", call_id=call_id, tool=tool)
-                denied = stringify({"denied": True, "reason": "the user denied this call"})
+                if timed_out:
+                    # Timeout is absence of an answer, NOT a user refusal. Say so
+                    # explicitly to the model so it neither blames the user nor
+                    # claims the file was written.
+                    state.emit(
+                        "tool_denied", call_id=call_id, tool=tool, reason="approval_timeout"
+                    )
+                    denied = stringify({
+                        "ok": False,
+                        "executed": False,
+                        "denied": False,
+                        "approval_timeout": True,
+                        "reason": "approval_timeout",
+                        "message": (
+                            "Approval timed out (the user may be away). Nothing was executed. "
+                            "Tell the user this action was NOT done because approval timed out; "
+                            "do not claim success."
+                        ),
+                    })
+                    deny_stats: dict[str, Any] = {"ok": False, "approval_timeout": True}
+                else:
+                    state.emit("tool_denied", call_id=call_id, tool=tool)
+                    denied = stringify({
+                        "ok": False,
+                        "executed": False,
+                        "denied": True,
+                        "denied_by_user": True,
+                        "reason": "the user denied this call",
+                        "message": (
+                            "The user denied this tool call. Nothing was executed and no file "
+                            "was created. You MUST tell the user this step was not done; do not "
+                            "claim success."
+                        ),
+                    })
+                    deny_stats = {"ok": False, "denied": True}
                 state.record(
                     tool_turn(call_id, denied),
                     role="tool",
                     content=denied,
                     tool_call_id=call_id,
-                    stats={"ok": False, "denied": True},
+                    stats=deny_stats,
                 )
                 continue
 

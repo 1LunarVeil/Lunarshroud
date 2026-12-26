@@ -7,7 +7,7 @@ import type {
   ChatToolCall,
 } from '@/lib/api/types';
 import { classifyAttachmentContent, formatAttachmentSize } from '@/lib/ported/attachments';
-import { translate } from '@/lib/i18n';
+import { localizeBackendError, translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { Markdown } from '@/components/chat/Markdown';
 import { Button } from '@/components/ui/Button';
@@ -17,7 +17,7 @@ import { Citations } from '@/components/chat/ToolBlocks';
 import { ToolResultBlock } from '@/components/chat/ToolBlocks';
 import { parseToolCallArguments } from '@/lib/ported/chatTools';
 import { turnSegments, type TurnPart } from '@/features/chat/turnSegments';
-import { useToolPreviews } from '@/features/chat/useToolPreviews';
+import { useToolPreviews, type ToolPreview } from '@/features/chat/useToolPreviews';
 import { readArtifactMetadata } from '@/features/chat/projectRun';
 
 /**
@@ -92,6 +92,12 @@ export interface MessageRowProps {
   /** Consent level for this run; forwards to the tool card's preview + auto state. */
   permissionLevel?: string;
   onSessionAllowTool?: (call: ChatToolCall) => void;
+  /** Server-run tool calls render status only; decisions live in `RunApprovalPanel`. */
+  serverRunManaged?: boolean;
+  /** Call ids currently executing; approval buttons disable for them. */
+  busyToolCallIds?: ReadonlySet<string>;
+  /** Server previews already resolved by the page (risk gate), keyed by call id. */
+  toolPreviews?: Record<string, ToolPreview>;
   canRegenerate?: boolean;
   /** Render this row as an editor (user messages only). */
   editing?: boolean;
@@ -256,6 +262,9 @@ export const MessageRow = memo(function MessageRow({
   canSessionAllowTool,
   onSessionAllowTool,
   permissionLevel,
+  serverRunManaged = false,
+  busyToolCallIds,
+  toolPreviews,
   canRegenerate = false,
   identity,
   showStats = true,
@@ -513,21 +522,33 @@ export const MessageRow = memo(function MessageRow({
     returns) so the card's `risk` is the backend's classification — never a guess
     (AGENTS §2.54).
   */
+  /*
+    A single assistant row that carries both prose and `tool_calls` is the model's
+    preamble ("I'll read the file now") followed by the calls — not an answer that
+    came after them. Putting `content` before `toolCalls` keeps that intro above
+    the tool cards instead of dropping it underneath them.
+  */
   const parts: TurnPart[] = [];
   if (message.reasoning) parts.push({ type: 'reasoning', text: message.reasoning });
+  if (message.content) parts.push({ type: 'text', text: message.content });
   for (const call of toolCalls) {
+    const cached = call.id && toolPreviews ? toolPreviews[call.id] : undefined;
     parts.push({
       type: 'tool',
       call: {
         call,
         args: parseToolCallArguments(call.function.arguments),
-        plan: planFor(call),
+        plan: cached ? { ...cached } : planFor(call),
         result: call.id ? toolResults?.[call.id] : undefined,
       },
     });
   }
-  if (message.content) parts.push({ type: 'text', text: message.content });
   const segments = turnSegments(parts);
+  const errorText =
+    typeof message.stats?.error === 'string' && message.stats.error.trim().length > 0
+      ? message.stats.error
+      : null;
+  const stopped = message.stats?.stopped === true;
 
   return (
     <article data-testid="message-assistant" data-role="assistant" className="group px-[var(--thread-pad)] py-1.5">
@@ -549,6 +570,8 @@ export const MessageRow = memo(function MessageRow({
               onSessionAllow={onSessionAllowTool}
               permissionLevel={permissionLevel ?? 'request'}
               durationMs={durationMs}
+              serverRunManaged={serverRunManaged}
+              busyToolCallIds={busyToolCallIds}
             />
           ) : (
             <MessageBoundary key={segment.key} fallbackText={segment.text}>
@@ -556,6 +579,36 @@ export const MessageRow = memo(function MessageRow({
             </MessageBoundary>
           ),
         )}
+        {errorText ? (
+          <div
+            data-testid="message-error-card"
+            role="alert"
+            className="mt-2 rounded-[var(--radius-md)] border border-[var(--danger)]/40 bg-[var(--danger-subtle)] px-3 py-2"
+          >
+            <p className="whitespace-pre-wrap break-anywhere text-[length:var(--text-xs)] text-[var(--danger)]">
+              {localizeBackendError(errorText)}
+            </p>
+            {onRegenerate && !streaming ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="mt-2"
+                data-testid="message-error-retry"
+                onClick={() => onRegenerate(message)}
+              >
+                {translate('common.retry')}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        {stopped ? (
+          <span
+            data-testid="message-stopped-badge"
+            className="mt-1.5 inline-flex items-center rounded-[var(--radius-pill)] bg-[var(--surface-sunken)] px-2 py-[1px] text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+          >
+            {translate('badge.stopped')}
+          </span>
+        ) : null}
         {!message.content && !toolCalls.length && !message.reasoning && streaming ? (
           <div className="flex items-center gap-1 py-1" aria-live="polite" aria-label={translate('chat.sending')}>
             <span className="size-1.5 animate-bounce rounded-full bg-[var(--text-quaternary)] [animation-delay:-0.3s]" />

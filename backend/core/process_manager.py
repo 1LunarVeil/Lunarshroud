@@ -1319,9 +1319,26 @@ class ProcessManager:
             self._prune_terminal_instances()
             return
 
-        # 就绪
-        instance.status = InstanceStatus.RUNNING
-        instance.ready_at = time.time()
+        # 就绪 —— 写 RUNNING 前必须在 operation_lock 内复查停止标志与状态。
+        # 就绪探测本身在锁外执行（可能耗时数百毫秒），期间用户可能点了停止，
+        # 或 stop_instance 已把状态推进到 STOPPING/STOPPED/FAILED；不复查就会把
+        # 正在停止的实例改回 RUNNING（审计 BP-06）。
+        with instance._operation_lock:
+            if instance._stop_event.is_set() or instance.status in (
+                InstanceStatus.STOPPING,
+                InstanceStatus.STOPPED,
+                InstanceStatus.FAILED,
+            ):
+                LOGGER.info(
+                    "instance %s became ready but stop already requested (status=%s); not marking RUNNING",
+                    instance.id,
+                    instance.status,
+                )
+                if instance._stop_event.is_set():
+                    self._terminate_process_tree(instance, force=False)
+                return
+            instance.status = InstanceStatus.RUNNING
+            instance.ready_at = time.time()
         self._append_log(instance, "system", f"instance ready: http://{instance.host}:{instance.port}")
         # ROCm 构建在没有兼容 AMD 显卡时会**静默退回 CPU**并正常就绪（实测
         # b11929：`--list-devices` 为 (none)、`-ngl 99` 接受、服务正常监听，

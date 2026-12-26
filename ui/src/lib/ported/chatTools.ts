@@ -1016,8 +1016,8 @@ export const AGENT_TOOL_DECLARATIONS: ToolDeclaration[] = [
       },
     },
   },
-  // Knowledge-base entries mirror `TOOL_DECLARATIONS` (table parity). They need
-  // no authorized folder; `kb_manage` is the one write.
+  // Read-only knowledge-base entries mirror `TOOL_DECLARATIONS` (table parity).
+  // They need no authorized folder; `kb_manage` is root-gated and declared below.
   {
     type: 'function',
     function: {
@@ -1336,9 +1336,8 @@ export const ROOTLESS_TOOL_NAMES: ReadonlySet<string> = new Set([
   'kb_list',
   'kb_search',
   'kb_read',
-  // kb_manage writes the knowledge store (not the filesystem), so it needs no
-  // folder; its approval gate is the write class below.
-  'kb_manage',
+  // `kb_manage` is deliberately NOT rootless: `action="add"` ingests caller-supplied
+  // absolute filesystem paths, so it requires an authorized folder and an approval.
 ]);
 
 /**

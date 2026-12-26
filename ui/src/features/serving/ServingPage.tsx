@@ -353,7 +353,6 @@ export function ServingPage() {
               <dd className="font-mono break-anywhere">{recipes.data.responses_url}</dd>
               <dt className="text-[var(--text-tertiary)]">Messages</dt>
               <dd className="font-mono break-anywhere">{recipes.data.messages_url}</dd>
-              <dt className="text-[var(--text-tertiary)]">Audio speech</dt>
               <dt className="text-[var(--text-tertiary)]">Embeddings</dt>
               <dd className="font-mono break-anywhere">{recipes.data.embeddings_url}</dd>
             </dl>

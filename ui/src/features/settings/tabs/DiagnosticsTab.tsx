@@ -27,7 +27,7 @@ export function DiagnosticsTab() {
   const backups = useQuery({ queryKey: ['backups'], queryFn: backupsApi.list });
   // The developer switch is a normal config value, so it saves through the same form
   // every other tab uses (draft seeding, dirty tracking, error localisation).
-  const { draft, patch, save, saving, dirty } = useConfigForm();
+  const { draft, patch, save, saving, dirty } = useConfigForm('diagnostics');
   /*
     The **saved** value, not the draft, decides whether the panel renders.
 

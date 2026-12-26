@@ -233,3 +233,17 @@ process down — including CPU-only use.
 Licences are not copied into `build/bin` by CMake. A redistributed package must
 carry llama.cpp's MIT licence and its vendored licences, and any bundled CUDA
 libraries need NVIDIA's redistributable terms.
+
+## 9. Native server tools (`--tools` / `--agent`) are off by default
+
+llama-server's own `--tools` and `--agent` execute inside llama.cpp with no launcher
+approval card and without the launcher's authorized-folder sandbox (their working
+directory is the `llama-server.exe` directory). They are disabled by default:
+
+- `native_llama_tools_enabled` defaults to `false`; `param_builder.build_argv` strips
+  `--tools` and `--agent` coming from parameters, recipes, or `extra_args`, and
+  `declared_read_only_tools` reports nothing so the chat UI keeps using its own
+  approval-gated tool loop.
+- Setting `native_llama_tools_enabled: true` in `config.json` explicitly passes them
+  through and logs a warning. Prefer the launcher's built-in tools unless you accept
+  unsandboxed server-side execution.

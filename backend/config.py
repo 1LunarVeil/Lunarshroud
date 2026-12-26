@@ -627,6 +627,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 总开关先占位并沿用 web_search 的同一条纪律：默认离线，接入外部工具这类
     # 能力必须由用户显式开启，而不是新版本一升级就悄悄出现。
     "mcp_enabled": False,
+    # llama-server 原生 --tools / --agent 能力默认关闭：原生工具在 llama-server
+    # 进程内直接执行（含 exec_shell_command / write_file），绕过启动器的工具权限
+    # 档位、审批门与执行审计。默认 False 时即使 params / 配方 / extra_args 写了
+    # --tools / --agent 也不会出现在 argv 里；显式改为 True 才透传并记警告日志。
+    "native_llama_tools_enabled": False,
     # ---------- 可选模型下载器（默认关闭） ----------
     #
     # 这是离线契约的第二个例外（见 docs/OFFLINE.md）。三条同时成立才可用：
@@ -1430,6 +1435,11 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         "mcp_enabled",
         isinstance(candidate.get("mcp_enabled"), bool),
         "mcp_enabled must be a boolean",
+    )
+    check(
+        "native_llama_tools_enabled",
+        isinstance(candidate.get("native_llama_tools_enabled"), bool),
+        "native_llama_tools_enabled must be a boolean",
     )
     # 知识库全局默认模型：空串 = 不提供默认值。路径合法性留给运行时
     # （knowledge_services 会给出"文件不存在"的可读错误）；这里只挡住控制字符，

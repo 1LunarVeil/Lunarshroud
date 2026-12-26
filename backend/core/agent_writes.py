@@ -38,10 +38,13 @@ MAX_WRITE_BYTES = 1_000_000
 # *signal* for the human, so the grade has to reflect what the new file enables.
 # Measured during the 2026-11-23 audit: every write showed risk `write` regardless of
 # target, so a staged launcher looked exactly like a README edit.
+# Note: `.py` / `.pyw` are source text, not double-clickable shell/binary targets;
+# writing or editing a Python module in the workspace is an ordinary `write` and
+# running it through an interpreter is graded separately by `command_risk`.
 RISKY_WRITE_SUFFIXES = frozenset({
     ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".com", ".pif", ".scr", ".vbs", ".vbe",
     ".js", ".jse", ".mjs", ".wsf", ".wsh", ".hta", ".reg", ".inf", ".msi", ".msp",
-    ".exe", ".dll", ".cpl", ".jar", ".sh", ".py", ".pyw", ".lnk", ".url", ".application",
+    ".exe", ".dll", ".cpl", ".jar", ".sh", ".lnk", ".url", ".application",
 })
 
 

@@ -32,7 +32,7 @@ import { SEARCH_PROVIDERS } from '@/features/settings/tabs/SystemTab';
  */
 export function WebSearchTab() {
   const client = useQueryClient();
-  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm('search');
   // The stored key is never sent to the page (`web_search_api_key` comes back
   // blank, like `api_server_key`). The boolean is the only fact the form may use;
   // an empty input therefore means "keep", not "clear".

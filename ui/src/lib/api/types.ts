@@ -1185,6 +1185,8 @@ export interface AppConfig {
    * `/api/developer/*` routes. Off by default: those answers expose internal state.
    */
   developer_mode: boolean;
+  /** Escape hatch for llama.cpp's own unsandboxed `--tools`/`--agent`; off by default. */
+  native_llama_tools_enabled: boolean;
   web_search_enabled: boolean;
   /** Provider id from the backend's closed set (`WEB_SEARCH_PROVIDERS`). */
   web_search_provider: 'wikipedia' | 'duckduckgo' | 'searxng' | 'tavily' | 'custom';
@@ -1553,4 +1555,31 @@ export interface ChatImportAllResult {
   invalid: number;
   total: number;
   version: number;
+}
+
+/**
+ * Scheduled task schedule rule — mirrors `core/schedule_rules.Schedule`.
+ * One-time schedules carry `run_at` in epoch **milliseconds**; omitted `run_at`
+ * stays legal for backward compatibility with bare `{kind:'once'}`.
+ */
+export type Schedule =
+  | { kind: 'once'; run_at?: number }
+  | { kind: 'hourly'; hours: number }
+  | { kind: 'daily'; at: string; timezone?: string }
+  | { kind: 'weekly'; at: string; weekday: number; timezone?: string };
+
+/** Mirrors a `ScheduledTask` row returned by `/api/scheduled-tasks`. */
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  prompt: string;
+  schedule: Schedule;
+  /** Epoch milliseconds. */
+  anchored_at: number | null;
+  instance_id: string | null;
+  enabled: boolean;
+  next_run_at: number | null;
+  created_at: number;
+  updated_at: number;
+  schedule_label: string;
 }

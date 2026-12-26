@@ -35,6 +35,8 @@ async def api_list_scheduled_tasks():
 async def api_create_scheduled_task(body: dict):
     if not isinstance(body, dict):
         raise HTTPException(400, "body must be an object")
+    if "enabled" in body and not isinstance(body["enabled"], bool):
+        raise HTTPException(400, "enabled must be a boolean")
     try:
         task = await asyncio.to_thread(
             task_runner.create_task,
@@ -61,6 +63,10 @@ async def api_get_scheduled_task(task_id: str):
 
 @router.patch("/api/scheduled-tasks/{task_id}")
 async def api_update_scheduled_task(task_id: str, body: dict):
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be an object")
+    if "enabled" in body and not isinstance(body["enabled"], bool):
+        raise HTTPException(400, "enabled must be a boolean")
     try:
         return await asyncio.to_thread(task_runner.update_task, task_id, body)
     except KeyError as error:

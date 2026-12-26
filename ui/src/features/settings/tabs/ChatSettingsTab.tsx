@@ -30,7 +30,7 @@ function segmentClass(active: boolean): string {
   );
 }
 export function ChatSettingsTab() {
-  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm('chat');
   if (config.isPending || !draft) {
     return <SectionHeader title={translate('settings.catChat')} />;
   }

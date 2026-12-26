@@ -176,13 +176,16 @@ async def api_delete_chat_message(conversation_id: str, message_id: int):
 
 @router.patch("/api/chats/{conversation_id}/messages/{message_id}")
 async def api_update_chat_message(conversation_id: str, message_id: int, body: dict):
+    truncate_after = body.get("truncate_after", True)
+    if "truncate_after" in body and not isinstance(truncate_after, bool):
+        raise HTTPException(400, "truncate_after must be a boolean")
     try:
         return await asyncio.to_thread(
             chat_store.update_message,
             conversation_id,
             message_id,
             body.get("content"),
-            bool(body.get("truncate_after", True)),
+            truncate_after,
             # 缺键 = None = 保留已存思考；显式传 "" 才是清掉。
             body.get("reasoning") if "reasoning" in body else None,
         )

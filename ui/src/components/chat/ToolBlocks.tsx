@@ -150,6 +150,8 @@ export function ToolCallCard({
   onApprove,
   onDeny,
   onSessionAllow,
+  busy = false,
+  serverRunManaged = false,
 }: {
   call: ChatToolCall;
   /**
@@ -179,10 +181,14 @@ export function ToolCallCard({
   onApprove?: (call: ChatToolCall) => void;
   onDeny?: (call: ChatToolCall) => void;
   onSessionAllow?: (call: ChatToolCall) => void;
+  /** Disable decision buttons while an execution or decision is in flight. */
+  busy?: boolean;
+  /** Server-run calls never render local execute/deny buttons. */
+  serverRunManaged?: boolean;
 }) {
   const cardRef = useRef<HTMLDivElement | null>(null);
   const scrolledRef = useRef(false);
-  const awaiting = Boolean(pending && plan.ok && !result);
+  const awaiting = Boolean(pending && plan.ok && !result && !serverRunManaged);
 
   /*
     Auto-scroll on the **awaiting transition**, once. `block: 'nearest'` is the
@@ -236,12 +242,25 @@ export function ToolCallCard({
           </span>
         )}
         {!plan.ok ? (
-          <span
-            data-testid="tool-status-refused"
-            className="rounded-[var(--radius-pill)] bg-[var(--danger-subtle)] px-1.5 py-[1px] text-[length:var(--text-2xs)] text-[var(--danger)]"
-          >
-            {translate('chat.toolStatusRefused')}
-          </span>
+          <>
+            <span
+              data-testid="tool-status-refused"
+              className="rounded-[var(--radius-pill)] bg-[var(--danger-subtle)] px-1.5 py-[1px] text-[length:var(--text-2xs)] text-[var(--danger)]"
+            >
+              {translate('chat.toolStatusRefused')}
+            </span>
+            {pending && !result && !serverRunManaged && onDeny ? (
+              <button
+                type="button"
+                data-testid="tool-deny-refused"
+                disabled={busy}
+                onClick={() => onDeny(call)}
+                className="h-6 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)] text-[var(--text-secondary)] hover:bg-[var(--hover)] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {translate('chat.toolDeny')}
+              </button>
+            ) : null}
+          </>
         ) : result ? (
           <span
             data-testid="tool-status"
@@ -279,8 +298,9 @@ export function ToolCallCard({
             {!sessionAllowed && !autoExecuted && onDeny ? (
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => onDeny(call)}
-                className="h-6 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)] text-[length:var(--text-sm)] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                className="h-6 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)] text-[length:var(--text-sm)] text-[var(--text-secondary)] hover:bg-[var(--hover)] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {translate('chat.toolDeny')}
               </button>
@@ -304,9 +324,10 @@ export function ToolCallCard({
               <button
                 type="button"
                 data-testid="tool-allow-session"
+                disabled={busy}
                 onClick={() => onSessionAllow(call)}
                 title={translate('chat.toolApproveSession')}
-                className="h-6 rounded-[var(--radius-sm)] border border-[var(--border-control)] px-2 text-[length:var(--text-2xs)] text-[length:var(--text-sm)] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+                className="h-6 rounded-[var(--radius-sm)] border border-[var(--border-control)] px-2 text-[length:var(--text-2xs)] text-[length:var(--text-sm)] text-[var(--text-secondary)] hover:bg-[var(--hover)] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {translate('chat.toolApproveSession')}
               </button>
@@ -314,8 +335,10 @@ export function ToolCallCard({
             {!sessionAllowed && !autoExecuted && onApprove ? (
               <button
                 type="button"
+                data-testid="tool-allow-once"
+                disabled={busy}
                 onClick={() => onApprove(call)}
-                className="h-6 rounded-[var(--radius-sm)] fill-primary px-2 text-[length:var(--text-2xs)] font-medium"
+                className="h-6 rounded-[var(--radius-sm)] fill-primary px-2 text-[length:var(--text-2xs)] font-medium disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {translate('chat.toolApprove')}
               </button>

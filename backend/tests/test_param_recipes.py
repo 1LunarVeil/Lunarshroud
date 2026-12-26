@@ -65,25 +65,42 @@ def test_recipes_never_touch_managed_or_model_keys():
         assert not touched, f"{recipe.id} 不许写这些键: {sorted(touched)}"
 
 
-def test_recipe_values_pass_validation_and_reach_argv():
-    """配方值必须合法（否则点一下就是一次 400），并且真的落到命令行上。"""
+def test_recipe_values_pass_validation_and_reach_argv(monkeypatch):
+    """配方值必须合法（否则点一下就是一次 400）；原生工具默认隔离，开关开启后落到命令行。"""
+    import config as app_config
+
     probe = complete_probe()
+    real_get_config = app_config.get_config
+    # 默认（native_llama_tools_enabled=False）：即使配方写了 agent/tools 也不得进 argv
     for recipe in RECIPES:
         params = {**get_default_params(), "model": "D:/m.gguf", **recipe_values(recipe)}
         validate_param_values(params, probe=probe)
         argv = build_argv(params, FAKE_EXE, probe=probe)
+        assert "--tools" not in argv
+        assert "--agent" not in argv
         if recipe.id == "embedding":
             assert "--embeddings" in argv
         if recipe.id == "rerank":
             assert "--rerank" in argv
+        if recipe.id == "chat":
+            for flag in ("--embeddings", "--rerank", "--agent", "--tools"):
+                assert flag not in argv, flag
+
+    # 显式开启 native_llama_tools_enabled=True：原生配方参数恢复透传
+    monkeypatch.setattr(
+        app_config,
+        "get_config",
+        lambda *a, **kw: {**real_get_config(), "native_llama_tools_enabled": True},
+    )
+    for recipe in RECIPES:
+        params = {**get_default_params(), "model": "D:/m.gguf", **recipe_values(recipe)}
+        validate_param_values(params, probe=probe)
+        argv = build_argv(params, FAKE_EXE, probe=probe)
         if recipe.id == "agent":
             assert "--agent" in argv
         if recipe.id == "tools_readonly":
             assert argv[argv.index("--tools") + 1] == "read_file,file_glob_search,grep_search,get_info"
             assert "--agent" not in argv
-        if recipe.id == "chat":
-            for flag in ("--embeddings", "--rerank", "--agent", "--tools"):
-                assert flag not in argv, flag
 
 
 def test_readonly_recipe_excludes_the_dangerous_tools():

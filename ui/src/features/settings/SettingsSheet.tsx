@@ -30,7 +30,12 @@ import { Dialog, DialogContent } from '@/components/ui/Dialog';
 import { Button } from '@/components/ui/Button';
 import { Badge, LoadingState, SectionHeader } from '@/components/ui/Feedback';
 import { Field, Input, PathInput, Switch } from '@/components/ui/Input';
-import { useConfigForm, SaveRow } from '@/features/settings/useConfigForm';
+import {
+  ConfigDraftCacheContext,
+  useConfigForm,
+  SaveRow,
+  type ConfigDraftCache,
+} from '@/features/settings/useConfigForm';
 import { AppearanceTab } from '@/features/settings/tabs/AppearanceTab';
 import { ChatSettingsTab } from '@/features/settings/tabs/ChatSettingsTab';
 import { SystemTab } from '@/features/settings/tabs/SystemTab';
@@ -168,11 +173,17 @@ export function SettingsSheet() {
   const tab = useUiStore((state) => state.settingsTab) as SettingsTab;
   const setTab = useUiStore((state) => state.openSettings);
   const [query, setQuery] = useState('');
+  // Unsaved drafts persist across tab switches within one open of the sheet,
+  // and reset cleanly each time the sheet is reopened (audit P2-7).
+  const draftCache = useMemo<ConfigDraftCache>(() => {
+    void open;
+    return new Map();
+  }, [open]);
 
   /**
-   * Filter by the translated label **and** the keyword list. Matching the raw
-   * key would make "settings.catKnowledge" findable by typing "cat", which is
-   * noise; matching only the label misses "rag" and "壁纸".
+   * Filter by the translated label **and** the keyword list. For Latin keywords
+   * match whole words/word prefixes rather than arbitrary substrings, so `rag`
+   * matches the `rag` keyword and not `sto-rag-e` (`storage`) — audit P3-18.
    */
   const needle = query.trim().toLowerCase();
   const groups = useMemo(() => {
@@ -180,18 +191,32 @@ export function SettingsSheet() {
     return TAB_GROUPS.map((group) => ({
       ...group,
       items: group.items.filter((entry) => {
-        const haystack = [translate(entry.labelKey), ...(entry.keywords ?? [])]
-          .join(' ')
-          .toLowerCase();
-        return haystack.includes(needle);
+        const label = translate(entry.labelKey).toLowerCase();
+        if (label.includes(needle)) return true;
+        const isCjk = /[\u3400-\u9fff]/.test(needle);
+        return (entry.keywords ?? []).some((keyword) => {
+          const kw = keyword.toLowerCase();
+          if (isCjk) return kw.includes(needle);
+          return (
+            kw === needle ||
+            kw.split(/[\s\-_/.]+/).some((word) => word.startsWith(needle))
+          );
+        });
       }),
     })).filter((group) => group.items.length > 0);
   }, [needle]);
+
+  const visibleTabIds = new Set(groups.flatMap((group) => group.items.map((item) => item.id)));
+  const effectiveTab: SettingsTab =
+    needle && !visibleTabIds.has(tab) && groups[0]?.items[0]
+      ? groups[0].items[0].id
+      : tab;
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       {open ? (
         <DialogContent size="settings" title={translate('settings.title')} className="p-0">
+          <ConfigDraftCacheContext.Provider value={draftCache}>
           <div className="flex h-full min-h-0">
             <nav
               aria-label={translate('settings.title')}
@@ -215,7 +240,7 @@ export function SettingsSheet() {
                   </p>
                   {group.items.map((entry) => {
                     const Icon = entry.icon;
-                    const active = tab === entry.id;
+                    const active = effectiveTab === entry.id;
                     return (
                       <button
                         key={entry.id}
@@ -254,31 +279,32 @@ export function SettingsSheet() {
               ) : null}
             </nav>
             <div className="min-h-0 flex-1 overflow-y-auto p-5" data-testid="settings-body">
-              {tab === 'profile' ? <ProfileTab /> : null}
-              {tab === 'general' ? <GeneralTab /> : null}
-              {tab === 'appearance' ? <AppearanceTab /> : null}
-              {tab === 'chat' ? <ChatSettingsTab /> : null}
-              {tab === 'shortcuts' ? <ShortcutsTab /> : null}
-              {tab === 'system' ? <SystemTab /> : null}
-              {tab === 'ports' ? <PortsTab /> : null}
-              {tab === 'serving' ? <ServingTab /> : null}
-              {tab === 'knowledge' ? <KnowledgeTab /> : null}
-              {tab === 'search' ? <WebSearchTab /> : null}
+              {effectiveTab === 'profile' && groups.length > 0 ? <ProfileTab /> : null}
+              {effectiveTab === 'general' && groups.length > 0 ? <GeneralTab /> : null}
+              {effectiveTab === 'appearance' && groups.length > 0 ? <AppearanceTab /> : null}
+              {effectiveTab === 'chat' && groups.length > 0 ? <ChatSettingsTab /> : null}
+              {effectiveTab === 'shortcuts' && groups.length > 0 ? <ShortcutsTab /> : null}
+              {effectiveTab === 'system' && groups.length > 0 ? <SystemTab /> : null}
+              {effectiveTab === 'ports' && groups.length > 0 ? <PortsTab /> : null}
+              {effectiveTab === 'serving' && groups.length > 0 ? <ServingTab /> : null}
+              {effectiveTab === 'knowledge' && groups.length > 0 ? <KnowledgeTab /> : null}
+              {effectiveTab === 'search' && groups.length > 0 ? <WebSearchTab /> : null}
               {/*
                 Tools moved out of the sidebar (2026-11-28). The page component
                 itself is reused, not copied: a second tool-management surface is
                 exactly the drift §2.34 warns about. `ToolsPage` renders its own
                 section header, so this wrapper adds nothing but the scroll box.
               */}
-              {tab === 'tools' ? <ToolsTab /> : null}
-              {tab === 'scheduled' ? <ScheduledTasksTab /> : null}
-              {tab === 'usage' ? <UsageTab /> : null}
-              {tab === 'security' ? <SecurityTab /> : null}
-              {tab === 'data' ? <DataTab /> : null}
-              {tab === 'diagnostics' ? <DiagnosticsTab /> : null}
-              {tab === 'about' ? <AboutTab /> : null}
+              {effectiveTab === 'tools' && groups.length > 0 ? <ToolsTab /> : null}
+              {effectiveTab === 'scheduled' && groups.length > 0 ? <ScheduledTasksTab /> : null}
+              {effectiveTab === 'usage' && groups.length > 0 ? <UsageTab /> : null}
+              {effectiveTab === 'security' && groups.length > 0 ? <SecurityTab /> : null}
+              {effectiveTab === 'data' && groups.length > 0 ? <DataTab /> : null}
+              {effectiveTab === 'diagnostics' && groups.length > 0 ? <DiagnosticsTab /> : null}
+              {effectiveTab === 'about' && groups.length > 0 ? <AboutTab /> : null}
             </div>
           </div>
+          </ConfigDraftCacheContext.Provider>
         </DialogContent>
       ) : null}
     </Dialog>
@@ -286,7 +312,7 @@ export function SettingsSheet() {
 }
 
 function GeneralTab() {
-  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm('general');
   const openSettingsTab = useUiStore((state) => state.openSettings);
   const runtimes = useQuery({ queryKey: ['runtimes'], queryFn: runtimesApi.list });
   const preferences = useQuery({
@@ -465,7 +491,7 @@ function GeneralTab() {
  * values keep working.
  */
 function ProfileTab() {
-  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm('profile');
   if (config.isPending || !draft) return <LoadingState label={translate('settings.loading')} />;
 
   return (
@@ -522,7 +548,7 @@ function shortcutLabel(action: string): string {
 }
 
 function ShortcutsTab() {
-  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm('shortcuts');
   const { catalog } = useShortcutBindings();
   const [recording, setRecording] = useState<string | null>(null);
   const [error, setError] = useState<{ action: string; message: string } | null>(null);
@@ -741,7 +767,7 @@ function ShortcutsTab() {
  * would turn a structural invariant into advice.
  */
 function SecurityTab() {
-  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm('security');
   /**
    * Whether the **shell** can actually capture the screen. The setting can be on in
    * a build with no driver (the source-run channel has none), and a switch that
@@ -1007,7 +1033,7 @@ function SecurityTab() {
  */
 function KnowledgeTab() {
   const navigate = useUiStore((state) => state.navigate);
-  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm('knowledge');
   if (config.isPending || !draft) {
     return <SectionHeader title={translate('settings.catKnowledge')} />;
   }
@@ -1070,7 +1096,7 @@ function ToolsTab() {
   );
 }
 
-function PortsTab() {  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+function PortsTab() {  const { draft, patch, save, saving, dirty, config } = useConfigForm('ports');
   if (config.isPending || !draft) return <LoadingState label={translate('settings.loading')} />;
 
   return (
@@ -1171,7 +1197,7 @@ function PortsTab() {  const { draft, patch, save, saving, dirty, config } = use
 }
 
 function ServingTab() {
-  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm('serving');
   const client = useQueryClient();
   const [draftKey, setDraftKey] = useState('');
   // Same source of truth as `ServingPage`: the key itself is redacted everywhere,

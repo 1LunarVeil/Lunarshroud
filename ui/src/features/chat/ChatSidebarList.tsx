@@ -1,5 +1,6 @@
 import { AlertTriangle, Download, FolderOpen, FolderPlus, MessageSquarePlus, MoreHorizontal, Pencil, Pin, Search, Trash2, Upload, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { chatsApi, projectsApi, type Project } from '@/lib/api';
@@ -232,6 +233,64 @@ export function ChatSidebarList({
     }
   };
 
+  /**
+   * Project management lives on the Projects rows themselves — including empty
+   * projects, which never appear in the per-project conversation groups below
+   * (`audit` P2-9). Keeping one set of controls here also avoids duplicate
+   * rename/delete buttons between the top row and the group heading.
+   */
+  const [renamingProject, setRenamingProject] = useState<string | null>(null);
+  const [projectNameDraft, setProjectNameDraft] = useState('');
+  const [projectBusy, setProjectBusy] = useState<string | null>(null);
+  const [editingFolder, setEditingFolder] = useState<string | null>(null);
+  const [folderDraft, setFolderDraft] = useState('');
+
+  const saveProjectFolder = async (project: Project) => {
+    setProjectBusy(project.id);
+    try {
+      await projectsApi.update(project.id, { working_folder: folderDraft.trim() || null });
+      await client.invalidateQueries({ queryKey: ['projects'] });
+      await client.invalidateQueries({ queryKey: ['chats', 'list'] });
+      setEditingFolder(null);
+      toast.success(translate('chat.projectFolderSaved'));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setProjectBusy(null);
+    }
+  };
+
+  const commitProjectRename = async (project: Project) => {
+    const name = projectNameDraft.trim();
+    setRenamingProject(null);
+    if (!name || name === project.name) return;
+    setProjectBusy(project.id);
+    try {
+      await projectsApi.update(project.id, { name });
+      await client.invalidateQueries({ queryKey: ['projects'] });
+      await client.invalidateQueries({ queryKey: ['chats', 'list'] });
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setProjectBusy(null);
+    }
+  };
+
+  const removeProject = async (project: Project) => {
+    if (!window.confirm(translate('chat.projectDeleteConfirm', { name: project.name }))) return;
+    setProjectBusy(project.id);
+    try {
+      await projectsApi.remove(project.id);
+      await client.invalidateQueries({ queryKey: ['projects'] });
+      await client.invalidateQueries({ queryKey: ['chats', 'list'] });
+      toast.success(translate('chat.projectDeleted'));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setProjectBusy(null);
+    }
+  };
+
   /** Delete every conversation older than `days`, or all but the newest `keep`. */
   const purge = async (body: { older_than_days?: number; keep?: number }, label: string) => {
     if (!window.confirm(translate('chat.purgeConfirm', { scope: label }))) return;
@@ -375,29 +434,117 @@ export function ChatSidebarList({
           </p>
         ) : (
           projectList.map((project) => (
-            <div
-              key={project.id}
-              data-testid={`project-row-${project.id}`}
-              className="group/projrow flex min-h-6 items-center gap-1 rounded-[var(--radius-sm)] px-2"
-            >
-              <FolderOpen
-                size={12}
-                aria-hidden="true"
-                className="shrink-0 text-[var(--text-tertiary)]"
-              />
-              <span className="min-w-0 flex-1 truncate text-[length:var(--text-xs)] text-[var(--text-secondary)]" title={project.working_folder ?? undefined}>
-                {project.name}
-              </span>
-              <button
-                type="button"
-                data-testid={`project-row-new-chat-${project.id}`}
-                aria-label={translate('chat.projectNewChat')}
-                title={translate('chat.projectNewChat')}
-                onClick={() => onNewInProject(project.id)}
-                className="grid size-5 shrink-0 place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
+            <div key={project.id}>
+              <div
+                data-testid={`project-row-${project.id}`}
+                className="group/projrow flex min-h-6 items-center gap-1 rounded-[var(--radius-sm)] px-2"
               >
-                <MessageSquarePlus size={11} aria-hidden="true" />
-              </button>
+                <FolderOpen
+                  size={12}
+                  aria-hidden="true"
+                  className="shrink-0 text-[var(--text-tertiary)]"
+                />
+                {renamingProject === project.id ? (
+                  <input
+                    autoFocus
+                    value={projectNameDraft}
+                    onChange={(event) => setProjectNameDraft(event.target.value)}
+                    onBlur={() => void commitProjectRename(project)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') void commitProjectRename(project);
+                      if (event.key === 'Escape') setRenamingProject(null);
+                    }}
+                    aria-label={translate('chat.projectRename')}
+                    className="h-5 min-w-0 flex-1 rounded-[var(--radius-xs)] border border-[var(--border-focus)] bg-[var(--surface)] px-1 text-[length:var(--text-xs)] outline-none"
+                  />
+                ) : (
+                  <span
+                    className="min-w-0 flex-1 truncate text-[length:var(--text-xs)] text-[var(--text-secondary)]"
+                    title={project.working_folder ?? project.name}
+                  >
+                    {project.name}
+                  </span>
+                )}
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    data-testid={`project-row-new-chat-${project.id}`}
+                    aria-label={translate('chat.projectNewChat')}
+                    title={translate('chat.projectNewChat')}
+                    onClick={() => onNewInProject(project.id)}
+                    className="grid size-5 place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
+                  >
+                    <MessageSquarePlus size={11} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`project-folder-${project.id}`}
+                    aria-label={translate('chat.projectFolderEdit')}
+                    title={project.working_folder ?? translate('chat.projectFolderNone')}
+                    disabled={projectBusy === project.id}
+                    onClick={() => {
+                      setEditingFolder(editingFolder === project.id ? null : project.id);
+                      setFolderDraft(project.working_folder ?? '');
+                    }}
+                    className="grid size-5 place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-opacity hover:bg-[var(--hover)] hover:text-[var(--text)] group-hover/projrow:opacity-100 group-focus-within/projrow:opacity-100"
+                  >
+                    <FolderOpen size={11} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`project-rename-${project.id}`}
+                    aria-label={translate('chat.projectRename')}
+                    title={translate('chat.projectRename')}
+                    disabled={projectBusy === project.id}
+                    onClick={() => {
+                      setRenamingProject(project.id);
+                      setProjectNameDraft(project.name);
+                    }}
+                    className="grid size-5 place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-opacity hover:bg-[var(--hover)] hover:text-[var(--text)] group-hover/projrow:opacity-100 group-focus-within/projrow:opacity-100"
+                  >
+                    <Pencil size={11} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`project-delete-${project.id}`}
+                    aria-label={translate('chat.projectDelete')}
+                    title={translate('chat.projectDelete')}
+                    disabled={projectBusy === project.id}
+                    onClick={() => void removeProject(project)}
+                    className="grid size-5 place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-opacity hover:bg-[var(--danger-subtle)] hover:text-[var(--danger)] group-hover/projrow:opacity-100 group-focus-within/projrow:opacity-100"
+                  >
+                    <Trash2 size={11} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              {editingFolder === project.id ? (
+                <div className="mb-1 flex items-center gap-1 px-2 py-0.5">
+                  <PathInput
+                    kind="dir"
+                    value={folderDraft}
+                    onValueChange={setFolderDraft}
+                    placeholder={translate('chat.projectFolderNone')}
+                    inputSize="sm"
+                    className="min-w-0 flex-1"
+                  />
+                  <button
+                    type="button"
+                    data-testid={`project-folder-save-${project.id}`}
+                    disabled={projectBusy === project.id}
+                    onClick={() => void saveProjectFolder(project)}
+                    className="h-[var(--control-h-sm)] shrink-0 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)] text-[var(--accent-text)] hover:bg-[var(--hover)]"
+                  >
+                    {translate('common.save')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingFolder(null)}
+                    className="h-[var(--control-h-sm)] shrink-0 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover)]"
+                  >
+                    {translate('common.cancel')}
+                  </button>
+                </div>
+              ) : null}
             </div>
           ))
         )}
@@ -657,8 +804,8 @@ export function ChatSidebarList({
               ))}
             </ul>
           ) : (
-            <p className="px-2 py-3 text-center text-[length:var(--text-2xs)] text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
-              {translate('command.empty')}
+            <p className="px-2 py-3 text-center text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+              {translate('chat.searchEmpty')}
             </p>
           )
         ) : ordered.length ? (
@@ -680,7 +827,6 @@ export function ChatSidebarList({
             onExport={(conversation, format) => void exportConversation(conversation, format)}
             onRemove={(conversation) => void remove(conversation)}
             onAssign={assignProject}
-            onNewInProject={onNewInProject}
             unreadByConversation={unreadByConversation}
           />
         ) : (
@@ -776,7 +922,6 @@ function ConversationGroups({
   onExport,
   onRemove,
   onAssign,
-  onNewInProject,
   unreadByConversation,
 }: {
   conversations: Conversation[];
@@ -789,8 +934,6 @@ function ConversationGroups({
   onRenameCommit: (conversation: Conversation) => void;
   onRenameCancel: () => void;
   onSelect: (id: string) => void;
-  /** Create a conversation inside a project (inherits its working folder). */
-  onNewInProject: (projectId: string) => void;
   onTogglePin: (conversation: Conversation) => void;
   onExport: (conversation: Conversation, format: 'json' | 'md') => void;
   onRemove: (conversation: Conversation) => void;
@@ -810,77 +953,6 @@ function ConversationGroups({
   // see the note at the select for why a permanently-rendered hidden control is a
   // keyboard trap rather than a shortcut.
   const [revealed, setRevealed] = useState<string | null>(null);
-  /** Which row's export menu is open, if any. */
-  const [exportFor, setExportFor] = useState<string | null>(null);
-  /**
-   * Inline project rename. Projects could be created and assigned but **not**
-   * renamed or deleted — `projectsApi.update` / `.remove` had no caller, so a
-   * typo in a project name was permanent.
-   */
-  const [renamingProject, setRenamingProject] = useState<string | null>(null);
-  const [projectNameDraft, setProjectNameDraft] = useState('');
-  const [projectBusy, setProjectBusy] = useState<string | null>(null);
-  /**
-   * Inline working-folder editor, keyed by project id. A project's folder is the
-   * grant that makes its chats able to touch files, so it has to be editable
-   * after creation — `projectsApi.update` accepted it from day one with no way
-   * to reach it.
-   */
-  const [editingFolder, setEditingFolder] = useState<string | null>(null);
-  const [folderDraft, setFolderDraft] = useState('');
-  const client = useQueryClient();
-
-  const saveProjectFolder = async (project: Project) => {
-    setProjectBusy(project.id);
-    try {
-      await projectsApi.update(project.id, { working_folder: folderDraft.trim() || null });
-      await client.invalidateQueries({ queryKey: ['projects'] });
-      await client.invalidateQueries({ queryKey: ['chats', 'list'] });
-      setEditingFolder(null);
-      toast.success(translate('chat.projectFolderSaved'));
-    } catch (error) {
-      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
-    } finally {
-      setProjectBusy(null);
-    }
-  };
-
-  const commitProjectRename = async (project: Project) => {
-    const name = projectNameDraft.trim();
-    setRenamingProject(null);
-    if (!name || name === project.name) return;
-    setProjectBusy(project.id);
-    try {
-      await projectsApi.update(project.id, { name });
-      await client.invalidateQueries({ queryKey: ['projects'] });
-      await client.invalidateQueries({ queryKey: ['chats', 'list'] });
-    } catch (error) {
-      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
-    } finally {
-      setProjectBusy(null);
-    }
-  };
-
-  /**
-   * Deleting a project deletes **the grouping only**. The route returns
-   * `{deleted, conversations_kept}` and the conversations become ungrouped, so
-   * the confirm text has to say that — "delete project" reads like the chats go
-   * with it.
-   */
-  const removeProject = async (project: Project) => {
-    if (!window.confirm(translate('chat.projectDeleteConfirm', { name: project.name }))) return;
-    setProjectBusy(project.id);
-    try {
-      await projectsApi.remove(project.id);
-      await client.invalidateQueries({ queryKey: ['projects'] });
-      await client.invalidateQueries({ queryKey: ['chats', 'list'] });
-      toast.success(translate('chat.projectDeleted'));
-    } catch (error) {
-      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
-    } finally {
-      setProjectBusy(null);
-    }
-  };
 
   const groups: Array<{ key: string; title: string | null; items: Conversation[] }> = [];
   if (pinned.length) {
@@ -959,7 +1031,7 @@ function ConversationGroups({
             onClick={() => onSelect(conversation.id)}
             onDoubleClick={() => onRenameStart(conversation)}
             className={cn(
-              'flex h-7 w-full items-center gap-1.5 rounded-[var(--radius-sm)] ps-2 pe-[3.25rem] text-start',
+              'flex h-7 w-full items-center gap-1.5 rounded-[var(--radius-sm)] ps-2 pe-[5.75rem] text-start',
               'text-[length:var(--text-xs)]',
               'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
               conversation.id === activeId
@@ -979,141 +1051,71 @@ function ConversationGroups({
               unread={unreadByConversation?.[conversation.id]}
             />
           </button>
-          {projects.length ? (
-            /*
-              A select rather than a nested menu: "which project is this in" is a
-              single value with a short list, and a select both shows the current
-              value and changes it in one gesture.
-
-              It exists **only for the row that is hovered or focused**. A
-              permanently-rendered `opacity-0` select is still in the accessibility
-              tree and in the keyboard tab order — with ten conversations that is ten
-              invisible comboboxes, which traps keyboard users and (measured) broke
-              the command palette: `getByRole('combobox')` stopped resolving to a
-              single element. Revealing on hover *and* focus keeps it keyboard
-              reachable without making every row a tab stop.
-            */
-            revealed === conversation.id ? (
-              <select
-                autoFocus
-                aria-label={translate('chat.projectAssign')}
-                value={conversation.project_id ?? ''}
-                onChange={(event) => {
-                  /*
-                    **Clear `revealed` here, before the blur lands.** The select only
-                    renders while `revealed === conversation.id`, and it also has
-                    `onBlur={() => setRevealed(null)}`. Blur fires before change in
-                    some paths, so the element unmounted and `onAssign` never ran —
-                    measured 2026-12-10: a user picking a project from the dropdown
-                    watched it vanish with nothing saved, and the browser spec's
-                    `selectOption` produced **zero** `PATCH /api/chats/<id>` requests.
-                    Clearing here makes the transition deterministic; the blur handler
-                    stays as the "clicked away without choosing" path.
-                  */
-                  const projectId = event.target.value || null;
-                  setRevealed(null);
-                  void onAssign(conversation, projectId);
-                }}
-                onBlur={() => setRevealed(null)}
-                className={cn(
-                  'absolute end-[3.4rem] top-1/2 h-[18px] max-w-[4.5rem] -translate-y-1/2 rounded-[var(--radius-xs)]',
-                  'border border-[var(--border-control)] bg-[var(--surface)] text-[length:var(--text-2xs)]',
-                )}
-              >
-                <option value="">{translate('chat.projectNone')}</option>
-                {projects.map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.name}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              // The project's name is still visible on hover as the control that
-              // opens the select; without this the row would have no affordance for
-              // "move me into a project".
-              <button
-                type="button"
-                aria-label={translate('chat.projectAssign')}
-                onClick={() => setRevealed(conversation.id)}
-                className={cn(
-                  'absolute end-[3.4rem] top-1/2 grid h-[18px] w-[18px] -translate-y-1/2 place-items-center',
-                  'rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover-strong)] hover:text-[var(--text)]',
-                  'opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100',
-                )}
-              >
-                <FolderPlus size={11} aria-hidden="true" />
-              </button>
-            )
-          ) : null}
+          {/*
+            All row hover controls share ONE flex toolbar instead of two absolute
+            islands (`end-[3.4rem]` and `end-1`) that overlapped each other and the
+            title. The row's `pe-[5.75rem]` reserves the full 92px right strip.
+          */}
           <div
             className={cn(
-              'absolute end-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5',
+              'absolute end-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-[var(--radius-xs)] bg-[var(--surface)]',
               'opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100',
             )}
           >
+            {projects.length ? (
+              revealed === conversation.id ? (
+                <select
+                  autoFocus
+                  aria-label={translate('chat.projectAssign')}
+                  value={conversation.project_id ?? ''}
+                  onChange={(event) => {
+                    const projectId = event.target.value || null;
+                    setRevealed(null);
+                    void onAssign(conversation, projectId);
+                  }}
+                  onBlur={() => setRevealed(null)}
+                  className={cn(
+                    'h-[20px] max-w-[4.5rem] rounded-[var(--radius-xs)]',
+                    'border border-[var(--border-control)] bg-[var(--surface)] text-[length:var(--text-2xs)]',
+                  )}
+                >
+                  <option value="">{translate('chat.projectNone')}</option>
+                  {projects.map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <button
+                  type="button"
+                  aria-label={translate('chat.projectAssign')}
+                  title={translate('chat.projectAssign')}
+                  onClick={() => setRevealed(conversation.id)}
+                  className={cn(
+                    'grid h-[20px] w-[20px] place-items-center',
+                    'rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover-strong)] hover:text-[var(--text)]',
+                  )}
+                >
+                  <FolderPlus size={11} aria-hidden="true" />
+                </button>
+              )
+            ) : null}
             <button
               type="button"
               onClick={() => onTogglePin(conversation)}
               aria-label={translate('chat.pinned')}
               aria-pressed={conversation.pinned}
-              className="grid size-[18px] place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover-strong)] hover:text-[var(--text)]"
+              className="grid size-[20px] place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover-strong)] hover:text-[var(--text)]"
             >
               <Pin size={11} aria-hidden="true" />
             </button>
-            {/*
-              Two formats behind one icon. The menu is inline rather than a modal:
-              both destinations are files on disk, and a modal between the user and
-              their own data is friction with no decision to make.
-            */}
-            <div className="relative">
-              <button
-                type="button"
-                data-testid={`conversation-export-${conversation.id}`}
-                onClick={() => setExportFor(exportFor === conversation.id ? null : conversation.id)}
-                aria-label={translate('chat.export')}
-                aria-expanded={exportFor === conversation.id}
-                title={translate('chat.export')}
-                className="grid size-[18px] place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover-strong)] hover:text-[var(--text)]"
-              >
-                <Download size={11} aria-hidden="true" />
-              </button>
-              {exportFor === conversation.id ? (
-                <div
-                  role="menu"
-                  className="absolute end-0 top-full z-[var(--z-popover)] mt-0.5 w-[9.5rem] rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] py-0.5 shadow-[var(--shadow-pop)]"
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid={`conversation-export-json-${conversation.id}`}
-                    onClick={() => {
-                      setExportFor(null);
-                      onExport(conversation, 'json');
-                    }}
-                    className="block w-full px-2.5 py-1 text-start text-[length:var(--text-2xs)] hover:bg-[var(--hover)]"
-                  >
-                    {translate('chat.exportJson')}
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid={`conversation-export-md-${conversation.id}`}
-                    onClick={() => {
-                      setExportFor(null);
-                      onExport(conversation, 'md');
-                    }}
-                    className="block w-full px-2.5 py-1 text-start text-[length:var(--text-2xs)] hover:bg-[var(--hover)]"
-                  >
-                    {translate('chat.exportMarkdown')}
-                  </button>
-                </div>
-              ) : null}
-            </div>
+            <ExportMenuButton conversation={conversation} onExport={onExport} />
             <button
               type="button"
               onClick={() => onRemove(conversation)}
               aria-label={translate('common.delete')}
-              className="grid size-[18px] place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--danger-subtle)] hover:text-[var(--danger)]"
+              className="grid size-[20px] place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--danger-subtle)] hover:text-[var(--danger)]"
             >
               <Trash2 size={11} aria-hidden="true" />
             </button>
@@ -1131,134 +1133,137 @@ function ConversationGroups({
 
   return (
     <div className="flex flex-col gap-1.5">
-      {groups.map((group) => {
-        // A project section is the only kind that can be renamed or removed; the
-        // pinned and ungrouped buckets are derived views, not entities.
-        const project = projects.find((item) => item.id === group.key) ?? null;
-        const editingThis = project !== null && renamingProject === project.id;
-        return (
-          <section key={group.key} data-testid={`conversation-group-${group.key}`}>
-            {editingThis && project ? (
-              <input
-                autoFocus
-                value={projectNameDraft}
-                onChange={(event) => setProjectNameDraft(event.target.value)}
-                onBlur={() => void commitProjectRename(project)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') void commitProjectRename(project);
-                  if (event.key === 'Escape') setRenamingProject(null);
-                }}
-                aria-label={translate('chat.projectRename')}
-                className="mb-0.5 h-6 w-full rounded-[var(--radius-xs)] border border-[var(--border-focus)] bg-[var(--surface)] px-2 text-[length:var(--text-2xs)] outline-none"
-              />
-            ) : group.title ? (
-              <h3 className="group/project flex items-center gap-1 px-2 pb-0.5 text-[length:var(--text-2xs)] font-medium uppercase tracking-wide text-[var(--text-tertiary)]">
-                <span className="truncate">{group.title}</span>
-                <span className="shrink-0 tnum">{group.items.length}</span>
-                {project ? (
-                  <span className="ms-auto flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/project:opacity-100 group-focus-within/project:opacity-100">
-                    {/*
-                      **New conversation inside this project.** Creating the chat
-                      through the project is what makes the backend copy
-                      `working_folder` into `tool_root` — the Agent capability
-                      follows from where the chat was created, not from a switch.
-                    */}
-                    <button
-                      type="button"
-                      data-testid={`project-new-chat-${project.id}`}
-                      aria-label={translate('chat.projectNewChat')}
-                      title={translate('chat.projectNewChat')}
-                      onClick={() => onNewInProject(project.id)}
-                      className="grid size-5 place-items-center rounded-[var(--radius-xs)] normal-case tracking-normal hover:bg-[var(--hover)] hover:text-[var(--text)]"
-                    >
-                      <MessageSquarePlus size={11} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`project-folder-${project.id}`}
-                      aria-label={translate('chat.projectFolderEdit')}
-                      title={project.working_folder ?? translate('chat.projectFolderNone')}
-                      disabled={projectBusy === project.id}
-                      onClick={() => {
-                        setEditingFolder(project.id);
-                        setFolderDraft(project.working_folder ?? '');
-                      }}
-                      className="grid size-5 place-items-center rounded-[var(--radius-xs)] normal-case tracking-normal hover:bg-[var(--hover)] hover:text-[var(--text)]"
-                    >
-                      <FolderOpen size={11} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`project-rename-${project.id}`}
-                      aria-label={translate('chat.projectRename')}
-                      title={translate('chat.projectRename')}
-                      disabled={projectBusy === project.id}
-                      onClick={() => {
-                        setRenamingProject(project.id);
-                        setProjectNameDraft(project.name);
-                      }}
-                      className="grid size-5 place-items-center rounded-[var(--radius-xs)] normal-case tracking-normal hover:bg-[var(--hover)] hover:text-[var(--text)]"
-                    >
-                      <Pencil size={11} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`project-delete-${project.id}`}
-                      aria-label={translate('chat.projectDelete')}
-                      title={translate('chat.projectDelete')}
-                      disabled={projectBusy === project.id}
-                      onClick={() => void removeProject(project)}
-                      className="grid size-5 place-items-center rounded-[var(--radius-xs)] normal-case tracking-normal hover:bg-[var(--danger-subtle)] hover:text-[var(--danger)]"
-                    >
-                      <Trash2 size={11} aria-hidden="true" />
-                    </button>
-                  </span>
-                ) : null}
-              </h3>
-            ) : null}
-            {editingFolder === group.key && project ? (
-              <div className="mb-1 flex items-center gap-1 px-1">
-                <PathInput
-                  kind="dir"
-                  value={folderDraft}
-                  onValueChange={setFolderDraft}
-                  placeholder={translate('chat.projectFolderNone')}
-                  inputSize="sm"
-                  className="min-w-0 flex-1"
-                />
-                <button
-                  type="button"
-                  data-testid={`project-folder-save-${project.id}`}
-                  disabled={projectBusy === project.id}
-                  onClick={() => void saveProjectFolder(project)}
-                  className="h-[var(--control-h-sm)] shrink-0 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)] text-[var(--accent-text)] hover:bg-[var(--hover)]"
-                >
-                  {translate('common.save')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditingFolder(null)}
-                  className="h-[var(--control-h-sm)] shrink-0 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover)]"
-                >
-                  {translate('common.cancel')}
-                </button>
-              </div>
-            ) : project?.working_folder ? (
-              <p
-                className="mb-1 truncate px-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
-                title={project.working_folder}
-              >
-                {project.working_folder}
-              </p>
-            ) : project ? (
-              <p className="mb-1 px-2 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                {translate('chat.projectNoFolder')}
-              </p>
-            ) : null}
-            <ul className="flex flex-col gap-[2px]">{group.items.map(renderRow)}</ul>
-          </section>
-        );
-      })}
+      {groups.map((group) => (
+        <section key={group.key} data-testid={`conversation-group-${group.key}`}>
+          {group.title ? (
+            <h3 className="flex items-center gap-1 px-2 pb-0.5 text-[length:var(--text-2xs)] font-medium uppercase tracking-wide text-[var(--text-tertiary)]">
+              <span className="truncate">{group.title}</span>
+              <span className="shrink-0 tnum">{group.items.length}</span>
+            </h3>
+          ) : null}
+          <ul className="flex flex-col gap-[2px]">{group.items.map(renderRow)}</ul>
+        </section>
+      ))}
     </div>
+  );
+}
+
+/**
+ * Export trigger + menu portalled to `<body>`.
+ *
+ * Inline menus inside a row whose controls carry `-translate-y-1/2` (a CSS
+ * stacking context) and an `overflow-y-auto` list could neither paint above the
+ * next `<li>` nor receive real mouse clicks (`elementFromPoint` landed on the
+ * next row's title — audit P2-3). A fixed portal escapes both. Position is
+ * re-measured on open; outside click uses `click` (not `pointerdown`) so the
+ * menu item's own handler never gets unmounted mid-gesture.
+ */
+function ExportMenuButton({
+  conversation,
+  onExport,
+}: {
+  conversation: Conversation;
+  onExport: (conversation: Conversation, format: 'json' | 'md') => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [anchor, setAnchor] = useState<{ top: number; left: number } | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setAnchor(null);
+      return;
+    }
+    const update = () => {
+      const rect = triggerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setAnchor({
+        top: rect.bottom + 2,
+        left: Math.max(4, Math.min(rect.right - 152, window.innerWidth - 156)),
+      });
+    };
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onOutsideClick = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (menuRef.current?.contains(target)) return;
+      if (triggerRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('click', onOutsideClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('click', onOutsideClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        type="button"
+        ref={triggerRef}
+        data-testid={`conversation-export-${conversation.id}`}
+        onClick={() => setOpen((value) => !value)}
+        aria-label={translate('chat.export')}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={translate('chat.export')}
+        className="grid size-[20px] place-items-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover-strong)] hover:text-[var(--text)]"
+      >
+        <Download size={11} aria-hidden="true" />
+      </button>
+      {open && anchor
+        ? createPortal(
+            <div
+              ref={menuRef}
+              role="menu"
+              aria-label={translate('chat.export')}
+              style={{ top: anchor.top, left: anchor.left, width: 152 }}
+              className="fixed z-[var(--z-popover)] rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] py-0.5 shadow-[var(--shadow-pop)]"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                data-testid={`conversation-export-json-${conversation.id}`}
+                onClick={() => {
+                  setOpen(false);
+                  onExport(conversation, 'json');
+                }}
+                className="block w-full px-2.5 py-1 text-start text-[length:var(--text-2xs)] hover:bg-[var(--hover)]"
+              >
+                {translate('chat.exportJson')}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-testid={`conversation-export-md-${conversation.id}`}
+                onClick={() => {
+                  setOpen(false);
+                  onExport(conversation, 'md');
+                }}
+                className="block w-full px-2.5 py-1 text-start text-[length:var(--text-2xs)] hover:bg-[var(--hover)]"
+              >
+                {translate('chat.exportMarkdown')}
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
   );
 }

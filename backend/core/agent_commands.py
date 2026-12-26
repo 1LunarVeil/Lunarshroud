@@ -65,7 +65,7 @@ HIGH_RISK_COMMANDS = frozenset({
     "rm", "rmdir", "del", "rd", "format", "mkfs", "dd", "shutdown", "reboot",
     "reg", "regedit", "takeown", "icacls", "cacls", "bcdedit", "diskpart",
     "powershell", "pwsh", "cmd", "wsl", "netsh", "schtasks", "sc", "wmic",
-    "python", "python3", "pythonw", "node", "deno", "bun", "perl", "ruby", "php",
+    "python", "python3", "pythonw", "py", "node", "deno", "bun", "perl", "ruby", "php",
     # LOLBins: signed Windows binaries that execute attacker-supplied code or
     # fetch remote payloads. Measured 2026-11-27 — every one of these classified
     # `normal`, so at the `delegate` level they ran with no approval prompt:
@@ -93,6 +93,13 @@ RISKY_FRAGMENTS = (
 
 # Interpreter flags that take an inline program. Their presence escalates the risk level.
 INLINE_PROGRAM_FLAGS = frozenset({"-c", "/c", "-e", "--eval", "-command", "-encodedcommand", "--exec"})
+
+#: Package-manager subcommands that publish or mutate external state irreversibly
+#: enough to stay high even though `npm test` is a routine development command.
+NPM_HIGH_RISK_SUBCOMMANDS = frozenset({"publish", "unpublish", "deprecate"})
+
+#: Test frameworks runnable via `python -m <module>` inside the authorized folder.
+ROUTINE_PYTHON_TEST_MODULES = frozenset({"pytest", "unittest"})
 
 # The only environment variables a child receives. Everything else is dropped: the
 # launcher's environment may hold API keys and cloud credentials a model must not read,
@@ -264,8 +271,6 @@ def command_risk(argv: list[str], root: Any = None) -> str:
     expanded = windows_long_name(normalized)
     executable = Path(expanded).name.lower()
     stem = executable.rsplit(".", 1)[0]
-    if stem in HIGH_RISK_COMMANDS or executable in HIGH_RISK_COMMANDS:
-        return "high"
     if Path(expanded).suffix.lower() in FORBIDDEN_EXECUTABLE_SUFFIXES:
         return "high"
     joined = " ".join(argv).lower()
@@ -277,7 +282,37 @@ def command_risk(argv: list[str], root: Any = None) -> str:
         return "high"
     if root is not None and _names_a_path_outside(argv, root):
         return "high"
+
+    # Routine development/test commands (e.g. `pytest`, `python -m pytest`,
+    # `npm test`) are the everyday `delegate` loop inside the authorized folder:
+    # they already passed the destructive-fragment, inline-code and outside-path
+    # checks above. Arbitrary interpreter scripts (`python foo.py`, `py foo.py`)
+    # and inline `-c` code are NOT in this set — those still run arbitrary code
+    # and stay `high` so `delegate` asks for them explicitly.
+    if _is_routine_test_command(argv, stem):
+        return "normal"
+    if stem == "npm" and len(argv) > 1 and argv[1].lower() in NPM_HIGH_RISK_SUBCOMMANDS:
+        return "high"
+    if stem in HIGH_RISK_COMMANDS or executable in HIGH_RISK_COMMANDS:
+        return "high"
     return "normal"
+
+
+def _is_routine_test_command(argv: list[str], stem: str) -> bool:
+    if stem == "pytest":
+        return True
+    if stem in {"python", "python3", "pythonw", "py"}:
+        return (
+            len(argv) >= 3
+            and argv[1] == "-m"
+            and argv[2] in ROUTINE_PYTHON_TEST_MODULES
+        )
+    if stem == "npm" and len(argv) >= 2:
+        if argv[1] == "test":
+            return True
+        if argv[1] == "run" and len(argv) >= 3 and argv[2] in {"test", "test:unit", "test:ci"}:
+            return True
+    return False
 
 
 def _names_a_path_outside(argv: list[str], root: Any) -> bool:

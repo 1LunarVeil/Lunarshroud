@@ -12,6 +12,7 @@ run the user explicitly stopped.
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -22,6 +23,10 @@ from core.agent_cancel import CancelFlag
 from core.agent_transcript import Turn, extend
 
 LOGGER = logging.getLogger("lunarshroud.agent")
+
+
+class RunPersistError(RuntimeError):
+    """A transcript row could not be persisted; continuing would tear DB/memory."""
 
 # Every event type the UI renders. Adding one requires updating the workbench view
 # too; `tests/test_agent_loop.py` asserts this set matches what the loop emits.
@@ -201,6 +206,31 @@ class RunState:
     #: `gap` frame instead of silently returning a suffix.
     trimmed_before: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
+    #: Storage failures recorded by `record`; exposed in summary/snapshot so a
+    #: failed run never claims durable success while `chats.db` is missing rows.
+    persist_errors: list[str] = field(default_factory=list)
+    _stream_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _active_stream_handle: Any = field(default=None, repr=False)
+
+    def set_stream_handle(self, handle: Any) -> None:
+        """Register the current in-flight model stream handle (or None to clear)."""
+        with self._stream_lock:
+            self._active_stream_handle = handle
+        if handle is not None and self.cancel.tripped():
+            handle.cancel()
+
+    def clear_stream_handle(self, handle: Any) -> None:
+        """Clear the active stream handle only if it is still the given one."""
+        with self._stream_lock:
+            if self._active_stream_handle is handle:
+                self._active_stream_handle = None
+
+    def cancel_stream(self) -> None:
+        """Abort the in-flight upstream HTTP stream immediately, if any."""
+        with self._stream_lock:
+            handle = self._active_stream_handle
+        if handle is not None:
+            handle.cancel()
 
     def emit(self, event_type: str, **data: Any) -> RunEvent:
         """Append an event and return it. Sequence numbers are assigned here.
@@ -353,19 +383,28 @@ class RunState:
     ) -> None:
         """Append to the in-memory transcript **and**, when enabled, to `chats.db`.
 
-        One call site for both halves so they cannot drift: a turn the model sees
-        but the user cannot (or the reverse) is the defect this method exists to
-        prevent. `add_turns` stays for the paths that must not persist.
+        One call site for both halves so they cannot drift. When ``persist`` is
+        on, the row is written to `chats.db` **before** it is added to the in-memory
+        transcript: a turn the model sees but the user cannot (or the reverse) is
+        the defect this method exists to prevent. `add_turns` stays for the paths
+        that must not persist.
 
-        Persistence is best-effort in the sense that a storage failure is logged and
-        does **not** fail the run — the model can still finish, and losing a row is
-        better than turning a working reply into an error. It is *not* silent: the
-        message goes to the logger with the run id, so "why is this conversation
-        missing a turn" is answerable.
+        A storage failure is never swallowed as "best effort": it is recorded in
+        ``persist_errors``, logged, and raised as :class:`RunPersistError` so the
+        run terminates ``failed`` with a readable storage error instead of running
+        on with an in-memory-only history that diverges from the database.
         """
-        self.add_turns(*turns)
         if not self.persist:
+            self.add_turns(*turns)
             return
+        with self.lock:
+            previous_errors = len(self.persist_errors)
+            last_error = self.persist_errors[-1] if previous_errors else ""
+        if previous_errors:
+            raise RunPersistError(
+                "conversation storage is unavailable after an earlier persistence "
+                f"failure; refusing to diverge memory from database: {last_error}"
+            )
         try:
             from core import chat_store
 
@@ -377,11 +416,13 @@ class RunState:
                 reasoning=reasoning,
                 tool_call_id=tool_call_id,
             )
-            message_id = row.get("id") if isinstance(row, dict) else None
-            if isinstance(message_id, int) and not isinstance(message_id, bool):
-                with self.lock:
-                    self.last_message_id = message_id
-        except Exception as error:  # noqa: BLE001 - storage must not kill the run
+        except Exception as error:  # noqa: BLE001 - surfaced as RunPersistError
+            message = (
+                f"could not persist {role} message to conversation "
+                f"{self.conversation_id}: {error}"
+            )
+            with self.lock:
+                self.persist_errors.append(message)
             LOGGER.warning(
                 "agent run %s could not persist a %s message to %s: %s",
                 self.id,
@@ -389,6 +430,13 @@ class RunState:
                 self.conversation_id,
                 error,
             )
+            raise RunPersistError(message) from error
+
+        message_id = row.get("id") if isinstance(row, dict) else None
+        self.add_turns(*turns)
+        if isinstance(message_id, int) and not isinstance(message_id, bool):
+            with self.lock:
+                self.last_message_id = message_id
 
     def persist_run_record(self) -> None:
         """Upsert this run's small durable record, when persistence is enabled.
@@ -497,6 +545,48 @@ class RunState:
                 )
         return True
 
+    def _pending_approvals_snapshot(self) -> list[dict[str, Any]]:
+        """Pending approval cards for this run, **computed outside** ``self.lock``.
+
+        Calling the approval registry while holding ``self.lock`` risks lock-order
+        inversion if registry paths ever acquire run state. Read the registry
+        snapshot first, then take ``self.lock`` to assemble the rest of summary.
+        """
+        from core import agent_approvals
+
+        try:
+            requests = agent_approvals.get_registry().pending_for_run(self.id)
+        except Exception:  # noqa: BLE001 - summary must never 500 on approvals
+            return []
+        items: list[dict[str, Any]] = []
+        for request in requests:
+            preview = request.preview if isinstance(request.preview, dict) else {}
+            try:
+                json.dumps(preview)
+            except (TypeError, ValueError):
+                preview = {}
+            summary_text = preview.get("summary")
+            risk = preview.get("risk")
+            items.append(
+                {
+                    "approval_id": request.id,
+                    "run_id": request.run_id,
+                    "tool": request.tool,
+                    "summary": (
+                        summary_text
+                        if isinstance(summary_text, str) and summary_text.strip()
+                        else str(request.tool)
+                    ),
+                    "arguments": (
+                        request.arguments if isinstance(request.arguments, dict) else {}
+                    ),
+                    "risk": risk if isinstance(risk, str) else None,
+                    "preview": preview,
+                    "created_at": request.created_at,
+                }
+            )
+        return items
+
     def summary(self) -> dict[str, Any]:
         """Identity and progress, **without the event log**.
 
@@ -504,6 +594,7 @@ class RunState:
         events per run, so listing a handful of runs with it would ship megabytes to
         answer a question whose answer is five lines each.
         """
+        pending_list = self._pending_approvals_snapshot()
         with self.lock:
             return {
                 "id": self.id,
@@ -520,10 +611,13 @@ class RunState:
                 "earliest_seq": self.earliest_seq_locked(),
                 "trimmed_before": self.trimmed_before,
                 "plan": self.plan_snapshot_locked(),
+                "pending_approvals": pending_list,
+                "persist_errors": list(self.persist_errors),
             }
 
     def as_snapshot(self) -> dict[str, Any]:
         """Current state plus the events so far, for a polling client."""
+        pending_list = self._pending_approvals_snapshot()
         with self.lock:
             events = [event.to_dict() for event in self.events]
             return {
@@ -544,6 +638,8 @@ class RunState:
                 "trimmed_before": self.trimmed_before,
                 "plan": self.plan_snapshot_locked(),
                 "events": events,
+                "pending_approvals": pending_list,
+                "persist_errors": list(self.persist_errors),
             }
 
     def earliest_seq_locked(self) -> int:

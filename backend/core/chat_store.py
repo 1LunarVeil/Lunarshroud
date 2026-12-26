@@ -2015,28 +2015,66 @@ def import_conversation(payload: Any) -> dict[str, Any]:
     model = source.get("model")
     if model is not None and not isinstance(model, str):
         raise ValueError("model must be a string")
+    model_key = source.get("model_key")
+    if model_key is not None and not isinstance(model_key, str):
+        raise ValueError("model_key must be a string")
+    instance_id = source.get("instance_id")
+    if instance_id is not None and not isinstance(instance_id, str):
+        raise ValueError("instance_id must be a string")
+    tool_root = source.get("tool_root")
+    if tool_root is not None and not isinstance(tool_root, str):
+        raise ValueError("tool_root must be a string")
     clean_params = _normalize_params(source.get("params"))
+    # 知识库绑定走与 create/update 同一个镜像解析器：列表优先，主字段镜像 [0]。
+    kb_binding: dict[str, Any] = {}
+    if "knowledge_base_ids" in source:
+        kb_binding["knowledge_base_ids"] = source.get("knowledge_base_ids")
+    elif "knowledge_base_id" in source:
+        kb_binding["knowledge_base_id"] = source.get("knowledge_base_id")
+    resolved_kb = _conversation_knowledge_columns(kb_binding)
+    primary_kb, kb_ids_json = resolved_kb if resolved_kb is not None else (None, None)
+    raw_project_id = source.get("project_id")
+    if raw_project_id is not None and not isinstance(raw_project_id, str):
+        raise ValueError("project_id must be a string")
     conversation_id = f"chat_{uuid.uuid4().hex[:20]}"
     now = time.time()
     with _LOCK, closing(_connect()) as conn:
         with conn:
+            project_key = (raw_project_id or "").strip()[:64] or None
+            inherited_root: str | None = None
+            if project_key:
+                project_row = conn.execute(
+                    "SELECT id, working_folder FROM projects WHERE id = ?",
+                    (project_key,),
+                ).fetchone()
+                if project_row is None:
+                    # 目标库里没有这个 project：不保留悬空 project_id。
+                    project_key = None
+                else:
+                    inherited_root = project_row["working_folder"]
+            clean_tool_root = (tool_root or inherited_root or "")[:4096] or None
             _make_room_for_one(conn)
             conn.execute(
                 """
                 INSERT INTO conversations
-                    (id, title, instance_id, model, params_json,
-                     knowledge_base_id, pinned, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    (id, title, instance_id, model, model_key, params_json,
+                     knowledge_base_id, knowledge_base_ids, pinned,
+                     created_at, updated_at, project_id, tool_root)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
                     clean_title,
-                    None,
+                    (instance_id or "")[:200] or None,
                     (model or "")[:4096] or None,
+                    (model_key or "")[:512] or None,
                     _json_text(clean_params, MAX_PARAMS_BYTES, "params"),
-                    None,
+                    primary_kb,
+                    kb_ids_json,
                     now,
                     now,
+                    project_key,
+                    clean_tool_root,
                 ),
             )
             first_role = None
@@ -2133,6 +2171,57 @@ def import_conversation(payload: Any) -> dict[str, Any]:
     return get_conversation(conversation_id)
 
 
+def _open_turn_state(
+    conn: sqlite3.Connection, conversation_id: str
+) -> tuple[bool, set[str]]:
+    """Compute ``(turn_open, pending_tool_call_ids)`` after the last user row.
+
+    A user turn is **closed** once a plain assistant answer (one without
+    ``tool_calls``) has been written after the latest user message. Until then it
+    is open, and assistant/tool continuation rows belong to that same user turn.
+    Must be called inside the write transaction with ``_LOCK`` held.
+    """
+    last_user = conn.execute(
+        "SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' "
+        "ORDER BY id DESC LIMIT 1",
+        (conversation_id,),
+    ).fetchone()
+    if last_user is None:
+        return False, set()
+    rows = conn.execute(
+        "SELECT role, tool_call_id, stats_json FROM messages "
+        "WHERE conversation_id = ? AND id > ? ORDER BY id ASC",
+        (conversation_id, int(last_user["id"])),
+    ).fetchall()
+    has_final_assistant = False
+    pending: set[str] = set()
+    for row in rows:
+        role = row["role"]
+        if role == "assistant":
+            try:
+                stats = json.loads(row["stats_json"] or "{}")
+            except (ValueError, TypeError):
+                stats = {}
+            raw_calls = stats.get("tool_calls") if isinstance(stats, dict) else None
+            call_ids = [
+                str(item["id"])[:128]
+                for item in raw_calls
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and item["id"]
+            ] if isinstance(raw_calls, list) else []
+            if call_ids:
+                pending.update(call_ids)
+            else:
+                has_final_assistant = True
+                pending.clear()
+        elif role == TOOL_ROLE:
+            tcid = row["tool_call_id"]
+            if tcid:
+                pending.discard(tcid)
+    return (not has_final_assistant), pending
+
+
 def append_message(
     conversation_id: str,
     role: str,
@@ -2180,18 +2269,18 @@ def append_message(
                 (conversation_id,),
             ).fetchone()[0]
             if message_count >= MAX_MESSAGES_PER_CONVERSATION:
-                # Allow exactly one assistant append to complete a pending user
-                # turn. A 500-message conversation must not accept a prompt and
-                # then discard the generated answer because the cap was reached.
-                last = conn.execute(
-                    "SELECT role FROM messages WHERE conversation_id = ? "
-                    "ORDER BY id DESC LIMIT 1",
-                    (conversation_id,),
-                ).fetchone()
-                completing_user_turn = (
-                    role == "assistant" and last is not None and last["role"] == "user"
-                )
-                if not completing_user_turn:
+                # Admit a whole user turn atomically: once a user message has been
+                # accepted, its assistant(tool_calls), every matching `tool` row
+                # and the closing assistant text may finish past the soft 500 cap.
+                # A new `user` turn (or an unmatched `tool` row) is refused once
+                # the cap is reached, so we never leave half-written tool_calls.
+                turn_open, pending_ids = _open_turn_state(conn, conversation_id)
+                allowed_continuation = False
+                if turn_open and role == "assistant":
+                    allowed_continuation = True
+                elif turn_open and role == TOOL_ROLE and clean_call_id in pending_ids:
+                    allowed_continuation = True
+                if not allowed_continuation:
                     raise ValueError(
                         f"message limit reached ({MAX_MESSAGES_PER_CONVERSATION}); "
                         "start a new conversation or export this one"
@@ -2440,15 +2529,48 @@ def branch_conversation(
                     raise KeyError(message_id)
                 cutoff = int(message["id"])
             if cutoff is None:
-                messages = conn.execute(
+                all_messages = conn.execute(
                     "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id ASC",
                     (conversation_id,),
                 ).fetchall()
             else:
-                messages = conn.execute(
+                all_messages = conn.execute(
                     "SELECT * FROM messages WHERE conversation_id = ? AND id <= ? ORDER BY id ASC",
                     (conversation_id, cutoff),
                 ).fetchall()
+
+            # 以完整工具轮组为边界对齐截点与尾部条数上限，并把没有结果的
+            # assistant `stats.tool_calls` 同步剥离，绝不复制出半配对历史。
+            from core import chat_context
+
+            items: list[dict[str, Any]] = []
+            for pos, row in enumerate(all_messages):
+                try:
+                    stats = json.loads(row["stats_json"] or "{}")
+                except (ValueError, TypeError):
+                    stats = {}
+                entry: dict[str, Any] = {
+                    "role": row["role"],
+                    "content": row["content"],
+                    "_pos": pos,
+                }
+                if isinstance(stats, dict) and isinstance(stats.get("tool_calls"), list) and stats["tool_calls"]:
+                    entry["tool_calls"] = stats["tool_calls"]
+                if row["tool_call_id"] is not None:
+                    entry["tool_call_id"] = row["tool_call_id"]
+                items.append(entry)
+            clean_items = chat_context.sanitize_tool_pairing(items)
+            clean_items, _ = chat_context.limit_messages(
+                clean_items, MAX_MESSAGES_PER_CONVERSATION
+            )
+            selected: list[tuple[sqlite3.Row, list]] = []
+            for entry in clean_items:
+                original = all_messages[int(entry["_pos"])]
+                sanitized_calls = (
+                    list(entry.get("tool_calls")) if entry.get("tool_calls") else []
+                )
+                selected.append((original, sanitized_calls))
+
             branch_title = _normalize_title(title)
             if not branch_title:
                 base = str(source["title"] or "").strip() or "新对话"
@@ -2459,15 +2581,17 @@ def branch_conversation(
             conn.execute(
                 """
                 INSERT INTO conversations
-                    (id, title, instance_id, model, params_json,
-                     knowledge_base_id, knowledge_base_ids, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, title, instance_id, model, model_key, params_json,
+                     knowledge_base_id, knowledge_base_ids, created_at, updated_at,
+                     project_id, tool_root)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id,
                     branch_title,
                     source["instance_id"],
                     source["model"],
+                    source["model_key"] if "model_key" in source.keys() else None,
                     source["params_json"],
                     # 分支继承绑定（含多库）。两列从**读取结果**复制，不重新校验：
                     # 旧版本的 `knowledge_base_id` 只做过 64 字符截断、没有字符集
@@ -2478,14 +2602,32 @@ def branch_conversation(
                     (json.dumps(branch_ids, ensure_ascii=False) if branch_ids else None),
                     now,
                     now,
+                    source["project_id"] if "project_id" in source.keys() else None,
+                    source["tool_root"] if "tool_root" in source.keys() else None,
                 ),
             )
             attachments_by_message = _attachments_for_conversation(conn, conversation_id)
-            for message in messages[-MAX_MESSAGES_PER_CONVERSATION:]:
+            for message, sanitized_calls in selected:
                 # `tool_call_id` 必须一起复制。它把 `role="tool"` 的结果配回
                 # assistant 的调用；丢掉之后分支里的工具结果没有归属，回放时
                 # 前端只能退回用 message.id 顶替 —— 模型看到的是一个"回应
                 # 一次并不存在的调用"的消息。
+                stats_json = message["stats_json"]
+                # `sanitize_tool_pairing` 可能只保留部分应答的 call（部分清洗），
+                # 因此只要原始 `stats` 有 `tool_calls`，就要按清洗后的列表重写，
+                # 否则会出现 assistant 声明 2 个 call、只复制了 1 条 tool 的半配对。
+                try:
+                    parsed_stats = json.loads(stats_json or "{}")
+                except (ValueError, TypeError):
+                    parsed_stats = {}
+                if isinstance(parsed_stats, dict) and (
+                    "tool_calls" in parsed_stats or sanitized_calls
+                ):
+                    if sanitized_calls:
+                        parsed_stats["tool_calls"] = sanitized_calls
+                    else:
+                        parsed_stats.pop("tool_calls", None)
+                    stats_json = json.dumps(parsed_stats, ensure_ascii=False)
                 cursor = conn.execute(
                     """
                     INSERT INTO messages (conversation_id, role, content, reasoning,
@@ -2497,7 +2639,7 @@ def branch_conversation(
                         message["role"],
                         message["content"],
                         message["reasoning"],
-                        message["stats_json"],
+                        stats_json,
                         message["created_at"],
                         message["tool_call_id"],
                     ),

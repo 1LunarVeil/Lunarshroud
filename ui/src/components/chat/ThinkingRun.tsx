@@ -50,6 +50,10 @@ export interface ThinkingRunProps {
   permissionLevel?: string;
   /** Whole-turn elapsed time, shown only while there is no per-run figure. */
   durationMs?: number | null;
+  /** Server-run calls are approved in `RunApprovalPanel`, never locally here. */
+  serverRunManaged?: boolean;
+  /** Call ids currently executing after an approval click. */
+  busyToolCallIds?: ReadonlySet<string>;
 }
 
 export function ThinkingRun({
@@ -65,6 +69,8 @@ export function ThinkingRun({
   onSessionAllow,
   permissionLevel = 'request',
   durationMs,
+  serverRunManaged = false,
+  busyToolCallIds,
 }: ThinkingRunProps) {
   const level = normalizePermissionLevel(permissionLevel);
 
@@ -83,7 +89,7 @@ export function ThinkingRun({
     is about whether the call *can* run, not about whether the user has been asked.
   */
   const awaiting = calls.filter(({ call, result }) => {
-    if (result) return false;
+    if (result || serverRunManaged) return false;
     const name = call.function.name || '';
     if (sessionAllowedNames?.has(name)) return false;
     return pending;
@@ -213,13 +219,20 @@ export function ThinkingRun({
               entry={entry}
               level={level}
               pending={pending}
-              sessionAllowed={Boolean(
-                entry.call.function.name && sessionAllowedNames?.has(entry.call.function.name),
-              )}
-              canSessionAllow={Boolean(canSessionAllow?.(entry.call.function.name || ''))}
+              serverRunManaged={serverRunManaged}
+              sessionAllowed={
+                !serverRunManaged &&
+                Boolean(
+                  entry.call.function.name && sessionAllowedNames?.has(entry.call.function.name),
+                )
+              }
+              canSessionAllow={
+                !serverRunManaged && Boolean(canSessionAllow?.(entry.call.function.name || ''))
+              }
               onApprove={onApprove}
               onDeny={onDeny}
               onSessionAllow={onSessionAllow}
+              busy={Boolean(entry.call.id && busyToolCallIds?.has(entry.call.id))}
             />
           ))}
         </div>
@@ -249,6 +262,8 @@ function RunCallRow({
   onApprove,
   onDeny,
   onSessionAllow,
+  serverRunManaged,
+  busy,
 }: {
   entry: SegmentCall;
   level: string;
@@ -258,6 +273,8 @@ function RunCallRow({
   onApprove?: (call: ChatToolCall) => void;
   onDeny?: (call: ChatToolCall) => void;
   onSessionAllow?: (call: ChatToolCall) => void;
+  serverRunManaged: boolean;
+  busy: boolean;
 }) {
   const { call, args, result, plan } = entry;
   const name = call.function.name || 'tool';
@@ -275,7 +292,7 @@ function RunCallRow({
     The preview is still consulted for a call that has no result, because that is
     exactly when it carries the risk classification the card needs.
   */
-  const useApprovalCard = !result && pending;
+  const useApprovalCard = !result && pending && !serverRunManaged;
   if (useApprovalCard) {
     return (
       /*
@@ -311,6 +328,8 @@ function RunCallRow({
           onApprove={onApprove}
           onDeny={onDeny}
           onSessionAllow={onSessionAllow}
+          busy={busy}
+          serverRunManaged={serverRunManaged}
         />
       </div>
     );

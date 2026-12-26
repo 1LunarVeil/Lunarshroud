@@ -12,12 +12,74 @@ tool calls that work in the browser and break in the workbench.
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
+import threading
 from typing import Any
 
 from fastapi import HTTPException
 
 from core import chat_proxy
+
+
+class StreamCancelHandle:
+    """Thread-safe cancellation handle for one in-flight upstream SSE stream.
+
+    ``AgentRun.cancel()`` runs on an HTTP request thread, while the agent turn's
+    ``asyncio.run`` loop and ``httpx`` read live on a worker thread. Calling
+    ``cancel()`` from outside sets the flag and schedules ``task.cancel()`` on
+    that loop via ``call_soon_threadsafe``, which interrupts a stalled
+    ``aiter_lines()`` read immediately instead of waiting for a timeout.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._task: asyncio.Task | None = None
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def cancel(self) -> None:
+        """Signal cancellation and wake the worker event loop right now."""
+        with self._lock:
+            self._cancelled = True
+            loop, task = self._loop, self._task
+        if loop is not None and task is not None and not task.done():
+            try:
+                if loop.is_running():
+                    loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                # Loop already closed; the worker is finishing on its own.
+                pass
+
+    def bind_loop_task(self, loop: asyncio.AbstractEventLoop, task: asyncio.Task | None) -> None:
+        with self._lock:
+            self._loop = loop
+            self._task = task
+            already_cancelled = self._cancelled
+        if already_cancelled and task is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
+
+    def clear(self) -> None:
+        with self._lock:
+            self._loop = None
+            self._task = None
+
+
+#: Set by `agent_progress` before calling `agent_turn.request_reply_with_retry`.
+#: `asyncio.run` copies the caller's contextvars into its loop, so the handle
+#: reaches `collect_reply` without changing `agent_turn.request_reply`'s kwargs.
+ACTIVE_STREAM_HANDLE: contextvars.ContextVar[StreamCancelHandle | None] = (
+    contextvars.ContextVar("lunarshroud_active_stream_handle", default=None)
+)
 
 
 def merge_tool_calls(accumulated: list[dict[str, Any]], deltas: list[Any]) -> None:
@@ -62,75 +124,130 @@ async def collect_reply(
     inst: Any,
     payload: dict[str, Any],
     on_delta: Any | None = None,
+    *,
+    cancel_handle: StreamCancelHandle | None = None,
 ) -> dict[str, Any]:
     """Send one chat request and collect the streamed reply.
 
-    Returns ``{content, reasoning, tool_calls, usage, finish_reason}``. Reasoning is
-    collected separately because reasoning models interleave it with the answer.
+    Returns ``{content, reasoning, tool_calls, usage, finish_reason, cancelled}``.
+    Reasoning is collected separately because reasoning models interleave it with
+    the answer.
 
     ``on_delta`` is an optional callable invoked with each text fragment **as it
     arrives**, so a caller that needs to show progress can do so without giving up
     the "inspect the whole turn before acting" contract this module exists for: the
     fragments are still accumulated and the return value is unchanged.
 
-    It receives ``(kind, text)`` where ``kind`` is ``"content"`` or ``"reasoning"``.
-    Tool-call fragments are **not** forwarded: they are meaningless to a renderer
-    until reassembled, and a partial `arguments` string would render as broken JSON.
+    Cancellation: pass ``cancel_handle`` (or set ``ACTIVE_STREAM_HANDLE`` via
+    contextvar). When ``cancel()`` is called from another thread, the stream read
+    is interrupted immediately, the upstream response/client are closed, and
+    whatever ``content`` / ``reasoning`` was already accumulated is **returned**
+    with ``cancelled=True`` instead of being discarded.
     """
     body = dict(payload)
     body["stream"] = True
 
-    client, response = await chat_proxy.open_chat_upstream(inst, body)
+    handle = cancel_handle if cancel_handle is not None else ACTIVE_STREAM_HANDLE.get()
     content: list[str] = []
     reasoning: list[str] = []
     tool_calls: list[dict[str, Any]] = []
     usage: dict[str, Any] | None = None
     finish_reason: str | None = None
+    cancelled = False
+    client: Any = None
+    response: Any = None
+
+    if handle is not None:
+        handle.bind_loop_task(asyncio.get_running_loop(), asyncio.current_task())
+
+    def result() -> dict[str, Any]:
+        return {
+            "content": "".join(content),
+            "reasoning": "".join(reasoning),
+            "tool_calls": tool_calls,
+            "usage": usage,
+            "finish_reason": finish_reason,
+            "cancelled": cancelled or (handle is not None and handle.cancelled),
+        }
 
     try:
-        if response.status_code >= 400:
-            detail = (await response.aread()).decode("utf-8", "replace")[:500]
-            raise HTTPException(502, f"llama-server returned {response.status_code}: {detail}")
-        async for line in response.aiter_lines():
-            if not line or not line.startswith("data:"):
-                continue
-            raw = line[5:].strip()
-            if raw == "[DONE]":
-                break
-            try:
-                chunk = json.loads(raw)
-            except ValueError:
-                continue
-            if chunk.get("usage"):
-                usage = chunk["usage"]
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            choice = choices[0]
-            delta = choice.get("delta") or {}
-            if isinstance(delta.get("content"), str):
-                content.append(delta["content"])
-                if on_delta is not None and delta["content"]:
-                    on_delta("content", delta["content"])
-            piece = delta.get("reasoning_content")
-            if not isinstance(piece, str):
-                piece = delta.get("reasoning")
-            if isinstance(piece, str):
-                reasoning.append(piece)
-                if on_delta is not None and piece:
-                    on_delta("reasoning", piece)
-            if isinstance(delta.get("tool_calls"), list):
-                merge_tool_calls(tool_calls, delta["tool_calls"])
-            if choice.get("finish_reason"):
-                finish_reason = str(choice["finish_reason"])
+        if handle is not None and handle.cancelled:
+            cancelled = True
+            return result()
+        client, response = await chat_proxy.open_chat_upstream(inst, body)
+        try:
+            if response.status_code >= 400:
+                detail = (await response.aread()).decode("utf-8", "replace")[:500]
+                if handle is not None and handle.cancelled:
+                    cancelled = True
+                    return result()
+                raise HTTPException(
+                    502, f"llama-server returned {response.status_code}: {detail}"
+                )
+            async for line in response.aiter_lines():
+                if handle is not None and handle.cancelled:
+                    cancelled = True
+                    break
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(raw)
+                except ValueError:
+                    continue
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                delta = choice.get("delta") or {}
+                if isinstance(delta.get("content"), str):
+                    content.append(delta["content"])
+                    if on_delta is not None and delta["content"]:
+                        on_delta("content", delta["content"])
+                piece = delta.get("reasoning_content")
+                if not isinstance(piece, str):
+                    piece = delta.get("reasoning")
+                if isinstance(piece, str):
+                    reasoning.append(piece)
+                    if on_delta is not None and piece:
+                        on_delta("reasoning", piece)
+                if isinstance(delta.get("tool_calls"), list):
+                    merge_tool_calls(tool_calls, delta["tool_calls"])
+                if choice.get("finish_reason"):
+                    finish_reason = str(choice["finish_reason"])
+            if handle is not None and handle.cancelled:
+                cancelled = True
+        except asyncio.CancelledError:
+            if handle is not None and handle.cancelled:
+                cancelled = True
+            else:
+                raise
+        except Exception:
+            if handle is not None and handle.cancelled:
+                cancelled = True
+            else:
+                raise
+    except asyncio.CancelledError:
+        if handle is not None and handle.cancelled:
+            cancelled = True
+        else:
+            raise
     finally:
-        await response.aclose()
-        await client.aclose()
+        if handle is not None:
+            handle.clear()
+        if response is not None:
+            try:
+                await response.aclose()
+            except BaseException:
+                pass
+        if client is not None:
+            try:
+                await client.aclose()
+            except BaseException:
+                pass
 
-    return {
-        "content": "".join(content),
-        "reasoning": "".join(reasoning),
-        "tool_calls": tool_calls,
-        "usage": usage,
-        "finish_reason": finish_reason,
-    }
+    return result()

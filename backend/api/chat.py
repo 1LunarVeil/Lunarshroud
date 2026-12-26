@@ -388,6 +388,47 @@ async def _conversation_skill_allow_list(conversation_id: Any) -> list[str] | No
     return skills_module.allowed_tools(skill)
 
 
+async def _conversation_tool_params(conversation_id: Any) -> dict[str, Any] | None:
+    """The stored `params` of a conversation, or `None` when it cannot be resolved.
+
+    `None` (missing/unknown id or store error) is deliberately distinct from `{}`:
+    only a *resolved* conversation's stored lists narrow execution by themselves.
+    """
+    if not isinstance(conversation_id, str) or not conversation_id:
+        return None
+    from core import chat_store
+
+    try:
+        if hasattr(chat_store, "get_conversation_meta"):
+            conversation = await asyncio.to_thread(
+                chat_store.get_conversation_meta, conversation_id
+            )
+        else:
+            conversation = await asyncio.to_thread(
+                chat_store.get_conversation, conversation_id
+            )
+    except Exception:  # noqa: BLE001 - unresolved conversation falls back to body lists
+        return None
+    if not isinstance(conversation, dict):
+        return None
+    params = conversation.get("params")
+    return dict(params) if isinstance(params, dict) else {}
+
+
+def _intersect_lists(
+    first: list[str] | None, second: list[str] | None
+) -> list[str] | None:
+    """Narrow two optional allow-lists; `None` means "unrestricted"."""
+    if first is not None and second is not None:
+        allowed_second = set(second)
+        return [item for item in first if item in allowed_second]
+    if first is not None:
+        return list(first)
+    if second is not None:
+        return list(second)
+    return None
+
+
 def _permission_level_from(body: dict) -> str:
     """The consent level for one chat tool call, or a 400 for an unknown value.
 
@@ -539,16 +580,68 @@ async def api_execute_chat_tool(body: dict):
     # `allowed_tools` explicitly, honour it as a **narrowing** request (an external
     # client may want a tighter scope than the conversation's), and otherwise derive
     # it from the conversation's pinned skill.
-    allowed = body.get("allowed_tools")
-    if allowed is None:
-        allowed = await _conversation_skill_allow_list(body.get("conversation_id"))
-    if allowed is not None:
-        if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
-            raise HTTPException(400, "allowed_tools must be a list of strings")
-        if tool not in allowed:
-            raise HTTPException(
-                400, f"tool {tool!r} is not enabled by the active skill"
-            )
+    body_allowed = body.get("allowed_tools")
+    if body_allowed is not None and (
+        not isinstance(body_allowed, list)
+        or not all(isinstance(item, str) for item in body_allowed)
+    ):
+        raise HTTPException(400, "allowed_tools must be a list of strings")
+    skill_allowed = await _conversation_skill_allow_list(body.get("conversation_id"))
+    # Intersect the server-resolved skill allow-list with any client narrowing list.
+    # `[]` is a real restriction ("allow nothing"), never "no restriction" (`None`).
+    allowed = _intersect_lists(
+        skill_allowed if isinstance(skill_allowed, list) else None,
+        body_allowed,
+    )
+    if allowed is not None and tool not in allowed:
+        raise HTTPException(
+            400, f"tool {tool!r} is not enabled by the active skill"
+        )
+
+    # Session `enabled_tools` (stored params intersected with body) applies to
+    # **every** category — web, MCP, resources, tool packs and built-ins alike,
+    # before any fast-return branch. Only a list (including `[]`) restricts.
+    body_enabled = body.get("enabled_tools")
+    if body_enabled is not None and (
+        not isinstance(body_enabled, list)
+        or not all(isinstance(item, str) for item in body_enabled)
+    ):
+        raise HTTPException(400, "enabled_tools must be a list of strings")
+    stored_params = await _conversation_tool_params(body.get("conversation_id"))
+    stored_enabled = (
+        stored_params.get("enabled_tools")
+        if isinstance(stored_params, dict)
+        and isinstance(stored_params.get("enabled_tools"), list)
+        else None
+    )
+    enabled_list = _intersect_lists(
+        stored_enabled,
+        body_enabled if isinstance(body_enabled, list) else None,
+    )
+    if enabled_list is not None and tool not in enabled_list:
+        raise HTTPException(
+            400, f"tool {tool!r} is not enabled for this conversation"
+        )
+
+    # MCP binding: a stored or body `enabled_mcp_servers` list (including `[]`)
+    # narrows strictly. Only when neither side supplies a list do we keep the
+    # legacy `None` (no binding list) fallback.
+    body_mcp = body.get("enabled_mcp_servers")
+    if body_mcp is not None and (
+        not isinstance(body_mcp, list)
+        or not all(isinstance(item, str) for item in body_mcp)
+    ):
+        raise HTTPException(400, "enabled_mcp_servers must be a list of strings")
+    stored_mcp = (
+        stored_params.get("enabled_mcp_servers")
+        if isinstance(stored_params, dict)
+        and isinstance(stored_params.get("enabled_mcp_servers"), list)
+        else None
+    )
+    mcp_binding = _intersect_lists(
+        stored_mcp,
+        body_mcp if isinstance(body_mcp, list) else None,
+    )
 
     if tool == "web_search":
         # Search is the one tool whose availability depends on runtime config, not
@@ -617,10 +710,8 @@ async def api_execute_chat_tool(body: dict):
         cfg = get_config()
         if not cfg.get("mcp_enabled"):
             raise HTTPException(400, "MCP is not enabled in settings")
-        binding = body.get("enabled_mcp_servers")
+        binding = mcp_binding
         if binding is not None:
-            if not isinstance(binding, list) or not all(isinstance(item, str) for item in binding):
-                raise HTTPException(400, "enabled_mcp_servers must be a list of strings")
             server_id = mcp_tools.server_id_for_wire(tool)
             if server_id is None or server_id not in binding:
                 raise HTTPException(
@@ -648,11 +739,7 @@ async def api_execute_chat_tool(body: dict):
         cfg = get_config()
         if not cfg.get("mcp_enabled"):
             raise HTTPException(400, "MCP is not enabled in settings")
-        binding = body.get("enabled_mcp_servers")
-        if binding is not None and (
-            not isinstance(binding, list) or not all(isinstance(item, str) for item in binding)
-        ):
-            raise HTTPException(400, "enabled_mcp_servers must be a list of strings")
+        binding = mcp_binding
         try:
             mcp_payload = await asyncio.to_thread(
                 mcp_tools.execute_mcp_tool,

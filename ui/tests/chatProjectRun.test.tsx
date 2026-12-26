@@ -31,6 +31,7 @@ interface ThreadProps {
   boundModelLabel?: string | null;
   streaming?: boolean;
   instance?: unknown;
+  runApprovalItems?: Array<{ approvalId: string; tool: string }>;
 }
 
 interface SidebarProps {
@@ -538,9 +539,11 @@ describe('ChatPage project runs (P4)', () => {
       });
     });
     expect(mocks.toast.error).toHaveBeenCalledWith(translate('chat.agentEventsGap'));
+    // Stage A P0: server-run approvals live in runApprovalItems (panel), never as fake transcript rows.
     expect(threadProps().messages.some((message) => message.id === 'agent-approval-apr_live')).toBe(
-      true,
+      false,
     );
+    expect(threadProps().runApprovalItems?.some((item) => item.approvalId === 'apr_live')).toBe(true);
 
     // Finish the run, then send a second turn: the previous live tool call and its
     // result are now model-facing history, exactly like a reloaded DB transcript.

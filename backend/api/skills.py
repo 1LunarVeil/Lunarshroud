@@ -29,6 +29,9 @@ async def api_list_skills(enabled_only: bool = False):
 async def api_create_skill(body: dict):
     if not isinstance(body, dict):
         raise HTTPException(400, "body must be an object")
+    enabled = body.get("enabled", True)
+    if "enabled" in body and not isinstance(enabled, bool):
+        raise HTTPException(400, "enabled must be a boolean")
     try:
         skill = await asyncio.to_thread(
             chat_store.create_skill,
@@ -36,7 +39,7 @@ async def api_create_skill(body: dict):
             body.get("instructions", ""),
             body.get("allowed_tools"),
             body.get("description", ""),
-            bool(body.get("enabled", True)),
+            enabled,
         )
     except ValueError as error:
         raise HTTPException(400, str(error)) from error

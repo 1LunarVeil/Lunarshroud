@@ -42,6 +42,24 @@ function formatMoment(value: number | null): string {
   return date.toLocaleString();
 }
 
+/** Format epoch ms for a `datetime-local` input (`YYYY-MM-DDTHH:mm`, local time). */
+export function toLocalDatetimeInput(value: number): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function defaultFutureRunAtLocal(): string {
+  return toLocalDatetimeInput(Math.ceil((Date.now() + 60 * 60 * 1000) / 60_000) * 60_000);
+}
+
+function onceRunAtOf(schedule: Schedule): number | null {
+  if (schedule?.kind !== 'once') return null;
+  const value = (schedule as { kind: 'once'; run_at?: unknown }).run_at;
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
 export function ScheduledTasksTab() {
   const client = useQueryClient();
   const tasks = useQuery({ queryKey: ['scheduled-tasks'], queryFn: () => scheduledApi.list() });
@@ -70,8 +88,19 @@ export function ScheduledTasksTab() {
     hours: 2,
     at: '09:00',
     weekday: 0,
+    runAtLocal: '',
     instanceId: '',
   });
+
+  const onceRunAtMs = form.runAtLocal ? new Date(form.runAtLocal).getTime() : NaN;
+  const onceError =
+    form.kind !== 'once'
+      ? null
+      : !form.runAtLocal.trim() || Number.isNaN(onceRunAtMs)
+        ? translate('settings.scheduleOnceRequired')
+        : onceRunAtMs <= Date.now()
+          ? translate('settings.scheduleOnceFuture')
+          : null;
 
   const invalidate = () => void client.invalidateQueries({ queryKey: ['scheduled-tasks'] });
 
@@ -129,6 +158,7 @@ export function ScheduledTasksTab() {
     try {
       const detail = await scheduledApi.detail(taskId);
       const schedule = detail.schedule;
+      const runAt = schedule ? onceRunAtOf(schedule) : null;
       setForm({
         name: detail.name,
         prompt: detail.prompt,
@@ -136,6 +166,7 @@ export function ScheduledTasksTab() {
         hours: schedule?.kind === 'hourly' ? schedule.hours : 2,
         at: schedule && 'at' in schedule ? schedule.at : '09:00',
         weekday: schedule?.kind === 'weekly' ? schedule.weekday : 0,
+        runAtLocal: runAt ? toLocalDatetimeInput(runAt) : defaultFutureRunAtLocal(),
         instanceId: detail.instance_id ?? '',
       });
       setCreating(true);
@@ -193,6 +224,15 @@ export function ScheduledTasksTab() {
         <ul className="flex flex-col gap-1">
           {list.map((task) => {
             const open = expanded === task.id;
+            const onceRunAt = onceRunAtOf(task.schedule);
+            const nextRunAt =
+              task.next_run_at ?? (onceRunAt && onceRunAt > Date.now() ? onceRunAt : null);
+            const scheduleLabel =
+              task.schedule_label && (task.schedule_label !== 'once' || !onceRunAt)
+                ? task.schedule_label
+                : onceRunAt
+                  ? formatMoment(onceRunAt)
+                  : task.schedule_label;
             return (
               <li
                 key={task.id}
@@ -216,14 +256,14 @@ export function ScheduledTasksTab() {
                         {task.name}
                       </span>
                       <code className="shrink-0 rounded-[var(--radius-xs)] bg-[var(--surface-sunken)] px-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                        {task.schedule_label}
+                        {scheduleLabel}
                       </code>
                     </p>
                     <p className="truncate text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
                       {task.prompt}
                     </p>
                     <p className="text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
-                      {translate('settings.scheduleNextAt', { when: formatMoment(task.next_run_at) })}
+                      {translate('settings.scheduleNextAt', { when: formatMoment(nextRunAt) })}
                       {task.instance_id ? '' : ` · ${translate('settings.scheduleAnyInstance')}`}
                     </p>
                   </div>
@@ -315,7 +355,16 @@ export function ScheduledTasksTab() {
                   key={kind}
                   type="button"
                   aria-pressed={form.kind === kind}
-                  onClick={() => setForm({ ...form, kind })}
+                  onClick={() =>
+                    setForm({
+                      ...form,
+                      kind,
+                      runAtLocal:
+                        kind === 'once' && !form.runAtLocal
+                          ? defaultFutureRunAtLocal()
+                          : form.runAtLocal,
+                    })
+                  }
                   className={cn(
                     'h-[var(--control-h-sm)] flex-1 rounded-[var(--radius-sm)] border text-[length:var(--text-xs)]',
                     form.kind === kind
@@ -342,6 +391,30 @@ export function ScheduledTasksTab() {
                   onChange={(event) => setForm({ ...form, hours: Number(event.target.value) })}
                 />
               </Field>
+            ) : null}
+
+            {form.kind === 'once' ? (
+              <div className="flex flex-col gap-1">
+                <Field
+                  label={translate('settings.scheduleRunAt')}
+                  htmlFor="schedule-at"
+                >
+                  <Input
+                    id="schedule-at"
+                    type="datetime-local"
+                    required
+                    value={form.runAtLocal}
+                    onChange={(event) =>
+                      setForm({ ...form, runAtLocal: event.target.value })
+                    }
+                  />
+                </Field>
+                {onceError ? (
+                  <p role="alert" className="text-[length:var(--text-2xs)] text-[var(--danger)]">
+                    {onceError}
+                  </p>
+                ) : null}
+              </div>
             ) : null}
 
             {form.kind === 'daily' || form.kind === 'weekly' ? (
@@ -415,7 +488,7 @@ export function ScheduledTasksTab() {
             <Button
               variant="primary"
               size="sm"
-              disabled={!form.name.trim() || !form.prompt.trim()}
+              disabled={!form.name.trim() || !form.prompt.trim() || onceError !== null}
               loading={create.isPending || saveEdit.isPending}
               onClick={() => (editingId ? saveEdit.mutate(editingId) : create.mutate())}
             >
@@ -428,13 +501,23 @@ export function ScheduledTasksTab() {
   );
 }
 
-function buildSchedule(form: {
+export function buildSchedule(form: {
   kind: Kind;
   hours: number;
   at: string;
   weekday: number;
+  runAtLocal?: string;
 }): Schedule {
-  if (form.kind === 'once') return { kind: 'once' };
+  if (form.kind === 'once') {
+    const runAt = form.runAtLocal ? new Date(form.runAtLocal).getTime() : NaN;
+    // Typed variable (not a fresh literal) keeps structural compatibility with
+    // `api/index.ts`'s `{ kind: 'once' }` until that alias imports `types.ts`.
+    const onceSchedule: { kind: 'once'; run_at: number } = {
+      kind: 'once',
+      run_at: Number.isFinite(runAt) ? runAt : 0,
+    };
+    return onceSchedule;
+  }
   if (form.kind === 'hourly') return { kind: 'hourly', hours: form.hours };
   if (form.kind === 'daily') return { kind: 'daily', at: form.at };
   return { kind: 'weekly', at: form.at, weekday: form.weekday };

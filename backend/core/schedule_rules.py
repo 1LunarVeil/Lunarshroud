@@ -20,6 +20,7 @@ scratch.
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -44,6 +45,7 @@ class Schedule:
     at: str = ""
     weekday: int = 0
     timezone_name: str = ""
+    run_at: float = 0.0  # epoch milliseconds (0 = bare once with no deadline)
 
 
 def parse_schedule(value: Any) -> Schedule:
@@ -56,7 +58,15 @@ def parse_schedule(value: Any) -> Schedule:
         raise InvalidSchedule("schedule must be an object")
     kind = value.get("kind")
     if kind == "once":
-        return Schedule(kind="once")
+        run_at = 0.0
+        if "run_at" in value:
+            raw_run_at = value["run_at"]
+            if isinstance(raw_run_at, bool) or not isinstance(raw_run_at, (int, float)):
+                raise InvalidSchedule("run_at must be a number (epoch milliseconds)")
+            run_at = float(raw_run_at)
+            if not math.isfinite(run_at) or run_at <= 0:
+                raise InvalidSchedule("run_at must be a finite positive epoch millisecond")
+        return Schedule(kind="once", run_at=run_at)
     if kind == "hourly":
         hours = value.get("hours", 1)
         if isinstance(hours, bool) or not isinstance(hours, int):
@@ -111,6 +121,8 @@ def next_run_after(
     after = datetime.fromtimestamp(after_ms / 1000.0, tz=UTC)
 
     if schedule.kind == "once":
+        if schedule.run_at > 0 and schedule.run_at > after_ms:
+            return schedule.run_at
         return None
 
     if schedule.kind == "hourly":
@@ -145,6 +157,9 @@ def next_run_after(
 def describe(schedule: Schedule) -> str:
     """A short human-readable label, for the task list."""
     if schedule.kind == "once":
+        if schedule.run_at > 0:
+            moment = datetime.fromtimestamp(schedule.run_at / 1000.0).astimezone()
+            return f"once at {moment.strftime('%Y-%m-%d %H:%M')}"
         return "once"
     if schedule.kind == "hourly":
         return f"every {schedule.hours}h"

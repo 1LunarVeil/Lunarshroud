@@ -362,7 +362,7 @@ def _owned_handles() -> list[tuple[str, ResidencyHandle]]:
 
 
 def _evict_one_idle() -> bool:
-    """Stop the least recently used idle owned resident. False when none is idle."""
+    """Stop the least recently used idle owned resident. False when eviction failed."""
     with _LOCK:
         candidates = [
             (key, handle)
@@ -372,8 +372,7 @@ def _evict_one_idle() -> bool:
     if not candidates:
         return False
     key, handle = min(candidates, key=lambda item: item[1].last_used)
-    _release(handle)
-    return True
+    return _release(handle)
 
 
 def _enforce_resident_max() -> None:
@@ -392,41 +391,79 @@ def _enforce_resident_max() -> None:
         resident -= 1
 
 
-def _release(handle: ResidencyHandle) -> None:
-    """Stop an owned resident. A reused (user-started) instance is never touched.
+def _process_still_alive(inst: Any) -> bool:
+    if inst is None:
+        return False
+    proc = getattr(inst, "process", None)
+    if proc is not None and proc.poll() is None:
+        return True
+    return getattr(inst, "status", None) in (
+        InstanceStatus.STARTING,
+        InstanceStatus.RUNNING,
+        InstanceStatus.STOPPING,
+    )
+
+
+def _release(handle: ResidencyHandle) -> bool:
+    """Stop an owned resident and return True only when it is actually gone.
 
     The `owned` guard is the most important line in this module: everything else
     (LRU, idle unload) can only ever stop a process this module started. A model the
     user launched by hand must keep running even when it is idle, evicted from our
     bookkeeping, or the least recently used one.
+
+    Bookkeeping (`_HANDLES`) is dropped **only after** the process is confirmed to
+    have exited (audit BP-05). If stop fails, raises, or leaves a live process
+    behind (e.g. status `FAILED` with `poll() is None`), the handle stays in the
+    ledger so VRAM is never forgotten and the next load does not stack on top of
+    it.
     """
     if handle is None or not handle.owned:
-        return
+        return False
     key = _norm(handle.model_path)
     from core import process_manager
 
     manager = process_manager.get_process_manager()
     with _LOCK:
         if _ACTIVE.get(key):
-            return
-        if _HANDLES.get(key) is handle:
-            _HANDLES.pop(key, None)
+            return False
+        if _HANDLES.get(key) is not handle:
+            # Already released by a concurrent call, or replaced by a newer handle.
+            return _HANDLES.get(key) is None
         _RETIRED.add(handle.instance_id)
     inst = manager.get_instance(handle.instance_id)
+    released = False
     try:
-        if inst is not None:
+        if inst is None:
+            released = True
+        else:
             stopped = manager.stop_instance(inst.id, force=True)
-            if stopped.status in {InstanceStatus.STOPPED, InstanceStatus.FAILED}:
-                try:
-                    manager.remove_instance(inst.id)
-                except Exception:  # noqa: BLE001 - a live process wins over tidiness
-                    LOGGER.debug("could not remove stopped resident model", exc_info=True)
+            check = stopped if stopped is not None else manager.get_instance(handle.instance_id)
+            if check is None:
+                released = True
+            elif not _process_still_alive(check):
+                released = True
+            else:
+                LOGGER.warning(
+                    "resident model %s did not stop (status=%s); keeping residency handle",
+                    handle.model_path,
+                    getattr(check, "status", None),
+                )
+        if released and inst is not None:
+            try:
+                manager.remove_instance(inst.id)
+            except Exception:  # noqa: BLE001 - a stopped process is already gone
+                LOGGER.debug("could not remove stopped resident model", exc_info=True)
             LOGGER.info("unloaded resident model %s", handle.model_path)
     except Exception:  # noqa: BLE001 - the reaper must keep running
+        released = False
         LOGGER.exception("failed to unload resident model %s", handle.instance_id)
     finally:
         with _LOCK:
             _RETIRED.discard(handle.instance_id)
+            if released and _HANDLES.get(key) is handle:
+                _HANDLES.pop(key, None)
+    return released
 
 
 def acquire(hint: str) -> ResidencyHandle:
@@ -520,9 +557,11 @@ def release_idle(max_idle: float | None = None) -> int:
             for key, handle in _owned_handles()
             if not _ACTIVE.get(key) and now - handle.last_used >= window
         ]
+    released = 0
     for handle in candidates:
-        _release(handle)
-    return len(candidates)
+        if _release(handle):
+            released += 1
+    return released
 
 
 def status() -> list[dict[str, Any]]:

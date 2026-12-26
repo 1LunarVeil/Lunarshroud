@@ -109,7 +109,7 @@ function pickAppearance(config: Partial<AppConfig>): Record<string, unknown> {
  * the shell paints before the backend answers; everything else is backend config.
  */
 export function AppearanceTab() {
-  const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const { draft, patch, save, saving, dirty, config } = useConfigForm('appearance');
   const preference = useUiStore((state) => state.themePreference);
   const setPreference = useUiStore((state) => state.setThemePreference);
   const locale = useUiStore((state) => state.locale);
@@ -753,14 +753,8 @@ export function AppearanceTab() {
       </section>
 
       <section className="flex flex-col gap-4 border-t border-[var(--border)] pt-5">
-        <Switch
-          checked={draft.chat_reasoning !== 'collapse'}
-          onCheckedChange={(next) =>
-            patch({ chat_reasoning: next ? 'auto' : 'collapse' })
-          }
-          label={translate('settings.chatReasoning')}
-          description={translate('settings.chatReasoningHelp')}
-        />
+        {/* chat_reasoning is owned solely by Settings -> Chat (3-state control);
+            the old boolean Switch here contradicted its auto/expand/collapse values. */}
         <Field
           label={translate('settings.chatSidebarWidth')}
           /*

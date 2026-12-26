@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { BookOpen, FolderPlus, List, RefreshCw, Search, Trash2 } from 'lucide-react';
@@ -25,6 +25,8 @@ export function KnowledgePage() {
   const client = useQueryClient();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const createDialogRef = useRef<HTMLDivElement | null>(null);
+  const createTriggerRef = useRef<HTMLElement | null>(null);
   const [newName, setNewName] = useState('');
   const [newEmbedding, setNewEmbedding] = useState('');
   const [query, setQuery] = useState('');
@@ -55,6 +57,7 @@ export function KnowledgePage() {
     onSuccess: (base) => {
       setSelectedId(base.id);
       setCreating(false);
+      createTriggerRef.current?.focus();
       setNewName('');
       setNewEmbedding('');
       void client.invalidateQueries({ queryKey: ['knowledge'] });
@@ -62,6 +65,53 @@ export function KnowledgePage() {
     },
     onError: (error) => toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
   });
+
+  const openCreateDialog = () => {
+    createTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setCreating(true);
+  };
+
+  const closeCreateDialog = useCallback(() => {
+    setCreating(false);
+    createTriggerRef.current?.focus();
+  }, []);
+
+  const onCreateDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCreateDialog();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const root = createDialogRef.current;
+    if (!root) return;
+    const focusables = Array.from(
+      root.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    if (focusables.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (!active || !root.contains(active)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+      return;
+    }
+    if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last?.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first?.focus();
+    }
+  };
 
   const index = useMutation({
     mutationFn: (id: string) => knowledgeApi.index(id, false),
@@ -149,7 +199,7 @@ export function KnowledgePage() {
                 <RefreshCw size={13} aria-hidden="true" />
                 {translate('common.refresh')}
               </Button>
-              <Button variant="primary" size="sm" onClick={() => setCreating(true)}>
+              <Button variant="primary" size="sm" onClick={openCreateDialog}>
                 {translate('knowledge.create')}
               </Button>
             </div>
@@ -199,7 +249,7 @@ export function KnowledgePage() {
             <EmptyState
               title={translate('knowledge.empty')}
               description={translate('knowledge.emptySub')}
-              action={<Button variant="primary" onClick={() => setCreating(true)}>{translate('knowledge.create')}</Button>}
+              action={<Button variant="primary" onClick={openCreateDialog}>{translate('knowledge.create')}</Button>}
             />
           ) : detail.isPending ? (
             <LoadingState />
@@ -265,6 +315,8 @@ export function KnowledgePage() {
                       }
                     }}
                     loading={remove.isPending}
+                    aria-label={translate('common.delete')}
+                    title={translate('common.delete')}
                   >
                     <Trash2 size={13} aria-hidden="true" />
                   </Button>
@@ -334,7 +386,7 @@ export function KnowledgePage() {
                     {(detail.data?.documents ?? []).length === 0 ? (
                       <tr>
                         <td colSpan={3} className="px-3 py-6 text-center text-[var(--text-tertiary)]">
-                          {translate('knowledge.noDocuments')}
+                          {translate('knowledge.noDocumentsUseFolder')}
                         </td>
                       </tr>
                     ) : (
@@ -354,7 +406,14 @@ export function KnowledgePage() {
                                     : 'bg-[var(--surface-sunken)] text-[var(--text-secondary)]',
                               )}
                             >
-                              {document.status}
+                              {(() => {
+                                const key =
+                                  document.status === 'indexed'
+                                    ? 'knowledge.status.ready'
+                                    : `knowledge.status.${document.status}`;
+                                const localized = translate(key);
+                                return localized === key ? document.status : localized;
+                              })()}
                             </span>
                           </td>
                           <td className="px-3 py-1.5 text-end tnum">{document.chunk_count}</td>
@@ -464,8 +523,20 @@ export function KnowledgePage() {
       ) : null}
 
       {creating ? (
-        <div className="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-[var(--overlay-scrim)]">
-          <div className="w-[min(28rem,calc(100vw-2rem))] rounded-[var(--radius-xl)] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[var(--shadow-pop)]">
+        <div
+          className="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-[var(--overlay-scrim)]"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeCreateDialog();
+          }}
+        >
+          <div
+            ref={createDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={translate('knowledge.create')}
+            onKeyDown={onCreateDialogKeyDown}
+            className="w-[min(28rem,calc(100vw-2rem))] rounded-[var(--radius-xl)] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[var(--shadow-pop)]"
+          >
             <h2 className="text-[length:var(--text-lg)] font-semibold">{translate('knowledge.create')}</h2>
             <div className="mt-3 flex flex-col gap-3">
               <Field label={translate('knowledge.newName')} htmlFor="kb-name">
@@ -489,7 +560,7 @@ export function KnowledgePage() {
               </Field>
             </div>
             <div className="mt-4 flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setCreating(false)}>
+              <Button variant="secondary" onClick={closeCreateDialog}>
                 {translate('common.cancel')}
               </Button>
               <Button

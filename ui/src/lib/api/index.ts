@@ -733,7 +733,7 @@ export const skillsApi = {
 
 /** Mirrors `core.schedule_rules.Schedule`; `kind` is the discriminant. */
 export type Schedule =
-  | { kind: 'once' }
+  | { kind: 'once'; run_at?: number }
   | { kind: 'hourly'; hours: number }
   | { kind: 'daily'; at: string; timezone?: string }
   | { kind: 'weekly'; at: string; weekday: number; timezone?: string };
@@ -835,6 +835,8 @@ export const chatApi = {
     name: string;
     arguments: Record<string, unknown>;
     root: string;
+    conversation_id?: string;
+    enabled_tools?: string[];
     enabled_mcp_servers?: string[];
     /** Consent level for this run; `full` also lifts the root requirement. */
     permission_level?: string;

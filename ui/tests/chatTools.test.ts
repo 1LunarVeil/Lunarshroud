@@ -167,7 +167,6 @@ describe('chatToolDeclarations', () => {
       'kb_list',
       'kb_search',
       'kb_read',
-      'kb_manage',
     ]);
     expect(chatToolDeclarations({ toolRoot: '   ' }).map((tool) => tool.function.name)).toEqual([
       'sequential_thinking',
@@ -178,7 +177,6 @@ describe('chatToolDeclarations', () => {
       'kb_list',
       'kb_search',
       'kb_read',
-      'kb_manage',
     ]);
   });
 
@@ -270,7 +268,6 @@ describe('chatToolDeclarations', () => {
       'kb_list',
       'kb_search',
       'kb_read',
-      'kb_manage',
     ]);
   });
 

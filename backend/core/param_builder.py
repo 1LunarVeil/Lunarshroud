@@ -282,6 +282,49 @@ def redact_command_text(command: str) -> str:
     return _API_KEY_RE.sub(rf"\1{REDACTED_VALUE}", command)
 
 
+NATIVE_TOOL_PARAM_KEYS = frozenset({"tools", "agent"})
+NATIVE_TOOL_CLI_FLAGS = frozenset({"--tools", "--agent", "--no-tools", "--no-agent"})
+
+
+def _native_llama_tools_enabled() -> bool:
+    """llama-server 原生 `--tools` / `--agent` 是否放行（默认关闭，异常时 fail-closed）。
+
+    原生工具在 llama-server 内部执行，绕过启动器的工具权限与审批门禁；默认必须
+    隔离，只有配置 `native_llama_tools_enabled=True` 才透传。
+    """
+    try:
+        from config import get_config
+
+        return get_config().get("native_llama_tools_enabled", False) is True
+    except Exception:  # noqa: BLE001 - 配置不可读时宁可关闭原生工具
+        return False
+
+
+def _strip_native_tool_tokens(tokens: list[str]) -> tuple[list[str], bool]:
+    """从 extra_args 片段里剔除 `--tools` / `--agent`（含 `=` 与分离值写法）。"""
+    kept: list[str] = []
+    removed = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        flag, sep, _ = token.partition("=")
+        if flag in NATIVE_TOOL_CLI_FLAGS:
+            removed = True
+            if (
+                not sep
+                and flag == "--tools"
+                and index + 1 < len(tokens)
+                and not tokens[index + 1].startswith("-")
+            ):
+                index += 2
+                continue
+            index += 1
+            continue
+        kept.append(token)
+        index += 1
+    return kept, removed
+
+
 def _is_empty(value: Any) -> bool:
     """判断值是否为空（None/空字符串/空列表/空字典）"""
     if value is None:
@@ -731,6 +774,7 @@ def _build_argv(
     skip_keys: frozenset[str] = frozenset(),
 ) -> list[str]:
     argv: list[str] = [llama_server_path]
+    native_tools = _native_llama_tools_enabled()
 
     # 按 schema 顺序处理每个参数
     for meta in PARAM_DEFINITIONS:
@@ -741,7 +785,14 @@ def _build_argv(
         if meta.append_raw:
             snippet = params.get(meta.key, meta.default)
             if isinstance(snippet, str) and snippet.strip():
-                argv.extend(split_cli_snippet(snippet))
+                tokens = split_cli_snippet(snippet)
+                if not native_tools:
+                    tokens, removed = _strip_native_tool_tokens(tokens)
+                    if removed:
+                        LOGGER.warning(
+                            "native_llama_tools_enabled=False：已忽略 extra_args 中的 --tools/--agent"
+                        )
+                argv.extend(tokens)
             continue
 
         # 跳过非 CLI 参数（如 model_dir 仅用于扫描）
@@ -754,6 +805,22 @@ def _build_argv(
 
         value = params.get(meta.key, meta.default)
         cli = meta.cli
+
+        if meta.key in NATIVE_TOOL_PARAM_KEYS:
+            requested = value is not None and value != "" and value is not False
+            if not native_tools:
+                if requested and meta.key in params:
+                    LOGGER.warning(
+                        "native_llama_tools_enabled=False：已忽略 %s 参数（原生工具绕过审批门禁）",
+                        cli,
+                    )
+                continue
+            if requested:
+                LOGGER.warning(
+                    "native_llama_tools_enabled=True：透传原生 llama-server 参数 %s=%r（未经启动器审批门禁）",
+                    cli,
+                    value,
+                )
 
         # 多值参数（如 --spec-type）：列表拼成逗号分隔的单个值；未选任何值即不输出
         if meta.multiple:

@@ -68,6 +68,7 @@ export interface StreamRequest {
     content: string | unknown;
     reasoning?: string;
     tool_call_id?: string;
+    tool_calls?: ChatToolCall[];
     stats?: Record<string, unknown>;
   }>;
   /**
@@ -138,27 +139,50 @@ export function useChatStream() {
     finishReason: null,
   });
   const [elapsed, setElapsed] = useState(0);
-  const abortRef = useRef<AbortController | null>(null);
-  const stopRequested = useRef(false);
+  const [liveConversationId, setLiveConversationId] = useState<string | null>(null);
+  interface ActiveController {
+    controller: AbortController;
+    stopRequested: boolean;
+    seq: number;
+  }
+  const controllersRef = useRef<Map<string, ActiveController>>(new Map());
+  const seqCounterRef = useRef(0);
+  const latestLiveSeqRef = useRef(0);
 
   /*
-    **A stream belongs to the page that started it.** This is a hook, not a store,
-    precisely so navigating away ends it; without a cleanup the fetch, its reader and
-    the per-frame render loop kept running off-screen for the rest of the session
-    (the user saw a reply continue after leaving chat, and the request held the
-    connection). The in-flight `run` sees the abort in its read loop, takes the
-    `stopRequested` branch, and still resolves its `finally`.
+    **A stream belongs to the page that started it.** Unmounting aborts every
+    controller this hook started; individual `stop(conversationId)` aborts only
+    that conversation's fetch so stopping B never cancels A's stream.
   */
   useEffect(() => {
+    const controllers = controllersRef.current;
     return () => {
-      stopRequested.current = true;
-      abortRef.current?.abort();
+      for (const entry of controllers.values()) {
+        entry.stopRequested = true;
+        entry.controller.abort();
+      }
+      controllers.clear();
     };
   }, []);
 
-  const stop = useCallback(() => {
-    stopRequested.current = true;
-    abortRef.current?.abort();
+  const stop = useCallback((targetConversationId?: string) => {
+    const map = controllersRef.current;
+    if (targetConversationId !== undefined) {
+      const entry = map.get(targetConversationId);
+      if (entry) {
+        entry.stopRequested = true;
+        entry.controller.abort();
+        map.delete(targetConversationId);
+      }
+      setStreaming(map.size > 0);
+      return;
+    }
+    for (const entry of map.values()) {
+      entry.stopRequested = true;
+      entry.controller.abort();
+    }
+    map.clear();
+    setStreaming(false);
   }, []);
 
   const reset = useCallback(() => {
@@ -169,11 +193,24 @@ export function useChatStream() {
   const run = useCallback(
     async (request: StreamRequest): Promise<StreamOutcome> => {
       reset();
-      stopRequested.current = false;
       setStreaming(true);
+      setLiveConversationId(request.conversationId);
 
+      // A newer lightweight stream on the SAME conversation supersedes the old one;
+      // streams on other conversations keep their own controllers.
+      const previous = controllersRef.current.get(request.conversationId);
+      if (previous) {
+        previous.stopRequested = true;
+        previous.controller.abort();
+      }
       const controller = new AbortController();
-      abortRef.current = controller;
+      const entry = {
+        controller,
+        stopRequested: false,
+        seq: ++seqCounterRef.current,
+      };
+      controllersRef.current.set(request.conversationId, entry);
+      latestLiveSeqRef.current = entry.seq;
       const startedAt = performance.now();
 
       // Build the request body. Only the last message carries attachments; earlier
@@ -271,6 +308,7 @@ export function useChatStream() {
         if (frame !== null) return;
         frame = requestAnimationFrame(() => {
           frame = null;
+          if (entry.seq !== latestLiveSeqRef.current) return;
           setLive({
             content,
             reasoning,
@@ -345,14 +383,16 @@ export function useChatStream() {
           }
         }
       } catch (error) {
-        if (!stopRequested.current) {
+        if (!entry.stopRequested) {
           errorMessage =
             error instanceof Error ? error.message : 'The stream ended unexpectedly';
         }
       } finally {
         if (frame !== null) cancelAnimationFrame(frame);
-        abortRef.current = null;
-        setStreaming(false);
+        if (controllersRef.current.get(request.conversationId) === entry) {
+          controllersRef.current.delete(request.conversationId);
+        }
+        setStreaming(controllersRef.current.size > 0);
       }
 
       const elapsedMs = performance.now() - startedAt;
@@ -390,7 +430,7 @@ export function useChatStream() {
         knowledge,
         droppedTurns,
         contextNotes,
-        stopped: stopRequested.current,
+        stopped: entry.stopRequested,
         error: errorMessage,
         thinkingExhausted,
       };
@@ -408,7 +448,12 @@ export function useChatStream() {
        * what enforces path confinement — a client that only *displayed* the level
        * would leave `full` unable to reach outside the folder.
        */
-      options: { enabledMcpServers?: string[] | null; permissionLevel?: string } = {},
+      options: {
+        enabledMcpServers?: string[] | null;
+        permissionLevel?: string;
+        conversationId?: string;
+        enabledTools?: string[] | null;
+      } = {},
     ) => {
       // Client-side pre-flight. It is *not* the security boundary (the backend
       // resolves paths again), but it turns an obvious escape into an immediate
@@ -431,10 +476,16 @@ export function useChatStream() {
           arguments: args,
           root,
           permission_level: level,
-          // MCP calls must carry the conversation's binding so the backend can
-          // enforce its triple gate (global + registry + binding). Sent as-is
-          // when set; absent/empty keeps the legacy semantics for builtins.
-          ...(options.enabledMcpServers?.length
+          // Stage-A execute gate context: real conversation id, explicit tool
+          // whitelist (`[]` means all tools disabled, never omitted) and MCP
+          // server binding (`[]` likewise a real binding, not "unrestricted").
+          ...(options.conversationId
+            ? { conversation_id: options.conversationId }
+            : {}),
+          ...(Array.isArray(options.enabledTools)
+            ? { enabled_tools: options.enabledTools }
+            : {}),
+          ...(Array.isArray(options.enabledMcpServers)
             ? { enabled_mcp_servers: options.enabledMcpServers }
             : {}),
         });
@@ -457,7 +508,7 @@ export function useChatStream() {
     [],
   );
 
-  return { streaming, live, elapsed, run, stop, reset, executeTool };
+  return { streaming, live, liveConversationId, elapsed, run, stop, reset, executeTool };
 }
 
 export { chatToolDeclarations };

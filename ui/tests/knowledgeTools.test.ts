@@ -25,8 +25,11 @@ describe('knowledge built-ins', () => {
   it('offers the rootless tools even with no authorized folder', () => {
     const names = chatToolDeclarations({ toolRoot: null }).map((item) => item.function.name);
     expect(names).toEqual(
-      expect.arrayContaining(['kb_list', 'kb_search', 'kb_read', 'kb_manage']),
+      expect.arrayContaining(['kb_list', 'kb_search', 'kb_read']),
     );
+    // kb_manage ingests caller-supplied absolute paths, so it requires a folder
+    // just like read_file (backend ROOTLESS_TOOLS excludes it for the same reason).
+    expect(names).not.toContain('kb_manage');
     expect(names).not.toContain('read_file');
     expect(names).not.toContain('write_file');
     expect(names).not.toContain('run_command');

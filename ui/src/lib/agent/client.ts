@@ -62,6 +62,19 @@ export interface AgentEvent {
   [key: string]: unknown;
 }
 
+/** One server-side approval still waiting for a human decision. */
+export interface RunPendingApproval {
+  approval_id: string;
+  run_id: string;
+  tool: string;
+  summary: string;
+  arguments: Record<string, unknown>;
+  risk: string;
+  preview?: Record<string, unknown> | null;
+  call_id?: string | null;
+  created_at?: number;
+}
+
 export interface AgentRunSnapshot {
   id: string;
   conversation_id: string;
@@ -70,10 +83,12 @@ export interface AgentRunSnapshot {
   turns: number;
   tool_calls: number;
   started_at: number;
+  last_seq?: number;
   restarted_from?: string | null;
   model_binding?: string | null;
   model_key?: string | null;
   last_message_id?: number | null;
+  pending_approvals?: RunPendingApproval[];
   events: AgentEvent[];
 }
 
@@ -102,6 +117,7 @@ export interface AgentRunSummary {
   model_binding?: string | null;
   model_key?: string | null;
   last_message_id?: number | null;
+  pending_approvals?: RunPendingApproval[];
   plan: {
     goal: string;
     steps: string[];
@@ -131,6 +147,27 @@ export interface AgentPlan {
 }
 
 export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny';
+
+export interface AgentApproveResult {
+  resolved: boolean;
+  decision: string;
+  applied_decision?: ApprovalDecision | string;
+  scope_remembered?: boolean;
+  error?: string;
+}
+
+export interface AgentApproveBatchItemResult {
+  approval_id: string;
+  resolved: boolean;
+  decision?: string;
+  applied_decision?: ApprovalDecision | string;
+  scope_remembered?: boolean;
+  error?: string;
+}
+
+export interface AgentApproveBatchResult {
+  results: AgentApproveBatchItemResult[];
+}
 
 /**
  * One model-facing transcript row for `POST /api/agent/runs`.
@@ -302,6 +339,10 @@ export const agentApi = {
 
   snapshot: (runId: string) => apiGet<AgentRunSnapshot>(`/api/agent/runs/${encodeURIComponent(runId)}`),
 
+  /** Live run snapshot carrying `pending_approvals`, used to hydrate after reconnect/reload. */
+  getRun: (runId: string) =>
+    apiGet<AgentRunSnapshot>(`/api/agent/runs/${encodeURIComponent(runId)}`),
+
   /**
    * Which runs exist, so the page can re-attach after a reload.
    *
@@ -329,9 +370,18 @@ export const agentApi = {
     ),
 
   approve: (runId: string, approvalId: string, decision: ApprovalDecision) =>
-    apiPost<{ resolved: boolean; decision: string }>(
+    apiPost<AgentApproveResult>(
       `/api/agent/runs/${encodeURIComponent(runId)}/approve`,
       { approval_id: approvalId, decision },
+    ),
+
+  approveBatch: (
+    runId: string,
+    decisions: Array<{ approval_id: string; decision: ApprovalDecision }>,
+  ) =>
+    apiPost<AgentApproveBatchResult>(
+      `/api/agent/runs/${encodeURIComponent(runId)}/approve-batch`,
+      { decisions },
     ),
 
   cancel: (runId: string) =>
@@ -441,6 +491,8 @@ function followEventStream(
     onEvent: (event: AgentEvent) => void;
     onEnd?: (status: string) => void;
     onTransportError?: (message: string) => void;
+    /** Fired before a reconnect attempt, after backoff, so callers can re-hydrate state. */
+    onReconnect?: () => void;
   },
   options: { after?: number; signal?: AbortSignal; baseUrl?: string; token?: string } = {},
 ): () => void {
@@ -575,6 +627,7 @@ function followEventStream(
       }
       await new Promise((resolve) => setTimeout(resolve, delay));
       if (signal.aborted) return;
+      handlers.onReconnect?.();
     }
   };
 
@@ -596,6 +649,7 @@ export function followRun(
     onEvent: (event: AgentEvent) => void;
     onEnd?: (status: string) => void;
     onTransportError?: (message: string) => void;
+    onReconnect?: () => void;
   },
   options: { after?: number; signal?: AbortSignal; baseUrl?: string; token?: string } = {},
 ): () => void {

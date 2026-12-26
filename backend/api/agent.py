@@ -962,6 +962,25 @@ async def api_latest_agent_plan(conversation_id: str):
     return {"plan": plan}
 
 
+@router.get("/api/agent/runs/{run_id}/approvals")
+async def api_list_agent_approvals(run_id: str):
+    """Authoritative REST list of still-pending approvals for one run.
+
+    Complements the SSE stream: a client that reconnects after `last_seq` (or
+    reloads the page) can render every parked approval without missing the event
+    that fired before it subscribed.
+    """
+    from core import agent_approvals
+
+    _run_or_404(run_id)
+    registry = agent_approvals.get_registry()
+    return {
+        "approvals": [
+            request.to_dict() for request in registry.pending_for_run(run_id)
+        ]
+    }
+
+
 @router.post("/api/agent/runs/{run_id}/approve")
 async def api_approve_agent_call(run_id: str, body: dict):
     """Resolve one pending approval: `allow_once`, `allow_session` or `deny`."""
@@ -969,6 +988,8 @@ async def api_approve_agent_call(run_id: str, body: dict):
 
     _run_or_404(run_id)
 
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be an object")
     approval_id = body.get("approval_id")
     decision = body.get("decision")
     if not isinstance(approval_id, str) or not approval_id:
@@ -983,9 +1004,72 @@ async def api_approve_agent_call(run_id: str, body: dict):
         # 404 because the id may be valid but settled — the UI shows "already handled".
         raise HTTPException(409, "that approval is not pending for this run")
 
-    if not registry.resolve(approval_id, decision):
+    info = registry.resolve_with_info(approval_id, decision)
+    if info is None:
         raise HTTPException(409, "that approval was already resolved")
-    return {"resolved": True, "decision": decision}
+    return {
+        "resolved": True,
+        "decision": decision,
+        "applied_decision": info["applied_decision"],
+        "scope_remembered": info["scope_remembered"],
+    }
+
+
+@router.post("/api/agent/runs/{run_id}/approve-batch")
+async def api_approve_agent_call_batch(run_id: str, body: dict):
+    """Resolve a batch of pending approvals independently in one round trip.
+
+    Malformed request shape or an invalid decision anywhere is a 400 before any
+    item is resolved (no half-applied malformed batches). Validly shaped items
+    whose approval id is unknown / belongs to another run / is already settled are
+    reported per item with `resolved: false` rather than aborting the batch.
+    """
+    from core import agent_approvals
+
+    _run_or_404(run_id)
+
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be an object")
+    decisions = body.get("decisions")
+    if not isinstance(decisions, list) or not decisions:
+        raise HTTPException(400, "decisions must be a non-empty list")
+    for item in decisions:
+        if not isinstance(item, dict):
+            raise HTTPException(400, "each decision item must be an object")
+        if not isinstance(item.get("approval_id"), str) or not item.get("approval_id"):
+            raise HTTPException(400, "approval_id is required for each decision item")
+        if item.get("decision") not in ("allow_once", "allow_session", "deny"):
+            raise HTTPException(
+                400, "decision must be allow_once, allow_session or deny"
+            )
+
+    registry = agent_approvals.get_registry()
+    results: list[dict] = []
+    for item in decisions:
+        approval_id = item["approval_id"]
+        pending = {request.id for request in registry.pending_for_run(run_id)}
+        if approval_id not in pending:
+            results.append({
+                "approval_id": approval_id,
+                "resolved": False,
+                "error": "that approval is not pending for this run",
+            })
+            continue
+        info = registry.resolve_with_info(approval_id, item["decision"])
+        if info is None:
+            results.append({
+                "approval_id": approval_id,
+                "resolved": False,
+                "error": "that approval was already resolved",
+            })
+        else:
+            results.append({
+                "approval_id": approval_id,
+                "resolved": True,
+                "applied_decision": info["applied_decision"],
+                "scope_remembered": info["scope_remembered"],
+            })
+    return {"results": results}
 
 
 @router.post("/api/agent/runs/{run_id}/cancel")

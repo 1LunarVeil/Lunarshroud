@@ -72,7 +72,9 @@ test('choosing an accent preset repaints real elements, not just an attribute', 
     restoring it, so pin the theme before booting — otherwise this test reads the
     dark token block and fails for a reason that has nothing to do with accents.
   */
-  await page.request.put('/api/system/config', { data: { theme: 'light' } });
+  // Seed non-blue so clicking `accent-blue` below is a real diff (clean drafts
+  // keep Save disabled by design).
+  await page.request.put('/api/system/config', { data: { theme: 'light', accent_preset: 'teal' } });
   await boot(page, evidence);
   const sheet = await openSettings(page);
   await sheet.getByRole('button', { name: /外观|Appearance/ }).click();
@@ -116,6 +118,9 @@ test('choosing an accent preset repaints real elements, not just an attribute', 
 
 test('the three font roles change the faces they actually render', async ({ page }) => {
   const evidence = collectEvidence(page);
+  // Seed non-baseline fonts before boot so the baseline selects below change
+  // the draft and enable Save (a clean draft disables Save by design).
+  await page.request.put('/api/system/config', { data: { font_ui: 'mono', font_code: 'mono' } });
   await boot(page, evidence);
   const sheet = await openSettings(page);
   await sheet.getByRole('button', { name: /外观|Appearance/ }).click();

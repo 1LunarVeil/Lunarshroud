@@ -132,7 +132,6 @@ describe('chatToolDeclarations without a folder', () => {
       'kb_list',
       'kb_search',
       'kb_read',
-      'kb_manage',
     ]);
     expect(names).not.toContain('web_search');
     expect(names).not.toContain('web_fetch');

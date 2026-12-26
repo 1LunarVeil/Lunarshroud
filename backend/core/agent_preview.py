@@ -85,11 +85,25 @@ def _search_plan(name: str, args: dict[str, Any], base: Path) -> dict[str, Any]:
     if not verdict.get("ok"):
         raise PreviewError(str(verdict.get("reason") or "path rejected"))
     resolved = str(verdict.get("path") or "")
-    needle = args.get("pattern") if name == "file_glob_search" else args.get("query")
+    if name == "grep_search":
+        needle_arg, _filter = chat_tools.resolve_grep_args(args)
+        needle = str(needle_arg or "").strip()
+        if not needle:
+            raise PreviewError("query must not be empty")
+        if len(needle) > 500:
+            raise PreviewError("query is too long")
+        if not Path(resolved).is_dir():
+            raise PreviewError("search path must be a directory")
+    else:
+        needle = str(args.get("pattern") or "").strip()
+        if not needle:
+            raise PreviewError("pattern must not be empty")
+        if ".." in needle:
+            raise PreviewError("pattern must not contain '..'")
     return {
         "ok": True,
         "path": resolved,
-        "summary": resolved + " :: " + str(needle),
+        "summary": resolved + " :: " + needle,
         "risk": "normal",
     }
 
