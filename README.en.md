@@ -16,14 +16,18 @@ history, a local knowledge base / RAG, a local OpenAI-compatible API server,
 local backup and a tray lifecycle.
 
 Inference has **exactly one path: llama.cpp / llama-server** (product narrowing,
-2026-12-07). The multi-engine registry and voice (STT/TTS) were removed as a whole;
-see [docs/ENGINES.md](docs/ENGINES.md) for the reasoning and what replaced them.
+2026-12-07). The multi-engine registry was removed as a whole, and **external** voice
+engines (third-party STT/TTS processes such as GPT-SoVITS) are not supported (see
+[docs/ENGINES.md](docs/ENGINES.md)). **`2.3.1` provides no voice features**: the
+llama.cpp-native speech synthesis/cloning, reply read-aloud and realtime voice work
+started during `2.3.1` development was withdrawn before release (local VRAM pressure
+and deployment/maintenance cost). No speech config keys or hidden endpoints remain.
 
-> Current version: `2.2.1`, published as tag `v2.2.1` on 2026-12-10 (`LunarShroud-2.2.1-portable-x64.zip`, unzip and run), superseding `2.1.1`. No installer is provided (the NSIS channel was removed); the artifact is **not code-signed**, so verify the SHA-256 from the release page before running it. See [docs/RELEASE.md](docs/RELEASE.md).
+> Current version: `2.3.1` (`2.2.1` shipped as tag `v2.2.1` on 2026-12-10, superseding `2.1.1`). No installer is provided (the NSIS channel was removed); the artifact is **not code-signed**, so verify the SHA-256 from the release page before running it. See [docs/RELEASE.md](docs/RELEASE.md).
 >
-> Positioning: `2.2.1` means **feature-complete and usable daily**, not an
+> Positioning: `2.3.1` means **feature-complete and usable daily**, not an
 > unqualified "production-grade stable". The **8-hour soak and the
-> multi-hardware matrix are not done** (a 4-hour real-model soak passed), and
+> multi-hardware matrix are not done** (the 4-hour real-model soak passed on 2.0.0 and was not repeated on 2.3.1), and
 > the unsigned package still triggers SmartScreen's unknown-publisher prompt.
 > Both are disclosed limits — see "Known limitations" below.
 
@@ -70,7 +74,8 @@ see [docs/ENGINES.md](docs/ENGINES.md) for the reasoning and what replaced them.
   server / Server & ports / System & engines), **Capabilities** (Knowledge base /
   Web search / Tools & MCP / Scheduled tasks / Usage), **Data & diagnostics**
   (Security / Data / Developer / About). System & engines covers live
-  CPU/memory/VRAM and data-directory size, plus llama-server runtime
+  CPU/memory/VRAM and data-directory size, **llama.cpp integration package
+  detection with gap reporting and binding**, plus llama-server runtime
   registration, probing and device enumeration.
 - **Chat inspector** on the right: instance, knowledge base, system prompt,
   thinking mode, sampling, tool folder (also authorizable from the composer's tools
@@ -84,14 +89,25 @@ see [docs/ENGINES.md](docs/ENGINES.md) for the reasoning and what replaced them.
   means search works), while a user-supplied loopback endpoint bypasses it.
   `web_fetch` reads one URL's text under the same gate and refuses link-local /
   cloud-metadata addresses.
-- **Agent tools + MCP + tool packs.** The built-in tool set (19 in the current
-  static catalogue, and expanding) — file read/write,
+- **Agent tools + MCP + tool packs.** The built-in tool set (20 in the current
+  static catalogue, and expanding; including a read-only serial sub-agent) — file read/write,
   directory search, shell-free commands, persistent memory notes — all resolves
   inside the authorized folder and is available by default. MCP servers
   (stdio / SSE / streamableHttp) and the local tool
   directory (`DATA_DIR/tools`) are off by default and configured
   entirely by you; MCP calls always grade as highest-risk and ask every time.
   See [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md).
+- **Recoverable Agent runs and a read-only sub-agent.** A failed run can continue
+  from its saved transcript and tool history with a fresh budget while the old
+  record stays unchanged; finished runs and pending approvals appear in the chat
+  sidebar. The main model can hand one self-contained investigation to a serial
+  read-only sub-agent and receives only its final conclusion — the child cannot
+  write files, run commands, reach the network or spawn another child. A
+  conversation can bind a model explicitly for on-demand loading, and long tool
+  output is retained in an independent Agent cache (3 GiB cap, warning at 2.5 GiB,
+  partial retention marked as truncated) that only you clear; conversation history
+  is never pruned automatically. See
+  [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md).
 - **The composer is the control surface.** Four pills above the chat input
   (permission / tools / web search / knowledge base) manage what
   this conversation may reach — the same conversation record the inspector
@@ -169,22 +185,22 @@ the launcher:
    (gfx9/gfx10). Integrated GPUs and unlisted models show an empty
    `--list-devices`; use the Vulkan package instead. The OpenVINO package uses
    Intel's CPU/GPU plugin and device names start with `OPENVINO` (the CPU device
-   is usually listed first). After registering a build, the "Runtimes" page
-   shows the devices it **actually enumerates on this machine**; the parameter
-   panel's "compute device" (`--device`) takes names from that list.
+   is usually listed first). Settings → "System & engines" lists the devices a
+   build **actually enumerates on this machine**; the parameter panel's
+   "compute device" (`--device`) takes names from that list.
 
 2. Extract to a **fixed location** (e.g. `D:\llama`); it contains
    `llama-server.exe`.
 3. With NVIDIA you need the CUDA runtime: install the CUDA Toolkit runtime
    component from NVIDIA, or copy the `cudart64_*.dll` / `cublas64_*.dll` that
    came with the release next to `llama-server.exe`.
-4. Start LunarShroud → Settings → "llama-server path" → select the exe you just
-   extracted.
+4. Start LunarShroud → Settings → "System & engines": register the extracted
+   `llama-server.exe` as a runtime, or bind the whole llama.cpp build directory as
+   an integration package. The General page only shows the current build and links there.
 
-> The launcher **deliberately ships no default** for this path. A default would
-> mean executing "whatever file happens to carry that name in some install
-> directory" on every start — and that directory is usually user-writable. See
-> `docs/SECURITY_MODEL.md`. The cost is the one step above.
+> The launcher **deliberately ships no default** for the llama-server path: a default
+> would run "whatever file happens to carry that name in some install directory" on
+> every start. See [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). You pick it once.
 
 Building from source additionally needs Python 3.11+, Node.js 22, Rust `1.97.1`
 MSVC, Tauri CLI `2.11.4`, and Visual Studio C++ Build Tools with the "Desktop
@@ -236,34 +252,16 @@ Test counts grow with regressions — the gate is always **0 failures + coverage
 ≥ 75%**, measured by actually running it. Tests do not replace real-model and
 long-duration stress runs.
 
-## Building the portable package
+## Building and deploying
 
-There is **one** distribution channel: the portable zip. The NSIS installer
-channel was removed on 2026-11-05 (see [docs/RELEASE.md](docs/RELEASE.md) and
-[AGENTS.md](AGENTS.md) §4).
-
-```powershell
-# Fixed build metadata: otherwise two consecutive PyInstaller builds differ.
-$env:SOURCE_DATE_EPOCH = '1790000000'
-$env:PYTHONHASHSEED = '0'
-Set-Location backend
-..\.venv\Scripts\python.exe -m PyInstaller backend.spec --clean -y
-Set-Location ..\src-tauri
-# Remap the local cargo registry path (it contains the build machine's user
-# name) to a neutral prefix so the public artifact carries no builder identity.
-# This RUSTFLAGS is required on every release build.
-$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo-registry"
-# --no-bundle: produce only the launcher binary, no installer of any kind.
-cargo tauri build --ci --no-bundle -- --locked
-```
-
-The artifact is `src-tauri/target/release/lunarshroud.exe`. Packaging it into a
-zip and producing the checksum file is covered in
+There is **one** distribution channel: the portable zip (the NSIS installer
+channel is gone). For the full source-build order — PyInstaller, embedded UI,
+`CARGO_TARGET_DIR`, path remapping and `/Brepro` — see [docs/BUILDING.md](docs/BUILDING.md);
+for release channels, download verification and artifact boundaries see
 [docs/RELEASE.md](docs/RELEASE.md).
 
-To run inside the build workspace, do not reuse an old root-launcher EXE. After
-building, use the publisher to produce a matching launcher/sidecar pair and
-update the desktop shortcut:
+Do not reuse an old root-launcher EXE in the source workspace. After building,
+use the publisher to produce a matching launcher/sidecar pair:
 
 ```powershell
 .\tools\Publish-PortableRuntime.ps1 -Destination . -BackupDirectory .\tmp\portable-backups
@@ -301,7 +299,7 @@ Documentation map: [docs/README.md](docs/README.md).
 - Instance ports have no API key by default. Windows loopback ports are not
   isolated per user, so other local processes on a shared machine can call the
   model directly; set `api_key` in the parameters on shared machines.
-- The instance port range (default 8080–8090, 11 ports) is **shared** between
+- The instance port range (default 9931–10031) is **shared** between
   model instances and the knowledge base's embedding/rerank/OCR services:
   running several instances while indexing can exhaust it ("no available port in
   range"); widen the range in Settings.
@@ -331,22 +329,33 @@ Documentation map: [docs/README.md](docs/README.md).
 - The command-line backup/restore tools require the app and `backend.exe` to be
   closed; the backup manifest is UTF-8. In-app backup can run while the app is
   open via SQLite snapshots.
-- A `pre-restore-*` snapshot is taken before restoring; if the restore itself
-  fails, this version requires manual recovery from that snapshot — automatic
-  rollback is not implemented.
+- A `pre-restore-*` snapshot is taken before restoring; if restoring fails midway,
+  files already replaced are rolled back to the pre-restore state and a failure
+  diagnostic is kept, so the app does not start on a mixture of versions.
 - Launch history keeps the most recent records per `history_max_records`;
   exceeding it trims the oldest diagnostic records without touching chats.
-- A 4-hour real-model soak passed; the **8-hour soak and the multi-hardware
-  matrix are not done**, so `2.2.1` does not claim "production-grade stable".
-  Both are disclosed before release.
+- A 4-hour real-model soak passed on `2.0.0` (2026-11-23) and was not repeated on
+  `2.3.1`; the **8-hour soak and the multi-hardware matrix are not done**, so `2.3.1`
+  does not claim "production-grade stable".
+- **No voice features are included in `2.3.1`**: speech synthesis, voice cloning,
+  reply read-aloud, realtime voice conversation and the gateway's speech endpoint
+  are withdrawn. A build directory with native speech capability is reported as
+  recognized but not connected (`registered`).
 
 ## Contributing and license
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
-before submitting changes. The project is under the [MIT License](LICENSE);
-third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Issues and pull requests are welcome. The project is under the
+[MIT License](LICENSE); third-party notices are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the community code of conduct
+is [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
-The dependency security baseline is in [DEPENDENCY_AUDIT.md](DEPENDENCY_AUDIT.md).
+**Before submitting a change, confirm these pass**: `python -m pytest backend/tests -q`,
+`python -m ruff check backend tools`, and
+`cd ui && npm run typecheck && npm test && npm run lint`. For UI changes also run
+`cd ui && npm run build`.
+
+Please report security vulnerabilities privately per [SECURITY.md](SECURITY.md)
+rather than in a public issue.
 
 ## Acknowledgements and provenance
 
@@ -356,8 +365,8 @@ Development of this project was assisted end to end by an AI coding agent,
 **DeepSeek-V4.1-Flash** (`deepseek-v4.1-flash-10-17`): defect localization,
 regression-test authoring, documentation consolidation and release verification
 all involved human–agent collaboration. Every conclusion the agent proposed was
-reproduced before being accepted — that rule is written down in `AGENTS.md` §6
-("verification discipline"), and it is why `CHANGELOG.md` marks entries as
+reproduced before being accepted — that discipline is why `CHANGELOG.md` marks
+entries as
 *measured*.
 
 The code makes no cloud inference calls at runtime: no account, no telemetry, no

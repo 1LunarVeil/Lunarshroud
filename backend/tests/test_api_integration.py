@@ -700,6 +700,41 @@ def test_saving_an_unregistered_server_path_registers_it_without_failing_the_sav
     assert profiles[0]["probe"]["probed"] is False
 
 
+def test_an_unrelated_save_does_not_claim_the_runtime_path_was_registered(
+    api_client, monkeypatch, tmp_path
+):
+    """保存外观/语音不能弹出"已在系统与引擎登记该路径"。
+
+    设置表把 `GET /api/system/config` 的整份响应播种进草稿再整体 PUT 回来，所以
+    每次保存的 body 里都有 `llama_server_path`（用户根本没碰那个控件）。后端若只看
+    "键在不在"就同步并回 `runtime_default_synced`，前端便会为一次换主题的保存提示
+    "已登记路径、构建待探测" —— 用户看到的是关于另一个界面的消息。
+    """
+    from core import runtime_registry
+
+    monkeypatch.setattr(runtime_registry._config, "DATA_DIR", tmp_path / "runtime3")
+    exe = tmp_path / "build" / "llama-server.exe"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"fake")
+    profile = runtime_registry.register_runtime(str(exe))
+    runtime_registry.set_runtime_preferences({"defaults": {"gguf": profile["id"]}})
+
+    # First save sets the path (a real change) — the notice is legitimate here.
+    first = api_client.put("/api/system/config", json={"llama_server_path": str(exe)})
+    assert first.status_code == 200
+    assert first.json().get("runtime_default_synced") == profile["id"]
+
+    # A save that writes the same path back (what the appearance tab does) is not
+    # a change and must stay silent.
+    again = api_client.put(
+        "/api/system/config", json={"llama_server_path": str(exe), "theme": "light"}
+    )
+    assert again.status_code == 200
+    assert "runtime_default_synced" not in again.json(), (
+        "an unrelated save must not report a runtime registration the user did not ask for"
+    )
+
+
 def test_capabilities_survive_a_broken_default_runtime(api_client, monkeypatch):
     """注册表默认项探测失败时，只读的"本机构建能力"查询不该整个 400。
 
@@ -733,3 +768,181 @@ def test_capabilities_survive_a_broken_default_runtime(api_client, monkeypatch):
     # 显式点名的坏运行环境仍然必须是错误（不能因为上面加了兜底就静默）。
     explicit = api_client.get("/api/system/capabilities?runtime_id=rt_broken")
     assert explicit.status_code == 400
+
+
+# ========== 集成包与语音合成（2.3.1） ==========
+
+
+def _pe_stub(machine: int = 0x8664) -> bytes:
+    header = bytearray(0x40)
+    header[0:2] = b"MZ"
+    header[0x3C:0x40] = (0x40).to_bytes(4, "little")
+    return bytes(header) + b"PE\0\0" + machine.to_bytes(2, "little") + b"\0" * 64
+
+
+def _fake_package(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    for name in (
+        "llama.dll",
+        "llama-common.dll",
+        "ggml.dll",
+        "ggml-base.dll",
+        "ggml-cpu.dll",
+        "mtmd.dll",
+        "llama-server-impl.dll",
+    ):
+        (root / name).write_bytes(b"x")
+    (root / "llama-server.exe").write_bytes(_pe_stub())
+    return root
+
+
+def test_package_detect_reports_the_layers_and_the_gaps(api_client, tmp_path):
+    """检测是**只读**的：不保存、不绑定，页面可以先看结果再决定。"""
+    root = _fake_package(tmp_path / "pkg")
+
+    response = api_client.post("/api/packages/detect", json={"path": str(root)})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body["layers"]) == {"runtime", "server", "tool-impl", "tool-exe", "media", "test"}
+    assert "llama-server.exe" in body["layers"]["server"]
+    assert body["id"].startswith("pk_")
+    # 只检测不保存
+    assert api_client.get("/api/packages").json()["packages"] == []
+
+
+def test_package_create_then_bind_registers_a_runtime(api_client, tmp_path, monkeypatch):
+    root = _fake_package(tmp_path / "pkg")
+    created = api_client.post("/api/packages", json={"path": str(root)})
+    assert created.status_code == 200, created.text
+    package_id = created.json()["id"]
+
+    listed = api_client.get("/api/packages").json()["packages"]
+    assert [item["id"] for item in listed] == [package_id]
+
+    from core import runtime_registry
+    from core.server_probe import ServerProbe
+
+    # 绑定走既有注册表，而注册表会探测 exe。测试里不需要真的跑一次
+    # `--version`：给一个形状正确的 probe，断言落在"注册出的 profile 指向
+    # 包内那个 exe"上，这才是这条用例要证明的事。
+    monkeypatch.setattr(
+        runtime_registry,
+        "probe_server",
+        lambda path: ServerProbe(path=str(path), probed=True, version="1.1.1", build="b13171"),
+    )
+    bound = api_client.post(f"/api/packages/{package_id}/bind")
+
+    assert bound.status_code == 200, bound.text
+    assert bound.json()["runtime"]["executable_path"] == str(root / "llama-server.exe")
+
+
+def test_a_bad_package_path_is_a_readable_400(api_client, tmp_path):
+    response = api_client.post("/api/packages/detect", json={"path": str(tmp_path / "nope")})
+    assert response.status_code == 400
+    # HTTPException 走 FastAPI 默认形状（`detail`）；前端 `formatApiErrorPayload`
+    # 两种形状都认，所以这里断言消息内容而不是键名。
+    assert "does not exist" in response.text
+
+
+def test_package_responses_report_no_speech_model_gaps(api_client, tmp_path):
+    """语音全关后：识别、创建、列表、详情四处都不再向用户索要 TTS 模型文件。"""
+    root = _fake_package(tmp_path / "pkg")
+    detected = api_client.post("/api/packages/detect", json={"path": str(root)}).json()
+    created = api_client.post("/api/packages", json={"path": str(root)}).json()
+    listed = api_client.get("/api/packages").json()["packages"][0]
+    detail = api_client.get(f"/api/packages/{created['id']}").json()
+
+    for manifest in (detected, created, listed, detail):
+        codes = [g["code"] for g in manifest["gaps"] if g["category"] == "model"]
+        assert codes == []
+        assert manifest["gaps_by_category"]["model"] == []
+        speech_iface = next(row for row in manifest["interfaces"] if row["name"] == "speech")
+        assert speech_iface["status"] == "registered"
+
+
+# ========== 预演显存适配 ==========
+
+
+@pytest.fixture
+def fit_build(tmp_path, monkeypatch):
+    """A runtime whose directory holds the fitter, and a model file to ask about."""
+    from api import params as params_api
+
+    server = tmp_path / "llama-server.exe"
+    server.write_bytes(b"x")
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setattr(params_api, "_resolve_launch", lambda runtime_id: (None, "test", str(server)))
+    return server, model
+
+
+def test_fit_preview_hands_the_runtime_and_the_knobs_to_the_fitter(api_client, monkeypatch, fit_build):
+    from core import llama_tools
+
+    server, model = fit_build
+    seen: dict = {}
+    answer = {
+        "model": str(model),
+        "n_ctx": 32256,
+        "n_gpu_layers": -1,
+        "tensor_split": None,
+        "tensor_overrides": None,
+        "expressible_in_editor": True,
+        "devices": [{"name": "Host", "model_mib": 170, "context_mib": 0, "compute_mib": 48}],
+        "gpu_visible": False,
+        "build_has_gpu_backend": False,
+        "devices_missing": False,
+    }
+
+    def fake_preview(exe, *, model, fit_target, fit_ctx):
+        seen.update(exe=exe, model=model, fit_target=fit_target, fit_ctx=fit_ctx)
+        return answer
+
+    monkeypatch.setattr(llama_tools, "preview_fit", fake_preview)
+
+    response = api_client.post(
+        "/api/params/fit-preview",
+        json={"model": str(model), "runtime_id": "rt_x", "fit_target": "2048", "fit_ctx": 8192},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == answer
+    # 用"将要启动的那个运行环境"的可执行文件定位工具；未传的旋钮是 None / 空串
+    assert seen == {"exe": str(server), "model": str(model), "fit_target": "2048", "fit_ctx": 8192}
+
+
+def test_fit_preview_maps_the_fitter_s_failures_to_readable_statuses(api_client, monkeypatch, fit_build):
+    """409：请求没问题，是这份构建或这台机器答不了；400：请求本身不对。"""
+    from core import llama_tools
+
+    _, model = fit_build
+
+    def no_tool(exe, *, model, fit_target, fit_ctx):  # noqa: ARG001
+        raise llama_tools.LlamaToolError("llama-fit-params.exe is not part of this build")
+
+    monkeypatch.setattr(llama_tools, "preview_fit", no_tool)
+    missing = api_client.post("/api/params/fit-preview", json={"model": str(model)})
+    assert missing.status_code == 409
+    assert "not part of this build" in missing.text
+
+    def bad_input(exe, *, model, fit_target, fit_ctx):  # noqa: ARG001
+        raise ValueError("fit_target must be a comma-separated list of MiB values")
+
+    monkeypatch.setattr(llama_tools, "preview_fit", bad_input)
+    refused = api_client.post("/api/params/fit-preview", json={"model": str(model)})
+    assert refused.status_code == 400
+    assert "fit_target" in refused.text
+
+
+def test_fit_preview_without_any_runtime_is_a_400(api_client, monkeypatch):
+    from api import params as params_api
+
+    monkeypatch.setattr(params_api, "_resolve_launch", lambda runtime_id: (None, None, None))
+
+    response = api_client.post("/api/params/fit-preview", json={"model": "Z:/m.gguf"})
+
+    assert response.status_code == 400
+    assert "llama-server executable is not configured" in response.text
+
+

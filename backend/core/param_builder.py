@@ -295,6 +295,8 @@ def _is_empty(value: Any) -> bool:
 
 # 参数默认值表：用于"键缺失"时回退，见 _lookup 的说明
 _DEFAULT_BY_KEY: dict[str, Any] = {p.key: p.default for p in PARAM_DEFINITIONS}
+# 按 key 取参数声明（哨兵表 `omit_values` 只在声明上，不在代码里按参数名硬编码）
+_META_BY_KEY: dict[str, ParamMeta] = {p.key: p for p in PARAM_DEFINITIONS}
 
 
 def _lookup(params: dict[str, Any], key: str) -> Any:
@@ -407,6 +409,10 @@ class DefaultGate:
             return True
 
         probe = self.probe
+        # 墓碑是正面证据，不看探测完不完整：构建自己印了"已移除"，写下去必然退出。
+        if probe.is_removed(cli):
+            self._support[cli] = False
+            return False
         if not probe.complete:
             # 探测结果不完整 → 没有依据说"不支持"，一律放行
             self._support[cli] = True
@@ -550,6 +556,41 @@ def _prefer_load_mode(
     return params, frozenset()
 
 
+def context_auto_is_unsupported(
+    params: dict[str, Any], probe: ServerProbe | None
+) -> bool:
+    """Is the context set to "let ``--fit`` decide" on a build that has no ``--fit``?
+
+    ``ctx_size=0`` means "leave ``-c`` unset so ``--fit`` sizes the context". On a
+    build without ``--fit`` that promise is empty: llama.cpp resolves an unset
+    context to the model's trained limit and nothing shrinks it (``common/fit.cpp``,
+    ``n_ctx_auto``), so ``0`` asks for the **largest** context the model knows —
+    the opposite of what the user meant by "automatic".
+
+    Three states, kept apart on purpose: the build has ``--fit`` (``0`` is
+    honoured), the build is known to lack it (``0`` is pinned to the schema
+    default), and "cannot tell" (probe missing or incomplete — in which case the
+    command line must not change, same direction as :meth:`DefaultGate.supported`).
+    """
+    if probe is None or not probe.complete:
+        return False
+    if probe.supports("--fit"):
+        return False
+    meta = _META_BY_KEY["ctx_size"]
+    value = params.get("ctx_size", meta.default)
+    return any(str(value) == str(item) for item in meta.omit_values or ())
+
+
+def _pin_context_without_fit(
+    params: dict[str, Any], probe: ServerProbe | None
+) -> dict[str, Any]:
+    if not context_auto_is_unsupported(params, probe):
+        return params
+    rewritten = dict(params)
+    rewritten["ctx_size"] = _META_BY_KEY["ctx_size"].default
+    return rewritten
+
+
 def build_argv(
     params: dict[str, Any],
     llama_server_path: str,
@@ -568,6 +609,7 @@ def build_argv(
     """
     effective_probe = probe if probe is not None else _cached_probe(llama_server_path)
     params, skip_keys = _prefer_load_mode(params, effective_probe)
+    params = _pin_context_without_fit(params, effective_probe)
     return _build_argv(
         params,
         llama_server_path,
@@ -590,6 +632,21 @@ def suppressed_params(
     gate = DefaultGate(llama_server_path, probe)
     _build_argv(params, llama_server_path, gate)
     return list(gate.dropped)
+
+
+def adjusted_params(
+    params: dict[str, Any],
+    llama_server_path: str,
+    probe: ServerProbe | None = None,
+) -> list[str]:
+    """返回"本机构建无法兑现、因而被启动器换成默认值"的参数 key。
+
+    与 :func:`suppressed_params` 成对：那边是"丢弃"，这边是"替换"。两者都不能
+    静默 —— 用户填了 0（自动）而构建没有 ``--fit``，命令行里却出现 ``-c 8192``，
+    不说明的话就是在替用户改参数。
+    """
+    effective = probe if probe is not None else _cached_probe(llama_server_path)
+    return ["ctx_size"] if context_auto_is_unsupported(params, effective) else []
 
 
 def _emit(argv: list[str], gate: DefaultGate, meta: ParamMeta, *tokens: str) -> None:

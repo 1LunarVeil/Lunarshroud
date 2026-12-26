@@ -258,6 +258,30 @@ def test_migration_copies_databases_config_and_presets(tmp_path):
         assert conn.execute("SELECT id FROM conversations").fetchone() == ("c1",)
 
 
+def test_migration_carries_bound_integration_packages(tmp_path):
+    """绑定记录存在 `packages/`，必须跟着数据目录走。
+
+    它注册的运行环境在 `runtimes/` 里，而 `runtimes` 一直在迁移清单内。清单漏掉
+    `packages/` 时，迁移后运行环境还在、集成包记录却没了：绑定被静默撤销，页面
+    上没有任何解释。
+    """
+    data = _make_data_dir(tmp_path)
+    (data / "runtimes").mkdir()
+    (data / "runtimes" / "rt_1.json").write_text("{}", encoding="utf-8")
+    (data / "packages").mkdir()
+    manifest = data / "packages" / "pk_abc.json"
+    manifest.write_text('{"schema_version": 1, "id": "pk_abc"}', encoding="utf-8")
+    target = tmp_path / "moved"
+    pointer = tmp_path / "app" / backend_config.DATA_LOCATION_FILE
+
+    data_migration.migrate(data, target, pointer)
+
+    assert (target / "runtimes" / "rt_1.json").is_file()
+    copied = target / "packages" / "pk_abc.json"
+    assert copied.is_file(), "the package record did not follow the data directory"
+    assert copied.read_bytes() == manifest.read_bytes()
+
+
 def test_migration_copies_wal_content(tmp_path):
     """The backup API sees committed rows that still live in the WAL."""
     data = tmp_path / "data"

@@ -48,6 +48,7 @@ _BUILTIN_SUMMARIES: dict[str, str] = {
     # A capability the model can use and the UI cannot list is a product-level
     # documentation defect.
     "plan_write": "发布执行计划作为契约，批准后按步骤执行（request 档需批准）",
+    "sub_agent": "把自包含的只读调查交给串行子代理并取回结论（只读、不可再派生）",
     "memory_read_notes": "读取跨会话持久记忆",
     "memory_add_note": "把一条笔记写进持久记忆",
     "memory_remove_note": "按序号删除一条持久记忆",
@@ -88,6 +89,7 @@ _BUILTIN_CATEGORIES: dict[str, str] = {
     "run_command": "command",
     "sequential_thinking": "thinking",
     "plan_write": "thinking",
+    "sub_agent": "thinking",
     "web_search": "network",
     "web_fetch": "network",
 }
@@ -122,12 +124,15 @@ def _approval_for(name: str, risk: str) -> str:
     ``every_call`` — asks at every level; ``per_dial`` — asks at `request` (and at
     `delegate` for high risk); ``never`` — reads never ask.
     """
-    from core import tool_permissions
+    from core import agent_tools, tool_permissions
 
     if name in _EVERY_CALL_APPROVAL:
         return "every_call"
     asks_at_request = tool_permissions.requires_approval(
-        "request", tool=name, risk=risk, is_write=(risk in ("write", "command"))
+        "request",
+        tool=name,
+        risk=risk,
+        is_write=(name in agent_tools.WRITE_TOOLS or name in agent_tools.COMMAND_TOOLS),
     )
     if not asks_at_request:
         return "never"

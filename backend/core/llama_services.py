@@ -194,3 +194,21 @@ def ocr_image(
     if not text:
         raise LlamaServiceError("OCR service returned empty text")
     return text
+
+
+def forward_embeddings(base_url: str, body: dict, *, timeout: float = 120.0) -> dict:
+    """Forward an OpenAI-shaped embeddings request and return the reply unchanged.
+
+    The gateway exposes `/v1/embeddings` to external clients; the instance's reply is
+    already OpenAI's shape, so this is a pass-through rather than a conversion. Only
+    the fields that decide the request are kept (`input`, `model`, `encoding_format`,
+    `dimensions`) — anything else would be a field the instance ignores at best.
+    """
+    input_value = body.get("input")
+    if input_value in (None, "", []):
+        raise ValueError("input is required")
+    payload: dict = {"input": input_value}
+    for key in ("model", "encoding_format", "dimensions"):
+        if body.get(key) is not None:
+            payload[key] = body[key]
+    return _post_json(base_url, "/v1/embeddings", payload, timeout=timeout)

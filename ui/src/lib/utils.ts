@@ -174,8 +174,19 @@ export function generateApiKey(): string {
  * settings preview (`WallpaperField.tsx`): a second copy of this gradient would
  * let the preview drift from what the picture actually does.
  */
+/**
+ * How the picture dissolves into the page ground.
+ *
+ * **A mask fades the image's own alpha; a covering gradient would tint it.** The
+ * reference (Unsloth's home screen) keeps the picture fully saturated where it is
+ * visible and only the edges melt into the page — so the ends are transparent and
+ * the middle is untouched.
+ *
+ * The bottom band is deeper than the top on purpose: the composer and the
+ * transcript live there, and they need the picture gone rather than merely dimmed.
+ */
 export const WALLPAPER_FADE_MASK =
-  'linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)';
+  'linear-gradient(to bottom, transparent 0%, black 12%, black 58%, transparent 100%)';
 
 /**
  * `wallpaper_fit` → the CSS `background-size` value.

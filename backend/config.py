@@ -323,9 +323,28 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 启动器自身监听配置
     "launcher_host": "127.0.0.1",
     "launcher_port": 17520,
-    # 实例端口分配范围
-    "instance_port_start": 8080,
-    "instance_port_end": 8090,
+    # 实例端口分配范围。
+    #
+    # 起始端口 **9931**，与 llama.cpp 自己改过的新默认值一致：上游把 `--port`
+    # 的默认从 8080 改成 9931，理由写在它的帮助里——8080 是开发环境里最常见的
+    # 工具端口（代理、调试服务、Docker 面板），模型服务抢到它会让工作环境连不上。
+    # 启动器总是显式下发 `--port`（实例身份、健康检查、Chat 都读它），所以这个
+    # 起始值就是用户实际会撞上的那一个。
+    # 旧值 8080 由 `_default_migrations` 的 marker 3 处理。
+    "instance_port_start": 9931,
+    "instance_port_end": 10031,
+    # On-demand model residency (the launcher's own take on llama-server's router).
+    # `resident_max` is how many chat models may stay loaded at once; the least
+    # recently used one is unloaded when a new model has to be brought in. 0 disables
+    # on-demand loading entirely (the gateway then only talks to running instances).
+    "resident_max": 2,
+    # Idle unload in seconds. 0 = never unload an idle model (llama.cpp's default).
+    "resident_idle_seconds": 900,
+    # VRAM headroom kept free before the residency manager agrees to load a model.
+    # Deliberately separate from `vram_estimate.fit_verdict`, which only warns:
+    # refusing here is a load-time decision, and it must not be able to stop a
+    # manual start the user asked for.
+    "resident_vram_headroom_gib": 1.0,
     # 启动超时（秒）
     "startup_timeout": 60,
     # 健康探测间隔（毫秒）
@@ -557,12 +576,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 允许跨域的来源，逗号分隔；空串 = 只允许同源/回环页面。
     # 与 llama-server 的 --cors-origins 是同名概念，但作用在网关自己身上。
     "api_server_cors_origins": "",
-    # 网关的访问密钥。空串 = 不校验（仅本机）。非空时要求
-    # `Authorization: Bearer <key>`。**不给默认值**：任何预置密钥都会变成
-    # 一份公开的"可用凭据"（与 llama_server_path 默认留空同一个理由）。
+    # 网关的访问密钥。**空串 = 拒绝服务**，不是"不校验"：2026-12-04 起空密钥会让
+    # 网关拒绝启动、请求一律 503（见 `gateway.require_configured_key`），因为
+    # "本机不校验"的旧口径在共享机器上等于没有边界。非空时要求
+    # `Authorization: Bearer <key>` 或 `X-Api-Key`。
+    # **不给默认值**：任何预置密钥都会变成一份公开的"可用凭据"（与
+    # llama_server_path 默认留空同一个理由）。
     "api_server_key": "",
     # 是否把每个经过网关的请求记进请求日志（内存环形缓冲，不落盘）。
     "api_server_log_requests": True,
+    # ---------- 开发者模式 ----------
+    #
+    # 开启后「设置 → 开发者工具」额外显示：Prometheus 指标、实时槽位、原始请求、
+    # LoRA 管理、参数覆盖。**默认关闭**：这些能力会暴露内部状态、并允许绕过
+    # 常规 UI 的校验，属于诊断用途的一次明确授权，不该在首次启动时静默打开。
+    "developer_mode": False,
     # ---------- 可选联网搜索 ----------
     #
     # **联网搜索默认可用，但默认不出站**（2026-11-30 修订）。
@@ -950,6 +978,22 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         candidate["instance_port_end"] = DEFAULT_CONFIG["instance_port_end"]
 
     check(
+        "resident_max",
+        _is_integer(candidate.get("resident_max")) and 0 <= candidate.get("resident_max", -1) <= 16,
+        "resident_max must be an integer between 0 and 16",
+    )
+    check(
+        "resident_idle_seconds",
+        _is_integer(candidate.get("resident_idle_seconds"))
+        and 0 <= candidate.get("resident_idle_seconds", -1) <= 86400,
+        "resident_idle_seconds must be an integer between 0 and 86400",
+    )
+    check(
+        "resident_vram_headroom_gib",
+        _is_number_in_range(candidate.get("resident_vram_headroom_gib"), 0, 64),
+        "resident_vram_headroom_gib must be a number between 0 and 64",
+    )
+    check(
         "startup_timeout",
         _is_positive_number(candidate.get("startup_timeout"))
         and 1 <= candidate.get("startup_timeout", 0) <= 600,
@@ -1048,6 +1092,11 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         "api_server_log_requests",
         isinstance(candidate.get("api_server_log_requests"), bool),
         "api_server_log_requests must be a boolean",
+    )
+    check(
+        "developer_mode",
+        isinstance(candidate.get("developer_mode"), bool),
+        "developer_mode must be a boolean",
     )
     api_port = candidate.get("api_server_port")
     check(
@@ -1421,9 +1470,10 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
             "model_download_max_bytes",
             "model_download_max_bytes must be within 1 MiB and 32 GiB",
         )
-    # 语音（STT/TTS）与多引擎在 2026-12-07 整体移除：`speech_*` 与 `tts_gpt_sovits_*`
-    # 不再是配置项。旧 config.json 里残留的这些键会被 `update_config` 当成未知项
-    # 忽略（不是 400），所以升级不会让用户卡在"保存失败"上。
+    # 语音（STT/TTS）在 2026-12-07 整体移除后，2.3.1 开发期短暂加入的原生 `/tts`
+    # 配置（`tts_*`）也于 2026-12-26 随全部语音能力再次撤下搁置（显存与部署成本）。
+    # `speech_*`、`tts_*` 与 `tts_gpt_sovits_*` 都不再是配置键：旧 config.json 里
+    # 的残留键在 load 时被 `DEFAULT_CONFIG` 过滤；显式 PUT 未知键仍按 400 拒绝。
     # 电脑操作：开关是布尔；两个名单都是字符串数组，逐项过 normalize 规则。
     # 名单的合法性在这里校验而不是只在运行时，因为一份坏名单会让"我批准过
     # 记事本"变成"什么都没批准"，而用户看不到差异。
@@ -1633,6 +1683,12 @@ def _apply_one_time_default_updates(cfg: dict[str, Any]) -> dict[str, Any]:
       and, separately, "when I launch a model". Both just open a conversation.
       `scope: "new-chat"` is left alone — hiding the picture there is what that
       scope says.
+    - `3` (2026-12-12) — `instance_port_start: 8080` → `9931`, and the matching
+      end of the shipped 8080–8090 range → 10031. Upstream changed `--port`'s
+      default from 8080 to 9931 because 8080 is the most common *tool* port on a
+      developer machine; a model server that grabs it breaks the surrounding
+      environment. Only the exact shipped pair is migrated, so a range the user
+      actually chose is never rewritten.
     """
     applied = cfg.get("_default_migrations")
     applied_list = [m for m in applied if isinstance(m, int)] if isinstance(applied, list) else []
@@ -1685,7 +1741,25 @@ def _apply_one_time_default_updates(cfg: dict[str, Any]) -> dict[str, Any]:
                 "(scope was 'all', so the shipped pair contradicted itself)"
             )
 
-    updated["_default_migrations"] = [*applied_list, *[m for m in (1, 2) if m not in applied_list]]
+    if 3 not in applied_list:
+        # The shipped range was 8080–8090; only that exact pair is migrated. A user
+        # who moved the start but kept the end (or the opposite) made a choice, and
+        # rewriting one half of it would silently shrink their range.
+        if (
+            updated.get("instance_port_start") == 8080
+            and updated.get("instance_port_end") == 8090
+        ):
+            updated["instance_port_start"] = DEFAULT_CONFIG["instance_port_start"]
+            updated["instance_port_end"] = DEFAULT_CONFIG["instance_port_end"]
+            notes.append(
+                "instance_port_start/end: 8080-8090 -> "
+                f"{DEFAULT_CONFIG['instance_port_start']}-{DEFAULT_CONFIG['instance_port_end']} "
+                "(8080 is the most common tool port; upstream moved its own default off it)"
+            )
+
+    updated["_default_migrations"] = [
+        *applied_list, *[m for m in (1, 2, 3) if m not in applied_list]
+    ]
     if notes:
         LOGGER.info(
             "applied one-time default updates (%s): %s", CONFIG_FILE, "; ".join(notes)

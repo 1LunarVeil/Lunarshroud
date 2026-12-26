@@ -72,9 +72,8 @@ async function sidebarOrder(page: import('@playwright/test').Page): Promise<stri
   return page.evaluate(() =>
     Array.from(document.querySelectorAll('[data-testid^="nav-"][data-testid]:not([data-testid^="nav-menu-"]):not([data-testid^="nav-move-"]):not([data-testid^="nav-pin-"])'))
       .map((node) => (node as HTMLElement).dataset.testid ?? '')
-      // Footer controls, not reorderable destinations. `nav-voice` opens the Voice
-      // settings tab (added 2026-12-06) and sits beside the settings button.
-      .filter((id) => id !== 'nav-settings' && id !== 'nav-voice')
+      // Footer controls, not reorderable destinations (only the settings button is excluded).
+      .filter((id) => id !== 'nav-settings')
       .map((id) => id.replace(/^nav-/, '')),
   );
 }
@@ -141,7 +140,7 @@ test('the row menu moves a destination, and Ctrl+K lists the same order', async 
   const expectedLabels = await page.evaluate(() => {
     return Array.from(
       document.querySelectorAll(
-        '[data-testid^="nav-"]:not([data-testid^="nav-menu-"]):not([data-testid^="nav-move-"]):not([data-testid^="nav-pin-"]):not([data-testid="nav-settings"]):not([data-testid="nav-voice"])',
+        '[data-testid^="nav-"]:not([data-testid^="nav-menu-"]):not([data-testid^="nav-move-"]):not([data-testid^="nav-pin-"]):not([data-testid="nav-settings"])',
       ),
     ).map((node) => (node as HTMLElement).innerText.trim());
   });

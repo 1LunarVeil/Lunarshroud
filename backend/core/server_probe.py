@@ -77,6 +77,10 @@ class OptionInfo:
     allowed_values: tuple[str, ...]
     description: str
     deprecated: bool
+    #: The build still lists this option but refuses it: its help text says
+    #: "the argument has been removed" and passing it makes the process exit.
+    #: Different from ``deprecated``, which the build keeps accepting.
+    removed: bool = False
 
     @property
     def long_flags(self) -> tuple[str, ...]:
@@ -109,8 +113,23 @@ class ServerProbe:
         return self.probed and len(self.options) >= MIN_COMPLETE_OPTIONS
 
     def supports(self, flag: str) -> bool:
-        """本机构建是否支持该选项（长名或短名皆可）。"""
-        return flag in self.options
+        """本机构建是否支持该选项（长名或短名皆可）。
+
+        A removed option is listed by ``--help`` but is not supported: passing it
+        makes the process exit. It stays in ``options`` on purpose, so the option
+        count — and with it :attr:`complete` — means what it meant before.
+        """
+        info = self.options.get(flag)
+        return info is not None and not info.removed
+
+    def is_removed(self, flag: str) -> bool:
+        """Positive evidence that passing this option fails.
+
+        Unlike an option that is merely absent from a short ``--help``, a tombstone
+        needs no ``complete`` probe to be believed: the build printed the words.
+        """
+        info = self.options.get(flag)
+        return info is not None and info.removed
 
     def default_of(self, flag: str) -> str | None:
         """本机构建该选项的默认值字面量；拿不到就返回 None。
@@ -131,7 +150,7 @@ class ServerProbe:
         这是"参数体系从快照变成自适应"最直接的收益：以前只能等用户启动失败
         才发现某个参数在这个构建里不存在。
         """
-        return [f for f in flags if f.startswith("-") and f not in self.options]
+        return [f for f in flags if f.startswith("-") and not self.supports(f)]
 
 
 # ========== 纯解析（不碰 IO，便于测试） ==========
@@ -190,9 +209,15 @@ def extract_default(block_text: str) -> str | None:
     match = _DEFAULT.search(flat)
     if not match:
         return None
+    # Newer builds print the default **outside** parentheses and put the closing
+    # one in front of the env note on the next line ("..., default: 4096" /
+    # "(env: LLAMA_ARG_FIT_CTX)"). `[^)]*` then runs into that note, and the
+    # whole "4096 (env: LLAMA_ARG_FIT_CTX" is rejected as not a literal — which
+    # made `--fit-ctx` / `--fit-target` look like their default was undeclared.
+    literal = re.split(r"\s*\(env:", match.group(1), maxsplit=1)[0]
 
     kept: list[str] = []
-    for index, piece in enumerate(p.strip() for p in match.group(1).split(",")):
+    for index, piece in enumerate(p.strip() for p in literal.split(",")):
         if index == 0:
             head = piece.split("=", 1)[0].strip()
             if head and " " not in head:
@@ -308,6 +333,8 @@ def parse_help(text: str) -> dict[str, OptionInfo]:
             allowed_values=extract_allowed_values(block) or extract_hint_values(arg_hint),
             description=description,
             deprecated="DEPRECATED" in block,
+            # Upstream's own wording for a tombstone (`arg_removed` in common/arg.cpp).
+            removed="the argument has been removed" in block,
         )
         for flag in flags:
             options[flag] = info

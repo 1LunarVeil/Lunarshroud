@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AGENT_TOOL_DECLARATIONS,
   buildToolResultMessage,
+  CHAT_TOOLS_NEEDING_ROOT,
   chatToolDeclarations,
   describeToolExecution,
   isExecutableTool,
@@ -12,6 +13,7 @@ import {
   pendingToolCalls,
   resolveSearchRoot,
   resolveToolPath,
+  ROOTLESS_TOOL_NAMES,
   selectToolDeclarations,
   TOOL_DECLARATIONS,
   TOOL_RISK,
@@ -149,6 +151,7 @@ describe('chatToolDeclarations', () => {
       'write_file',
       'edit_file',
       'run_command',
+      'sub_agent',
     ]);
   });
 
@@ -490,6 +493,7 @@ describe('selectToolDeclarations', () => {
       'edit_file',
       'run_command',
       'web_fetch',
+      'sub_agent',
     ]);
   });
 
@@ -499,5 +503,39 @@ describe('selectToolDeclarations', () => {
     // [] is "none", not "no restriction" — collapsing the two would silently
     // re-enable everything the user just turned off.
     expect(selectToolDeclarations([], ROOT, TOOL_DECLARATIONS, [])).toEqual([]);
+  });
+});
+
+describe('sub_agent mirror (P4 Phase 4)', () => {
+  it('is declared in both tables with a required string task, high risk, and needs root/approval', () => {
+    for (const table of [TOOL_DECLARATIONS, AGENT_TOOL_DECLARATIONS]) {
+      const declaration = table.find((item) => item.function.name === 'sub_agent');
+      expect(declaration).toBeTruthy();
+      expect(declaration?.function.parameters.required).toEqual(['task']);
+      expect(declaration?.function.parameters.properties.task?.type).toBe('string');
+    }
+    expect(TOOL_RISK.sub_agent).toBe('high');
+    expect(needsApproval('sub_agent')).toBe(true);
+    expect(CHAT_TOOLS_NEEDING_ROOT.has('sub_agent')).toBe(true);
+    expect(ROOTLESS_TOOL_NAMES.has('sub_agent')).toBe(false);
+    // Without a folder it is not offered at all; with one it is offered for approval.
+    expect(chatToolDeclarations({ toolRoot: null }).map((t) => t.function.name)).not.toContain(
+      'sub_agent',
+    );
+    expect(chatToolDeclarations({ toolRoot: ROOT }).map((t) => t.function.name)).toContain(
+      'sub_agent',
+    );
+  });
+
+  it('previews the task string and rejects an empty task', () => {
+    expect(isExecutableTool('sub_agent')).toEqual({ ok: true });
+    expect(describeToolExecution('sub_agent', { task: 'read the notes' }, ROOT)).toMatchObject({
+      ok: true,
+      summary: 'read the notes',
+    });
+    expect(describeToolExecution('sub_agent', { task: '   ' }, ROOT)).toMatchObject({
+      ok: false,
+      reason: 'bad-arguments',
+    });
   });
 });

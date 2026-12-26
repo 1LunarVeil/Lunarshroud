@@ -201,6 +201,53 @@ def test_runtime_registry_crud_and_preferences(tmp_path, monkeypatch):
     assert runtime_registry.get_runtime_preferences()["defaults"] == {}
 
 
+def test_runtime_preferences_merge_explicit_clear_and_atomic_validation(tmp_path, monkeypatch):
+    """Partial PUT keeps other preference keys; None/"" clears; bad patch writes nothing."""
+    monkeypatch.setattr(runtime_registry._config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(runtime_registry, "probe_server", lambda path: _probe(str(path)))
+    monkeypatch.setattr(runtime_registry.server_probe, "list_devices", lambda path: [])
+
+    ids = []
+    for name in ("rt-a", "rt-b"):
+        folder = tmp_path / name
+        folder.mkdir()
+        exe = folder / "llama-server.exe"
+        exe.write_bytes(b"fake")
+        ids.append(runtime_registry.register_runtime(str(exe))["id"])
+    first_id, second_id = ids
+
+    runtime_registry.set_runtime_preferences(
+        {"defaults": {"gguf": first_id, "embedding": first_id}}
+    )
+    partial = runtime_registry.set_runtime_preferences({"defaults": {"gguf": second_id}})
+    assert partial["defaults"] == {"gguf": second_id, "embedding": first_id}
+    assert partial["schema_version"] == runtime_registry.SCHEMA_VERSION
+
+    cleared = runtime_registry.set_runtime_preferences({"defaults": {"gguf": None}})
+    assert cleared["defaults"] == {"embedding": first_id}
+    cleared_empty = runtime_registry.set_runtime_preferences({"defaults": {"embedding": ""}})
+    assert cleared_empty["defaults"] == {}
+
+    runtime_registry.set_runtime_preferences(
+        {"defaults": {"gguf": second_id, "rerank": first_id}}
+    )
+    with pytest.raises(ValueError):
+        runtime_registry.set_runtime_preferences(
+            {"defaults": {"gguf": first_id, "llm": "rt_missing"}}
+        )
+    # Rejected patch must not have applied its valid prefix (`gguf`) either.
+    assert runtime_registry.get_runtime_preferences()["defaults"] == {
+        "gguf": second_id,
+        "rerank": first_id,
+    }
+
+    # Removing a profile clears every key pointing at it without touching others.
+    runtime_registry.remove_runtime(first_id)
+    assert runtime_registry.get_runtime_preferences()["defaults"] == {"gguf": second_id}
+    runtime_registry.remove_runtime(second_id)
+    assert runtime_registry.get_runtime_preferences()["defaults"] == {}
+
+
 def test_runtime_backend_is_inferred_from_sibling_backend_dll(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_registry._config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(runtime_registry, "probe_server", lambda path: _probe(str(path)))

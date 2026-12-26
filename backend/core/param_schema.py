@@ -36,6 +36,12 @@ class SpecType(str, Enum):
     DRAFT_MTP = "draft-mtp"
     DRAFT_DFLASH = "draft-dflash"
     DRAFT_DSPARK = "draft-dspark"
+    # Both need a standalone draft model whose head matches the target: dflash2 adds
+    # a local convolution plus a candidate selector, lilicorr a candidate scorer
+    # conditioned on the target's hidden state. A head mismatch does **not** raise —
+    # speculative decoding simply never initialises (upstream docs).
+    DRAFT_DFLASH2 = "draft-dflash2"
+    DRAFT_LILICORR = "draft-lilicorr"
     NGRAM_SIMPLE = "ngram-simple"
     NGRAM_MAP_K = "ngram-map-k"
     NGRAM_MAP_K4V = "ngram-map-k4v"
@@ -82,6 +88,10 @@ SPEC_TYPES_REQUIRING_DRAFT_MODEL = frozenset({
     # **既不报错也不启用推测解码**（实测零相关日志）—— 与其让用户以为开了，
     # 不如在启动前就要求它，这是同一族实现里唯一"静默无效"的失败模式。
     SpecType.DRAFT_DSPARK.value,
+    # dflash2 / lilicorr 同属"head 必须对上"的一族：候选选择器 / 候选打分器都在
+    # 草稿文件里，缺文件或 head 不匹配时同样**静默不启用**。
+    SpecType.DRAFT_DFLASH2.value,
+    SpecType.DRAFT_LILICORR.value,
 })
 
 # 依赖草稿上下文/权重的实现：决定 -md / --spec-draft-* / -ctkd / -ctvd / -ngld 是否相关
@@ -91,6 +101,8 @@ SPEC_TYPES_MODEL_BACKED = frozenset({
     SpecType.DRAFT_MTP.value,
     SpecType.DRAFT_DFLASH.value,
     SpecType.DRAFT_DSPARK.value,
+    SpecType.DRAFT_DFLASH2.value,
+    SpecType.DRAFT_LILICORR.value,
 })
 
 # 纯启发式实现：决定 ngram 系列参数是否相关
@@ -270,12 +282,90 @@ PARAM_DEFINITIONS: list[ParamMeta] = [
         order=18, skip_when_default=True,
     ),
     ParamMeta(
+        key="moe_cache_cpu_share", label="MoE 缓存未命中交由 CPU 的比例", cli="--moe-cache-cpu-share",
+        group=ParamGroup.PERFORMANCE, type="number",
+        default=0.0, min=0.0, max=1.0, step=0.05,
+        help=(
+            "专家缓存未命中时，由 CPU 直接计算的比例（0 = 全部上传到 GPU）。"
+            "在内存快、PCIe 带宽有限时有收益；缓存已 pin 在显存里时通常无收益。"
+        ),
+        order=19, skip_when_default=True,
+    ),
+    ParamMeta(
+        key="fit", label="按显存自动适配", cli="--fit",
+        group=ParamGroup.PERFORMANCE, type="select",
+        # 默认值必须与引擎默认一致（`--fit` 默认 on），否则 `DefaultGate` 会
+        # 判成"用户有意覆盖"，把 `--fit on` 写进每条命令行；而 `skip_when_default`
+        # 依赖的正是"我的默认 == 引擎默认"这个等式（见 param_builder.omit）。
+        default="on", options=["on", "off"],
+        option_labels={"on": "on（自动适配）", "off": "off（关闭）"},
+        help=(
+            "由引擎调整**未显式设置**的参数以放进显存（层数、上下文等）。"
+            "它只改默认值，所以显式填的 -c / -ngl 不会被覆盖。"
+            "8G 显存的'零调参启动'依赖它；排查可复现问题时建议显式钉住参数。"
+        ),
+        summary="让引擎按显存自动决定未填的参数。",
+        summary_en="Let the engine size the unset arguments to fit VRAM.",
+        order=20, skip_when_default=True,
+    ),
+    ParamMeta(
+        key="fit_target", label="每设备预留（MiB）", cli="--fit-target",
+        group=ParamGroup.PERFORMANCE, type="text",
+        # 引擎默认 1024（单值广播到所有设备）。默认值必须与之一致，`omit` 才判得出
+        # "可以省"；写成空串会被当成"用户有意覆盖"而恒发。
+        default="1024", placeholder="如 1024，或多卡 1024,2048",
+        help="--fit 在每个设备上留出的余量（MiB，逗号分隔可多值；单值广播到所有设备）。",
+        order=21, skip_when_default=True,
+    ),
+    ParamMeta(
+        key="fit_ctx", label="fit 的最低上下文", cli="--fit-ctx",
+        group=ParamGroup.PERFORMANCE, type="number",
+        default=4096, min=0, max=1048576, step=512, unit="tokens",
+        help="--fit 允许设置的最小上下文长度（引擎默认 4096）。",
+        order=22, skip_when_default=True,
+    ),
+    ParamMeta(
+        key="offline", label="离线模式", cli="--offline",
+        group=ParamGroup.SERVER, type="switch",
+        # Default **false** = do not pass the flag. The launcher already never asks
+        # llama-server to download anything (models are files the user picked), so
+        # `--offline` is an extra guarantee rather than a behaviour switch. Leaving
+        # it off keeps every existing command line unchanged; a user who wants the
+        # guarantee can turn it on.
+        #
+        # Not marked `skip_when_default`: `compare_param_default` can only normalise
+        # a switch whose upstream default reads `enabled`/`disabled`, and this build
+        # prints `(default: false)`, so the value is genuinely undecidable and must
+        # always be written when set.
+        default=False, cli_no_value=True,
+        help=(
+            "禁止一切网络访问，只用本地文件。产品本身从不请求 llama-server 下载"
+            "模型（模型由你在启动前准备好），打开它是一层额外保证。"
+        ),
+        order=12,
+    ),
+    ParamMeta(
         key="ctx_size", label="上下文长度", cli="-c",
         group=ParamGroup.PERFORMANCE, type="number",
-        default=8192, min=512, max=1048576, step=512, unit="tokens",
-        help="KV 缓存的上下文 token 数。值越大支持越长的对话，但显存占用线性增长。8GB 显存 + Q4 模型 + 全 GPU 模式建议 ≤8192；16K 以上需用混合模式（降低 -ngl）。",
-        summary="对话能有多长（token）。越大越占显存。",
-        summary_en="How long a conversation can be, in tokens. Larger uses more VRAM.",
+        # 默认 8192，与 2.2.1 及之前一致。0 是**可选**的哨兵，不是默认值：不写 -c
+        # 时 `--fit`（默认 on）从**模型训练上限**开始、放不下才往下缩，也就是"显存
+        # 能放下的最大上下文"（`common/fit.cpp`：`n_ctx_auto` → 先取 `n_ctx_max`）。
+        # 它会尽量占满显存、只留 --fit-target 的余量，而语音与知识库实例都要显存
+        # （层数 99），所以 0 一旦成为默认值就会挤掉它们。2026-12-12 用户决定：默认
+        # 保持固定值。
+        default=8192, min=0, max=1048576, step=512, unit="tokens",
+        # 0 是"不写本参数"的哨兵，与 `n_gpu_layers=-1` 同构：把 `-c 0` 写出来只是
+        # 噪音，还会让命令行看起来像显式钉了长度。`--fit` 只调未显式设置的参数，
+        # 省掉它才是"让引擎决定"的表达。
+        omit_values=["0"],
+        help=(
+            "KV 缓存的上下文 token 数，默认 8192。填 0 = 不写 -c，由 --fit 按显存决定："
+            "从模型训练上限开始、放不下才缩小，会尽量占满显存，且需要构建支持 --fit。"
+            "选 0 后启动前无法估算显存，超长消息也不做预裁。"
+            "8GB 显存 + Q4 模型全 GPU 时手工值建议 ≤8192；16K 以上需降低 GPU 层数。"
+        ),
+        summary="对话能有多长（token）。填 0 = 按显存自动。",
+        summary_en="How long a conversation can be, in tokens. 0 = fit to VRAM.",
         order=1,
     ),
     ParamMeta(
@@ -395,6 +485,47 @@ PARAM_DEFINITIONS: list[ParamMeta] = [
         help="缓存占用的内存上限（MiB）。-1 = 不限，0 = 禁用缓存"
              "（llama.cpp v0.7.0 起，决策/打分类模型建议设 0）。机器内存紧张时调低。",
         order=11,
+    ),
+    ParamMeta(
+        key="cache_idle_slots", label="空闲 slot 存入主机缓存", cli="--cache-idle-slots",
+        group=ParamGroup.PERFORMANCE, type="switch",
+        default=True, cli_reverse=True,
+        help=(
+            "新任务到来时把空闲 slot 的状态存进主机缓存（依赖 --cache-ram）。"
+            "多轮对话跨请求复用长 system prompt 靠它；上游默认开启。"
+        ),
+        skip_when_default=True, order=12,
+    ),
+    ParamMeta(
+        key="slot_prompt_similarity", label="slot 前缀相似度阈值", cli="--slot-prompt-similarity",
+        group=ParamGroup.PERFORMANCE, type="number",
+        default=0.1, min=0.0, max=1.0, step=0.01,
+        help="新请求的前缀与某个 slot 已缓存内容的相似度超过该值时复用它（上游默认 0.10）。",
+        order=13, skip_when_default=True,
+    ),
+    ParamMeta(
+        key="swa_full", label="全尺寸 SWA 缓存", cli="--swa-full",
+        group=ParamGroup.PERFORMANCE, type="switch",
+        default=False, cli_no_value=True,
+        help="对滑动窗口注意力模型使用全尺寸缓存。更吃显存，但长上下文回放更完整。",
+        order=14,
+    ),
+    ParamMeta(
+        key="kv_offload", label="KV 缓存卸载到 GPU", cli="--kv-offload",
+        group=ParamGroup.PERFORMANCE, type="switch",
+        default=True, cli_reverse=True,
+        help="把 KV 缓存一并放进显存（上游默认开启）。显存紧张时关闭可让 KV 留在内存。",
+        skip_when_default=True, order=15,
+    ),
+    ParamMeta(
+        key="ple", label="外置分片（PLE/engram）", cli="--ple",
+        group=ParamGroup.MODEL_BASIC, type="text",
+        default="", placeholder="分片 GGUF 路径，逗号分隔可多个",
+        help=(
+            "把大表（如 Qwen4 的 engram）放在独立 GGUF 分片里，从别的盘按需读取。"
+            "配合 --lazy-mode 可让几十 GB 的表不占内存/显存；只填本机绝对路径或逗号分隔列表。"
+        ),
+        order=9,
     ),
     ParamMeta(
         key="cache_reuse", label="缓存复用最小块", cli="--cache-reuse",
@@ -651,6 +782,13 @@ PARAM_DEFINITIONS: list[ParamMeta] = [
         help="把多模态投影模型（视觉编码器）也放到 GPU 上。显存不足时关闭可省一部分显存，代价是图片编码变慢。",
         order=3,
     ),
+    ParamMeta(
+        key="mmproj_device", label="多模态投影所在设备", cli="--mmproj-device",
+        group=ParamGroup.MULTIMODAL, type="text",
+        default="", placeholder="如 CPU / CUDA0（留空=自动）",
+        help="显存紧张时把多模态投影放到 CPU 或另一块卡上，主干仍留在 GPU。",
+        order=4,
+    ),
 
     # ===== G5 采样参数 =====
     ParamMeta(
@@ -740,6 +878,40 @@ PARAM_DEFINITIONS: list[ParamMeta] = [
         order=10,
     ),
     ParamMeta(
+        key="reasoning_budget", label="思考 token 预算", cli="--reasoning-budget",
+        group=ParamGroup.SAMPLING, type="number",
+        # 默认值必须就是上游默认（-1 = 不限制），下界也只能是 -1：上游对
+        # `value < -1` 直接抛 `invalid argument`。这里曾写成 -2 并想用它表达"不写该
+        # 参数"—— 而"不写"的声明式写法是 `omit_values`，不是默认值；-2 ≠ 上游默认，
+        # 于是每次启动都被当成有意覆盖写出 `--reasoning-budget -2`，真实构建上任何
+        # 模型都起不来（2026-12-12 实测，当时单元测试全绿）。
+        default=-1, min=-1, max=65536, step=64, unit="tokens",
+        help=(
+            "思考段的 token 上限。-1 = 不限制（默认）；0 = 立即结束思考；"
+            "正数 = 预算。教学场景想先看思考过程就调大，想快速回答就调小。"
+        ),
+        summary="限制思考长度；0 = 不思考。",
+        summary_en="Cap the thinking length; 0 ends it immediately.",
+        order=11, skip_when_default=True,
+    ),
+    ParamMeta(
+        key="reasoning_budget_message", label="思考结束前的注入消息", cli="--reasoning-budget-message",
+        group=ParamGroup.SAMPLING, type="text",
+        default="", placeholder="如：Now produce the final answer.",
+        help="思考预算用尽、强制结束思考之前注入给模型的一句话。留空 = 不注入。",
+        order=12,
+    ),
+    ParamMeta(
+        key="reasoning_preserve", label="保留思考内容", cli="--reasoning-preserve",
+        group=ParamGroup.SAMPLING, type="switch",
+        default=True, cli_reverse=True,
+        help=(
+            "在后续轮次中保留历史回复的思考内容（上游默认开启，兼容 GLM 类"
+            " preserved thinking 模板）。关掉可省上下文，但模型会失去上一轮的推理线索。"
+        ),
+        skip_when_default=True, order=13,
+    ),
+    ParamMeta(
         key="reasoning_format", label="思考内容格式", cli="--reasoning-format",
         group=ParamGroup.SAMPLING, type="select",
         default="auto",
@@ -782,7 +954,11 @@ PARAM_DEFINITIONS: list[ParamMeta] = [
     ParamMeta(
         key="port", label="监听端口", cli="--port",
         group=ParamGroup.SERVER, type="number",
-        default=8080, min=1, max=65535, step=1,
+        # 与上游一致：llama.cpp 把 `--port` 的默认从 8080 移到 9931，因为 8080 是
+        # 开发环境里最常见的工具端口。这个 schema 默认值只用于"编辑器里显示的
+        # 初值"；真实启动永远经 `LAUNCHER_OWNED_KEYS` 剥掉 port，由分配器从
+        # `instance_port_start` 取（见 `dependencies.ts` 的启动体过滤）。
+        default=9931, min=1, max=65535, step=1,
         # port=0 是"自动分配"哨兵：start_instance 在 _validate_start 之后才把
         # 0 归一成真实端口，而后端校验（param_builder.validate_param_values）
         # 读到的是归一前的原始 params。声明 omit_values 与 n_gpu_layers=-1
@@ -791,7 +967,8 @@ PARAM_DEFINITIONS: list[ParamMeta] = [
         help="服务器监听端口。0 = 自动分配（从设置里的起始端口向上找可用端口），"
              "多实例时自动递增；端口被占用时启动器会提示。启动器**总是**显式下发 "
              "--port（实例身份、健康检查、Chat 内嵌都读它），因此不受上游默认端口"
-             "变化影响 —— llama.cpp v0.7.0 起上游默认端口已从 8080 改为 9931。",
+             "变化影响 —— llama.cpp v0.7.0 起上游默认端口已从 8080 改为 9931，"
+             "本产品的起始端口同样跟随。",
         required=True, order=2,
     ),
     ParamMeta(
@@ -1048,6 +1225,34 @@ PARAM_DEFINITIONS: list[ParamMeta] = [
              "同版本构建（协议不匹配会直接连不上）。留空 = 不用 RPC。",
         order=13,
     ),
+    ParamMeta(
+        key="lora", label="LoRA 适配器", cli="--lora",
+        group=ParamGroup.ADVANCED, type="text",
+        default=[], multiple=True,
+        placeholder="D:\\loras\\a.gguf,D:\\loras\\b.gguf",
+        label_en="LoRA adapters",
+        summary="启动时加载的 LoRA 适配器路径。",
+        summary_en="LoRA adapter files loaded at start.",
+        help="启动时加载的 LoRA 适配器 .gguf 路径，多个用英文逗号分隔，缩放默认 1.0。"
+             "运行中修改已加载适配器的缩放用开发者工具；增删适配器会重启实例。",
+        help_en="LoRA adapter .gguf paths loaded at startup, comma-separated; scale defaults to 1.0. "
+                "Use Developer tools to change loaded scales at runtime; adding/removing adapters requires a restart.",
+        order=9,
+    ),
+    ParamMeta(
+        key="lora_scaled", label="LoRA 适配器（带缩放）", cli="--lora-scaled",
+        group=ParamGroup.ADVANCED, type="text",
+        default="",
+        placeholder="D:\\loras\\a.gguf:0.8,D:\\loras\\b.gguf:0.5",
+        label_en="Scaled LoRA adapters",
+        summary="启动时加载的 LoRA 项及各自缩放。",
+        summary_en="LoRA entries loaded at start with individual scales.",
+        help="启动时加载的带缩放 LoRA 项，每项格式 FNAME:SCALE，多项用英文逗号分隔。"
+             "Windows 路径的盘符冒号无碍：程序按最后一个冒号分出缩放值。",
+        help_en="Scaled LoRA entries loaded at startup: FNAME:SCALE, comma-separated. "
+                "A Windows drive colon is fine; the scale follows the last colon.",
+        order=10,
+    ),
     # 必须是列表的**最后一项**：它按声明顺序追加到命令行末尾，长尾 flag
     # 因此不会被面板写出的东西盖掉。但**不允许**反过来覆盖启动器代管的 5 个
     # 参数 —— 那是安全边界被绕过的根因，校验已在
@@ -1143,6 +1348,20 @@ PARAM_LABELS_EN: dict[str, str] = {
     "n_cpu_moe": "MoE layers kept on CPU",
     "n_cpu_ffn": "Dense FFN layers kept on CPU",
     "moe_cache_mib": "MoE expert GPU cache (MiB)",
+    "moe_cache_cpu_share": "MoE cache miss share computed on CPU",
+    "fit": "Fit unset arguments to VRAM",
+    "fit_target": "Per-device margin (MiB)",
+    "fit_ctx": "Minimum ctx for --fit",
+    "offline": "Offline mode",
+    "reasoning_budget": "Thinking token budget",
+    "reasoning_budget_message": "Message injected before thinking ends",
+    "reasoning_preserve": "Preserve thinking in context",
+    "cache_idle_slots": "Park idle slots in host cache",
+    "slot_prompt_similarity": "Slot prefix similarity",
+    "swa_full": "Full-size SWA cache",
+    "kv_offload": "Offload KV cache to GPU",
+    "ple": "External shards (PLE/engram)",
+    "mmproj_device": "Device for the multimodal projector",
     "spec_draft_n_ubatch": "Draft micro-batch limit",
     "spec_draft_sampling": "Draft sampling mode",
     "lazy_mode": "Lazy tensor loading",
@@ -1174,6 +1393,65 @@ PARAM_LABELS_EN: dict[str, str] = {
 }
 
 PARAM_HELP_EN: dict[str, str] = {
+    "offline": (
+        "Force cache-only operation with no network access. On by default: the model "
+        "must already be a local file, and downloads belong before launch."
+    ),
+    "ple": (
+        "Put the large tables (such as Qwen4's engram) in separate GGUF shards and read "
+        "them from another disk on demand. With --lazy-mode a multi-gigabyte table need "
+        "not occupy RAM or VRAM. Local absolute paths, comma-separated for several."
+    ),
+    "mmproj_device": (
+        "When VRAM is tight, move the multimodal projector to the CPU or another GPU "
+        "while the backbone stays on the first."
+    ),
+    "cache_idle_slots": (
+        "Park an idle slot's state in host cache when a new task arrives (needs "
+        "--cache-ram). This is how a long system prompt is reused across requests; on "
+        "by default upstream."
+    ),
+    "slot_prompt_similarity": (
+        "A new request reuses a slot when its prefix is at least this similar to what "
+        "that slot already holds. Upstream default 0.10."
+    ),
+    "swa_full": (
+        "Use a full-size cache for sliding-window attention models. Costs more VRAM, but "
+        "long-context replay is more complete."
+    ),
+    "kv_offload": (
+        "Keep the KV cache in VRAM too (upstream default). Turning it off leaves the KV "
+        "in host memory, which helps when VRAM is short."
+    ),
+    "moe_cache_cpu_share": (
+        "Share of cache misses computed on the CPU instead of uploaded (0 = upload "
+        "everything). Pays off with fast RAM and limited PCIe bandwidth; usually no gain "
+        "once the cache is pinned in VRAM."
+    ),
+    "fit": (
+        "Let the engine size the arguments you did not set explicitly (layers, context) "
+        "to fit in device memory. Because it only touches defaults, an explicit -c or "
+        "-ngl is never overridden. Zero-tuning launches on small GPUs depend on it."
+    ),
+    "fit_target": (
+        "VRAM margin --fit leaves on each device, in MiB. Comma-separated for several "
+        "devices; a single value is broadcast."
+    ),
+    "fit_ctx": "Smallest context length --fit may choose. 0 = the engine's default (4096).",
+    "reasoning_budget": (
+        "Token cap for the thinking block. -1 = unlimited (the default); 0 = end "
+        "thinking immediately; a positive number = the budget. Raise it to show the "
+        "reasoning, lower it for faster answers."
+    ),
+    "reasoning_budget_message": (
+        "Sentence injected just before the thinking block is forced closed when the "
+        "budget runs out. Empty = inject nothing."
+    ),
+    "reasoning_preserve": (
+        "Keep earlier replies' reasoning in context for later turns (upstream default, "
+        "for GLM-style preserved-thinking templates). Turning it off saves context but "
+        "the model loses its earlier reasoning trail."
+    ),
     "model": (
         "Path to the main model GGUF file. Pick from the scan list or type it "
         "manually. Keeping models on an SSD speeds up loading."
@@ -1192,9 +1470,13 @@ PARAM_HELP_EN: dict[str, str] = {
         "off or the model has none."
     ),
     "ctx_size": (
-        "Context tokens kept in the KV cache. Larger values support longer "
-        "conversations but VRAM usage grows linearly. For 8 GB VRAM + Q4 + "
-        "full GPU keep it ≤8192; above 16K use the mixed mode (lower -ngl)."
+        "Context tokens kept in the KV cache, 8192 by default. Larger values "
+        "support longer conversations but VRAM usage grows linearly. 0 leaves "
+        "-c unset so --fit sizes the context: it starts from the model's trained "
+        "limit and only shrinks when that does not fit, so it tends to use all "
+        "of the VRAM. 0 needs a build that has --fit, and neither the VRAM "
+        "estimate nor the pre-launch context trim works for it. For 8 GB VRAM + "
+        "Q4 + full GPU keep it ≤8192; above 16K use the mixed mode (lower -ngl)."
     ),
     "n_gpu_layers": (
         "Layers offloaded to the GPU. Default -1 leaves the parameter out of "
@@ -1662,6 +1944,38 @@ def upstream_options_for(meta: ParamMeta, probe: ServerProbe | None) -> list[str
     return None
 
 
+def runtime_option_override(base_url: str | None) -> dict[str, list[str]]:
+    """Option lists that only a **running** instance can answer.
+
+    `reasoning_effort` is the current case. `--help` names the flag, but which values
+    it accepts is a property of the **chat template**, reported by the running server
+    as `chat_template_caps.reasoning_effort_levels`; values outside that set raise a
+    400. The schema's static list is a superset (seven names we have seen), so the
+    editor would offer values this model rejects.
+
+    Returns `{}` when no instance is running or the build does not answer — the caller
+    then keeps the static list, because "unknown" must not become "none are valid".
+    """
+    if not base_url:
+        return {}
+    try:
+        from core import llama_admin
+
+        levels = llama_admin.reasoning_efforts(base_url)
+        rejected = llama_admin.rejected_efforts(base_url)
+    except Exception:  # noqa: BLE001 - a diagnostics probe must not break the schema
+        return {}
+    if not levels:
+        return {}
+    # `default` is ours (means "do not send the flag"); keep it first when the
+    # template does not name it, and never offer a value the template raises on.
+    kept = [value for value in levels if value not in rejected]
+    if not kept:
+        return {}
+    options = ["default", *[v for v in kept if v != "default"]]
+    return {"reasoning_effort": options}
+
+
 def _derive_summary(help_text: str, limit: int = 60) -> str:
     """First sentence of `help`, for the one-line description under a control.
 
@@ -1687,7 +2001,7 @@ def _derive_summary(help_text: str, limit: int = 60) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
-def get_schema_for_frontend(exe_path: str | None = None) -> dict:
+def get_schema_for_frontend(exe_path: str | None = None, runtime_base_url: str | None = None) -> dict:
     """返回前端可消费的完整 schema（含分组信息、参数列表及中英文文案）。
 
     传入 ``exe_path`` 时会附上**当前构建**的事实：每个参数的 ``supported``
@@ -1698,6 +2012,9 @@ def get_schema_for_frontend(exe_path: str | None = None) -> dict:
     schema 是页面加载就要拉的接口，不能因为它跑一次 ``--help`` 而卡住。
     """
     probe = probe_server_cached_only(exe_path) if exe_path else None
+    # Values only a running instance can name (see `runtime_option_override`). This
+    # is one loopback GET against an instance the user already started — not a spawn.
+    overrides = runtime_option_override(runtime_base_url)
     return {
         "groups": [
             {
@@ -1720,7 +2037,7 @@ def get_schema_for_frontend(exe_path: str | None = None) -> dict:
                 # from the schema the moment a group is added.
                 "scope": param_scope(p),
                 "default": p.default, "min": p.min, "max": p.max, "step": p.step,
-                "options": p.options, "option_labels": p.option_labels,
+                "options": overrides.get(p.key, p.options), "option_labels": p.option_labels,
                 "option_labels_en": OPTION_LABELS_EN.get(p.key),
                 "placeholder": p.placeholder, "help": p.help,
                 # Short line for the collapsed row; full text stays in `help`.

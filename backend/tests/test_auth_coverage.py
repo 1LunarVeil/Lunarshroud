@@ -90,6 +90,11 @@ _SAMPLES = {
     # an identity proof — the HMAC reply is (AGENTS §2.2). The old comment here
     # pointed at `POST /api/agent/pi/sessions`, which was removed on 2026-12-08.
     "session_id": "sess_sample",
+    # Integration packages: ids are opaque `pk_<hex>` strings derived from the
+    # package path (core/llama_package.py).
+    "package_id": "pk_sample",
+    # Agent cache artifacts: opaque `art_<32 hex>` ids generated per artifact.
+    "artifact_id": "art_" + "0" * 32,
 }
 
 

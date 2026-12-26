@@ -63,6 +63,8 @@ MAX_MESSAGES_PER_CONVERSATION = 500
 MAX_CONVERSATIONS = 500
 MAX_PARAMS_BYTES = 16 * 1024
 MAX_STATS_BYTES = 16 * 1024
+MAX_AGENT_PLAN_BYTES = 64 * 1024
+MAX_AGENT_RUN_CONFIG_BYTES = 256 * 1024
 # 持久记忆的总字节预算（所有条目之和，UTF-8 计）。参考实现用的是 2048 字节；
 # 这里同样刻意压得很小：记忆是**注入到每一次请求**的文本，它会占用上下文窗口、
 # 也会在每一轮里重复计费。一个几百 KB 的"记忆"其实是一份没人读的日志。
@@ -420,6 +422,64 @@ def _create_schema() -> None:
                 )
                 """
             )
+            # Durable agent-run identity, terminal status and the latest plan.
+            # `_RUNS` remains the live-event cache; after a restart (or once the
+            # 32-run in-memory window evicts an old run) this table is the read
+            # path. The FK cascades with the conversation, so deleting a chat
+            # never leaves a plan pointing at a row that no longer exists.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS agent_runs (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL
+                        REFERENCES conversations(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    tool_calls INTEGER NOT NULL DEFAULT 0,
+                    started_at REAL NOT NULL,
+                    ended_at REAL,
+                    restarted_from TEXT,
+                    plan_json TEXT,
+                    plan_updated_at REAL,
+                    last_message_id INTEGER,
+                    config_json TEXT,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            _ensure_agent_run_columns(conn)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_agent_runs_conversation "
+                "ON agent_runs(conversation_id, started_at DESC)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS agent_notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL UNIQUE,
+                    conversation_id TEXT NOT NULL
+                        REFERENCES conversations(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    read_at REAL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_agent_notifications_unread "
+                "ON agent_notifications(read_at, id)"
+            )
+
+
+def _ensure_agent_run_columns(conn: sqlite3.Connection) -> None:
+    """Add Phase 2/3 columns to a database created by the previous round."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_runs)")}
+    if "last_message_id" not in columns:
+        conn.execute("ALTER TABLE agent_runs ADD COLUMN last_message_id INTEGER")
+    if "config_json" not in columns:
+        conn.execute("ALTER TABLE agent_runs ADD COLUMN config_json TEXT")
 
 
 def init_db() -> None:
@@ -742,6 +802,420 @@ def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
         "stats": stats,
         "created_at": row["created_at"],
     }
+
+
+def _normalize_agent_plan(plan: Any, run_id: str) -> tuple[str, float]:
+    """Validate and serialise the schema-versioned plan saved with a run."""
+    from core.agent_tools import MAX_PLAN_STEP_CHARS, MAX_PLAN_STEPS
+
+    if not isinstance(plan, dict):
+        raise ValueError("agent plan must be an object")
+    raw_steps = plan.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise ValueError("agent plan needs at least one step")
+    if len(raw_steps) > MAX_PLAN_STEPS:
+        raise ValueError(f"agent plan may have at most {MAX_PLAN_STEPS} steps")
+    steps: list[str] = []
+    for index, item in enumerate(raw_steps):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"agent plan step {index + 1} is empty")
+        text = item.strip()
+        if len(text) > MAX_PLAN_STEP_CHARS:
+            raise ValueError(
+                f"agent plan step {index + 1} is longer than {MAX_PLAN_STEP_CHARS} characters"
+            )
+        steps.append(text)
+    raw_status = plan.get("status")
+    if raw_status is None:
+        statuses = ["pending"] * len(steps)
+    else:
+        if not isinstance(raw_status, list) or len(raw_status) != len(steps):
+            raise ValueError("agent plan status must align with its steps")
+        statuses = []
+        for item in raw_status:
+            if item not in {"pending", "done"}:
+                raise ValueError("agent plan status must be pending or done")
+            statuses.append(str(item))
+    goal = str(plan.get("goal") or "").strip()[:MAX_PLAN_STEP_CHARS]
+    raw_updated = plan.get("updated_at")
+    updated_at = (
+        float(raw_updated)
+        if isinstance(raw_updated, (int, float)) and not isinstance(raw_updated, bool)
+        else time.time()
+    )
+    record = {
+        "schema": 1,
+        "run_id": str(run_id),
+        "goal": goal,
+        "steps": steps,
+        "status": statuses,
+        "done": sum(1 for item in statuses if item == "done"),
+        "total": len(steps),
+        "updated_at": updated_at,
+    }
+    serialized = json.dumps(record, ensure_ascii=False, allow_nan=False)
+    if len(serialized.encode("utf-8")) > MAX_AGENT_PLAN_BYTES:
+        raise ValueError("agent plan is too large")
+    return serialized, updated_at
+
+
+def _row_to_agent_run(row: sqlite3.Row) -> dict[str, Any]:
+    plan = None
+    if row["plan_json"]:
+        try:
+            parsed = json.loads(row["plan_json"])
+            if isinstance(parsed, dict):
+                plan = parsed
+        except (TypeError, ValueError):
+            plan = None
+    config = None
+    if row["config_json"]:
+        try:
+            parsed_config = json.loads(row["config_json"])
+            if isinstance(parsed_config, dict):
+                config = parsed_config
+        except (TypeError, ValueError):
+            config = None
+    return {
+        "id": row["id"],
+        "conversation_id": row["conversation_id"],
+        "status": row["status"],
+        "error": row["error"],
+        "turns": int(row["turns"] or 0),
+        "tool_calls": int(row["tool_calls"] or 0),
+        "started_at": row["started_at"],
+        "ended_at": row["ended_at"],
+        "restarted_from": row["restarted_from"],
+        "last_message_id": row["last_message_id"],
+        "config": config,
+        "plan": plan,
+        "plan_updated_at": row["plan_updated_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def upsert_agent_run(
+    *,
+    run_id: str,
+    conversation_id: str,
+    status: str,
+    started_at: float,
+    ended_at: float | None = None,
+    restarted_from: str | None = None,
+    error: str | None = None,
+    turns: int = 0,
+    tool_calls: int = 0,
+    plan: dict[str, Any] | None = None,
+    plan_updated_at: float | None = None,
+    last_message_id: int | None = None,
+    config: dict[str, Any] | None = None,
+) -> bool:
+    """Create or update one durable agent run. Returns False if its chat is gone."""
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("run_id is required")
+    if not isinstance(conversation_id, str) or not conversation_id:
+        raise ValueError("conversation_id is required")
+    if status not in {"running", "done", "failed", "cancelled"}:
+        raise ValueError("invalid agent run status")
+    plan_json: str | None = None
+    clean_plan_updated: float | None = None
+    if plan is not None:
+        plan_json, clean_plan_updated = _normalize_agent_plan(plan, run_id)
+        if plan_updated_at is not None:
+            try:
+                clean_plan_updated = float(plan_updated_at)
+            except (TypeError, ValueError):
+                pass
+    config_json: str | None = None
+    if config is not None:
+        if not isinstance(config, dict):
+            raise ValueError("agent run config must be an object")
+        config_json = _json_text(config, MAX_AGENT_RUN_CONFIG_BYTES, "agent run config")
+    clean_message_id: int | None = None
+    if last_message_id is not None:
+        if isinstance(last_message_id, bool) or not isinstance(last_message_id, int):
+            raise ValueError("last_message_id must be an integer")
+        clean_message_id = last_message_id
+    now = time.time()
+    init_db()
+    with _LOCK, closing(_connect()) as conn:
+        with conn:
+            exists = conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if exists is None:
+                return False
+            existing = conn.execute(
+                "SELECT * FROM agent_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO agent_runs
+                        (id, conversation_id, status, error, turns, tool_calls,
+                         started_at, ended_at, restarted_from, plan_json,
+                         plan_updated_at, last_message_id, config_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        conversation_id,
+                        status,
+                        error,
+                        int(turns or 0),
+                        int(tool_calls or 0),
+                        float(started_at),
+                        ended_at,
+                        restarted_from,
+                        plan_json,
+                        clean_plan_updated,
+                        clean_message_id,
+                        config_json,
+                        now,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE agent_runs SET
+                        status = ?,
+                        error = ?,
+                        turns = ?,
+                        tool_calls = ?,
+                        ended_at = COALESCE(?, ended_at),
+                        restarted_from = COALESCE(?, restarted_from),
+                        plan_json = COALESCE(?, plan_json),
+                        plan_updated_at = COALESCE(?, plan_updated_at),
+                        last_message_id = COALESCE(?, last_message_id),
+                        config_json = COALESCE(?, config_json),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        status,
+                        error,
+                        int(turns or 0),
+                        int(tool_calls or 0),
+                        ended_at,
+                        restarted_from,
+                        plan_json,
+                        clean_plan_updated,
+                        clean_message_id,
+                        config_json,
+                        now,
+                        run_id,
+                    ),
+                )
+    return True
+
+
+def agent_run_has_successor(run_id: str) -> bool:
+    """Whether another run already recorded this run as its restart point."""
+    init_db()
+    with _LOCK, closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM agent_runs WHERE restarted_from = ? LIMIT 1",
+            (str(run_id),),
+        ).fetchone()
+    return row is not None
+
+
+def get_agent_run(run_id: str) -> dict[str, Any] | None:
+    """Read one run record, including after the live registry has dropped it."""
+    init_db()
+    with _LOCK, closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT * FROM agent_runs WHERE id = ?", (str(run_id),)
+        ).fetchone()
+    return _row_to_agent_run(row) if row is not None else None
+
+
+def list_agent_runs(
+    conversation_id: str | None = None, limit: int = 50
+) -> list[dict[str, Any]]:
+    """Durable run summaries, newest first."""
+    init_db()
+    bound = max(1, min(int(limit), 200))
+    with _LOCK, closing(_connect()) as conn:
+        if conversation_id:
+            rows = conn.execute(
+                "SELECT * FROM agent_runs WHERE conversation_id = ? "
+                "ORDER BY started_at DESC, rowid DESC LIMIT ?",
+                (conversation_id, bound),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM agent_runs ORDER BY started_at DESC, rowid DESC LIMIT ?",
+                (bound,),
+            ).fetchall()
+    return [_row_to_agent_run(row) for row in rows]
+
+
+def latest_agent_plan(conversation_id: str) -> dict[str, Any] | None:
+    """The most recently written plan for one conversation, or None."""
+    init_db()
+    with _LOCK, closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT * FROM agent_runs WHERE conversation_id = ? "
+            "AND plan_json IS NOT NULL "
+            "ORDER BY plan_updated_at DESC, started_at DESC, rowid DESC LIMIT 1",
+            (str(conversation_id),),
+        ).fetchone()
+    if row is None:
+        return None
+    record = _row_to_agent_run(row)
+    plan = record.get("plan")
+    return plan if isinstance(plan, dict) else None
+
+
+def _row_to_agent_notification(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "run_id": row["run_id"],
+        "conversation_id": row["conversation_id"],
+        "kind": row["kind"],
+        "error": row["error"],
+        "created_at": row["created_at"],
+        "read_at": row["read_at"],
+    }
+
+
+def sync_terminal_notifications() -> int:
+    """Backfill notifications for persisted terminal runs that lack one.
+
+    The feed is derived from durable run records, not the 32-run live window.
+    Backfilling here also covers terminal rows written before notifications
+    existed and a finish path where the best-effort notification insert failed.
+    """
+    init_db()
+    now = time.time()
+    with _LOCK, closing(_connect()) as conn:
+        with conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO agent_notifications
+                    (run_id, conversation_id, kind, error, created_at)
+                SELECT r.id, r.conversation_id, r.status, r.error,
+                       COALESCE(r.ended_at, r.updated_at, r.started_at, ?)
+                FROM agent_runs AS r
+                WHERE r.status IN ('done', 'failed', 'cancelled')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agent_notifications AS n WHERE n.run_id = r.id
+                  )
+                """,
+                (now,),
+            )
+            return max(0, int(cursor.rowcount or 0))
+
+
+def record_agent_notification(
+    run_id: str,
+    conversation_id: str,
+    kind: str,
+    error: str | None = None,
+) -> bool:
+    """Insert the one terminal notification for a run (idempotent)."""
+    if kind not in {"done", "failed", "cancelled"}:
+        raise ValueError("invalid agent notification kind")
+    init_db()
+    now = time.time()
+    with _LOCK, closing(_connect()) as conn:
+        with conn:
+            exists = conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if exists is None:
+                return False
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO agent_notifications
+                    (run_id, conversation_id, kind, error, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (str(run_id), str(conversation_id), kind, error, now),
+            )
+    return cursor.rowcount > 0
+
+
+def list_agent_notifications(
+    *,
+    unread_only: bool = False,
+    conversation_id: str | None = None,
+    after: int = 0,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Terminal notifications newest first; `after` is an id cursor."""
+    sync_terminal_notifications()
+    bound = max(1, min(int(limit), 200))
+    clauses: list[str] = ["id > ?"]
+    values: list[Any] = [max(0, int(after or 0))]
+    if unread_only:
+        clauses.append("read_at IS NULL")
+    if conversation_id:
+        clauses.append("conversation_id = ?")
+        values.append(str(conversation_id))
+    values.append(bound)
+    init_db()
+    with _LOCK, closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM agent_notifications WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY id DESC LIMIT ?",
+            tuple(values),
+        ).fetchall()
+    return [_row_to_agent_notification(row) for row in rows]
+
+
+def unread_agent_notification_count() -> int:
+    sync_terminal_notifications()
+    init_db()
+    with _LOCK, closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM agent_notifications WHERE read_at IS NULL"
+        ).fetchone()
+    return int(row[0] or 0)
+
+
+def latest_agent_notification_id() -> int:
+    sync_terminal_notifications()
+    init_db()
+    with _LOCK, closing(_connect()) as conn:
+        row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM agent_notifications").fetchone()
+    return int(row[0] or 0)
+
+
+def mark_agent_notifications_read(
+    *,
+    ids: list[int] | None = None,
+    conversation_id: str | None = None,
+) -> int:
+    """Mark selected notifications read, or one conversation's, or all if neither."""
+    init_db()
+    now = time.time()
+    clauses = ["read_at IS NULL"]
+    values: list[Any] = []
+    if ids is not None:
+        clean_ids = [
+            int(item)
+            for item in ids
+            if isinstance(item, int) and not isinstance(item, bool) and item > 0
+        ]
+        if not clean_ids:
+            return 0
+        clauses.append("id IN (" + ",".join("?" for _ in clean_ids) + ")")
+        values.extend(clean_ids)
+    elif conversation_id:
+        clauses.append("conversation_id = ?")
+        values.append(str(conversation_id))
+    params: list[Any] = [now, *values]
+    with _LOCK, closing(_connect()) as conn:
+        with conn:
+            cursor = conn.execute(
+                "UPDATE agent_notifications SET read_at = ? WHERE "
+                + " AND ".join(clauses),
+                tuple(params),
+            )
+    return max(0, int(cursor.rowcount or 0))
 
 
 def _auto_title(content: str) -> str:
@@ -2729,5 +3203,3 @@ def delete_skill(skill_id: Any) -> bool:
         with conn:
             cursor = conn.execute("DELETE FROM skills WHERE id = ?", (str(skill_id),))
     return cursor.rowcount > 0
-
-

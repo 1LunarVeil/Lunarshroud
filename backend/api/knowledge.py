@@ -105,7 +105,15 @@ async def api_get_knowledge(base_id: str):
     if base is None:
         raise HTTPException(404, "knowledge base not found")
     documents = await asyncio.to_thread(knowledge_store.list_documents, base_id)
-    return {"base": base, "documents": documents}
+    # Detail-only read: list polling must stay free of the per-chunk scan.
+    legacy_article_chunks = await asyncio.to_thread(
+        knowledge_store.count_legacy_article_chunks, base_id
+    )
+    return {
+        "base": base,
+        "documents": documents,
+        "legacy_article_chunks": legacy_article_chunks,
+    }
 
 
 @router.patch("/api/knowledge/{base_id}")

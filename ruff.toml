@@ -1,4 +1,4 @@
-# Ruff 配置（仅覆盖 backend/；前端有独立的 node --check 门禁）
+# Ruff 配置（覆盖 backend/ 与 tools/；前端 lint 由 ui 下的 eslint 门禁负责，CI/Release 均已跑 npm run lint）
 line-length = 120
 target-version = "py311"
 

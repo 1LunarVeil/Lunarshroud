@@ -14,6 +14,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from core.server_probe import (  # noqa: E402
     ServerProbe,
+    build_probe_from_text,
     extract_value_list,
     parse_help,
     parse_spec_types,
@@ -181,6 +182,64 @@ def test_deprecated_is_flagged():
     options = parse_help(HELP_SAMPLE)
     assert options["-dt"].deprecated is True
     assert options["-ctk"].deprecated is False
+
+
+# 照抄 `llama-server --help`（build 13127）的真实排版。这些选项**仍然列在帮助里**，
+# 传进去却会让进程直接退出：`invalid argument: the argument has been removed. …`
+# （`common/arg.cpp` 的 `arg_removed`）。只认 `DEPRECATED` 时它们看起来是可用的。
+REMOVED_HELP_SAMPLE = """\
+--spec-ngram-map-k4v-min-hits N         minimum hits for ngram-map-k4v speculative decoding (default: 1)
+--draft, --draft-n, --draft-max N       the argument has been removed. use --spec-draft-n-max or
+                                        --spec-ngram-mod-n-max
+                                        (env: LLAMA_ARG_DRAFT_MAX)
+--draft-min, --draft-n-min N            the argument has been removed. use --spec-draft-n-min or
+                                        --spec-ngram-mod-n-min
+                                        (env: LLAMA_ARG_DRAFT_MIN)
+--spec-ngram-size-n N                   the argument has been removed. use the respective
+                                        --spec-ngram-*-size-n or --spec-ngram-mod-n-match
+--spec-draft-n-max N                    max number of tokens draft by the draft model (default: 3)
+"""
+
+
+def test_a_removed_option_is_still_listed_but_not_supported():
+    options = parse_help(REMOVED_HELP_SAMPLE)
+    assert options["--draft"].removed is True
+    assert options["--draft-max"].removed is True
+    assert options["--draft-min"].removed is True
+    assert options["--spec-ngram-size-n"].removed is True
+    assert options["--spec-draft-n-max"].removed is False
+    # "removed" 与 "deprecated" 是两件事：后者构建仍然接受
+    assert options["--spec-draft-n-max"].deprecated is False
+
+    probe = build_probe_from_text("llama-server.exe", REMOVED_HELP_SAMPLE)
+    assert "--draft-max" in probe.options, "the build still lists it"
+    assert probe.supports("--draft-max") is False, "and passing it fails"
+    assert probe.supports("--spec-draft-n-max") is True
+    assert probe.is_removed("--draft") is True
+    assert probe.is_removed("--spec-draft-n-max") is False
+    assert probe.unsupported(["--draft", "--spec-draft-n-max"]) == ["--draft"]
+
+
+def test_a_default_that_precedes_an_env_note_is_not_swallowed_by_it():
+    """较新的构建把默认值写在括号外，右括号落在下一行的环境注记前面：
+
+    ``…, default: 4096`` / ``(env: LLAMA_ARG_FIT_CTX)``
+
+    截到右括号为止会把 ``4096 (env: LLAMA_ARG_FIT_CTX`` 整段当成默认值，再因"含空格"
+    判成未知 —— 于是 `--fit-ctx 4096`、`--fit-target 1024` 每次都被当成有意覆盖写出去。
+    （实测 build 13127。）
+    """
+    options = parse_help(
+        "-fitc, --fit-ctx N                      minimum ctx size that can be set by --fit option, default: 4096\n"
+        "                                        (env: LLAMA_ARG_FIT_CTX)\n"
+        "-fitt, --fit-target MiB0,MiB1,MiB2,...\n"
+        "                                        target margin per device for --fit, comma-separated list of values,\n"
+        "                                        single value is broadcast across all devices, default: 1024\n"
+        "                                        (env: LLAMA_ARG_FIT_TARGET)\n"
+    )
+
+    assert options["--fit-ctx"].default == "4096"
+    assert options["--fit-target"].default == "1024"
 
 
 def test_all_aliases_share_one_entry():

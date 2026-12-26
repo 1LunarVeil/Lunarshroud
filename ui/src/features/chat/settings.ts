@@ -18,6 +18,8 @@ export type ThinkingMode = 'on' | 'off' | 'auto';
 export interface ResolvedChatSettings {
   instanceId: string | null;
   model: string | null;
+  /** Explicit model key paired with `model`; null when the record has none. */
+  modelKey: string | null;
   /**
    * The project this conversation belongs to, or null when ungrouped.
    *
@@ -59,7 +61,7 @@ export const CHAT_PARAM_DEFAULTS: Record<string, unknown> = {
  */
 export type ChatSettingsSource = Pick<
   Conversation,
-  'instance_id' | 'model' | 'knowledge_base_id' | 'params'
+  'instance_id' | 'model' | 'model_key' | 'knowledge_base_id' | 'params'
 > & { knowledge_base_ids?: string[] | null; project_id?: string | null };
 
 export function resolveChatSettings(
@@ -106,6 +108,7 @@ export function resolveChatSettings(
   return {
     instanceId: conversation?.instance_id ?? null,
     model: conversation?.model ?? null,
+    modelKey: conversation?.model_key ?? null,
     projectId: conversation?.project_id ?? null,
     knowledgeBaseIds,
     systemPrompt,

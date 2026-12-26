@@ -8,8 +8,12 @@
 """
 from __future__ import annotations
 
+import asyncio
+
 from config import get_config
+from core import llama_tools
 from core.param_builder import (
+    adjusted_params,
     build_argv,
     build_command_string,
     redact_argv,
@@ -38,6 +42,30 @@ def _resolved_exe(runtime_path: str | None) -> str | None:
     return resolve_server_path(configured) if str(configured).strip() else None
 
 
+def _running_base_url() -> str | None:
+    """The newest running chat-serving instance, as a loopback base URL.
+
+    Only used to ask the build about template-dependent capabilities. `None` when
+    nothing is running — the schema then keeps its static option lists.
+    """
+    try:
+        import main
+        from core.chat_proxy import upstream_base
+
+        instances = [
+            inst
+            for inst in main.get_process_manager().list_instances()
+            if inst.status == main.InstanceStatus.RUNNING
+            and getattr(inst, "is_serving_model", True)
+        ]
+        if not instances:
+            return None
+        newest = max(instances, key=lambda i: getattr(i, "started_at", "") or "")
+        return upstream_base(newest)
+    except Exception:  # noqa: BLE001 - a capability probe must not break the schema
+        return None
+
+
 @router.get("/api/params/schema")
 async def api_param_schema(runtime_id: str | None = None):
     """获取参数 schema（前端动态渲染表单用）。
@@ -48,9 +76,14 @@ async def api_param_schema(runtime_id: str | None = None):
 
     ``runtime_id`` 可选：参数编辑器选择运行环境后，schema 必须跟着该构建走，
     而不是全局默认路径。
+
+    另外把**正在运行**的那个实例的模板能力带上：`reasoning_effort` 的合法取值由
+    对话模板决定（运行期 `chat_template_caps`），`--help` 只说明有这个 flag。没有
+    运行中的实例时退回静态列表 —— 未知不等于"没有合法值"。
     """
     _, _, runtime_path = _resolve_launch(runtime_id)
-    return get_schema_for_frontend(_resolved_exe(runtime_path))
+    exe = _resolved_exe(runtime_path)
+    return get_schema_for_frontend(exe, _running_base_url())
 
 
 @router.get("/api/params/defaults")
@@ -109,4 +142,40 @@ async def api_build_command(body: dict):
         # 本机构建不支持、因而被丢弃的参数。命令行里没有、也不报错是最糟的
         # 结果（用户以为自己勾的开关生效了），所以必须由前端显式提示。
         "suppressed": suppressed_params(preview_params, resolved) if resolved else [],
+        # 本机构建兑现不了、因而被换成默认值的参数（目前只有"ctx_size=0 但构建没有
+        # --fit"）。与 suppressed 成对：不显式提示，就等于替用户改了参数。
+        "adjusted": adjusted_params(preview_params, resolved, probe=probe) if resolved else [],
     }
+
+
+@router.post("/api/params/fit-preview")
+async def api_fit_preview(body: dict):
+    """Ask llama.cpp's own fitter what ``--fit`` would choose for a model, here and now.
+
+    A preview, not a launch. The only process started is ``llama-fit-params.exe``
+    from the directory of the runtime that would launch, and it exits by itself.
+    The answer is the engine's own projection — compute buffers, the memory free
+    at this moment — which the launcher's estimate behind
+    ``GET /api/models/vram-estimate`` cannot know.
+
+    Validation of the inputs happens in :func:`core.llama_tools.preview_fit`, next
+    to the code that places each value into its argv slot.
+    """
+    _, _, runtime_path = _resolve_launch(body.get("runtime_id"))
+    exe = _resolved_exe(runtime_path)
+    if not exe:
+        # The wording `localizeBackendError` already translates (`err.serverNotConfigured`).
+        raise HTTPException(400, "llama-server executable is not configured")
+    try:
+        return await asyncio.to_thread(
+            llama_tools.preview_fit,
+            exe,
+            model=body.get("model"),
+            fit_target=body.get("fit_target") or "",
+            fit_ctx=body.get("fit_ctx"),
+        )
+    except llama_tools.LlamaToolError as error:
+        # 409: the request is fine, this build or this machine cannot answer it.
+        raise HTTPException(409, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error

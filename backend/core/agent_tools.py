@@ -88,6 +88,8 @@ def _command_confined(
     confined: bool,
     cancel: Any | None = None,
     program_confined: bool | None = None,
+    deadline: float | None = None,
+    artifact: Any | None = None,
 ) -> dict[str, Any]:
     """`_command` plus the level's cwd rule.
 
@@ -103,14 +105,21 @@ def _command_confined(
     `cancel` is forwarded to `agent_commands.run_command`, which polls it and kills
     the process **tree** when it trips (audit M14).
     """
+    kwargs: dict[str, Any] = {}
+    if artifact is not None:
+        # Kept out of the call when unused so existing spies with the narrow
+        # production signature keep working and no-artifact runs gain no I/O.
+        kwargs["artifact"] = artifact
     return agent_commands.run_command(
         root,
         args.get("argv"),
         args.get("timeout_seconds"),
         args.get("cwd"),
         cancel=cancel,
+        deadline=deadline,
         confined=confined,
         program_confined=program_confined,
+        **kwargs,
     )
 
 
@@ -144,6 +153,13 @@ def _sequential_thinking(args: dict[str, Any], _root: Any) -> dict[str, Any]:
         "next_thought_number": number + 1 if next_needed else None,
         "status": "continue" if next_needed else "complete",
     }
+
+
+def _sub_agent(_args: dict[str, Any], _root: Any) -> dict[str, Any]:
+    """The actual runner lives in `agent_batch`, which owns the parent run state
+    and its model client. A direct dispatcher call cannot provide either, so it
+    fails readably instead of pretending to have delegated."""
+    raise AgentToolError("sub_agent can only run inside an active agent run")
 
 
 #: The maximum number of steps a plan may carry.
@@ -199,11 +215,27 @@ def _plan_write(args: dict[str, Any], _root: Any) -> dict[str, Any]:
     if goal is not None and not isinstance(goal, str):
         raise AgentToolError("goal must be a string when provided")
 
+    raw_completed = args.get("completed_steps", [])
+    if raw_completed is None:
+        raw_completed = []
+    if not isinstance(raw_completed, list):
+        raise AgentToolError("completed_steps must be a list of step numbers")
+    completed: list[int] = []
+    for item in raw_completed:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise AgentToolError("completed_steps must contain integer step numbers")
+        if item < 1 or item > len(steps):
+            raise AgentToolError(
+                f"completed step {item} is out of range for a {len(steps)}-step plan"
+            )
+        completed.append(item)
+
     return {
         "tool": "plan_write",
         "goal": (goal or "").strip()[:MAX_PLAN_STEP_CHARS],
         "steps": steps,
         "total_steps": len(steps),
+        "completed_steps": sorted(set(completed)),
         # Everything starts pending; the loop flips one to `done` as it goes, so a
         # resumed run can report how far it actually got rather than claiming the
         # whole plan was executed.
@@ -285,6 +317,7 @@ _HANDLERS: dict[str, Handler] = {
     "move_path": _move_path,
     "run_command": _command,
     "sequential_thinking": _sequential_thinking,
+    "sub_agent": _sub_agent,
     "plan_write": _plan_write,
     "memory_read_notes": _memory_read_notes,
     "memory_add_note": _memory_add_note,
@@ -309,6 +342,7 @@ RISK_LEVELS: dict[str, str] = {
     "create_directory": "write",
     "move_path": "write",
     "run_command": "command",
+    "sub_agent": "high",
     "sequential_thinking": "normal",
     # A plan touches nothing on disk; it records an intent the user then approves.
     # Grade it `normal` so `delegate` does not interrupt with a card for every plan
@@ -365,7 +399,7 @@ class _GatedNamespaces(frozenset):
 
 
 COMMAND_TOOLS = _GatedNamespaces(
-    {"run_command", "mcp_resource_list", "mcp_resource_read"}
+    {"run_command", "sub_agent", "mcp_resource_list", "mcp_resource_read"}
 )
 ALL_AGENT_TOOLS = frozenset(_HANDLERS)
 
@@ -446,6 +480,8 @@ def run(
     *,
     bound_mcp_server_ids: list[str] | None = None,
     cancel: Any | None = None,
+    deadline: float | None = None,
+    artifact: Any | None = None,
 ) -> dict[str, Any]:
     """Invoke one registered tool. Unknown names are refused, never guessed.
 
@@ -580,6 +616,8 @@ def run(
             root,
             confined=tool_permissions.confines_to_root(permission_level),
             cancel=cancel,
+            deadline=deadline,
+            artifact=artifact,
             # Only `auto` shows no card at all. `request`/`delegate` display the
             # full argv, so a program outside the folder is something the user
             # approved on sight (audit 2.2, 2026-12-08).

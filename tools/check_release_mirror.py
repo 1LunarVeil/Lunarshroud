@@ -198,7 +198,38 @@ CURATED_EXCLUDES = {
     "docs/archive/":
         "历史交接/测试材料，含本机绝对路径；docs/ 是 0.9.0-beta.1 权威文档，不改不搬",
     "CLAUDE.md":
-        "AI 编码工具（Claude Code）的项目指令，非面向用户的项目文档；公开约定见 AGENTS.md",
+        "AI 编码工具（Claude Code）的项目指令，非面向用户的项目文档",
+    # --- 2026-12-11：AI 编码代理的指令集与内部工作材料一律不对外 -------------
+    #
+    # 用户的决定：*"AGENTS.md 这类直接作用于你的文件，务必不能再拉进镜像并
+    # 提交到 GitHub 上去了，这无异于把你的全方面都展开给别人看了。"*
+    #
+    # 这与上面 .zcodeignore / CLAUDE.md 是同一类，只是此前 AGENTS.md 被当成了
+    # "面向贡献者的公开规约"（旧注释还写着"公开约定见 AGENTS.md"）。方向反了：
+    # 那份文件是写给**编码代理**的操作指令，里面逐条列出安全破口的形状、攻击链、
+    # 哪个测试会因此变红、以及哪些做法绝不能重新引入。对公众公开它等于把
+    # "怎么绕过这套系统"整理成目录，也让维护者的工作方式成为公开材料。
+    #
+    # 公开仓库需要的是"用户要做什么"与"贡献者要守什么"，前者在 README，
+    # 后者在 CONTRIBUTING（它必须自包含，不能引用 AGENTS.md —— 见
+    # backend/tests/test_public_docs_consistency.py 的断链断言）。
+    "AGENTS.md":
+        "AI 编码代理的项目指令与不变量清单（含安全边界与攻击链），不对公众公开；"
+        "贡献规则见 CONTRIBUTING.md",
+    "docs/INVARIANTS.md":
+        "AGENTS.md §2 的完整正文：逐条安全边界、攻击链与钉住它的测试名，与 AGENTS.md 同一类",
+    "GIT_PUSH_GUIDE.md":
+        "维护者的提交流程手册：含内部分支纪律、门禁口令与 Mimosa 钩子的绕过说明",
+    "RELEASE_GUIDE.md":
+        "维护者的发版手册：含本机打包命令、发布 job 的失败史与验收清单",
+    "DEPENDENCY_AUDIT.md":
+        "维护者的依赖审计基线：含未公开轮的 CVE 处置记录与上游告警清单",
+    "SANITIZATION_REPORT.md":
+        "维护者的镜像脱敏快照：本就记录哪些东西被排除，公开它等于公开排除清单",
+    "CONTRIBUTING.md":
+        "面向维护者的贡献流程：过去引用 AGENTS.md 的验证纪律；AGENTS.md 已不公开，"
+        "公开贡献规则以 README 的参与贡献段为准",
+
     # --- 2026-11-03：维护者工作材料与面向用户的文档分离 -------------------
     #
     # 公开仓库是给"下载来用"和"clone 来改"的人的。上面几轮把这些文件也
@@ -216,6 +247,15 @@ CURATED_EXCLUDES = {
     "docs/RISK_ASSESSMENT.md":
         "风险登记表：含内部审计编号、受限令牌环境探测过程与未公开轮的证据"
         "引用。对外的版本限制已写进 README 的『已知限制』",
+    "docs/AGENT_PRODUCT_PLAN.md":
+        "Agent 产品化的内部规划：逐条列出**尚未实现**的能力、依赖与取舍。"
+        "公开它等于把未交付的承诺当成路线图公告；对外只写已实现的行为",
+    "docs/REALTIME_VOICE_PLAN.md":
+        "实时语音的内部规划（本轮只出计划、未实现）：公开它同样是把未交付的"
+        "能力当成路线图公告",
+    "docs/NEXT_WORK_PLAN.md":
+        "下一阶段四项产品工作的内部执行计划：含任务优先级、本机验收步骤、"
+        "证据路径与尚未完成的缺口，不面向公开用户",
     # --- 2026-11-03：作者本机的 GUI/CDP 调试脚本 ---------------------------
     #
     # 这些脚本靠 pyautogui、Windows 窗口标题、WebView2 远程调试端口和
@@ -320,6 +360,17 @@ FORBIDDEN_GLOBS = (
     # AI 编码工具的配置/状态目录与其忽略文件（与 .claude/.mimosa 同一类）
     ".zcodeignore", ".cursorignore", ".aiexclude", ".aiderignore",
     ".codeiumignore", ".cursor/*", ".aider*/*", ".continue/*",
+    # 2026-12-11：代理指令集与维护者工作材料。与 CURATED_EXCLUDES 里的同名条目
+    # **必须成对**——排除规则只作用于工作树侧（决定"要不要复制"），禁用规则是
+    # 镜像侧的兜底（决定"复制进去之后要不要报错"）。只写一边的后果是上一行
+    # 注释记着的那个：--apply 复制进去，规则 3 立刻把它报成"禁用路径"。
+    "AGENTS.md", "*/AGENTS.md",
+    "docs/INVARIANTS.md", "*/docs/INVARIANTS.md",
+    "GIT_PUSH_GUIDE.md", "*/GIT_PUSH_GUIDE.md",
+    "RELEASE_GUIDE.md", "*/RELEASE_GUIDE.md",
+    "DEPENDENCY_AUDIT.md", "*/DEPENDENCY_AUDIT.md",
+    "SANITIZATION_REPORT.md", "*/SANITIZATION_REPORT.md",
+    "CONTRIBUTING.md", "*/CONTRIBUTING.md",
     ".coverage", "*/.coverage", ".coverage.*", "*/.coverage.*", "coverage.xml",
     "*node_modules/*", "*htmlcov/*", "*wheelhouse/*", "*shots/*",
     "*src-tauri/target/*", "src-tauri/target/*",

@@ -544,12 +544,13 @@ def test_the_agent_route_merges_project_context_into_one_system_prompt(chat_clie
     async def fake_with_context(system_prompt, body, turns, conv_id):
         # Call the real implementation, but record what it produced so the
         # assertion is about the merged string, not a stub's return value.
-        result = await _real_with_context(system_prompt, body, turns, conv_id)
+        result, skill = await _real_with_context(system_prompt, body, turns, conv_id)
         captured["merged"] = result
-        return result
+        captured["skill"] = skill
+        return result, skill
 
-    _real_with_context = agent_api._with_project_context
-    monkeypatch.setattr(agent_api, "_with_project_context", fake_with_context)
+    _real_with_context = agent_api._project_context
+    monkeypatch.setattr(agent_api, "_project_context", fake_with_context)
 
     # A global prompt is the simplest source that is unambiguously configured.
     monkeypatch.setitem(config.get_config(), "global_system_prompt", "GLOBAL-MARKER")

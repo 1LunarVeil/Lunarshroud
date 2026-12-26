@@ -170,3 +170,189 @@ def test_index_cancel_and_search_routes(knowledge_client, monkeypatch):
     assert body["results"][0]["number"] == 1
 
     assert client.post("/api/knowledge/services/unload").status_code == 200
+
+
+def _chunk(text: str, *, heading: str | None = None, page: int = 1) -> dict:
+    return {
+        "text": text,
+        "page": page,
+        "heading": heading,
+        "char_start": 0,
+        "char_end": len(text),
+        "token_estimate": max(1, len(text) // 2),
+    }
+
+
+def test_detail_flags_only_unlabelled_line_start_article_chunks_without_writing(
+    knowledge_client, monkeypatch
+):
+    client, _, scheduled, _, _ = knowledge_client
+    from core import knowledge_store
+
+    base = _create(client)
+    empty = client.get(f"/api/knowledge/{base['id']}")
+    assert empty.status_code == 200
+    assert empty.json()["legacy_article_chunks"] == 0
+
+    document = knowledge_store.upsert_document(
+        base["id"],
+        path="D:/docs/old-index.docx",
+        display_name="old-index.docx",
+        kind="docx",
+        size_bytes=100,
+        mtime=1.0,
+        sha256="old-index",
+        status="indexing",
+    )
+    knowledge_store.replace_chunks(
+        base["id"],
+        document["id"],
+        [
+            _chunk("第十七条 个人信息处理者处理个人信息，应当遵循合法、正当、必要原则。"),
+            _chunk("前言\n　第二十条　国家机关处理个人信息的活动，适用本法。", heading=""),
+            _chunk("依据第十七条规定，处理个人信息应当具有明确、合理的目的。"),
+            _chunk("这是一段普通文字，不包含法条编号。"),
+            _chunk("第一条 为了保护个人信息权益，规范个人信息处理活动。", heading="第一条"),
+            _chunk("第一章 总则"),
+            _chunk("前款规定的处理目的应当明确、合理。"),
+        ],
+        None,
+    )
+    before = knowledge_store.get_document_chunks(base["id"], document["id"])
+    detail = client.get(f"/api/knowledge/{base['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["legacy_article_chunks"] == 2
+    after = knowledge_store.get_document_chunks(base["id"], document["id"])
+    assert after == before, "旧索引诊断必须是只读的，不得改写 chunk"
+    assert scheduled == [], "诊断不得自动调度重建"
+    listed = client.get("/api/knowledge").json()["bases"]
+    assert "legacy_article_chunks" not in listed[0], "列表热路径不应做全表扫描"
+
+    def fail_if_list_scans(*_args, **_kwargs):
+        raise AssertionError("list endpoint must not run the legacy chunk scan")
+
+    monkeypatch.setattr(knowledge_store, "count_legacy_article_chunks", fail_if_list_scans)
+    assert client.get("/api/knowledge").status_code == 200
+
+
+def test_legacy_article_count_clears_after_relabel_and_handles_indexing_or_error(
+    knowledge_client,
+):
+    client, _, _, _, _ = knowledge_client
+    from core import knowledge_store
+
+    base = _create(client)
+    document = knowledge_store.upsert_document(
+        base["id"],
+        path="D:/docs/rebuild.docx",
+        display_name="rebuild.docx",
+        kind="docx",
+        size_bytes=50,
+        mtime=1.0,
+        sha256="rebuild",
+        status="indexing",
+    )
+    knowledge_store.replace_chunks(
+        base["id"],
+        document["id"],
+        [_chunk("第十七条 个人信息处理者应当依法处理个人信息。")],
+        None,
+    )
+    knowledge_store.set_base_status(base["id"], "indexing", progress=20)
+    indexing = client.get(f"/api/knowledge/{base['id']}")
+    assert indexing.status_code == 200
+    assert indexing.json()["legacy_article_chunks"] == 1
+
+    knowledge_store.replace_chunks(
+        base["id"],
+        document["id"],
+        [_chunk("第十七条 个人信息处理者应当依法处理个人信息。", heading="第十七条")],
+        None,
+    )
+    knowledge_store.set_base_status(base["id"], "idle", progress=100)
+    rebuilt = client.get(f"/api/knowledge/{base['id']}")
+    assert rebuilt.status_code == 200
+    assert rebuilt.json()["legacy_article_chunks"] == 0
+
+    broken = knowledge_store.upsert_document(
+        base["id"],
+        path="D:/docs/broken.txt",
+        display_name="broken.txt",
+        kind="text",
+        size_bytes=5,
+        mtime=1.0,
+        sha256="broken",
+        status="error",
+    )
+    knowledge_store.set_document_status(base["id"], broken["id"], "error", error="boom")
+    knowledge_store.set_base_status(base["id"], "error", progress=100, message="1 failed")
+    failed = client.get(f"/api/knowledge/{base['id']}")
+    assert failed.status_code == 200
+    assert failed.json()["legacy_article_chunks"] == 0
+
+
+def test_legacy_article_detection_false_positive_edges_and_large_index(
+    knowledge_client,
+):
+    client, _, _, _, _ = knowledge_client
+    import time
+
+    from core import knowledge_store
+
+    base = _create(client)
+    edge_doc = knowledge_store.upsert_document(
+        base["id"],
+        path="D:/docs/edges.txt",
+        display_name="edges.txt",
+        kind="text",
+        size_bytes=100,
+        mtime=1.0,
+        sha256="edges",
+        status="indexing",
+    )
+    knowledge_store.replace_chunks(
+        base["id"],
+        edge_doc["id"],
+        [
+            _chunk("第十二条：个人信息处理者应当依法处理个人信息。", heading="　"),
+            _chunk("　第二十条　国家机关处理个人信息的活动，适用本法。", heading=""),
+            _chunk("依据第十七条规定，处理个人信息应当具有明确目的。"),
+            _chunk("第一 条不是标准条号标记，也不是行首条号。"),
+            _chunk("第二章 数据安全制度"),
+            _chunk("1. 第十七条 这是一个带编号的普通列表。"),
+            _chunk("普通文字\n其中提到第十七条但没有行首标记。"),
+            _chunk("第十二条", heading="第十二条"),
+        ],
+        None,
+    )
+    assert knowledge_store.count_legacy_article_chunks(base["id"]) == 2
+
+    large_doc = knowledge_store.upsert_document(
+        base["id"],
+        path="D:/docs/large.txt",
+        display_name="large.txt",
+        kind="text",
+        size_bytes=500_000,
+        mtime=1.0,
+        sha256="large",
+        status="indexing",
+    )
+    chunks = [
+        _chunk(f"普通文本片段 {index}，不包含任何法条编号。") for index in range(3000)
+    ]
+    chunks.extend(
+        [
+            _chunk("第101条 示例条文第一段。"),
+            _chunk("第102条 示例条文第二段。"),
+            _chunk("第103条 示例条文第三段。"),
+        ]
+    )
+    knowledge_store.replace_chunks(base["id"], large_doc["id"], chunks, None)
+    started = time.perf_counter()
+    count = knowledge_store.count_legacy_article_chunks(base["id"])
+    elapsed = time.perf_counter() - started
+    assert count == 5
+    assert elapsed < 5.0, f"3008 chunks took {elapsed:.2f}s; detail scan became too slow"
+    detail = client.get(f"/api/knowledge/{base['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["legacy_article_chunks"] == 5

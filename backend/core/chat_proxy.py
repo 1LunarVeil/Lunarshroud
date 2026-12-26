@@ -445,7 +445,7 @@ def instance_api_key(inst: Any) -> str:
     2026-12-07：多引擎通道移除后这里只剩本机实例一种来源。`EngineTarget` 与
     `engine_registry.api_key_for` 一并删除——同一个密钥不再有两个权威。
     """
-    key = str((inst.params or {}).get("api_key") or "").strip()
+    key = str(((inst.params if inst is not None else None) or {}).get("api_key") or "").strip()
     argv = getattr(inst, "argv", None) or []
     for index, token in enumerate(argv):
         if token == "--api-key" and index + 1 < len(argv):
@@ -494,6 +494,19 @@ async def open_chat_upstream(inst: Any, payload: dict[str, Any]):
         await client.aclose()
         raise HTTPException(502, f"llama-server unreachable: {error}") from error
     return client, response
+
+
+async def tokenize_text(base: str, text: str, *, inst: Any = None) -> int:
+    """Count one text's tokens against the instance at ``base``.
+
+    Thin owner of the client's lifetime, so callers that only need a count (the
+    gateway's token-count routes) do not have to open and close one themselves.
+    """
+    async with httpx.AsyncClient(
+        trust_env=False,
+        timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
+    ) as client:
+        return await count_chat_tokens(client, base, inst, text)
 
 
 async def count_chat_tokens(client: Any, base: str, inst: Any, text: str) -> int:

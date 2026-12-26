@@ -10,6 +10,7 @@ import { cn, formatBytes } from '@/lib/utils';
 import { Badge, EmptyState, LoadingState, SectionHeader } from '@/components/ui/Feedback';
 import { Button } from '@/components/ui/Button';
 import { Field, Input, PathInput, Switch } from '@/components/ui/Input';
+import { PackagePanel } from '@/features/settings/PackagePanel';
 
 /*
   Web-search provider catalogue.
@@ -97,6 +98,10 @@ export function SystemTab() {
       <DataDirBlock storage={storage.data} paths={paths.data} />
 
       <RuntimeBlock />
+
+      {/* A package is the unit users actually download; the runtime list beside it
+          is one exe per row. Same page because binding a package creates a runtime. */}
+      <PackagePanel />
 
     </div>
   );
@@ -206,7 +211,7 @@ function RuntimeBlock() {
   const [renameDraft, setRenameDraft] = useState('');
 
   /** The registry names the default under the `gguf` preference key. */
-  const defaultRuntimeId = preferences.data?.preferences?.gguf ?? null;
+  const defaultRuntimeId = preferences.data?.defaults?.gguf ?? null;
 
   const setDefaultRuntime = useMutation({
     mutationFn: (id: string) => runtimesApi.setPreferences({ gguf: id }),

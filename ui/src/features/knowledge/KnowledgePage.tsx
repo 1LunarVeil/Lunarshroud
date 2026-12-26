@@ -41,7 +41,7 @@ export function KnowledgePage() {
     // Poll while indexing so progress advances without a manual refresh.
     refetchInterval: (query) => {
       const status = (query.state.data as KnowledgeDetail | undefined)?.base?.status;
-      return status === 'indexing' ? 1500 : false;
+      return status === 'indexing' || selected?.status === 'indexing' ? 1500 : false;
     },
   });
 
@@ -71,6 +71,21 @@ export function KnowledgePage() {
     },
     onError: (error) => toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
   });
+
+  const rebuild = useMutation({
+    mutationFn: (id: string) => knowledgeApi.index(id, true),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['knowledge'] });
+      toast.success(translate('knowledge.scheduled'));
+    },
+    onError: (error) => toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
+  });
+
+  const requestRebuild = (id: string) => {
+    if (window.confirm(translate('knowledge.reindexConfirm'))) {
+      rebuild.mutate(id);
+    }
+  };
 
   const cancel = useMutation({
     mutationFn: (id: string) => knowledgeApi.cancel(id),
@@ -115,6 +130,12 @@ export function KnowledgePage() {
       toast.error(localizeBackendError(error instanceof Error ? error.message : error));
     }
   };
+
+  const legacyArticleChunks = detail.data?.legacy_article_chunks ?? 0;
+  const showLegacyHint =
+    legacyArticleChunks > 0 &&
+    selected?.status !== 'indexing' &&
+    detail.data?.base?.status !== 'indexing';
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -208,9 +229,21 @@ export function KnowledgePage() {
                       {translate('knowledge.cancelIndex')}
                     </Button>
                   ) : (
-                    <Button variant="primary" size="sm" onClick={() => index.mutate(selected.id)} loading={index.isPending}>
-                      {translate('knowledge.reindex')}
-                    </Button>
+                    <>
+                      <Button variant="primary" size="sm" onClick={() => index.mutate(selected.id)} loading={index.isPending}>
+                        {translate('knowledge.reindex')}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="kb-rebuild"
+                        onClick={() => requestRebuild(selected.id)}
+                        loading={rebuild.isPending}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                        {translate('knowledge.reindexForce')}
+                      </Button>
+                    </>
                   )}
                   <Button
                     variant="dangerGhost"
@@ -256,6 +289,33 @@ export function KnowledgePage() {
                 <p className="rounded-[var(--radius-sm)] bg-[var(--danger-subtle)] px-2.5 py-1.5 text-[length:var(--text-xs)] text-[var(--danger)]">
                   {selected.error}
                 </p>
+              ) : null}
+
+              {showLegacyHint ? (
+                <div
+                  role="status"
+                  data-testid="kb-legacy-index-hint"
+                  className="flex flex-wrap items-start justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--warning-subtle)] px-3 py-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[length:var(--text-sm)] font-medium text-[var(--text)]">
+                      {translate('knowledge.legacyIndexTitle')}
+                    </p>
+                    <p className="mt-0.5 text-[length:var(--text-xs)] leading-[var(--leading-relaxed)] text-[var(--text-secondary)]">
+                      {translate('knowledge.legacyIndexHint', { count: legacyArticleChunks })}
+                    </p>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    data-testid="kb-legacy-rebuild"
+                    onClick={() => requestRebuild(selected.id)}
+                    loading={rebuild.isPending}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    {translate('knowledge.reindexForce')}
+                  </Button>
+                </div>
               ) : null}
 
               <div className="rounded-[var(--radius-md)] border border-[var(--border)]">

@@ -147,12 +147,37 @@ def test_no_published_file_names_a_deliberately_excluded_document():
         "docs/RISK_ASSESSMENT.md",
         "docs/HANDOVER.md",
         "docs/EVOLUTION.md",
+        # 2026-12-11: the agent instruction set and maintainer manuals left the
+        # public tree entirely (user decision — they describe how the system can
+        # be bypassed, and how the maintainer works). Naming them in a published
+        # file would still announce their existence, and a link would send the
+        # reader to a 404, so both are forbidden.
+        "AGENTS.md",
+        "docs/INVARIANTS.md",
+        "GIT_PUSH_GUIDE.md",
+        "RELEASE_GUIDE.md",
+        "DEPENDENCY_AUDIT.md",
+        "SANITIZATION_REPORT.md",
+        "CONTRIBUTING.md",
     ]
     offenders: list[str] = []
     for path in _candidates():
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:  # pragma: no cover
+            continue
+        # **CHANGELOG is historical and is not rewritten.** Its released sections
+        # describe what was true on a date; several cite `AGENTS.md §N` as the place
+        # a decision was recorded. Those citations were accurate when written, and
+        # rewriting a released section to erase a reference would falsify the
+        # record — the opposite of what this file is for. The forward-only rule
+        # applies: new entries must not cite the internal docs (see the assertion
+        # below), while already-published ones stand.
+        if path.name == "CHANGELOG.md":
+            unreleased = text.split("## [2.2.1]", 1)[0]
+            for name in internal_names:
+                if name in unreleased:
+                    offenders.append(f"{path.name} (Unreleased section): {name}")
             continue
         for name in internal_names:
             if name in text:

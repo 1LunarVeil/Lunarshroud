@@ -413,6 +413,9 @@ def extract_file(
 
 
 _LEGAL_MARKER_RE = re.compile(r"第[一二三四五六七八九十百千零〇\d]+(?:章|节|条)")
+_LINE_START_ARTICLE_RE = re.compile(
+    r"^[ \t\r\u3000]*第[一二三四五六七八九十百千零〇\d]+条", re.MULTILINE
+)
 
 #: Horizontal whitespace that may sit between a line start and a marker. `\n`
 #: is deliberately **not** included: it is the terminator we are looking for.
@@ -432,6 +435,17 @@ def _line_start_index(text: str, index: int) -> bool:
 def _is_chapter(marker: str) -> bool:
     """A chapter/section marker rather than an article marker."""
     return not marker.endswith("条")
+
+
+def has_line_start_article_marker(text: str) -> bool:
+    """Whether *text* contains an article marker at the start of a line.
+
+    This is the same rule ``_article_label`` uses when it labels a chunk: a
+    line-start ``第N条`` starts an article; an inline citation such as
+    ``依据第三十四条规定`` does not.  The legacy-index diagnostic uses this
+    helper so it cannot drift from extraction semantics.
+    """
+    return bool(_LINE_START_ARTICLE_RE.search(str(text or "")))
 
 
 def _article_label(text: str, start: int, end: int) -> str:

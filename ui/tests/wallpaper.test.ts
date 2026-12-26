@@ -76,9 +76,18 @@ describe('home and conversation read differently', () => {
     }
   });
 
-  it('treats them as a gradient and a unitless scale, without literals', () => {
-    expect(tokenValue('--wallpaper-gradient-home')).toContain('linear-gradient');
-    expect(tokenValue('--wallpaper-gradient-conversation')).toContain('linear-gradient');
+  it('carries no covering wash, and the scale stays unitless', () => {
+    /*
+      **The gradient tokens are `none` on purpose** (2026-12-13, user report
+      「蒙版似的盖在界面上，一直不改，要的是渐变」). They used to hold a
+      `linear-gradient(... surface 58% ...)` layer composited *over* the picture —
+      that is a veil: it desaturates the whole image and reads as a tinted film. The
+      fade now lives entirely in `--wallpaper-mask`, which fades the image's own
+      alpha into the page ground, exactly like the reference
+      (`study/unsloth界面设计/桌面1.png`).
+    */
+    expect(tokenValue('--wallpaper-gradient-home').trim()).toBe('none');
+    expect(tokenValue('--wallpaper-gradient-conversation').trim()).toBe('none');
     expect(tokenValue('--wallpaper-scale-home')).toMatch(/^[\d.]+$/);
     expect(tokenValue('--wallpaper-scale-conversation')).toMatch(/^[\d.]+$/);
 

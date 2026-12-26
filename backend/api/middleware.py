@@ -41,10 +41,9 @@ CHAT_MAX_REQUEST_BYTES = 8 * 1024 * 1024
 # 4/3 ≈ 5.34 MiB，再加 JSON 包装余量。
 CHAT_ATTACHMENT_MAX_REQUEST_BYTES = 8 * 1024 * 1024
 
-# 语音通道（`/api/speech/*`）已于 2026-12-07 随语音功能整体移除，所以这里不再
-# 保留转写专用的 46 MiB 上限。恢复语音时不能只加回上限：还要同时恢复转写路由、
-# `docs/OFFLINE.md` 的 STT 段落与设置页的引擎选择——否则只是把一个永远 404 的
-# 路径放进放宽名单。
+# 语音通道（`/api/speech/*` 与开发期短暂存在的 `/api/voice/tts`）均已移除，
+# 这里不再保留任何语音专用体积上限。恢复语音时不能只加回上限：还要同时恢复
+# 路由、业务字节预算与文档——否则只是把一个永远 404 的路径放进放宽名单。
 
 
 def _request_limit(path: str) -> int:
@@ -224,6 +223,13 @@ def register_middleware(app: FastAPI) -> None:
                 # useChatStream and shown as a toast; unexposed it would be null
                 # in the packaged, cross-origin build only.
                 "X-LunarShroud-Context-Note",
+                # P4 artifact downloads: packaging runs cross-origin, so a
+                # WebView can read the metadata headers only when exposed.
+                "X-Artifact-Id",
+                "X-Artifact-Sha256",
+                "X-Artifact-Bytes",
+                "X-Artifact-Lines",
+                "X-Artifact-Truncated",
             }
         ),
     )

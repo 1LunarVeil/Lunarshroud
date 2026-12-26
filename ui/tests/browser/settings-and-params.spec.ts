@@ -57,20 +57,33 @@ test('the Developer tab renders storage and paths instead of crashing', async ({
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors, null, 2)).toEqual([]);
 });
 
-test('the model directory field offers a native picker', async ({ page }) => {
+test('the general tab reports the current build and sends build management elsewhere', async ({
+  page,
+}) => {
   const evidence = collectEvidence(page);
   await boot(page, evidence);
   const sheet = await openSettings(page);
   await sheet.getByRole('button', { name: /常规|General/ }).click();
 
-  // Every path field carries a "Browse…" button. In the browser channel there is no
-  // Tauri bridge, so clicking it falls back to `window.prompt`; this test only
-  // asserts the affordance exists and is wired to the field's row.
-  const serverPathRow = page.locator('#settings-server-path').locator('xpath=ancestor::div[1]');
-  await expect(serverPathRow.getByRole('button', { name: /浏览|Browse/ })).toBeVisible();
+  /*
+    **One screen owns the build** (2026-12-12, user report). A single-file path
+    field here used to sit beside the runtime list and the integration-package
+    panel in System & engines; saving it also registered a runtime, so the same
+    fact had three representations and the user could not tell which was real.
+    The general tab now reports the active build and links to that one screen.
+  */
+  await expect(sheet.locator('#settings-server-path')).toHaveCount(0);
+  await expect(page.getByTestId('settings-build-summary')).toBeVisible();
 
+  // The fields that do belong to this tab keep their native pickers. Asserted
+  // *before* leaving for the other tab.
   const modelDirRow = page.locator('#settings-model-dir').locator('xpath=ancestor::div[1]');
   await expect(modelDirRow.getByRole('button', { name: /浏览|Browse/ })).toBeVisible();
+
+  await page.getByTestId('settings-open-builds').click();
+  await expect(page.getByTestId('settings-tab-system')).toHaveAttribute('aria-current', 'page');
+  // That screen owns both representations: one exe per row, or a whole directory.
+  await expect(page.getByRole('heading', { name: /llama\.cpp 集成包|llama\.cpp integration packages/ })).toBeVisible();
 
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors, null, 2)).toEqual([]);
 });
@@ -583,6 +596,15 @@ test('the runtime selector prefers the configured default profile', async ({ pag
   const previewParams = (previewBody as unknown as { params?: Record<string, unknown> }).params ?? {};
   expect(previewParams, 'the preview must not name a port it will not send').not.toHaveProperty('port');
   expect(previewParams, 'the preview must not name a host it will not send').not.toHaveProperty('host');
+  /*
+    The reply above deliberately has **no `adjusted` list** — a shape the page must
+    survive. Reading `command.data.adjusted.length` unguarded crashed the whole
+    editor into the error boundary ("Cannot read properties of undefined"), and
+    this spec caught it only because its stub happens to be the older shape. An
+    `apiGet<T>` reply is asserted by its type, never validated (AGENTS §2.41).
+  */
+  await expect(page.getByTestId('params-dialog')).toBeVisible();
+  await expect(page.locator('h1', { hasText: /unexpected error|意外错误/ })).toHaveCount(0);
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors, null, 2)).toEqual([]);
 });
 

@@ -175,8 +175,17 @@ async def api_update_config(body: dict):
     for derived in DERIVED_CONFIG_FIELDS:
         updates.pop(derived, None)
 
+    # **Only a changed path is mirrored.** The settings sheet seeds its draft from
+    # the whole GET response and PUTs the whole thing back, so *every* save carries
+    # `llama_server_path` — including the ones from the appearance and speech tabs.
+    # Mirroring on key presence alone made an unrelated save report "registered the
+    # path in System & engines; the build has not been probed yet", which is a claim
+    # about a control the user never touched.
+    previous_path = str(get_config().get("llama_server_path") or "").strip()
     updated = update_config(updates)
-    if "llama_server_path" in updates:
+    if "llama_server_path" in updates and (
+        str(updated.get("llama_server_path") or "").strip() != previous_path
+    ):
         try:
             mirrored = await asyncio.to_thread(
                 runtime_registry.sync_config_path_to_default_preference,

@@ -603,6 +603,29 @@ def count_chunks(base_id: str, *, exclude_document_id: str | None = None) -> int
     return int(row[0] if row else 0)
 
 
+def count_legacy_article_chunks(base_id: str) -> int:
+    """Count unlabelled chunks whose body starts a line with an article marker.
+
+    A read-only heuristic for indexes created before the 2026-12-08
+    cross-section label inheritance fix: those chunks contain ``第十七条 …`` but
+    ``heading`` is NULL/empty, so exact-article lookup cannot find them.  We do
+    not inspect chunks that already have a heading, and inline references are
+    excluded by the same line-start rule extraction uses.  Callers must invoke
+    this only for a single-base detail view, never from list polling.
+    """
+    init_db()
+    from core.knowledge_extract import has_line_start_article_marker
+
+    with _LOCK, closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT text FROM chunks WHERE base_id = ? "
+            "AND (heading IS NULL OR TRIM(REPLACE(REPLACE(REPLACE(REPLACE("
+            "heading, char(12288), ''), char(9), ''), char(10), ''), char(13), '')) = '')",
+            (base_id,),
+        ).fetchall()
+    return sum(1 for row in rows if has_line_start_article_marker(str(row["text"] or "")))
+
+
 def delete_document(base_id: str, document_id: str) -> bool:
     with _LOCK, closing(_connect()) as conn, conn:
         chunk_ids = [

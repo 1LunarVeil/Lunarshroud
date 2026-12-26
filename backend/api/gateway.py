@@ -25,7 +25,9 @@ import time
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 # 请求日志容量。200 条足够回答"刚才那个 4xx 是哪来的"，又不会让一份 JSON
 # 响应撑到几 MB（这个接口会被页面轮询）。
@@ -99,9 +101,80 @@ def create_gateway_app() -> FastAPI:
                     content={"error": "request body is too large"},
                 )
         request._body = bytes(received)
-        return await call_next(request)
+        started = time.perf_counter()
+        response = await call_next(request)
+        try:
+            from core import developer_log
+
+            if developer_log.developer_capture_enabled():
+                payload = None
+                if received:
+                    try:
+                        payload = json.loads(received.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        payload = {
+                            "_raw": received.decode("utf-8", "replace")[
+                                : developer_log.DEBUG_BODY_CHARS
+                            ]
+                        }
+                developer_log.capture_request(
+                    source="gateway",
+                    method=request.method,
+                    path=request.url.path,
+                    body=payload,
+                    status=response.status_code,
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                )
+        except Exception:  # noqa: BLE001 - debug capture must never break a request
+            pass
+        return response
 
     app.include_router(_router())
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error_with_cors(request: Request, exc: StarletteHTTPException):
+        """Answer **every** HTTP error with the CORS header the request earned.
+
+        Measured defect (2026-12-13): a cross-origin request with a wrong key got a
+        bare 401 — no `Access-Control-Allow-Origin` — so the browser surfaced
+        `TypeError: Failed to fetch` and the page reported "the server is unreachable"
+        when the real answer was "wrong key". The main app has had
+        `test_error_responses_carry_cors_headers` for this exact class; the gateway
+        did not, and this handler plus `test_gateway_separation.py` close that gap.
+
+        The body carries **both** shapes: `error.message` is what OpenAI-compatible
+        clients parse, and `detail` is what FastAPI's own clients (and this repo's
+        older tests) read. Emitting one of them would break the other side.
+        """
+        message = str(exc.detail)
+        response = JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": message,
+                "error": {"message": message, "type": "invalid_request_error"},
+            },
+        )
+        origin = _allowed_origin(request)
+        if origin:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_with_cors(request: Request, exc: RequestValidationError):
+        response = JSONResponse(
+            status_code=422,
+            content={
+                "detail": "invalid request body",
+                "error": {"message": "invalid request body", "type": "invalid_request_error"},
+            },
+        )
+        origin = _allowed_origin(request)
+        if origin:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+        return response
+
     return app
 
 
@@ -265,6 +338,27 @@ def _guard(request: Request) -> dict[str, Any]:
     return cfg
 
 
+def _allowed_origin(request: Request) -> str | None:
+    """The Origin to echo back, or `None` when this request carries none / is not listed.
+
+    Deliberately does **not** raise: it is used from the exception handler, where the
+    only job is to make the error readable. `check_origin` remains the gate.
+
+    A rejected origin gets no header — echoing it would tell the page "allowed" about
+    a request that was refused on exactly that ground.
+    """
+    origin = request.headers.get("origin")
+    if not origin:
+        return None
+    try:
+        from config import get_config
+
+        allowed = parse_origins(get_config().get("api_server_cors_origins", ""))
+    except Exception:  # noqa: BLE001 - an error response must not fail on config read
+        return None
+    return origin if origin in allowed else None
+
+
 def _add_cors_headers(response, request: Request, cfg: dict[str, Any]):
     """按来源回写 CORS 头（只有真的命中白名单才回写）。"""
     origin = request.headers.get("origin")
@@ -281,12 +375,99 @@ def _add_cors_headers(response, request: Request, cfg: dict[str, Any]):
 # ---------- 实例选择 ----------
 
 
+def _prompt_text(body: dict[str, Any], path: str) -> str:
+    """Where each protocol family keeps the text a token count is asked about.
+
+    All three put it in different places, which is the only real difference between the
+    routes; the count itself is the same measurement against the same tokenizer.
+    """
+    if path.endswith("/responses/input_tokens"):
+        # Responses: `input` is a string or message items, same as the generation route.
+        from core import gateway_protocols
+
+        try:
+            return gateway_protocols._responses_input_text(body.get("input"))
+        except gateway_protocols.ProtocolError:
+            return ""
+    if path.endswith("/messages/count_tokens"):
+        # Anthropic: system blocks + message content blocks.
+        from core import gateway_protocols
+
+        parts = [gateway_protocols._anthropic_system(body.get("system"))]
+        for item in body.get("messages") or []:
+            if isinstance(item, dict):
+                parts.append(gateway_protocols._anthropic_text(item.get("content")))
+        return "\n".join(part for part in parts if part)
+    # OpenAI chat: messages[].content, which may itself be a parts array.
+    parts = []
+    for item in body.get("messages") or []:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            parts.extend(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") in {"text", "input_text"}
+            )
+    return "\n".join(parts)
+
+
+def _force_stream(payload: dict[str, Any], *, want_stream: bool) -> None:
+    """The gateway always streams upstream, and asks for usage when it will aggregate.
+
+    Upstream reports `usage` only when `stream_options.include_usage` is set (measured:
+    without it every non-streaming reply carried `usage: {}`, so the launcher's own cost
+    figures were always zero). A streaming **client** gets the bytes unchanged, and
+    `include_usage` would add a final chunk its parser may not expect — so this is asked
+    for only when the reply will be aggregated here.
+    """
+    payload["stream"] = True
+    if not want_stream:
+        payload["stream_options"] = {"include_usage": True}
+
+
+def _instance_base(instance) -> str:
+    """Loopback base URL for one instance, wildcard/IPv6 handled in one place."""
+    from core.chat_proxy import upstream_base
+
+    return upstream_base(instance)
+
+
+def _pick_embedding_instance():
+    """The newest running instance started with the embedding switch.
+
+    Deliberately not `pick_instance`: that one filters **out** embedding profiles so they
+    never appear as chat models. `/v1/embeddings` wants exactly the opposite, and mixing
+    the two predicates is how the wrong model ends up answering.
+    """
+    import main
+
+    manager = main.get_process_manager()
+    candidates = [
+        inst
+        for inst in manager.list_instances()
+        if inst.status == main.InstanceStatus.RUNNING and inst.params.get("embeddings")
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda i: getattr(i, "started_at", "") or "")
+
+
 def pick_instance(model_hint: str | None):
-    """按 ``model`` 字段挑一个运行中的实例。
+    """按 ``model`` 字段挑一个运行中的实例；没有就按需加载。
 
     匹配顺序（每一步只在"唯一命中"时成立）：路径相同 → 文件名/名称相同 →
     路径后缀相同。都没命中且只有一个运行中实例时用它；有多个又无法区分时
     报 400 —— 静默挑错模型比报错更难查。
+
+    **按需加载**（P3）：运行中没有这个模型时，交给
+    ``core.model_residency.acquire`` 从配置的模型目录解析路径并启动，
+    再按同一套匹配挑回实例。它负责 LRU 淘汰、空闲卸载与显存拒绝；这里只把
+    拒绝原因翻译成可读的 HTTP 错误。``resident_max=0`` 时行为与以前一致
+    （503 "start a model first"），因为 ``acquire`` 会直接拒绝。
     """
     import main
 
@@ -298,31 +479,112 @@ def pick_instance(model_hint: str | None):
         for i in pm.list_instances()
         if i.status == main.InstanceStatus.RUNNING and getattr(i, "is_serving_model", True)
     ]
-    if not instances:
-        raise HTTPException(503, "no running instance; start a model first")
 
     hint = str(model_hint or "").strip()
-    if not hint:
-        if len(instances) == 1:
-            return instances[0]
-        # 多个实例且没指定 model：取最近启动的那个（LM Studio 的"最近加载"语义）。
-        return max(instances, key=lambda i: getattr(i, "started_at", "") or "")
+    if not instances and not hint:
+        raise HTTPException(503, "no running instance; start a model first")
 
-    low = hint.lower()
-    for inst in instances:
-        if str(getattr(inst, "model_path", "") or "") == hint:
-            return inst
-    matches = []
-    for inst in instances:
-        path = str(getattr(inst, "model_path", "") or "").lower()
-        name = str(getattr(inst, "name", "") or "").lower()
-        if low in {path, name} or path.endswith(low):
-            matches.append(inst)
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        raise HTTPException(400, f"model is ambiguous: {hint}")
-    raise HTTPException(404, f"no running instance serves model: {hint}")
+    if hint:
+        low = hint.lower()
+        for inst in instances:
+            if str(getattr(inst, "model_path", "") or "") == hint:
+                _touch_resident(inst)
+                return inst
+        matches = []
+        for inst in instances:
+            path = str(getattr(inst, "model_path", "") or "").lower()
+            name = str(getattr(inst, "name", "") or "").lower()
+            if low in {path, name} or path.endswith(low):
+                matches.append(inst)
+        if len(matches) == 1:
+            _touch_resident(matches[0])
+            return matches[0]
+        if len(matches) > 1:
+            raise HTTPException(400, f"model is ambiguous: {hint}")
+
+        # Not running: load it on demand. This is the whole point of the residency
+        # manager — a client configured with a model path should not have to go open
+        # the launcher and press start first.
+        try:
+            from core import model_residency
+
+            handle = model_residency.acquire(hint)
+        except Exception as error:  # noqa: BLE001 - every cause is user-facing here
+            detail = str(error) or error.__class__.__name__
+            status = 503
+            raise HTTPException(
+                status,
+                f"no running instance serves model: {hint}; loading it on demand failed: {detail}",
+            ) from error
+
+        inst = pm.get_instance(handle.instance_id)
+        if inst is None:
+            raise HTTPException(
+                503,
+                f"model {hint} was loaded but its instance disappeared; try again",
+            )
+        return inst
+
+    if not instances:
+        raise HTTPException(503, "no running instance; start a model first")
+    # 多个实例且没指定 model：取最近启动的那个（LM Studio 的"最近加载"语义）。
+    return max(instances, key=lambda i: getattr(i, "started_at", "") or "")
+
+
+def _touch_resident(inst) -> None:
+    """Refresh the last-used stamp for an on-demand-loaded instance.
+
+    Called on every pick: the idle reaper must see "this model is being used" even
+    when the request chose it through the plain running-instance match.
+    """
+    try:
+        from core import model_residency
+
+        model_residency.touch(inst.id)
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail a request
+        pass
+
+
+def _hold_resident(inst):
+    """Keep an on-demand instance out of the idle reaper for this request.
+
+    Returns an idempotent release callable. Routes have several exit paths (upstream
+    error, non-streaming aggregate, streaming generator ``finally``), and a double
+    release would decrement another request's hold.
+    """
+    try:
+        from core import model_residency
+
+        model_residency.begin_use(inst.id)
+    except Exception:  # noqa: BLE001
+        return lambda: None
+
+    done = False
+
+    def release() -> None:
+        nonlocal done
+        if done:
+            return
+        done = True
+        try:
+            model_residency.end_use(inst.id)
+        except Exception:  # noqa: BLE001 - must not mask the response path
+            pass
+
+    return release
+
+
+async def pick_instance_async(model_hint: str | None):
+    """`pick_instance` off the event loop.
+
+    A residency load can block for minutes (`START_TIMEOUT_SECONDS`). Calling the
+    synchronous picker from a route would freeze the whole loop — including the
+    management API the UI is polling, which would look like a hung launcher while a
+    model loads. Every route uses this; only tests call the sync one directly.
+    """
+    import asyncio
+
+    return await asyncio.to_thread(pick_instance, model_hint)
 
 
 def _router():
@@ -404,7 +666,7 @@ def _router():
         hint = model_hint if isinstance(model_hint, str) else None
         want_stream = bool(body.get("stream"))
         try:
-            inst = pick_instance(hint)
+            inst = await pick_instance_async(hint)
         except HTTPException as error:
             record_request(started, method="POST", path="/v1/chat/completions",
                            status=error.status_code, model=str(hint or ""),
@@ -415,12 +677,14 @@ def _router():
         # 上下文裁剪都在那里，网关不该有第二份实现。
         payload = main._normalize_chat_payload(body)
         payload["model"] = str(getattr(inst, "model_path", "") or inst.name)
-        payload["stream"] = True
+        _force_stream(payload, want_stream=want_stream)
         try:
             await main._fit_chat_payload_to_context(inst, payload)
         except Exception:  # noqa: BLE001 - 裁剪失败不该阻断请求
             pass
 
+        # Keep an on-demand resident out of the idle reaper until this request ends.
+        release_hold = _hold_resident(inst)
         client, upstream = await main._open_chat_upstream(inst, payload)
         model_label = payload["model"]
 
@@ -428,6 +692,7 @@ def _router():
             detail = (await upstream.aread()).decode("utf-8", "replace")
             await upstream.aclose()
             await client.aclose()
+            release_hold()
             record_request(started, method="POST", path="/v1/chat/completions",
                            status=upstream.status_code, model=model_label,
                            stream=want_stream, error=detail[:200])
@@ -445,6 +710,7 @@ def _router():
                 finally:
                     await upstream.aclose()
                     await client.aclose()
+                    release_hold()
 
             record_request(started, method="POST", path="/v1/chat/completions",
                            status=200, model=model_label, stream=True)
@@ -454,8 +720,278 @@ def _router():
                 headers=_cors_header_dict(request, cfg),
             )
 
-        payload_out = await _aggregate(client, upstream, started, model_label)
+        try:
+            payload_out = await _aggregate(client, upstream, started, model_label)
+        finally:
+            release_hold()
         return JSONResponse(payload_out, headers=_cors_header_dict(request, cfg))
+
+    @router.post("/v1/responses")
+    async def responses(request: Request):
+        """OpenAI **Responses** API, converted to a chat completion.
+
+        Upstream does the same (`tools/server/README.md`: "works by converting Responses
+        request into Chat Completions request"). Keeping the conversion on our side means
+        the request inherits the gateway's field whitelist, context fitting and tool-call
+        aggregation instead of a second, subtly different data plane.
+
+        Streaming is accepted and converted into **Responses** SSE events
+        (`response.created` / `response.output_text.delta` / `response.completed`).
+        Passing the chat chunks through was measured to break every official SDK: they
+        dispatch on `object: "response.*"`, so the first `chat.completion.chunk` frame
+        raised instead of streaming text.
+        """
+        started = time.time()
+        cfg = _guard(request)
+        import main
+        from core import gateway_protocols
+
+        try:
+            body = await request.json()
+        except Exception as error:  # noqa: BLE001 - clients may send anything
+            raise HTTPException(400, "request body must be JSON") from error
+        if not isinstance(body, dict):
+            raise HTTPException(400, "request body must be an object")
+
+        hint = body.get("model") if isinstance(body.get("model"), str) else None
+        try:
+            chat_body = gateway_protocols.responses_to_chat(body)
+        except gateway_protocols.ProtocolError as error:
+            raise HTTPException(400, str(error)) from error
+        want_stream = bool(chat_body.pop("stream", False))
+        chat_body["model"] = hint or ""
+
+        inst = await pick_instance_async(hint)
+        payload = main._normalize_chat_payload(chat_body)
+        payload["model"] = str(getattr(inst, "model_path", "") or inst.name)
+        # Always ask for usage: both streaming and non-streaming replies are parsed here
+        # (`chat_stream_to_responses` / `_aggregate`), so the client's `stream` flag must
+        # not decide whether upstream includes it. With the flag wired through, every
+        # streamed Responses reply reported `usage: 0`.
+        _force_stream(payload, want_stream=False)
+        try:
+            await main._fit_chat_payload_to_context(inst, payload)
+        except Exception:  # noqa: BLE001
+            pass
+
+        release_hold = _hold_resident(inst)
+        client, upstream = await main._open_chat_upstream(inst, payload)
+        model_label = payload["model"]
+        if upstream.status_code >= 400:
+            detail = (await upstream.aread()).decode("utf-8", "replace")
+            await upstream.aclose()
+            await client.aclose()
+            release_hold()
+            return JSONResponse(
+                status_code=upstream.status_code,
+                content={"error": {"message": detail}},
+                headers=_cors_header_dict(request, cfg),
+            )
+
+        if want_stream:
+            usage_holder: dict[str, Any] = {}
+
+            async def passthrough_responses():
+                try:
+                    async for chunk in gateway_protocols.chat_stream_to_responses(
+                        upstream.aiter_lines(),
+                        model=model_label,
+                        usage_holder=usage_holder,
+                    ):
+                        yield chunk
+                finally:
+                    await upstream.aclose()
+                    await client.aclose()
+                    release_hold()
+
+            record_request(started, method="POST", path="/v1/responses",
+                           status=200, model=model_label, stream=True)
+            return StreamingResponse(
+                passthrough_responses(),
+                media_type="text/event-stream",
+                headers=_cors_header_dict(request, cfg),
+            )
+
+        try:
+            answer = await _aggregate(client, upstream, started, model_label)
+        finally:
+            release_hold()
+        record_request(started, method="POST", path="/v1/responses",
+                       status=200, model=model_label, stream=False)
+        return JSONResponse(
+            gateway_protocols.chat_to_responses(answer, model=model_label),
+            headers=_cors_header_dict(request, cfg),
+        )
+
+    @router.post("/v1/messages")
+    async def anthropic_messages(request: Request):
+        """Anthropic **Messages** API, converted to a chat completion.
+
+        Same reasoning as `/v1/responses`: upstream converts it too, and reusing the one
+        data plane is what keeps tools, context fitting and error handling identical
+        across protocols. Anthropic clients (Claude Code included) can then point at the
+        local model.
+        """
+        started = time.time()
+        cfg = _guard(request)
+        import main
+        from core import gateway_protocols
+
+        try:
+            body = await request.json()
+        except Exception as error:  # noqa: BLE001
+            raise HTTPException(400, "request body must be JSON") from error
+        if not isinstance(body, dict):
+            raise HTTPException(400, "request body must be an object")
+
+        hint = body.get("model") if isinstance(body.get("model"), str) else None
+        try:
+            chat_body = gateway_protocols.anthropic_to_chat(body)
+        except gateway_protocols.ProtocolError as error:
+            raise HTTPException(400, str(error)) from error
+        want_stream = bool(chat_body.pop("stream", False))
+        chat_body["model"] = hint or ""
+
+        inst = await pick_instance_async(hint)
+        payload = main._normalize_chat_payload(chat_body)
+        payload["model"] = str(getattr(inst, "model_path", "") or inst.name)
+        # Same reason as `/v1/responses`: the stream converter needs the usage chunk.
+        _force_stream(payload, want_stream=False)
+        try:
+            await main._fit_chat_payload_to_context(inst, payload)
+        except Exception:  # noqa: BLE001
+            pass
+
+        release_hold = _hold_resident(inst)
+        client, upstream = await main._open_chat_upstream(inst, payload)
+        model_label = payload["model"]
+        if upstream.status_code >= 400:
+            detail = (await upstream.aread()).decode("utf-8", "replace")
+            await upstream.aclose()
+            await client.aclose()
+            release_hold()
+            return JSONResponse(
+                status_code=upstream.status_code,
+                content={"type": "error", "error": {"type": "api_error", "message": detail}},
+                headers=_cors_header_dict(request, cfg),
+            )
+
+        if want_stream:
+            usage_holder: dict[str, Any] = {}
+
+            async def passthrough_messages():
+                try:
+                    async for chunk in gateway_protocols.chat_stream_to_anthropic(
+                        upstream.aiter_lines(),
+                        model=model_label,
+                        usage_holder=usage_holder,
+                    ):
+                        yield chunk
+                finally:
+                    await upstream.aclose()
+                    await client.aclose()
+                    release_hold()
+
+            record_request(started, method="POST", path="/v1/messages",
+                           status=200, model=model_label, stream=True)
+            return StreamingResponse(
+                passthrough_messages(),
+                media_type="text/event-stream",
+                headers=_cors_header_dict(request, cfg),
+            )
+
+        try:
+            answer = await _aggregate(client, upstream, started, model_label)
+        finally:
+            release_hold()
+        record_request(started, method="POST", path="/v1/messages",
+                       status=200, model=model_label, stream=False)
+        return JSONResponse(
+            gateway_protocols.chat_to_anthropic(answer, model=model_label),
+            headers=_cors_header_dict(request, cfg),
+        )
+
+    @router.post("/v1/embeddings")
+    async def embeddings(request: Request):
+        """OpenAI **embeddings**, forwarded to an embedding-capable instance.
+
+        `pick_instance` excludes embedding profiles on purpose (they must not appear as
+        chat models), so this route resolves its own instance: a profile whose params ask
+        for `embeddings`. The reply is passed through unchanged — the shape is already
+        OpenAI's.
+        """
+        started = time.time()
+        cfg = _guard(request)
+
+        try:
+            body = await request.json()
+        except Exception as error:  # noqa: BLE001
+            raise HTTPException(400, "request body must be JSON") from error
+        if not isinstance(body, dict) or body.get("input") in (None, "", []):
+            raise HTTPException(400, "input is required")
+
+        instance = _pick_embedding_instance()
+        if instance is None:
+            raise HTTPException(
+                503,
+                "no embedding instance is running; start one with the embedding endpoint enabled",
+            )
+
+        from core import llama_services
+
+        base = _instance_base(instance)
+        try:
+            data = await asyncio.to_thread(
+                llama_services.forward_embeddings, base, body, timeout=120.0
+            )
+        except llama_services.LlamaServiceError as error:
+            record_request(started, method="POST", path="/v1/embeddings",
+                           status=503, model=str(body.get("model") or ""), stream=False,
+                           error=str(error)[:200])
+            raise HTTPException(503, str(error)) from error
+        record_request(started, method="POST", path="/v1/embeddings",
+                       status=200, model=str(body.get("model") or ""), stream=False)
+        return JSONResponse(data, headers=_cors_header_dict(request, cfg))
+
+    @router.post("/v1/chat/completions/input_tokens")
+    @router.post("/v1/responses/input_tokens")
+    @router.post("/v1/messages/count_tokens")
+    async def count_tokens(request: Request):
+        """Token counting for the three protocol families, via the instance's `/tokenize`.
+
+        One handler for all three: the count is a property of the text, not of the
+        protocol, and each family only differs in where the text lives and what the
+        field is called. `chat_proxy` already tokenises this way for context fitting, so
+        this is the same measurement the launcher uses to trim history.
+        """
+        started = time.time()
+        cfg = _guard(request)
+        from core.chat_proxy import tokenize_text
+
+        path = request.url.path
+        try:
+            body = await request.json()
+        except Exception as error:  # noqa: BLE001
+            raise HTTPException(400, "request body must be JSON") from error
+        if not isinstance(body, dict):
+            raise HTTPException(400, "request body must be an object")
+
+        text = _prompt_text(body, path)
+        if not text.strip():
+            raise HTTPException(400, "the request carries no text to count")
+
+        hint = body.get("model") if isinstance(body.get("model"), str) else None
+        inst = await pick_instance_async(hint)
+        total = await tokenize_text(_instance_base(inst), text)
+        model_label = str(getattr(inst, "model_path", "") or inst.name)
+        record_request(started, method="POST", path=path,
+                       status=200, model=model_label, stream=False)
+        # Each family names the number differently; sending all three keys keeps every
+        # client happy without a per-path response builder.
+        return JSONResponse(
+            {"input_tokens": total, "total_tokens": total, "tokens": total},
+            headers=_cors_header_dict(request, cfg),
+        )
 
     @router.post("/v1/completions")
     async def completions(request: Request):

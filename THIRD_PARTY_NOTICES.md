@@ -60,10 +60,9 @@ Vitest, Playwright, axe-core. See `backend/requirements*.txt`, `src-tauri/Cargo.
 `llama-server.exe`, GGUF model files, WebView2, GPU drivers and the Python/Rust/Node
 toolchains are not part of this source tree. Users are responsible for their licences and
 for model terms. **NSIS is not a dependency**: the installer channel was removed on
-2026-11-05 (`AGENTS.md` §4), so nothing here builds or ships an installer.
+2026-11-05, so nothing here builds or ships an installer.
 
 ## Before publishing a binary
 
 Review dependency licence metadata and attach a machine-generated SBOM or equivalent
-inventory. A dependency security scan does not replace a licence review. Known-advisory
-results are tracked in `DEPENDENCY_AUDIT.md`.
+inventory. A dependency security scan does not replace a licence review.

@@ -93,25 +93,46 @@ test('chat shows an approval bar and does not run the tool on render', async ({ 
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors)).toEqual([]);
 });
 
-test('the tool-folder bar is reachable when an instance exists', async ({ page, request }) => {
+test('the tool folder lives in the composer pill when an instance exists', async ({
+  page,
+  request,
+}) => {
+  /*
+    **The bar this test used to assert no longer exists.** `ToolFolderBar` was a
+    permanent strip under the transcript; it was removed and the authorized folder
+    moved into the tools pill (`ComposerPills`, 2026-11-30). The old test kept
+    passing only because every run happened with no running instance and therefore
+    took its `toHaveCount(0)` branch — a check of a deleted control that never ran
+    its real assertion. It now names the control that owns the folder today.
+  */
   const evidence = collectEvidence(page);
   await boot(page, evidence);
   await goTo(page, 'chat');
 
-  const bar = page.locator('[data-testid="tool-folder-bar"]');
   const instances = await request.get('/api/instances');
-  const running = ((await instances.json()) as Array<{ status: string }>).filter(
-    (instance) => instance.status === 'running',
-  );
+  /*
+    A `[TTS]`/`[KB]` instance is running llama-server too, but it serves no chat and
+    is deliberately excluded from the chat model picker (`serves_chat: false`). The
+    composer is inert under such an instance, which is correct behaviour — so the
+    question this test asks is "is a **chat** model running", not "is any process".
+  */
+  const running = ((await instances.json()) as Array<{
+    status: string;
+    serves_chat?: boolean;
+  }>).filter((instance) => instance.status === 'running' && instance.serves_chat !== false);
   if (running.length === 0) {
-    // No instance in this environment: the composer is disabled and the bar is
-    // correctly absent. Asserting its presence here would be asserting a bug.
-    await expect(bar).toHaveCount(0);
+    // No instance in this environment: the composer is disabled and there is
+    // nothing to point the tools at. Asserting the pill here would assert a bug.
     await expect(page.locator('[data-testid="chat-empty-load-model"]')).toBeVisible();
     expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors)).toEqual([]);
     return;
   }
-  await expect(bar).toBeVisible();
-  await expect(bar.getByRole('button', { name: /工具目录|Tool folder/ })).toBeVisible();
+
+  // The pill states the authorized folder and offers to choose one.
+  await expect(page.getByTestId('pill-tool-root')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('pill-choose-tool-root')).toBeVisible();
+  // The removed strip must stay removed.
+  await expect(page.locator('[data-testid="tool-folder-bar"]')).toHaveCount(0);
+
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors)).toEqual([]);
 });

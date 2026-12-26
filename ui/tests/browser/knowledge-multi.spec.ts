@@ -101,7 +101,19 @@ test('two bases bind in order, clear, and the inspector mirrors the pill', async
     // Reload so the knowledge query and the conversation list see the new rows.
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.getByTestId('nav-chat').waitFor();
+    const loaded = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'GET' &&
+        new URL(response.url()).pathname === `/api/chats/${conversationId}` &&
+        response.ok(),
+      { timeout: 20_000 },
+    );
     await page.getByRole('button', { name: `kb-multi spec ${stamp}` }).first().click();
+    // `composer-pills` stays mounted even while `loadingConversation` is true, so
+    // waiting for it does NOT prove the conversation has finished loading. Wait
+    // for the conversation detail GET round trip and the LoadingState to clear.
+    await loaded;
+    await expect(page.getByTestId('chat-thread').getByRole('status')).toHaveCount(0);
     await page.getByTestId('composer-pills').waitFor();
 
     // --- Pill: bind two bases, in click order ---------------------------------

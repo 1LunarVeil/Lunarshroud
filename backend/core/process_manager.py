@@ -61,6 +61,22 @@ MAX_EXTRA_ARG_TOKENS = 64
 # 能力表可用"，不值得把一次本来能成功的启动拖成看起来像界面死了。
 LAUNCH_PROBE_TIMEOUT = 5.0
 
+#: How long ``start_instance`` watches a freshly launched child for an early
+#: bind failure or the server's own listening line before returning control to
+#: the normal readiness monitor.  Port conflicts exit almost immediately; a
+#: healthy server prints "listening on" before loading the model.
+_BIND_OUTCOME_TIMEOUT_SECONDS = 1.0
+
+#: Name prefixes of instances the launcher starts **for its own features** rather
+#: than for a conversation. Such a process is an ordinary llama-server (same argv
+#: builder, same port pool, same stop path) but it must never appear where a model
+#: is chosen: picking it in Chat or routing a gateway request to it produces a 400
+#: because the endpoints it serves are not `/v1/chat/completions`.
+#:
+#: Kept here as one tuple so `is_serving_model`, the knowledge service's
+#: `_reuse_running`, and the test doubles that mirror this predicate all agree.
+AUXILIARY_INSTANCE_PREFIXES = ("[KB] ", "[TTS] ")
+
 # Windows 异常退出码。llama.cpp 在"草稿模型与主模型不兼容"这类情况下不会优雅
 # 报错，而是直接段错误（实测：gemma 的 MTP 头配 Qwen 主模型 → 0xC0000005），
 # 用户对着 3221225477 完全无从下手。
@@ -529,7 +545,13 @@ class Instance:
         网关与 Chat 的实例下拉都必须排除它们，否则用户选中后会收到 400。
 
         判据是启动参数里的 `embeddings` / `rerank`（与 param_schema 的 G6
-        分组一致），外加知识库托管服务约定的 `[KB] ` 名字前缀。
+        分组一致），外加启动器自己拉起的辅助服务约定的名字前缀
+        （`AUXILIARY_INSTANCE_PREFIXES`：知识库 `[KB] ` 与语音 `[TTS] `）。
+
+        前缀放在**一个元组**里而不是散在多处：网关、定时任务、实例下拉、
+        `to_dict().serves_chat` 都读这个属性，而测试里的替身也复制了同一份
+        判定 —— 两处各写一份字符串必然漂移（`test_api_server_gateway.py` 的
+        FakeInstance 就是那份副本）。
         """
         try:
             params = self.params or {}
@@ -537,7 +559,8 @@ class Instance:
             return True
         if params.get("embeddings") or params.get("rerank"):
             return False
-        return not str(self.name or "").startswith("[KB] ")
+        name = str(self.name or "")
+        return not any(name.startswith(prefix) for prefix in AUXILIARY_INSTANCE_PREFIXES)
 
     def to_dict(self, include_logs: bool = False, log_limit: int = 200) -> dict[str, Any]:
         """转为字典（用于 API 响应）"""
@@ -639,6 +662,58 @@ class ProcessManager:
         with self._lock:
             return self._instances.get(instance_id)
 
+    @staticmethod
+    def _exited_with_port_conflict(instance: Instance) -> bool:
+        """Classify an early exit using the existing diagnostics rules."""
+        from core.diagnostics import diagnose_instance
+
+        try:
+            checks = diagnose_instance(instance)
+        except Exception:
+            LOGGER.warning(
+                "port-conflict diagnosis failed for instance %s", instance.id, exc_info=True
+            )
+            return False
+        return any(
+            isinstance(check, dict) and check.get("code") == "port_in_use"
+            for check in checks
+        )
+
+    def _await_initial_bind_outcome(self, instance: Instance) -> str:
+        """Wait briefly, outside the instance lock, for bind success or exit."""
+        deadline = time.monotonic() + _BIND_OUTCOME_TIMEOUT_SECONDS
+        while True:
+            if instance._stop_event.is_set() or instance.status in (
+                InstanceStatus.STOPPING,
+                InstanceStatus.STOPPED,
+            ):
+                return "stopped"
+            process = instance.process
+            if process is None or process.poll() is not None:
+                return "exited"
+            if server_reported_listening(instance):
+                return "listening"
+            reader = instance._stdout_thread
+            if reader is not None and not reader.is_alive():
+                # A closed pipe with a live process has no more startup output
+                # to classify; readiness probing remains the monitor's job.
+                return "settled"
+            if time.monotonic() >= deadline:
+                return "running"
+            time.sleep(0.01)
+
+    def _discard_conflicted_candidate(self, instance: Instance) -> None:
+        """Finalize one auto-port attempt that lost the bind race."""
+        process = instance.process
+        if process is not None and process.poll() is not None:
+            instance.exit_code = process.returncode
+        instance.stopped_at = time.time()
+        instance.status = InstanceStatus.FAILED
+        with self._lock:
+            self._instances.pop(instance.id, None)
+        self._release_port(instance)
+        self._finalize_process_resources(instance)
+
     # ========== 启动流程 ==========
 
     def start_instance(
@@ -679,151 +754,217 @@ class ProcessManager:
         # 1. 校验
         llama_server_path = self._validate_start(params, llama_server_path)
 
-        # 2. 端口处理：port=0 或未指定时自动分配
+        # 2. 端口处理：port=0 或未指定时自动分配。自动端口在探测后仍可能被
+        #    外部进程抢占；只有这种 bind 失败才重试下一个未尝试端口。
         host = params.get("host", "127.0.0.1")
-        port = int(params.get("port", 0) or 0)
-        # 加锁串行化端口探测，避免并发启动时两个请求抢到同一端口
-        with self._lock:
-            if port == 0:
-                port = self.find_available_port(host)
-                params = dict(params)
-                params["port"] = port
-            elif self._is_port_in_use(host, port):
-                raise ValueError(f"port {host}:{port} is already in use")
-            self._reserved_ports.add((host, port))
+        requested_port = int(params.get("port", 0) or 0)
+        auto_port = requested_port == 0
+        base_params = dict(params)
+        tried_ports: set[int] = set()
+        attempts = 0
 
-        # 3. 构建 argv 并注册实例；任一失败都必须释放已预留的端口，
-        #    否则它会永久占用自动分配范围或让后续显式启动误报冲突
-        try:
-            argv = build_argv(params, llama_server_path)
-            command_string = build_command_string(argv)
+        while True:
+            # 加锁串行化端口探测，避免并发启动时两个请求抢到同一端口
+            with self._lock:
+                if auto_port:
+                    try:
+                        port = self.find_available_port(host, exclude=tried_ports)
+                    except RuntimeError as exc:
+                        if attempts:
+                            raise RuntimeError(
+                                f"{exc} after {attempts} bind conflict retry attempt(s)"
+                            ) from None
+                        raise
+                    tried_ports.add(port)
+                else:
+                    port = requested_port
+                    if attempts == 0 and self._is_port_in_use(host, port):
+                        raise ValueError(f"port {host}:{port} is already in use")
+                attempts += 1
+                self._reserved_ports.add((host, port))
 
-            # 4. 创建实例（完整 UUID，避免截断 ID 碰撞时静默覆盖旧实例）
-            instance_id = str(uuid.uuid4())
-            model_path = params.get("model", "")
-            instance_name = name or (model_path.split("\\")[-1].split("/")[-1] if model_path else f"instance-{instance_id[:8]}")
-            model_key = model_identity(model_path) if model_path else None
-            variant_key = model_variant_key(model_path) if model_path else None
+            params_for_instance = dict(base_params)
+            params_for_instance["port"] = port
 
-            instance = Instance(
-                id=instance_id,
-                name=instance_name,
-                preset_id=preset_id,
-                preset_name=preset_name,
-                params=dict(params),
-                argv=argv,
-                command_string=command_string,
-                host=host,
-                port=port,
-                restarted_from=restarted_from,
-                chain_root=chain_root,
-                runtime_id=runtime_id,
-                runtime_label=runtime_label,
-                server_path=llama_server_path,
-                model_key=model_key,
-                variant_key=variant_key,
-            )
-            # 日志环形缓冲按配置分配（config: log_buffer_lines，默认 5000）
+            # 3. 构建 argv 并注册实例；任一失败都必须释放已预留的端口，
+            #    否则它会永久占用自动分配范围或让后续显式启动误报冲突
             try:
-                buffer_lines = max(100, int(cfg.get("log_buffer_lines", 5000) or 5000))
-            except (TypeError, ValueError):
-                buffer_lines = 5000
-            instance.logs = deque()
-            instance._log_buffer_max_lines = buffer_lines
-            # OpenVINO 构建：把「计算设备」翻译成 GGML_OPENVINO_DEVICE。
-            # 只在该构建确实是 OpenVINO 且有设备选择时才做；翻译不出来就拒绝
-            # 启动——静默忽略会让用户以为在用 GPU，实际在跑 CPU。
-            instance._openvino_device_env = ""
-            requested_device = str(params.get("device") or "").strip()
-            if requested_device and _is_openvino_build(llama_server_path):
-                if "," in requested_device:
-                    raise ValueError(
-                        "OpenVINO 只支持单个计算设备（GGML_OPENVINO_DEVICE 只接受一个值）；"
-                        "请只填一个设备名，例如 OPENVINO1"
-                    )
-                available = list_devices(llama_server_path)
-                translated = openvino_device_env_value(requested_device, available)
-                if not translated:
-                    names = ", ".join(str(d.get("name") or "") for d in available) or "（无）"
-                    raise ValueError(
-                        f"OpenVINO 构建不认识设备 {requested_device!r}；"
-                        f"本机可用设备：{names}。请到「运行环境」页确认设备名。"
-                    )
-                instance._openvino_device_env = translated
-            # 实例日志是否落盘（config: persist_instance_logs）
-            instance._log_persist_enabled = bool(cfg.get("persist_instance_logs", True))
+                argv = build_argv(params_for_instance, llama_server_path)
+                command_string = build_command_string(argv)
 
-            with self._lock:
-                self._instances[instance_id] = instance
-        except BaseException:
-            with self._lock:
-                self._reserved_ports.discard((host, port))
-            raise
+                # 4. 创建实例（完整 UUID，避免截断 ID 碰撞时静默覆盖旧实例）
+                instance_id = str(uuid.uuid4())
+                model_path = params_for_instance.get("model", "")
+                instance_name = name or (model_path.split("\\")[-1].split("/")[-1] if model_path else f"instance-{instance_id[:8]}")
+                model_key = model_identity(model_path) if model_path else None
+                variant_key = model_variant_key(model_path) if model_path else None
 
-        # 5. 启动子进程
-        LOGGER.info(
-            "instance %s (%s) launching on %s:%s", instance_id, instance_name, host, port
-        )
-        try:
-            # 必须持 instance._operation_lock —— stop_instance(:574) 持的是同一把锁。
-            # _launch_process 先 clear 停止事件再 Popen；若 stop 落在这两步之间，
-            # stop 会去 terminate 一个尚未赋值的 instance.process（什么都没杀掉），
-            # 随后 Popen 造出活子进程，而监控线程见到 _stop_event.is_set() 会直接
-            # return 不做回收 —— 留下占着显存的孤儿 llama-server，端口预留也不释放。
-            with instance._operation_lock:
-                self._launch_process(instance)
-        except Exception as e:
-            # Popen 成功后 _launch_process 仍可能抛（最典型：stdout 读取线程
-            # 启动失败）。此时子进程是活的：必须先终止，否则会留下一个
-            # 没有监控线程的孤儿 llama-server，端口预留也不能释放。
-            process = instance.process
-            if process is not None and process.poll() is None:
-                self._terminate_process_tree(instance, force=True)
+                instance = Instance(
+                    id=instance_id,
+                    name=instance_name,
+                    preset_id=preset_id,
+                    preset_name=preset_name,
+                    params=dict(params_for_instance),
+                    argv=argv,
+                    command_string=command_string,
+                    host=host,
+                    port=port,
+                    restarted_from=restarted_from,
+                    chain_root=chain_root,
+                    runtime_id=runtime_id,
+                    runtime_label=runtime_label,
+                    server_path=llama_server_path,
+                    model_key=model_key,
+                    variant_key=variant_key,
+                )
+                # 日志环形缓冲按配置分配（config: log_buffer_lines，默认 5000）
                 try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            if process is None or process.poll() is not None:
-                self._release_port(instance)
-                self._finalize_process_resources(instance)
-            instance.status = InstanceStatus.FAILED
-            instance.error_message = f"launch failed: {e}"
-            self._append_log(instance, "system", f"launch failed: {e}")
-            LOGGER.warning("instance %s failed to launch: %s", instance_id, e)
-            self._notify_status(instance)
-            # 本路径没有监控线程，不会有人替它触发终态剪枝；
-            # 只失败不成功的会话会让 FAILED 实例无限累积
-            self._prune_terminal_instances()
-            raise
-        LOGGER.info("instance %s started pid=%s", instance_id, instance.pid)
+                    buffer_lines = max(100, int(cfg.get("log_buffer_lines", 5000) or 5000))
+                except (TypeError, ValueError):
+                    buffer_lines = 5000
+                instance.logs = deque()
+                instance._log_buffer_max_lines = buffer_lines
+                # OpenVINO 构建：把「计算设备」翻译成 GGML_OPENVINO_DEVICE。
+                # 只在该构建确实是 OpenVINO 且有设备选择时才做；翻译不出来就拒绝
+                # 启动——静默忽略会让用户以为在用 GPU，实际在跑 CPU。
+                instance._openvino_device_env = ""
+                requested_device = str(params_for_instance.get("device") or "").strip()
+                if requested_device and _is_openvino_build(llama_server_path):
+                    if "," in requested_device:
+                        raise ValueError(
+                            "OpenVINO 只支持单个计算设备（GGML_OPENVINO_DEVICE 只接受一个值）；"
+                            "请只填一个设备名，例如 OPENVINO1"
+                        )
+                    available = list_devices(llama_server_path)
+                    translated = openvino_device_env_value(requested_device, available)
+                    if not translated:
+                        names = ", ".join(str(d.get("name") or "") for d in available) or "（无）"
+                        raise ValueError(
+                            f"OpenVINO 构建不认识设备 {requested_device!r}；"
+                            f"本机可用设备：{names}。请到「运行环境」页确认设备名。"
+                        )
+                    instance._openvino_device_env = translated
+                # 实例日志是否落盘（config: persist_instance_logs）
+                instance._log_persist_enabled = bool(cfg.get("persist_instance_logs", True))
 
-        # 6. 启动回调（写历史等）；必须在监控线程之前完成，
-        #    否则秒退实例的 FAILED 状态会因记录未就绪而丢失同步
-        if on_launched is not None:
+                with self._lock:
+                    self._instances[instance_id] = instance
+            except BaseException:
+                with self._lock:
+                    self._reserved_ports.discard((host, port))
+                raise
+
+            # 5. 启动子进程
+            LOGGER.info(
+                "instance %s (%s) launching on %s:%s", instance_id, instance_name, host, port
+            )
             try:
-                on_launched(instance)
-            except Exception:
-                LOGGER.exception(
-                    "post-launch callback failed for instance %s", instance_id
+                # 必须持 instance._operation_lock —— stop_instance 持的是同一把锁。
+                # _launch_process 先 clear 停止事件再 Popen；若 stop 落在这两步之间，
+                # stop 会去 terminate 一个尚未赋值的 instance.process（什么都没杀掉），
+                # 随后 Popen 造出活子进程，而监控线程见到 _stop_event.is_set() 会直接
+                # return 不做回收 —— 留下占着显存的孤儿 llama-server，端口预留也不释放。
+                with instance._operation_lock:
+                    self._launch_process(instance)
+            except Exception as e:
+                # Popen 成功后 _launch_process 仍可能抛（最典型：stdout 读取线程
+                # 启动失败）。此时子进程是活的：必须先终止，否则会留下一个
+                # 没有监控线程的孤儿 llama-server，端口预留也不能释放。
+                process = instance.process
+                if process is not None and process.poll() is None:
+                    self._terminate_process_tree(instance, force=True)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if process is None or process.poll() is not None:
+                    self._release_port(instance)
+                    self._finalize_process_resources(instance)
+                instance.status = InstanceStatus.FAILED
+                instance.error_message = f"launch failed: {e}"
+                self._append_log(instance, "system", f"launch failed: {e}")
+                LOGGER.warning("instance %s failed to launch: %s", instance_id, e)
+                self._notify_status(instance)
+                # 本路径没有监控线程，不会有人替它触发终态剪枝；
+                # 只失败不成功的会话会让 FAILED 实例无限累积
+                self._prune_terminal_instances()
+                raise
+            LOGGER.info("instance %s started pid=%s", instance_id, instance.pid)
+
+            # 只在锁外观察启动初期的 bind 结果；不能持 instance._operation_lock
+            # 阻塞等待，否则并发 stop 会被锁挡住。
+            outcome = self._await_initial_bind_outcome(instance)
+            if outcome == "stopped":
+                # 等 stop 路径完成后再返回，调用方不能拿到一个仍显示 STARTING、
+                # 稍后又被后台线程改写的对象。
+                with instance._operation_lock:
+                    pass
+                return instance
+
+            if outcome == "exited":
+                reader = instance._stdout_thread
+                if reader is not None and reader.is_alive():
+                    reader.join(timeout=2.0)
+                with instance._operation_lock:
+                    if instance._stop_event.is_set() or instance.status in (
+                        InstanceStatus.STOPPING,
+                        InstanceStatus.STOPPED,
+                    ):
+                        return instance
+                    conflict = self._exited_with_port_conflict(instance)
+                    if conflict:
+                        self._discard_conflicted_candidate(instance)
+                        if auto_port:
+                            LOGGER.warning(
+                                "auto port %s:%s hit a bind conflict on attempt %s; retrying",
+                                host,
+                                port,
+                                attempts,
+                            )
+                            continue
+                        LOGGER.warning(
+                            "explicit port %s:%s hit a bind conflict; failing fast",
+                            host,
+                            port,
+                        )
+                        raise ValueError(
+                            f"port {host}:{port} is already in use (bind conflict during launch)"
+                        )
+
+            if auto_port and attempts > 1:
+                self._append_log(
+                    instance,
+                    "system",
+                    f"auto port retry: using {host}:{port} after {attempts - 1} bind conflict(s)",
                 )
 
-        # 7. 启动监控线程（就绪探测 + 退出检测）
-        instance._monitor_thread = threading.Thread(
-            target=self._monitor_instance, args=(instance,), daemon=True
-        )
-        try:
-            instance._monitor_thread.start()
-        except Exception:
-            # 线程启动失败时实例永远不会被推进到终态；先把活着的子进程停掉，
-            # 再把异常交给调用方（API 会返回 500，但不会留下孤儿）。
-            LOGGER.exception("failed to start monitor thread for instance %s", instance_id)
-            try:
-                self.stop_instance(instance.id, force=True)
-            except Exception:
-                LOGGER.exception("cleanup after monitor-thread failure also failed: %s", instance_id)
-            raise
+            # 6. 启动回调（写历史等）；必须在监控线程之前完成，
+            #    否则秒退实例的 FAILED 状态会因记录未就绪而丢失同步
+            if on_launched is not None:
+                try:
+                    on_launched(instance)
+                except Exception:
+                    LOGGER.exception(
+                        "post-launch callback failed for instance %s", instance_id
+                    )
 
-        return instance
+            # 7. 启动监控线程（就绪探测 + 退出检测）
+            instance._monitor_thread = threading.Thread(
+                target=self._monitor_instance, args=(instance,), daemon=True
+            )
+            try:
+                instance._monitor_thread.start()
+            except Exception:
+                # 线程启动失败时实例永远不会被推进到终态；先把活着的子进程停掉，
+                # 再把异常交给调用方（API 会返回 500，但不会留下孤儿）。
+                LOGGER.exception("failed to start monitor thread for instance %s", instance_id)
+                try:
+                    self.stop_instance(instance.id, force=True)
+                except Exception:
+                    LOGGER.exception("cleanup after monitor-thread failure also failed: %s", instance_id)
+                raise
+
+            return instance
 
     def _validate_start(self, params: dict[str, Any], llama_server_path: str) -> str:
         """启动前校验"""
@@ -1625,6 +1766,7 @@ class ProcessManager:
         instance_id: str,
         *,
         on_launched: Callable[[Instance], None] | None = None,
+        params_overrides: dict[str, Any] | None = None,
     ) -> Instance:
         """重启实例：停止后用相同参数重新启动。
 
@@ -1673,6 +1815,17 @@ class ProcessManager:
 
             LOGGER.info("restarting instance %s", target.id)
             params = dict(target.params)
+            if params_overrides:
+                if not isinstance(params_overrides, dict):
+                    raise ValueError("params_overrides must be an object")
+                params.update(params_overrides)
+                # Validate the replacement before stopping a healthy process. Without
+                # this, a typo in a developer override turns into an outage instead
+                # of a 400 with the old instance still serving.
+                self._validate_start(
+                    dict(params),
+                    target.server_path or get_config()["llama_server_path"],
+                )
             preset_id = target.preset_id
             preset_name = target.preset_name
             name = target.name
@@ -1931,12 +2084,22 @@ class ProcessManager:
             # 历史同步失败不影响主流程
             LOGGER.exception("failed to sync history for instance %s: %s", instance.id, e)
 
-    def find_available_port(self, host: str = "127.0.0.1", start: int | None = None, end: int | None = None) -> int:
+    def find_available_port(
+        self,
+        host: str = "127.0.0.1",
+        start: int | None = None,
+        end: int | None = None,
+        *,
+        exclude: set[int] | None = None,
+    ) -> int:
         """在指定范围内找到可用端口"""
         cfg = get_config()
         start = start or cfg.get("instance_port_start", 8080)
         end = end or cfg.get("instance_port_end", 8090)
+        skipped = exclude or set()
         for port in range(start, end + 1):
+            if port in skipped:
+                continue
             if not self._is_port_in_use(host, port):
                 return port
         raise RuntimeError(f"no available port in range {start}-{end}")

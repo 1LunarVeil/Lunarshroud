@@ -24,7 +24,7 @@ import {
 import { toast } from 'sonner';
 import { useUiStore } from '@/lib/stores/ui';
 import { translate } from '@/lib/i18n';
-import { apiServerApi, computerUseApi, systemApi } from '@/lib/api';
+import { apiServerApi, computerUseApi, runtimesApi, systemApi } from '@/lib/api';
 import { cn, generateApiKey } from '@/lib/utils';
 import { Dialog, DialogContent } from '@/components/ui/Dialog';
 import { Button } from '@/components/ui/Button';
@@ -67,8 +67,8 @@ import {
  * behind it would be a stub, and a stub in a settings page reads as a broken
  * feature.
  *
- * 2026-12-07：语音分区（`voice`）随语音功能整体移除，所以这里不再有
- * speech/tts/stt 的入口。电脑操作仍是安全分区的实时面板，内置浏览器仍是不做的
+ * 语音分区不提供：外部语音于 2026-12-07 移除，2.3.1 开发期短暂接入的原生语音
+ * 也于 2026-12-26 随全部语音能力撤下搁置。电脑操作仍是安全分区的实时面板，内置浏览器仍是不做的
  * 产品决定（AGENTS §4）——这两条没有变。
  *
  * **Grouped, searchable.** Eighteen flat entries is already more than anyone scans
@@ -120,9 +120,6 @@ const TAB_GROUPS: TabGroup[] = [
       { id: 'general', labelKey: 'settings.catGeneral', icon: SettingsIcon, keywords: ['llama-server', 'model dir', 'tray', 'download', 'guardrail', '路径', '模型目录', '托盘', '下载', '校验'] },
       { id: 'appearance', labelKey: 'settings.catAppearance', icon: Sun, keywords: ['theme', 'accent', 'font', 'wallpaper', 'contrast', 'ui scale', 'sidebar', 'panel', 'identity', '主题', '强调色', '壁纸', '字体', '对比度', '缩放', '侧栏', '身份'] },
       { id: 'chat', labelKey: 'settings.catChat', icon: MessageSquare, keywords: ['reasoning', 'send key', 'queue', 'auto scroll', 'paste', 'draft', 'stats', 'width', 'composer', 'timeout', 'log', 'memory', 'skill', '思考', '发送', '排队', '滚动', '粘贴', '草稿', '统计', '宽度', '输入框', '超时', '日志', '记忆', '技能'] },
-      // Voice has its own section (2026-11-29): it was buried at the bottom of the
-      // Chat tab between startup timeouts and log retention, and it has two halves
-      // with different prerequisites (engine vs. system TTS).
       { id: 'shortcuts', labelKey: 'settings.catShortcuts', icon: Keyboard, keywords: ['keyboard', 'hotkey', 'send key', '快捷键', '热键'] },
     ],
   },
@@ -290,29 +287,52 @@ export function SettingsSheet() {
 
 function GeneralTab() {
   const { draft, patch, save, saving, dirty, config } = useConfigForm();
+  const openSettingsTab = useUiStore((state) => state.openSettings);
+  const runtimes = useQuery({ queryKey: ['runtimes'], queryFn: runtimesApi.list });
+  const preferences = useQuery({
+    queryKey: ['runtimes', 'preferences'],
+    queryFn: runtimesApi.preferences,
+  });
   if (config.isPending || !draft) return <LoadingState label={translate('settings.loading')} />;
+
+  /*
+    **One place manages the build, and it is not this tab.**
+
+    There used to be three surfaces for "which llama.cpp do I run": this single-file
+    path field, the runtime list in System & engines, and the integration-package
+    panel beside it. Saving this field also registered a runtime, so the same fact
+    was expressed in three ways and the user had to work out which one was real.
+    This row now states the current build and sends the user to the one screen that
+    owns it (`settings-server-path` is gone with it).
+  */
+  const defaultId = String(preferences.data?.defaults?.gguf ?? '');
+  const profiles = runtimes.data?.runtimes ?? [];
+  const active = profiles.find((profile) => profile.id === defaultId) ?? profiles[0];
+  const buildLabel = active
+    ? `${active.display_name}${active.version ? ` · ${active.version}` : ''}`
+    : translate('settings.generalNoBuild');
 
   return (
     <div className="flex flex-col gap-5">
       <SectionHeader title={translate('settings.catGeneral')} />
-      <Field
-        label={translate('settings.serverPath')}
-        hint={translate('settings.serverPathHelp')}
-        htmlFor="settings-server-path"
-      >
-        {/*
-          A native picker, not a bare text box: this is the field that decides which
-          executable the launcher runs, and typing an absolute path from memory is
-          how users end up pointing at the wrong build.
-        */}
-        <PathInput
-          id="settings-server-path"
-          kind="file"
-          value={String(draft.llama_server_path ?? '')}
-          onValueChange={(next) => patch({ llama_server_path: next })}
-          placeholder="C:\\llama\\llama-server.exe"
-          filters={[{ name: 'Executable', extensions: ['exe'] }]}
-        />
+
+      <Field label={translate('settings.generalBuild')} hint={translate('settings.generalBuildHelp')}>
+        <div className="flex flex-wrap items-center gap-[var(--space-2)]">
+          <span
+            data-testid="settings-build-summary"
+            className="min-w-0 flex-1 truncate text-[length:var(--text-xs)] text-[var(--text-secondary)]"
+          >
+            {buildLabel}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => openSettingsTab('system')}
+            data-testid="settings-open-builds"
+          >
+            {translate('settings.generalManageBuild')}
+          </Button>
+        </div>
       </Field>
 
       <Field
@@ -1096,6 +1116,49 @@ function PortsTab() {  const { draft, patch, save, saving, dirty, config } = use
             type="number"
             value={draft.instance_port_end}
             onChange={(event) => patch({ instance_port_end: Number(event.target.value) })}
+          />
+        </Field>
+        <Field
+          label={translate('settings.residentMax')}
+          hint={translate('settings.residentMaxHelp')}
+          htmlFor="settings-resident-max"
+        >
+          <Input
+            id="settings-resident-max"
+            type="number"
+            min={0}
+            max={16}
+            value={draft.resident_max}
+            onChange={(event) => patch({ resident_max: Number(event.target.value) })}
+          />
+        </Field>
+        <Field
+          label={translate('settings.residentIdleSeconds')}
+          hint={translate('settings.residentIdleSecondsHelp')}
+          htmlFor="settings-resident-idle"
+        >
+          <Input
+            id="settings-resident-idle"
+            type="number"
+            min={0}
+            max={86400}
+            value={draft.resident_idle_seconds}
+            onChange={(event) => patch({ resident_idle_seconds: Number(event.target.value) })}
+          />
+        </Field>
+        <Field
+          label={translate('settings.residentHeadroom')}
+          hint={translate('settings.residentHeadroomHelp')}
+          htmlFor="settings-resident-headroom"
+        >
+          <Input
+            id="settings-resident-headroom"
+            type="number"
+            min={0}
+            max={64}
+            step={0.5}
+            value={draft.resident_vram_headroom_gib}
+            onChange={(event) => patch({ resident_vram_headroom_gib: Number(event.target.value) })}
           />
         </Field>
       </div>

@@ -366,11 +366,17 @@ export function AppShell() {
           assuming LTR. The 1px start border stays as the seam between the panel
           column and the content — it is a divider, not a frame.
 
-          `.material-pane` still supplies a translucent token tint, so the wallpaper
-          reads through the pane continuously from the sidebar. The arc is a shape,
-          never a veil.
+          `.material-pane` supplies a light token tint *above* the picture, and the
+          picture itself is painted by `.page-wallpaper` inside this element — so the
+          pane's own `overflow-hidden` + `rounded-s-*` clips it. That is the whole
+          difference between a real rounded corner and a rounded overlay: outside the
+          arc there is page ground, not wallpaper. Measured against
+          `study/unsloth界面设计/桌面1.png`, whose pane corner behaves the same way.
         */}
         <main className="material-pane relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-s-[var(--radius-pane)] border-s border-[var(--material-edge)]">
+          {/* Behind the page, inside the clipped pane: the picture cannot spill past
+              the arc, and every page keeps its own opaque surfaces above it. */}
+          <div className="page-wallpaper" aria-hidden="true" />
           <PageHost />
         </main>
       </div>

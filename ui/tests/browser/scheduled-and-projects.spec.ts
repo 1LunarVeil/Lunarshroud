@@ -175,7 +175,9 @@ test('the three font roles change the faces they actually render', async ({ page
   );
 });
 
-test('the whole-window wallpaper paints a real layer behind the app', async ({ page }) => {
+test('the wallpaper is clipped by the content pane, not painted behind the window', async ({
+  page,
+}) => {
   const evidence = collectEvidence(page);
   await boot(page, evidence);
 
@@ -188,6 +190,13 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
     ground transparent, so the two themes resolved to the same value and an unrelated
     test failed. Injecting the same custom properties the effect writes proves the CSS
     contract without touching shared state.
+
+    **What changed (2026-12-13, user report).** The picture used to be a fixed
+    `body::before` filling the viewport with the content pane tinting over it, so the
+    pane's rounded corner had nothing to clip: outside the arc the wallpaper still
+    showed. The user called that 「蒙版上搞个弧度来骗我」, and the reference
+    (`study/unsloth界面设计/桌面1.png`) has page ground outside the arc instead. The
+    picture is now a layer *inside* `<main>`, which already clips to its radius.
   */
   const onePixel =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -202,51 +211,55 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
     style.setProperty('--wallpaper-repeat', 'no-repeat');
     style.setProperty(
       '--wallpaper-mask',
-      'linear-gradient(to bottom, transparent 0%, black 16%, black 84%, transparent 100%)',
+      'linear-gradient(to bottom, transparent 0%, black 12%, black 58%, transparent 100%)',
     );
-    style.setProperty('--wallpaper-background', 'transparent');
   }, onePixel);
 
-  // The layer is a `::before` on body; `getComputedStyle` reports its resolved values.
   const layer = await page.evaluate(() => {
-    const style = getComputedStyle(document.body, '::before');
+    const node = document.querySelector('.page-wallpaper') as HTMLElement | null;
+    const main = node?.closest('main') as HTMLElement | null;
+    if (!node || !main) return null;
+    const style = getComputedStyle(node);
+    const mainStyle = getComputedStyle(main);
     return {
-      image: style.backgroundImage,
       position: style.position,
       pointerEvents: style.pointerEvents,
-      bodyBackground: getComputedStyle(document.body).backgroundColor,
+      image: style.backgroundImage,
       size: style.backgroundSize,
       mask: style.maskImage || style.webkitMaskImage || 'none',
+      overlay: style.opacity,
+      // The clip is the point: the pane hides its overflow and has a radius, so the
+      // picture cannot reach past the arc.
+      mainOverflow: mainStyle.overflow,
+      mainRadius: mainStyle.borderStartStartRadius,
+      // The pane must be *inside* the main element, never a fixed window layer.
+      insideMain: main.contains(node),
+      bodyBefore: getComputedStyle(document.body, '::before').backgroundImage,
     };
   });
 
-  expect(layer.position).toBe('fixed');
-  expect(layer.pointerEvents).toBe('none');
-  expect(layer.image).toContain('data:image/png');
-  // The body ground must be transparent, or it paints over the layer: a fixed,
-  // negatively-stacked child paints behind its parent's background. This is the
-  // assertion that catches the real defect (verified by injecting
-  // `--wallpaper-background: var(--canvas)`: the body stays opaque and the image is
-  // completely hidden).
-  expect(layer.bodyBackground).toBe('rgba(0, 0, 0, 0)');
-  // A gradient wash and the picture are two *layers* of one element (Task 5.3),
-  // so the computed value is a list; the picture's own layer must still be `cover`.
-  expect(layer.size.split(',').map((value) => value.trim())).toContain('cover');
-  // Fade is a **mask** now, not a second grey layer stacked over the picture. A
-  // regression back to `body::after { background: linear-gradient(...) }` would
-  // leave this `none` and reintroduce the washed-out look.
-  expect(layer.mask).toContain('linear-gradient');
+  expect(layer, 'the wallpaper layer or its pane is missing').not.toBeNull();
+  expect(layer!.insideMain).toBe(true);
+  expect(layer!.position).toBe('absolute');
+  expect(layer!.pointerEvents).toBe('none');
+  expect(layer!.image).toContain('data:image/png');
+  expect(layer!.bodyBefore).toBe('none');
+  // Clipped by the pane: hidden overflow plus a non-zero radius.
+  expect(layer!.mainOverflow).toBe('hidden');
+  expect(Number.parseFloat(layer!.mainRadius)).toBeGreaterThan(0);
+  expect(layer!.size).toContain('cover');
+  // Fade is the image's own alpha, not a second covering layer.
+  expect(layer!.mask).toContain('linear-gradient');
 
   // The opacity transition is 180 ms; sample until it settles. Reading once measures
   // a mixed value (observed 0.131 for a target of 0.5) — the same mid-animation race
   // that made the a11y gate report a varying violation count.
-  // `getComputedStyle().opacity` is a CSS string and `toBeCloseTo` needs a number.
-  // Poll on a parsed numeric value produced **in the browser**, so no string ever
-  // reaches the matcher (an earlier version polled the raw string and failed with
-  // "received value must be a number" even though it printed as 0.5).
   const settled = () =>
     page.evaluate(
-      () => Number.parseFloat(getComputedStyle(document.body, '::before').opacity) || 0,
+      () =>
+        Number.parseFloat(
+          getComputedStyle(document.querySelector('.page-wallpaper') as HTMLElement).opacity,
+        ) || 0,
     );
   await expect.poll(() => settled(), { timeout: 5000 }).toBeCloseTo(0.5, 2);
   // Clearing the properties must take the layer away rather than leave it half-on.
@@ -274,24 +287,23 @@ test('the whole-window wallpaper paints a real layer behind the app', async ({ p
       () =>
         page.evaluate(
           () =>
-            Number.parseFloat(getComputedStyle(document.body, '::before').opacity) || 0,
+            Number.parseFloat(
+              getComputedStyle(document.querySelector('.page-wallpaper') as HTMLElement)
+                .opacity,
+            ) || 0,
         ),
       { timeout: 5000 },
     )
     .toBeCloseTo(0, 2);
   const after = await page.evaluate(() => ({
-    image: getComputedStyle(document.body, '::before').backgroundImage,
+    image: getComputedStyle(document.querySelector('.page-wallpaper') as HTMLElement)
+      .backgroundImage,
     bodyBackground: getComputedStyle(document.body).backgroundColor,
   }));
-  // Both background layers are cleared. `body::before` now carries two layers
-  // (the gradient wash + the picture), so Chrome serialises the empty state as
-  // "none, none" rather than "none" — assert that no layer paints anything.
-  expect(
-    after.image
-      .split(',')
-      .map((value) => value.trim())
-      .every((value) => value === 'none' || value === ''),
-  ).toBe(true);
+  // With the variables gone the layer paints nothing, and the page ground is opaque
+  // again — the picture is no longer a window-wide layer that needs a transparent
+  // body to be visible.
+  expect(['none', '']).toContain(after.image.trim());
   expect(after.bodyBackground).not.toBe('rgba(0, 0, 0, 0)');
 });
 
@@ -409,10 +421,12 @@ test('the conversation visibility is the picture alpha, not an opaque veil', asy
     covered — and the "参数选择" observation was simply the parameter dialog
     unmounting the transcript.
 
-    The contract now: one picture (`body::before`), and in a conversation its alpha
-    equals `wallpaper_conversation_visibility` rather than being reduced by a second
-    layer. This test drives the **real** config endpoint so the actual effect runs,
-    and reads the computed style of the layer that paints.
+    The contract now: one picture, painted inside the content pane, and in a
+    conversation its alpha equals `wallpaper_conversation_visibility` rather than
+    being reduced by a second layer. (The layer used to be `body::before`, a
+    window-wide fixed element; it is `.page-wallpaper` inside `<main>` so the pane's
+    rounded corner actually clips it.) This test drives the **real** config endpoint
+    so the actual effect runs, and reads the computed style of the layer that paints.
 
     Shared-state discipline (§6.9): the dev backend is one process for every spec, so
     the wallpaper keys are restored afterwards even when an assertion throws.
@@ -428,7 +442,9 @@ test('the conversation visibility is the picture alpha, not an opaque veil', asy
 
   const alpha = () =>
     page.evaluate(() => {
-      const style = getComputedStyle(document.body, '::before');
+      const node = document.querySelector('.page-wallpaper') as HTMLElement | null;
+      if (!node) return { opacity: -1, image: 'missing' };
+      const style = getComputedStyle(node);
       return {
         opacity: Number.parseFloat(style.opacity) || 0,
         image: style.backgroundImage,

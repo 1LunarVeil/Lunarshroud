@@ -31,6 +31,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import config  # noqa: E402
 from api import gateway  # noqa: E402
+from core.process_manager import AUXILIARY_INSTANCE_PREFIXES  # noqa: E402
 
 # 运行期生成，仅存在于本测试进程。
 TEST_KEY = "k-" + secrets.token_hex(12)
@@ -54,6 +55,9 @@ class FakeInstance:
         self.params = {"model": model}
         self.argv = []
         self.started_at = "2026-11-02T00:00:00"
+        # The real `Instance` exposes the listener address as an attribute; the
+        # embedding forwarder reads it through `chat_proxy.upstream_base`.
+        self.host = "127.0.0.1"
 
     @property
     def model_path(self) -> str:
@@ -62,9 +66,13 @@ class FakeInstance:
 
     @property
     def is_serving_model(self) -> bool:
-        return not (self.params.get("embeddings") or self.params.get("rerank")) and not str(
-            self.name or ""
-        ).startswith("[KB] ")
+        # The real prefix list, not a copy of it. A hard-coded "[KB] " here let a
+        # `[TTS] ` speech service into this gateway's model list as soon as that
+        # prefix was added — the drift the real property's docstring warns about.
+        return (
+            not (self.params.get("embeddings") or self.params.get("rerank"))
+            and not str(self.name or "").startswith(AUXILIARY_INSTANCE_PREFIXES)
+        )
 
 
 class FakePM:
@@ -217,6 +225,37 @@ def test_models_lists_only_running_instances(monkeypatch, tmp_path):
         "/v1/models", headers={"Authorization": f"Bearer {TEST_KEY}"}
     ).json()["data"]
     assert [item["id"] for item in data] == ["D:/m/a.gguf"]
+
+
+def test_the_admin_model_list_uses_the_same_filter_as_v1_models(monkeypatch, tmp_path):
+    """`/api/api-server/status` 的 models 必须与 `/v1/models` 同一口径。
+
+    实测不一致：admin 只按 `RUNNING` 过滤，于是 `[TTS]`/`[KB]`/embedding 实例出现在
+    ServingPage 的"可调用模型"里，而网关的 `/v1/models` 排除它们——页面承诺了一个
+    真正调用时会 404 的模型。
+    """
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    tts = FakeInstance(inst_id="tts", name="[TTS] tts", model="D:/m/tts.gguf", status="running")
+    emb = FakeInstance(inst_id="emb", model="D:/m/emb.gguf", status="running")
+    # The marking the real instance carries, so `is_serving_model` excludes it.
+    emb.params["embeddings"] = True
+    _patch_pm(
+        monkeypatch,
+        [FakeInstance(inst_id="chat", model="D:/m/chat.gguf", status="running"), tts, emb],
+    )
+
+    from api import api_server_admin
+
+    status = asyncio.run(api_server_admin.api_api_server_status())
+    admin_ids = {row["instance_id"] for row in status["models"]}
+    gateway_ids = {
+        item.get("lunar", {}).get("instance_id")
+        for item in _client()
+        .get("/v1/models", headers={"Authorization": f"Bearer {TEST_KEY}"})
+        .json()["data"]
+    }
+
+    assert admin_ids == gateway_ids == {"chat"}
 
 
 def test_pick_instance_reports_ambiguity_instead_of_guessing(monkeypatch):
@@ -373,9 +412,12 @@ def test_embedding_instances_are_not_offered_as_chat_models(monkeypatch, tmp_pat
         [
             FakeInstance(inst_id="chat", model="D:/m/chat.gguf", status="running"),
             embedding,
-            # 托管前缀标记的 KB 服务
+            # 托管前缀标记的服务：知识库，以及 2.3.1 加入的语音
             FakeInstance(
                 inst_id="kb", name="[KB] Embedding", model="D:/m/kb.gguf", status="running"
+            ),
+            FakeInstance(
+                inst_id="tts", name="[TTS] tts.gguf", model="D:/m/tts.gguf", status="running"
             ),
         ],
     )
@@ -681,3 +723,221 @@ def test_streaming_response_is_still_an_unmodified_passthrough(monkeypatch, tmp_
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.content == raw
+
+
+# ========== 追加协议：Responses / Anthropic / embeddings ==========
+#
+# 每条都走**真实网关 app**，只替换上游响应，所以它验证的是"转换接进了路由"，
+# 不是"转换函数自己算得对"（后者在 test_gateway_protocols.py）。
+
+
+def _aggregate_upstream(*, content="hello", finish="stop", tool_calls=None):
+    """An upstream that streams a single chat chunk, so `_aggregate` yields a reply."""
+
+    class FakeUpstream:
+        status_code = 200
+
+        async def aiter_lines(self):
+            delta = {"content": content} if content else {}
+            if tool_calls:
+                delta["tool_calls"] = tool_calls
+            yield "data: " + json.dumps(
+                {"choices": [{"delta": delta, "finish_reason": None}]}
+            )
+            yield "data: " + json.dumps(
+                {"choices": [{"delta": {}, "finish_reason": finish}]}
+            )
+            yield "data: [DONE]"
+
+        async def aclose(self):
+            return None
+
+    return FakeUpstream()
+
+
+def _patch_chat_pipeline(monkeypatch, upstream):
+    """Everything the new routes reuse from the chat path, stubbed at the seam."""
+    import main
+
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    monkeypatch.setattr(
+        main,
+        "_normalize_chat_payload",
+        lambda body: {**body, "stream": False},
+    )
+
+    async def fake_fit(inst, payload):  # noqa: ARG001
+        return 0
+
+    monkeypatch.setattr(main, "_fit_chat_payload_to_context", fake_fit)
+    _open_fake_upstream(monkeypatch, upstream)
+
+
+def test_responses_route_converts_and_shapes_the_reply(monkeypatch, tmp_path):
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    seen: dict = {}
+
+    def capture(body):
+        seen["body"] = body
+        return {**body, "stream": False}
+
+    import main
+
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    monkeypatch.setattr(main, "_normalize_chat_payload", capture)
+    _open_fake_upstream(monkeypatch, _aggregate_upstream(content="okk"))
+
+    response = _client().post(
+        "/v1/responses",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={"input": "say ok", "instructions": "be terse"},
+    )
+
+    assert response.status_code == 200, response.text
+    # The conversion reached the shared pipeline with the instruction as a system turn.
+    assert seen["body"]["messages"] == [
+        {"role": "system", "content": "be terse"},
+        {"role": "user", "content": "say ok"},
+    ]
+    shaped = response.json()
+    assert shaped["object"] == "response"
+    assert shaped["output_text"] == "okk"
+
+
+def test_the_anthropic_route_returns_an_anthropic_shaped_message(monkeypatch, tmp_path):
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    seen: dict = {}
+
+    def capture(body):
+        seen["body"] = body
+        return {**body, "stream": False}
+
+    import main
+
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    monkeypatch.setattr(main, "_normalize_chat_payload", capture)
+    _open_fake_upstream(monkeypatch, _aggregate_upstream(content="bonjour"))
+
+    response = _client().post(
+        "/v1/messages",
+        headers={"x-api-key": TEST_KEY},
+        json={
+            "model": "demo.gguf",
+            "max_tokens": 64,
+            "system": "be terse",
+            "messages": [{"role": "user", "content": "salut"}],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert seen["body"]["messages"][0] == {"role": "system", "content": "be terse"}
+    assert seen["body"]["max_tokens"] == 64
+    shaped = response.json()
+    assert shaped["type"] == "message"
+    assert shaped["content"] == [{"type": "text", "text": "bonjour"}]
+
+
+def test_an_empty_responses_input_is_a_400_with_the_openai_error_shape(monkeypatch, tmp_path):
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance()])
+
+    response = _client().post(
+        "/v1/responses",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={"input": ""},
+    )
+
+    assert response.status_code == 400
+    body = response.json()
+    # Both shapes: `error.message` for OpenAI clients, `detail` for everything else.
+    assert "input" in body["error"]["message"]
+    assert body["detail"] == body["error"]["message"]
+
+
+def test_embeddings_needs_an_embedding_instance(monkeypatch, tmp_path):
+    """没有 embedding 实例时是 503 且说明原因，不是 404 也不是空数组。"""
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/chat.gguf")])
+
+    response = _client().post(
+        "/v1/embeddings",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={"input": "hello"},
+    )
+
+    assert response.status_code == 503
+    assert "embedding instance" in response.json()["detail"]
+
+
+def test_embeddings_forwards_to_the_embedding_instance(monkeypatch, tmp_path):
+    from core import llama_services
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    embedding = FakeInstance(inst_id="emb", model="D:/m/emb.gguf")
+    embedding.params["embeddings"] = True
+    _patch_pm(monkeypatch, [embedding])
+    seen: dict = {}
+
+    def fake_forward(base_url, body, *, timeout):  # noqa: ARG001
+        seen.update(base_url=base_url, body=body)
+        return {"data": [{"index": 0, "embedding": [0.1]}], "model": "emb"}
+
+    monkeypatch.setattr(llama_services, "forward_embeddings", fake_forward)
+
+    response = _client().post(
+        "/v1/embeddings",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={"input": "hello", "model": "emb"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert seen["body"]["input"] == "hello"
+    assert response.json()["data"][0]["embedding"] == [0.1]
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions/input_tokens", {"messages": [{"role": "user", "content": "hello"}]}),
+        ("/v1/responses/input_tokens", {"input": "hello"}),
+        ("/v1/messages/count_tokens", {"messages": [{"role": "user", "content": "hello"}]}),
+    ],
+)
+def test_each_protocol_family_has_a_token_count_route(monkeypatch, tmp_path, path, body):
+    """三条路径都读同一个分词器；字段位置不同是唯一差别。"""
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    seen: dict = {}
+
+    from core import chat_proxy
+
+    async def fake_tokenize(base, text, *, inst=None):  # noqa: ARG001
+        seen["text"] = text
+        return 7
+
+    monkeypatch.setattr(chat_proxy, "tokenize_text", fake_tokenize)
+
+    response = _client().post(
+        path, headers={"Authorization": f"Bearer {TEST_KEY}"}, json=body
+    )
+
+    assert response.status_code == 200, response.text
+    assert seen["text"] == "hello"
+    payload = response.json()
+    assert payload["input_tokens"] == payload["tokens"] == 7
+
+
+def test_a_token_count_with_no_text_is_a_400(monkeypatch, tmp_path):
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance()])
+
+    response = _client().post(
+        "/v1/chat/completions/input_tokens",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={"messages": []},
+    )
+
+    assert response.status_code == 400
+    assert "no text" in response.json()["detail"]
+
+

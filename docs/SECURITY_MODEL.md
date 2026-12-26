@@ -20,6 +20,12 @@ Model manifests are optional files beside a user-selected GGUF. The in-app edito
 
 In-app backups live under `DATA_DIR/backups/` and contain `config.json`, SQLite snapshots of `history.db` / `chats.db` / `knowledge.db`, and the per-model launch settings under `model-defaults/`. They are ordinary local files with no encryption; optional instance logs are included only when the user asks. Restore manifests are treated as untrusted: names are restricted, manifest paths are resolved and rejected if they escape the backup directory, every file hash is verified, and restore is applied only at the next backend start before SQLite opens. A pre-restore backup is created first; a failure leaves a `.failed.json` marker and `restore-result.json` for diagnosis.
 
+An **integration package** is a directory of llama.cpp build output the user picks as one unit. Detecting it starts the package's own `llama-server.exe` with `--version` in a child process — list argv, no shell, stdin closed, the environment the server itself is launched with minus `LUNARSHROUD_*`, and a timeout that kills the process tree — and never loads a package DLL into the backend. The directory is only read; the manifest is written under `DATA_DIR/packages/`. Binding is not a new trust decision but a later one: it registers that same `llama-server.exe` through the runtime registry, as if the user had picked the file by hand.
+
+**Package tools are a separate, closed channel.** `core/llama_tools.py` can start exactly one program: `llama-fit-params.exe`, taken from the directory of the runtime that would launch. Its arguments are built in code — a caller supplies a model path and two numbers, never an executable or a free-form argument list — and it runs with `shell=False`, the same sanitized environment, output capped in memory and a timeout that kills the tree. No other tool in a package is reachable through it, and `llama.exe` is never started: it carries `download` and `update` subcommands.
+
+Voice features are withdrawn in `2.3.1`: the management backend exposes no `/api/voice/*` routes and no `/ws/realtime` WebSocket, and the gateway exposes no speech synthesis endpoint. `speech` remains a package capability label only (`interfaces` reports it as `registered`).
+
 ## Boundaries the model can reach
 
 Four high-impact capabilities were missing from this document until the 2026-12-08
@@ -112,6 +118,19 @@ audit itself did not achieve.
 tested and correct; the WebView does not read it, so a turn that injected memory looks
 identical to one that did not. Wiring a notice is a UI decision, not a defect fix.
 
+**Child-process output is bounded by time, not by size.** The `--help` and
+`--version` probes read the child's entire output into memory before the timeout
+applies; for a real build that is tens of kilobytes. The fit-preview tool is capped
+(256 KiB), the probes are not. Closing that means replacing `communicate()` on a
+path every launch depends on, so it is recorded here rather than changed in passing.
+
+**Integration-package records carry absolute paths.** They follow the data
+directory into a backup, so on another machine a record can point at a directory
+that does not exist; the launcher re-checks the disk every time it lists packages
+and reports such a package as unavailable instead of trying to launch it.
+Runtime-library detection covers only a CUDA build's cuBLAS and OpenMP; the
+libraries other GPU backends need are not checked.
+
 ## Residual risks
 
 - Unsigned builds can be replaced or trigger SmartScreen warnings; use code signing for a trusted public release.
@@ -123,6 +142,6 @@ identical to one that did not. Wiring a notice is a UI decision, not a defect fi
 - The management server does not cap concurrent connections or WebSocket count; a token-holding local client can attempt resource exhaustion.
 - Request bodies are capped by declared `Content-Length` and, when absent, by a bounded stream read of the same limit; response sizes from llama-server itself are not capped by the launcher.
 - Chat transcripts and exported Markdown are not encrypted; same-user malware and backups can read them.
-- **`GET`/`PUT /api/system/config` redact every credential field.** Both `api_server_key` and `web_search_api_key` are blanked before replying (AGENTS §2.40); the web-search side reports `web_search_key_configured` as a boolean instead of the value. Because an empty value in a PUT means "keep the stored key", clearing is a separate, explicitly named route for each credential: `DELETE /api/api-server/key` and `DELETE /api/system/web-search/key`. The endpoint remains loopback-only and session-authenticated, but a same-user process that can read the response learns only whether a key exists, not what it is.
+- **`GET`/`PUT /api/system/config` redact every credential field.** Both `api_server_key` and `web_search_api_key` are blanked before replying; the web-search side reports `web_search_key_configured` as a boolean instead of the value. Because an empty value in a PUT means "keep the stored key", clearing is a separate, explicitly named route for each credential: `DELETE /api/api-server/key` and `DELETE /api/system/web-search/key`. The endpoint remains loopback-only and session-authenticated, but a same-user process that can read the response learns only whether a key exists, not what it is.
 - **The local OpenAI-compatible gateway requires a non-empty key.** `api_server_key` still defaults to an empty string, but an empty key no longer means "no authentication": the gateway refuses to start (`GatewayManager.apply`/`start`) and every data-plane request answers 503 until a key is generated or set. When a key is present, callers must send `Authorization: Bearer` (or `x-api-key`) and requests are compared in constant time. The port stays loopback-only; Windows does not isolate loopback ports per user, so the key is what keeps a same-machine process out. `DELETE /api/api-server/key` stops the running gateway rather than returning it to an unauthenticated mode.
 - **`open_path` is a Tauri IPC command, not just a UI helper.** It accepts an absolute, existing path and passes it to `ShellExecuteW`; it refuses URLs, UNC paths and 20 executable/shortcut/container suffixes (`exe/com/bat/cmd/ps1/psm1/vbs/vbe/js/jse/wsf/wsh/msi/scr/lnk/url/msc/cpl/jar/hta`). `.lnk`/`.url`/`.msc`/`.cpl`/`.jar`/`.hta` are refused because the shell would execute or load their target rather than open a document. The suffix list is still a denylist, not a sandbox: other document types (`.html`, `.pdf`, …) open with their registered handler, which can itself run code. Every current caller is a "reveal in folder"/"open data directory" button, and a compromised webview already shares the user's privileges, so this bounds an accidental path injection rather than an attacker who can already invoke IPC.

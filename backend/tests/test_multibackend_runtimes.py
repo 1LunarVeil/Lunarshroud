@@ -5,8 +5,9 @@
 "这份构建能用什么加速器"无法从版本或 help 推断，只能靠 `--list-devices`
 与目录/DLL 特征识别。
 
-`study/` 下若存在真实预编译包，这些测试直接对它们断言（本机实测数据）；
-不存在则跳过——测试不得写死机器路径（AGENTS §6.6），包路径只从常量推导。
+核心识别逻辑用 `tmp_path` 下的合成目录（模拟兄弟 DLL 与目录名）与模拟的
+`--list-devices` 输出断言，保证在本地与 CI（无 `study/` 预编译包、无 GPU 驱动）
+都真实执行而不是恒 skip。真实硬件枚举属于本机验收，不作为默认单测前提。
 """
 from __future__ import annotations
 
@@ -80,98 +81,78 @@ def test_rocm_amd_gfx_description_maps_to_rocm():
     assert runtime_registry._normalize_backend_family("HIP") == "rocm"
 
 
-def test_family_inference_uses_sibling_dlls_before_cpu():
+def test_family_inference_uses_sibling_dlls_before_cpu(tmp_path):
     """每个 GPU 包都带 ggml-cpu-*.dll；加速器 DLL 必须先于 CPU 判定。"""
-    tmp = Path(__file__).parent / "_infer_probe"
-    tmp.mkdir(exist_ok=True)
-    try:
-        exe = tmp / "llama-server.exe"
-        exe.write_bytes(b"stub")
-        (tmp / "ggml-openvino.dll").write_bytes(b"stub")
-        (tmp / "ggml-cpu-haswell.dll").write_bytes(b"stub")
-        probe = server_probe.ServerProbe(path=str(exe), probed=True)
-        info = runtime_registry._infer_backend(exe, probe, None)
-        assert info["family"] == "openvino"
-        assert info["framework"] == "OpenVINO"
-    finally:
-        for child in tmp.glob("*"):
-            child.unlink()
-        tmp.rmdir()
-
-
-def _study_build(name: str) -> Path:
-    exe = STUDY / name / "llama-server.exe"
-    return exe
+    tmp = tmp_path
+    exe = tmp / "llama-server.exe"
+    exe.write_bytes(b"stub")
+    (tmp / "ggml-openvino.dll").write_bytes(b"stub")
+    (tmp / "ggml-cpu-haswell.dll").write_bytes(b"stub")
+    probe = server_probe.ServerProbe(path=str(exe), probed=True)
+    info = runtime_registry._infer_backend(exe, probe, None)
+    assert info["family"] == "openvino"
+    assert info["framework"] == "OpenVINO"
 
 
 @pytest.mark.parametrize(
-    ("directory", "family", "framework"),
+    ("case_id", "subdir", "dlls", "family", "framework"),
     [
-        ("llama-b11929-bin-win-cpu-x64", "cpu", "CPU"),
-        ("llama-b11929-bin-win-vulkan-x64", "vulkan", "Vulkan"),
-        ("llama-b11929-bin-win-openvino-2026.4.1-x64", "openvino", "OpenVINO"),
-        ("llama-b11929-bin-win-rocm-10.0-x64", "rocm", "ROCm"),
+        ("case0", "official-bin-win-cpu-x64", ("ggml-cpu-haswell.dll",), "cpu", "CPU"),
+        ("case1", "pack1", ("ggml-vulkan.dll", "ggml-cpu-haswell.dll"), "vulkan", "Vulkan"),
+        ("case2", "pack2", ("ggml-openvino.dll", "ggml-cpu-haswell.dll"), "openvino", "OpenVINO"),
+        ("case3", "pack3", ("ggml-hip.dll", "ggml-cpu-haswell.dll"), "rocm", "ROCm"),
     ],
+    ids=["c0", "c1", "c2", "c3"],
 )
-def test_real_study_builds_are_identified_by_family(directory, family, framework):
-    """对 study/ 里的真实预编译包断言识别结果（不存在则跳过）。"""
-    exe = _study_build(directory)
-    if not exe.is_file():
-        pytest.skip(f"study 预编译包不存在：{directory}")
-    probe = server_probe.probe_server(exe, timeout=30)
-    assert probe.probed, f"{directory} 无法执行 --version：{probe.error}"
+def test_sibling_dlls_and_directory_identify_family_despite_shared_version(
+    tmp_path, case_id, subdir, dlls, family, framework
+):
+    """四个包版本串相同、目录名中性时也必须靠兄弟 DLL 区分（不依赖 study/ 真包）。
+
+    `case_id` 刻意用无后端字样的名字：`_infer_backend` 会把 exe 完整路径放进
+    haystack，若临时目录名带 `vulkan`/`cpu` 会掩盖纯 DLL 判定的缺陷。
+    """
+    assert case_id.isascii() and case_id.startswith("case")
+    folder = tmp_path / subdir
+    folder.mkdir()
+    exe = folder / "llama-server.exe"
+    exe.write_bytes(b"fake")
+    for name in dlls:
+        (folder / name).write_bytes(b"stub")
+    probe = server_probe.ServerProbe(
+        path=str(exe),
+        probed=True,
+        version="0.7.0-dev (build 11929, commit 74a1fd3d0)",
+    )
     info = runtime_registry._infer_backend(exe, probe, None)
     assert info["family"] == family
     assert info["framework"] == framework
 
 
-def test_real_study_builds_report_device_lists_consistently():
-    """设备枚举必须与构建类型自洽：CPU 包空、Vulkan/OpenVINO 有设备。
+def test_list_devices_parses_list_devices_output_by_backend_prefix(tmp_path, monkeypatch):
+    """`list_devices` 调 `--list-devices` 并解析对应后端前缀；空列表原样返回。"""
+    outputs = {}
+    monkeypatch.setattr(
+        server_probe,
+        "_run",
+        lambda exe, args, timeout: outputs.get(Path(exe).parent.name, "") if args == ["--list-devices"] else "",
+    )
+    monkeypatch.setattr(server_probe, "_DEVICES_CACHE", {})
 
-    ROCm 的期望随机器而变（只有 AMD 受支持独显才有设备），所以只断言
-    "结果是一个列表且每项都有 name"——不断言本机是否有 AMD 卡。
-    """
-    vulkan = _study_build("llama-b11929-bin-win-vulkan-x64")
-    cpu = _study_build("llama-b11929-bin-win-cpu-x64")
-    rocm = _study_build("llama-b11929-bin-win-rocm-10.0-x64")
-    openvino = _study_build("llama-b11929-bin-win-openvino-2026.4.1-x64")
-    if not all(p.is_file() for p in (vulkan, cpu, rocm, openvino)):
-        pytest.skip("study 预编译包不完整")
+    expected = {"p0": [], "p1": VULKAN_OUTPUT, "p2": OPENVINO_OUTPUT}
+    results = {}
+    for key, text in expected.items():
+        folder = tmp_path / key
+        folder.mkdir()
+        exe = folder / "llama-server.exe"
+        exe.write_bytes(b"fake")
+        outputs[key] = text
+        results[key] = server_probe.list_devices(exe)
 
-    assert server_probe.list_devices(cpu) == [], "CPU 包不应枚举到设备"
-    vulkan_devices = server_probe.list_devices(vulkan)
-    assert vulkan_devices, "Vulkan 包在本机应至少枚举到一个设备（否则测试机器没有 Vulkan 驱动）"
-    assert all(d["name"].startswith("Vulkan") for d in vulkan_devices)
-
-    openvino_devices = server_probe.list_devices(openvino)
-    assert openvino_devices, "OpenVINO 包应至少枚举到 CPU 设备"
-    assert all(d["name"].startswith("OPENVINO") for d in openvino_devices)
-
-    rocm_devices = server_probe.list_devices(rocm)
-    assert isinstance(rocm_devices, list)
-    assert all(d.get("name") for d in rocm_devices)
-
-
-def test_every_study_build_shares_the_same_version_string():
-    """记录关键事实：版本串无法区分后端，识别必须靠目录/DLL。
-
-    这条不是"防回归"而是"防误解"——若将来某个构建改了版本串，
-    这里会提示识别逻辑仍不依赖它。
-    """
-    dirs = [
-        "llama-b11929-bin-win-cpu-x64",
-        "llama-b11929-bin-win-vulkan-x64",
-        "llama-b11929-bin-win-openvino-2026.4.1-x64",
-        "llama-b11929-bin-win-rocm-10.0-x64",
-    ]
-    versions = []
-    for directory in dirs:
-        exe = _study_build(directory)
-        if not exe.is_file():
-            pytest.skip("study 预编译包不完整")
-        probe = server_probe.probe_server(exe, timeout=30)
-        versions.append(probe.version)
-    assert len(set(versions)) == 1, f"构建版本不再一致（{versions}），可考虑按版本识别"
+    assert results["p0"] == []
+    assert [d["name"] for d in results["p1"]] == ["Vulkan0", "Vulkan1"]
+    assert all(d["name"].startswith("Vulkan") for d in results["p1"])
+    assert [d["name"] for d in results["p2"]] == ["OPENVINO0", "OPENVINO1", "OPENVINO2"]
 
 
 def test_auto_display_names_distinguish_builds_with_identical_versions(tmp_path, monkeypatch):

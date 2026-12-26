@@ -94,7 +94,6 @@ export const ZH_CN: Record<string, string> = {
   "nav.monitor": "资源监控",
   "nav.history": "启动历史",
   "nav.settings": "设置",
-  "nav.voice": "语音",
   "nav.label": "主导航",
   "nav.groupRun": "会话",
   "nav.groupServing": "服务",
@@ -748,6 +747,15 @@ export const ZH_CN: Record<string, string> = {
   "settings.portStartHelp": "多实例自动分配端口时的起始端口",
   "settings.portEnd": "实例端口范围（止）",
   "settings.portEndHelp": "多实例自动分配端口时的结束端口",
+  "settings.residentMax": "按需加载上限",
+  "settings.residentMaxHelp":
+    "同时留在显存里的对话模型数量上限。超过时最久未用的那个会被卸载。0 = 关闭按需加载（只服务已启动的实例）。",
+  "settings.residentIdleSeconds": "空闲卸载（秒）",
+  "settings.residentIdleSecondsHelp":
+    "按需加载的模型空闲多久后卸载以释放显存。0 = 永不卸载。手动启动的模型不受影响。",
+  "settings.residentHeadroom": "显存余量（GiB）",
+  "settings.residentHeadroomHelp":
+    "按需加载前要求留给系统的空闲显存。估算超过「空闲显存 − 余量」时直接拒绝，而不是启动后 OOM。",
   "settings.catApiServer": "本地 API 服务",
   "settings.apiServerEnabled": "开启本地 API 服务",
   "settings.apiServerEnabledHelp": "在独立端口上开放 OpenAI 兼容接口，供本机其它程序调用。默认关闭。",
@@ -1118,6 +1126,8 @@ export const ZH_CN: Record<string, string> = {
   "knowledge.reindex": "更新索引",
   "knowledge.reindexForce": "全量重建",
   "knowledge.reindexConfirm": "将重新提取并嵌入该知识库的全部资料，可能耗时并占用 GPU。继续吗？",
+  "knowledge.legacyIndexTitle": "旧索引缺少条号标签",
+  "knowledge.legacyIndexHint": "当前索引由旧版本生成，{count} 个条文片段缺少条号标签。全量重建索引后可启用精确条号定位；不会自动修改或删除现有内容。",
   "knowledge.scheduled": "索引任务已排队",
   "knowledge.indexFailed": "启动索引失败",
   "knowledge.cancel": "取消索引",

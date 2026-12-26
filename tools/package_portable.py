@@ -55,7 +55,8 @@ backend\\backend.exe 与它旁边的 backend\\_internal\\ 是一整套运行时�
 首次使用需要两样东西（本包不包含，也不自动下载）：
   1. 对应显卡的 llama-server.exe（llama.cpp 官方 Releases）
   2. 一个 GGUF 模型文件
-打开「设置 → 路径」分别指定，然后在「模型工作区」里扫描并启动。
+打开「设置 → 常规」设置默认模型目录，在「设置 → 系统与引擎」添加这份
+llama-server.exe 并设为默认运行环境；也可在左侧「模型库」扫描模型目录后启动。
 
 llama-server 按显卡选包（文件名里含）：
   NVIDIA RTX 30/40/50         bin-win-cuda12.x-x64
@@ -63,21 +64,23 @@ llama-server 按显卡选包（文件名里含）：
   AMD 其它（含核显）           bin-win-vulkan-x64
   Intel 核显 / Arc / NPU      bin-win-openvino-*-x64
   只有 CPU                    bin-win-cpu-x64
-装好后到「模型工作区 → 运行环境」查看这份构建在本机实际枚举到的设备；
-多卡机器可在参数面板的「计算设备」里指定设备名。
+装好后在「设置 → 系统与引擎」的运行环境列表查看这份构建在本机枚举到的设备；
+多卡机器可在「加载模型」参数面板的「计算设备」里指定设备名。
 
 数据存放位置：
-  配置、聊天、历史与知识库默认在 %APPDATA%\\LunarShroud\\。
-  如果该目录不可写（受限账户 / 沙箱），会自动回退到
-  backend\\data\\ —— 这让便携版可以在没有安装权限的机器上运行。
-  想做到"整包带走"，把上面两个目录一起拷贝即可。
+  包根带有 portable.txt 便携标记，配置、聊天与知识库默认放在包根目录的
+  data\\ 文件夹里（与 LunarShroud.exe 同级，不是 %APPDATA%），除非你在
+  设置里显式迁移过数据目录。要整包搬走或备份，复制整个解压目录即可。
 
 安全说明：
   - 管理端口只监听 127.0.0.1，并带一次性会话令牌；
-  - 不联网、不检查更新、不上传遥测；
+  - 不检查更新、不上传遥测；本地模型推理不经过云端；
+  - 联网搜索工具默认开启（内置 Wikipedia 源，无需密钥），但只有模型发起
+    搜索且你逐次批准时才会联网；可在「设置 → 联网搜索（可选）」关闭；
   - 不打包、不下载 llama-server，模型与运行时都由你自己提供。
 
-卸载：删除整个文件夹即可。若使用过受限回退，再删掉 backend\\data\\。
+卸载：删除整个文件夹即可。删除前请先备份 data\\ 目录 —— 聊天记录、配置
+与知识库都在其中，删掉文件夹后不可恢复。
 """
 
 
@@ -114,6 +117,105 @@ def _newest_backend_source() -> tuple[float, str] | None:
             if newest is None or mtime > newest[0]:
                 newest = (mtime, str(path.relative_to(REPO)))
     return newest
+
+
+def _newest_ui_source(repo: Path) -> tuple[float, str] | None:
+    base = repo / "ui" / "src"
+    if not base.is_dir():
+        return None
+    newest: tuple[float, str] | None = None
+    for current, _dirs, files in os.walk(base):
+        for name in files:
+            path = Path(current) / name
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if newest is None or mtime > newest[0]:
+                newest = (mtime, str(path.relative_to(repo)))
+    return newest
+
+
+def launcher_freshness_problem(launcher: Path, repo: Path | None = None) -> str | None:
+    """Check that `LunarShroud.exe` was built after the UI it embeds.
+
+    The embedded `FileVersion` only proves the Cargo package version, not that the
+    shell was rebuilt after `ui/src` or `vite build` (`ui/dist/index.html`).
+    Returns a readable problem string, or None when fresh.
+    """
+    repo = repo if repo is not None else REPO
+    dist_index = repo / "ui" / "dist" / "index.html"
+    if not dist_index.is_file():
+        return f"missing {dist_index}; run the UI build before packaging"
+    launcher_mtime = launcher.stat().st_mtime
+    dist_mtime = dist_index.stat().st_mtime
+    if launcher_mtime < dist_mtime:
+        return (
+            f"stale launcher UI bundle: {launcher.name} is older than "
+            "ui/dist/index.html; rebuild the shell after `vite build` and re-deploy"
+        )
+    newest_src = _newest_ui_source(repo)
+    if newest_src is not None and launcher_mtime < newest_src[0]:
+        return (
+            f"stale launcher UI source: {launcher.name} is older than "
+            f"{newest_src[1]}; rebuild `ui/dist` and the shell, then re-deploy"
+        )
+    return None
+
+
+def builder_identity_needles(repo: Path) -> dict[str, bytes]:
+    """Builder-specific strings that must never appear inside shipped binaries."""
+    home = Path.home()
+    userprofile = os.environ.get("USERPROFILE", "").strip()
+    import getpass
+
+    values: dict[str, str] = {"home": str(home), "workspace": str(repo.resolve())}
+    if userprofile:
+        values["userprofile"] = userprofile
+    other_home = Path(home).parent / getpass.getuser()
+    values["user_home"] = str(other_home)
+    if len(repo.name) >= 6:
+        values["workspace_name"] = repo.name
+
+    needles: dict[str, bytes] = {}
+    for label, raw in values.items():
+        variants = {raw, raw.replace("\\", "/"), raw.replace("/", "\\")}
+        for index, variant in enumerate(sorted(v for v in variants if v)):
+            if len(variant) >= 5:
+                needles[f"{label}-{index}"] = variant.encode("utf-8", errors="ignore")
+    return needles
+
+
+def scan_builder_identity(root: Path, needles: dict[str, bytes]) -> list[str]:
+    """Chunk-scan staged files for builder identity; returns relative paths hit."""
+    if not needles:
+        return []
+    overlap = max(len(v) for v in needles.values()) - 1
+    lowered = {key: value.lower() for key, value in needles.items()}
+    problems: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        found: set[str] = set()
+        prev = b""
+        try:
+            with path.open("rb") as handle:
+                while True:
+                    chunk = handle.read(8 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    data = prev + chunk
+                    buf = data.lower()
+                    for key, needle in lowered.items():
+                        if needle in buf:
+                            found.add(key)
+                    prev = data[-overlap:] if overlap > 0 else b""
+        except OSError:
+            problems.append(f"{path.relative_to(root)}: unreadable during identity scan")
+            continue
+        if found:
+            problems.append(f"{path.relative_to(root)}: builder identity ({sorted(found)[0]})")
+    return problems
 
 
 def read_launcher_file_version(path: Path) -> str:
@@ -308,6 +410,11 @@ def main() -> int:
             )
             return 5
 
+    launcher_ui_problem = launcher_freshness_problem(launcher)
+    if launcher_ui_problem is not None:
+        print(launcher_ui_problem)
+        return 7
+
     if STAGE.exists():
         shutil.rmtree(STAGE)
     STAGE.mkdir(parents=True)
@@ -353,6 +460,15 @@ def main() -> int:
     backend_dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(backend, backend_dest / "backend.exe")
     shutil.copytree(internal, backend_dest / "_internal")
+
+    # 构建者身份字节扫描：兑现 docs/BUILDING.md / docs/RELEASE.md 的承诺，
+    # 在**写出 zip 之前**对 staging 全量文件做字节扫描，命中即拒绝出包。
+    identity_hits = scan_builder_identity(STAGE, builder_identity_needles(REPO))
+    if identity_hits:
+        print("refusing to publish: staged files contain builder identity:")
+        for item in identity_hits:
+            print(f"  - {item}")
+        return 8
 
     ZIP_PATH.parent.mkdir(parents=True, exist_ok=True)
     if ZIP_PATH.exists():

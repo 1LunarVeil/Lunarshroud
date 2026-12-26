@@ -1,6 +1,11 @@
 import { Check, Copy, Pencil, RefreshCw, Split, Trash2 } from 'lucide-react';
 import { memo, useState } from 'react';
-import type { ChatAttachment, ChatMessage, ChatToolCall } from '@/lib/api/types';
+import type {
+  AgentArtifactMetadata,
+  ChatAttachment,
+  ChatMessage,
+  ChatToolCall,
+} from '@/lib/api/types';
 import { classifyAttachmentContent, formatAttachmentSize } from '@/lib/ported/attachments';
 import { translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
@@ -13,6 +18,7 @@ import { ToolResultBlock } from '@/components/chat/ToolBlocks';
 import { parseToolCallArguments } from '@/lib/ported/chatTools';
 import { turnSegments, type TurnPart } from '@/features/chat/turnSegments';
 import { useToolPreviews } from '@/features/chat/useToolPreviews';
+import { readArtifactMetadata } from '@/features/chat/projectRun';
 
 /**
  * One row in the transcript.
@@ -37,7 +43,10 @@ export interface MessageRowProps {
   streaming?: boolean;
   reasoningMode?: 'auto' | 'expand' | 'collapse' | string;
   toolRoot?: string | null;
-  toolResults?: Record<string, { ok: boolean; content: string; unknown?: boolean }>;
+  toolResults?: Record<
+    string,
+    { ok: boolean; content: string; unknown?: boolean; artifact?: AgentArtifactMetadata }
+  >;
   toolNamesByCallId?: Record<string, string>;
   /**
    * Display identity (config `chat_user_name` / `chat_assistant_name` and the two
@@ -74,8 +83,6 @@ export interface MessageRowProps {
   onBranch?: (message: ChatMessage) => void;
   onRegenerate?: (message: ChatMessage) => void;
   onDelete?: (message: ChatMessage) => void;
-  /** Read this reply aloud. Omitted when TTS is off or the webview has no synthesis. */
-  /** True while anything is being spoken; only one reply can play at a time. */
   onApproveTool?: (call: ChatToolCall) => void;
   onDenyTool?: (call: ChatToolCall) => void;
   /** Tools allowed for this session — their calls render without decisions. */
@@ -202,11 +209,13 @@ function IconAction({
   onClick,
   children,
   danger = false,
+  testId,
 }: {
   label: string;
   onClick: () => void;
   children: React.ReactNode;
   danger?: boolean;
+  testId?: string;
 }) {
   return (
     <button
@@ -214,6 +223,7 @@ function IconAction({
       onClick={onClick}
       title={label}
       aria-label={label}
+      data-testid={testId}
       className={cn(
         'grid size-6 place-items-center rounded-[var(--radius-xs)] transition-colors',
         'text-[length:var(--text-xs)] text-[var(--text-tertiary)]',
@@ -373,23 +383,11 @@ export const MessageRow = memo(function MessageRow({
     </div>
   );
 
-  /*
-    **Read aloud, always visible** (2026-12-06).
-
-    It used to live inside `actions` above, which is `opacity-0` until hover. That
-    made the feature undiscoverable — the user asked for "play the answer aloud" and
-    reported the capability as missing, because a control that only exists under the
-    pointer is a control nobody knows about. Listening is a primary action on a
-    reply, not a utility like copy/delete, so it gets its own always-visible slot.
-
-    Assistant rows only: the reply is what a user wants to hear; a speaker on their
-    own message would be noise. The button toggles to a stop icon because
-    `speechSynthesis.cancel()` is global — a second reply replaces the first.
-  */
-
 
   if (isTool) {
     const resolved = message.tool_call_id ? toolResults?.[message.tool_call_id] : undefined;
+    const artifact =
+      readArtifactMetadata(message.stats?.artifact) ?? readArtifactMetadata(resolved?.artifact);
     return (
       <article data-testid="message-tool" data-role="tool" className="group px-[var(--thread-pad)] py-1">
         <div className="mx-auto w-full max-w-[var(--thread-max)]">
@@ -398,6 +396,7 @@ export const MessageRow = memo(function MessageRow({
             content={message.content}
             toolCallId={message.tool_call_id}
             status={resolved ? (resolved.unknown ? 'unknown' : resolved.ok ? 'ok' : 'error') : undefined}
+            artifact={artifact}
           />
         </div>
       </article>

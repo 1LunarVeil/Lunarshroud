@@ -89,7 +89,6 @@ export const EN_US: Record<string, string> = {
   "nav.monitor": "Monitor",
   "nav.history": "History",
   "nav.settings": "Settings",
-  "nav.voice": "Voice",
   "nav.label": "Main navigation",
   "nav.groupRun": "Chat",
   "nav.groupServing": "Serving",
@@ -744,6 +743,15 @@ export const EN_US: Record<string, string> = {
   "settings.portStartHelp": "First port used for auto-assignment across instances",
   "settings.portEnd": "Instance port range (end)",
   "settings.portEndHelp": "Last port used for auto-assignment across instances",
+  "settings.residentMax": "On-demand model limit",
+  "settings.residentMaxHelp":
+    "How many chat models may stay loaded at once. Past the limit the least recently used one is unloaded. 0 disables on-demand loading (only already-running instances are served).",
+  "settings.residentIdleSeconds": "Idle unload (seconds)",
+  "settings.residentIdleSecondsHelp":
+    "How long an on-demand model may sit idle before it is unloaded to free VRAM. 0 never unloads. Models you started by hand are never touched.",
+  "settings.residentHeadroom": "VRAM headroom (GiB)",
+  "settings.residentHeadroomHelp":
+    "Free VRAM kept for the system before an on-demand load is allowed. If the estimate exceeds free memory minus this headroom the load is refused instead of OOM-ing after startup.",
   "settings.catApiServer": "Local API server",
   "settings.apiServerEnabled": "Enable local API server",
   "settings.apiServerEnabledHelp": "Expose an OpenAI-compatible endpoint on its own port for other local programs. Off by default.",
@@ -1114,6 +1122,8 @@ export const EN_US: Record<string, string> = {
   "knowledge.reindex": "Update index",
   "knowledge.reindexForce": "Rebuild all",
   "knowledge.reindexConfirm": "Every document will be extracted and embedded again. This can take time and GPU memory. Continue?",
+  "knowledge.legacyIndexTitle": "Old index is missing article labels",
+  "knowledge.legacyIndexHint": "This index was built by an older version: {count} article chunks have no article label. Rebuild all to enable exact article lookup; nothing is changed or deleted automatically.",
   "knowledge.scheduled": "Indexing queued",
   "knowledge.indexFailed": "Could not start indexing",
   "knowledge.cancel": "Cancel indexing",

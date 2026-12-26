@@ -36,6 +36,11 @@ LLAMACPP_SPEC_TYPES = {
     "draft-mtp",
     "draft-dflash",
     "draft-dspark",
+    # Both take a standalone draft model with a matching head. Verified against a
+    # real build's `--spec-type` help line (b13171 exposes 13 values including
+    # `none`); without these the schema drops choices the build accepts.
+    "draft-dflash2",
+    "draft-lilicorr",
     "ngram-simple",
     "ngram-map-k",
     "ngram-map-k4v",

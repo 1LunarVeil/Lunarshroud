@@ -7,7 +7,13 @@ import { useHandoffStore } from '@/lib/stores/handoff';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { chatsApi, systemApi } from '@/lib/api';
 import { pickPath } from '@/lib/api/client';
-import type { ChatMessage, ChatToolCall, Conversation, Instance } from '@/lib/api/types';
+import type {
+  AgentArtifactMetadata,
+  ChatMessage,
+  ChatToolCall,
+  Conversation,
+  Instance,
+} from '@/lib/api/types';
 import { ChatSidebarList } from '@/features/chat/ChatSidebarList';
 import { ChatThread } from '@/features/chat/ChatThread';
 import {
@@ -16,11 +22,14 @@ import {
   applyParamChanges,
   type ResolvedChatSettings,
 } from '@/features/chat/settings';
-import { agentApi, followRun } from '@/lib/agent/client';
+import { agentApi, followRun, type AgentRunSummary } from '@/lib/agent/client';
 import {
   dispatchRunEvent,
+  findResumableRun,
   runsAsAgent,
   toRunMessages,
+  upsertPlanMessage,
+  upsertToolResultMessage,
 } from '@/features/chat/projectRun';
 import {
   normalizeKnowledgeIds,
@@ -37,8 +46,20 @@ import {
 import { ComposerPills } from '@/components/chat/ComposerPills';
 import { ChatInspector } from '@/features/chat/ChatInspector';
 import { useChatStream, type StreamOutcome } from '@/features/chat/useChatStream';
-import { useChatInstances } from '@/features/chat/queries';
+import {
+  agentKeys,
+  chatKeys,
+  useAgentCacheStatus,
+  useAgentNotifications,
+  useAgentRuns,
+  useChatInstances,
+} from '@/features/chat/queries';
 import { selectChatInstance } from '@/features/chat/instanceSelection';
+import { boundModelAvailable, selectAgentRunTarget } from '@/features/chat/agentRunTarget';
+import { aggregateUnreadByConversation } from '@/features/chat/agentNotifications';
+import { formatGibibytes } from '@/features/chat/agentCache';
+import { AgentCacheBanner } from '@/components/chat/AgentCacheBanner';
+import { Button } from '@/components/ui/Button';
 
 /**
  * Safety cap for the session-allowed auto-execution loop.
@@ -103,6 +124,55 @@ export function ChatPage() {
     [config.data],
   );
   const [activeId, setActiveId] = useState<string | null>(null);
+  /*
+    Agent-workbench server state. Notifications poll only while the page is
+    visible; cache status and run history are refreshed after a run settles.
+    All three queries fail softly (no toast): a transient backend restart must
+    never interrupt the transcript that is already on screen.
+  */
+  const agentNotifications = useAgentNotifications();
+  const agentCache = useAgentCacheStatus();
+  const agentRuns = useAgentRuns(activeId);
+  const unreadByConversation = useMemo(
+    () => aggregateUnreadByConversation(agentNotifications.data),
+    [agentNotifications.data],
+  );
+  const [clearingCache, setClearingCache] = useState(false);
+  const cacheClearInFlight = useRef(false);
+  const [resumableRun, setResumableRun] = useState<AgentRunSummary | null>(null);
+  const [resumingRunId, setResumingRunId] = useState<string | null>(null);
+  const [modelLoadNotice, setModelLoadNotice] = useState<{
+    phase: 'loading';
+    model: string;
+  } | null>(null);
+  useEffect(() => {
+    setResumableRun(findResumableRun(agentRuns.data?.runs ?? []));
+  }, [agentRuns.data]);
+  const refreshAgentState = useCallback(
+    (conversationId?: string | null) => {
+      void client.invalidateQueries({ queryKey: agentKeys.notifications() });
+      void client.invalidateQueries({ queryKey: agentKeys.cacheStatus() });
+      if (conversationId) {
+        void client.invalidateQueries({ queryKey: agentKeys.runs(conversationId) });
+      }
+    },
+    [client],
+  );
+  const markNotificationsRead = useCallback(
+    async (conversationId: string) => {
+      try {
+        await agentApi.readNotifications({ conversationId });
+        await client.invalidateQueries({ queryKey: agentKeys.notifications() });
+      } catch {
+        // Best-effort: the next poll/refetch retries; a failed read never
+        // interrupts the chat or raises an unhandled rejection.
+      }
+    },
+    [client],
+  );
+  useEffect(() => {
+    if (activeId) void markNotificationsRead(activeId);
+  }, [activeId, markNotificationsRead]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   /**
    * Draft text.
@@ -118,7 +188,9 @@ export function ChatPage() {
   const [draftsByConversation, setDraftsByConversation] = useState<Record<string, string>>({});
   const [loadingConversation, setLoadingConversation] = useState(false);
   const [settings, setSettings] = useState<ResolvedChatSettings>(() => resolveChatSettings(null));
-  const [toolResults, setToolResults] = useState<Record<string, { ok: boolean; content: string }>>({});
+  const [toolResults, setToolResults] = useState<
+    Record<string, { ok: boolean; content: string; artifact?: AgentArtifactMetadata }>
+  >({});
   const [toolRoot, setToolRoot] = useState<string | null>(null);
   /**
    * The id of the Agent run currently driving this conversation, if any.
@@ -204,17 +276,6 @@ export function ChatPage() {
   const { streaming, live, elapsed, run, stop, executeTool } = useChatStream();
 
   /*
-    Speech in both directions.
-
-    The engine id comes from config; **empty means dictation cannot run**, but the
-    microphone still renders and opens the Voice settings tab — a capability the user
-    cannot find is a capability they report as missing (2026-12-06).
-
-    The transcript is appended to the existing draft rather than replacing it,
-    because dictating into a half-written message is the normal case. In continuous
-    conversation mode it is sent instead (see `speechConversation` below).
-  */
-  /*
     `send` is declared far below (it closes over `activeInstance`, the settings and
     the streaming hook), so a callback created here cannot capture it directly.
     2026-12-07：语音（听写/朗读/连续对话）随多引擎一起移除，这个 ref 仍被
@@ -275,6 +336,26 @@ export function ChatPage() {
       }),
     [instanceList, launchTarget, settings.instanceId],
   );
+  /**
+   * Whether the composer may send without a running local instance.
+   *
+   * Only a project (Agent) conversation with an explicit model binding may:
+   * its run carries `model`/`model_key` and the backend acquires the instance
+   * through residency. A plain chat still needs a live instance, and a brand-new
+   * empty chat keeps the original first-run state.
+   */
+  const hasBoundModel = boundModelAvailable({ model: settings.model });
+  const agentModelReady =
+    Boolean(activeId) && hasBoundModel && runsAsAgent({ projectId: settings.projectId, toolRoot });
+  const agentRunTarget = agentModelReady
+    ? selectAgentRunTarget({
+        binding: { model: settings.model, modelKey: settings.modelKey },
+        activeInstance,
+      })
+    : null;
+  /** True when this Agent run will be served through residency (no matching instance). */
+  const agentUsesResidency = agentModelReady && !agentRunTarget?.instanceId;
+  const composerModelReady = Boolean(activeInstance) || agentModelReady;
 
   /**
    * The registered engine this conversation talks to, if any (2026-12-06).
@@ -338,6 +419,37 @@ export function ChatPage() {
       setToolRoot(detail.tool_root ?? null);
       setToolResults({});
       /*
+        Read the conversation's latest persisted plan **after** the transcript, and
+        append it as the same stable `agent-plan-${run_id}` row live plan events
+        upsert. The plan is supplementary: a failed read must never hide the
+        conversation, so the error is swallowed and the transcript stays usable.
+      */
+      try {
+        const latest = await agentApi.latestPlan(id);
+        if (!loadGate.current.isCurrent(ticket)) return;
+        if (latest.plan) {
+          const plan = latest.plan;
+          setMessages((current) =>
+            upsertPlanMessage(
+              current,
+              {
+                runId: plan.run_id,
+                goal: plan.goal,
+                steps: plan.steps,
+                status: plan.status,
+                done: plan.done,
+                total: plan.total,
+                updatedAt: plan.updated_at,
+              },
+              id,
+            ),
+          );
+        }
+      } catch {
+        // Plan is supplementary; the transcript is still complete without it.
+      }
+      if (!loadGate.current.isCurrent(ticket)) return;
+      /*
         **Re-attach to a run that is still going** (2026-12-06).
 
         The loop runs in a backend worker thread, so a page reload does not stop it —
@@ -345,9 +457,9 @@ export function ChatPage() {
         `activeRunId` lived only in React state, so a refresh lost every trace of a
         live run: the UI showed nothing running and offered no way to stop it.
 
-        Attaching is a **subscribe with a cursor**, not a restart: `followRun` replays
-        from `last_seq`, so the page catches up on the events it missed instead of
-        duplicating the ones it already rendered.
+        Attaching is a **subscribe with a cursor**, not a restart: `attachExistingRun`
+        passes the live summary's `last_seq`, so the stream only delivers events the
+        page has not already loaded from the persisted transcript/plan.
 
         Declared far below (it needs the subscriber), so it is reached through a ref —
         the same pattern as `sendDictatedTurnRef`. A reload happens after the first
@@ -493,6 +605,9 @@ export function ChatPage() {
   const canSessionAllowTool = useCallback((name: string) => {
     if (!name) return false;
     if (name === 'web_search' || name === 'web_fetch') return false;
+    // The read-only sub-agent still spends a nested model loop on the user's
+    // behalf; it is high-risk and must be answered per call, never session-wide.
+    if (name === 'sub_agent') return false;
     return Object.hasOwn(TOOL_RISK, name);
   }, []);
 
@@ -783,12 +898,14 @@ export function ChatPage() {
     the accumulated text is what the bubble shows.
   */
   const subscribeToRun = useCallback(
-    (runId: string, conversationId: string) => {
+    (runId: string, conversationId: string, after = 0) => {
       let buffer = '';
       let reasoningBuffer = '';
       const pendingApprovals = new Map<string, { tool: string; summary: string }>();
 
-      const detach = followRun(runId, {
+      const detach = followRun(
+        runId,
+        {
         onEvent: (event) =>
           dispatchRunEvent(event as unknown as Record<string, unknown> & { type: string }, {
             onDelta: (kind, text) => {
@@ -796,7 +913,7 @@ export function ChatPage() {
               else buffer += text;
               setRunLive({ content: buffer, reasoning: reasoningBuffer });
             },
-            onAssistant: (content, reasoning) => {
+            onAssistant: (content, reasoning, toolCalls) => {
               buffer = content;
               reasoningBuffer = reasoning;
               /*
@@ -811,8 +928,13 @@ export function ChatPage() {
 
                 The local id is optimistic and stable for this render; a reload
                 replaces it with the store's row via `loadConversation`.
+
+                A turn that only requested tools has empty `content` but non-empty
+                `toolCalls`. It must still land in the transcript: its
+                `stats.tool_calls` is what pairs the live tool-result rows with the
+                cards, and what `toRunMessages` sends as history to the next run.
               */
-              if (content.trim().length > 0) {
+              if (content.trim().length > 0 || toolCalls.length > 0) {
                 setMessages((current) => [
                   ...current,
                   {
@@ -822,7 +944,7 @@ export function ChatPage() {
                     content,
                     reasoning: reasoning || '',
                     tool_call_id: null,
-                    stats: {},
+                    stats: toolCalls.length > 0 ? { tool_calls: toolCalls } : {},
                     created_at: Date.now(),
                   } as ChatMessage,
                 ]);
@@ -858,9 +980,16 @@ export function ChatPage() {
                 ...current,
                 {
                   id: `agent-approval-${request.approvalId}`,
+                  conversation_id: conversationId,
                   role: 'assistant',
                   content: '',
+                  reasoning: '',
+                  tool_call_id: null,
                   stats: {
+                    // UI-only approval preview: toRunMessages skips this row so the
+                    // next run never replays the synthetic approval call as a real
+                    // tool call. The persisted assistant row carries the real calls.
+                    approvalPreview: true,
                     tool_calls: [
                       {
                         id: `agent-approval-${request.approvalId}`,
@@ -879,56 +1008,102 @@ export function ChatPage() {
                     ],
                   },
                   created_at: Date.now(),
+                  attachments: [],
                 } as ChatMessage,
               ]);
             },
             onPlanProposed: (plan) => {
               /*
-                Render the plan as its own transcript row.
+                Render the plan as its own transcript row, keyed by the run id so a
+                later `plan_updated` (or a reload of the latest plan) replaces this
+                row instead of adding a second card.
 
                 `role: 'assistant'` with a structured block would need a new message
                 kind the store does not have; a `tool` row is the closest existing
-                shape and renders through the same card path, with the plan JSON in
-                `content` so it survives a reload. The step list is what the user
-                actually approves, so it is stored as data rather than prose.
+                shape and renders through the same card path. The JSON in `content`
+                is rebuilt from the persisted latest plan on reload, with the same
+                stable id and fields as this live row. The step list is what the
+                user actually approves, so it is stored as data rather than prose.
               */
-              setMessages((current) => [
-                ...current,
-                {
-                  id: `agent-plan-${Date.now()}`,
-                  role: 'tool',
-                  content: JSON.stringify({
-                    plan: true,
+              setMessages((current) =>
+                upsertPlanMessage(
+                  current,
+                  {
+                    runId,
                     goal: plan.goal,
                     steps: plan.steps,
-                  }),
-                  created_at: Date.now(),
-                } as ChatMessage,
-              ]);
+                    status: plan.status,
+                    done: plan.done,
+                    total: plan.total,
+                    updatedAt: Date.now(),
+                  },
+                  conversationId,
+                ),
+              );
+            },
+            onPlanUpdated: (plan) => {
+              // Same run id ⇒ same row: progress replaces the proposed plan in
+              // place, keeping the transcript's user/assistant/tool order intact.
+              setMessages((current) =>
+                upsertPlanMessage(
+                  current,
+                  {
+                    runId,
+                    goal: plan.goal,
+                    steps: plan.steps,
+                    status: plan.status,
+                    done: plan.done,
+                    total: plan.total,
+                    updatedAt: Date.now(),
+                  },
+                  conversationId,
+                ),
+              );
             },
             onToolResult: (result) => {
-              // Replace the awaiting card for this call with its outcome, so the
-              // transcript shows one card per call rather than a card plus a result.
+              /*
+                Append/update the paired tool row for this call. A live run used to
+                have no `role: 'tool'` row at all — the old code only searched for an
+                existing row whose content mentioned the call id — so the result was
+                invisible until a reload and absent from the next run's messages.
+                The row uses the same `tool_call_id` + `stats.ok` shape the database
+                reload produces, so the live card and the reloaded card match.
+              */
               setMessages((current) =>
-                current.map((message) =>
-                  message.role === 'tool' &&
-                  message.content.includes(result.callId)
-                    ? ({ ...message, content: result.output } as ChatMessage)
-                    : message,
-                ),
+                upsertToolResultMessage(current, conversationId, {
+                  callId: result.callId,
+                  tool: result.tool,
+                  ok: result.ok,
+                  output: result.output,
+                  artifact: result.artifact,
+                }),
               );
             },
             onToolDenied: (result) => {
+              // A denial is a failed, paired result too (the backend persists the
+              // same row); without it the card would never get its outcome live.
               setMessages((current) =>
-                current.map((message) =>
-                  message.role === 'tool' && message.content.includes(result.callId)
-                    ? ({
-                        ...message,
-                        content: translate('chat.piBlocked'),
-                      } as ChatMessage)
-                    : message,
-                ),
+                upsertToolResultMessage(current, conversationId, {
+                  callId: result.callId,
+                  tool: result.tool,
+                  ok: false,
+                  output: translate('chat.piBlocked'),
+                }),
               );
+            },
+            onGap: () => {
+              // Events were trimmed before our cursor. Tell the user the transcript
+              // may be missing incremental output, but keep handling the retained
+              // approvals and plan updates that follow this frame.
+              toast.error(translate('chat.agentEventsGap'));
+            },
+            onModelLoading: (info) =>
+              setModelLoadNotice({ phase: 'loading', model: info.model }),
+            onModelLoaded: () => {
+              setModelLoadNotice(null);
+              // Residency just created or reused an instance; refresh the list
+              // so the page can see it without a reload.
+              void client.invalidateQueries({ queryKey: chatKeys.instances() });
             },
             onError: (message) => toast.error(localizeBackendError(message)),
             /*
@@ -946,27 +1121,41 @@ export function ChatPage() {
             onEnd: () => {
               setActiveRunId(null);
               setRunLive({ content: '', reasoning: '' });
+              setModelLoadNotice(null);
+              refreshAgentState(conversationId);
             },
           }),
-        onEnd: () => setActiveRunId(null),
+        onEnd: () => {
+          setActiveRunId(null);
+          setRunLive({ content: '', reasoning: '' });
+          setModelLoadNotice(null);
+          refreshAgentState(conversationId);
+        },
         onTransportError: (message) => {
           setActiveRunId(null);
+          setRunLive({ content: '', reasoning: '' });
+          setModelLoadNotice(null);
+          refreshAgentState(conversationId);
           toast.error(localizeBackendError(message));
         },
-      });
+        },
+        { after },
+      );
 
       activeRunDetach.current = detach;
       return detach;
     },
-    [],
+    [client, refreshAgentState],
   );
 
   /*
     **Re-attach to a run this page did not start.**
 
     `subscribeToRun` is cursor-based, so the same call serves "I just started this" and
-    "I reloaded while it was running": the replay starts at `last_seq` and the page
-    catches up without duplicating events it already rendered.
+    "I reloaded while it was running". After a reload the transcript and latest plan
+    already came from the database, so the stream attaches at the summary's
+    `last_seq`: replaying from 0 would duplicate every rendered turn and, once the
+    server has trimmed its 400-event log, produce a spurious gap notice.
 
     Only the newest live run is attached and the previous subscription is detached
     first — one conversation has at most one run (`_running_for_conversation`), so a
@@ -982,7 +1171,7 @@ export function ChatPage() {
         activeRunDetach.current?.();
         setActiveRunId(live.id);
         setRunLive({ content: '', reasoning: '' });
-        subscribeToRun(live.id, conversationId);
+        subscribeToRun(live.id, conversationId, live.last_seq);
       } catch {
         // Re-attaching is a convenience: a failure here must not turn "open a
         // conversation" into an error toast. The run is still visible in history.
@@ -995,11 +1184,22 @@ export function ChatPage() {
   const startProjectRun = useCallback(
     async (conversationId: string, history: ChatMessage[]): Promise<void> => {
       /*
-        A run needs one model source: a running local llama-server instance.
-        2026-12-07：多引擎通道移除后不再有 engine 分支，所以这里是唯一条件。
+        The run targets the conversation's explicit model binding when present.
+        A matching running instance is named only when it really is that model;
+        otherwise `instance_id` is omitted and the backend residency worker loads
+        the bound model on demand. Without a binding the legacy instance-only
+        shape is kept.
       */
-      if (!activeInstance || !toolRoot) {
+      if (!toolRoot) {
         toast.error(translate('chat.newChatNeedsInstance'));
+        return;
+      }
+      const target = selectAgentRunTarget({
+        binding: { model: settings.model, modelKey: settings.modelKey },
+        activeInstance,
+      });
+      if (!target) {
+        toast.error(translate('chat.agentNeedsModel'));
         return;
       }
 
@@ -1007,7 +1207,9 @@ export function ChatPage() {
       try {
         const started = await agentApi.start({
           conversationId,
-          instanceId: activeInstance?.id ?? '',
+          ...(target.instanceId ? { instanceId: target.instanceId } : {}),
+          ...(target.model ? { model: target.model } : {}),
+          ...(target.modelKey ? { modelKey: target.modelKey } : {}),
           root: toolRoot,
           messages: toRunMessages(history),
           params: settings.params,
@@ -1020,6 +1222,21 @@ export function ChatPage() {
               )
             : undefined,
           permissionLevel,
+          /*
+            The same context sources the chat path sends (`streamTurn` above). The
+            server resolves knowledge/memory/skill/thinking injection and the
+            authoritative tool allow-list from these fields plus the conversation
+            record; the client never builds `allowed_tools` itself.
+          */
+          knowledgeBaseIds: settings.knowledgeBaseIds,
+          memory: settings.params.memory === true,
+          memoryScope:
+            typeof settings.params.memory_scope === 'string'
+              ? settings.params.memory_scope
+              : undefined,
+          skillId:
+            typeof settings.params.skill_id === 'string' ? settings.params.skill_id : null,
+          thinking: settings.thinking,
         });
         runId = started.run_id;
       } catch (error) {
@@ -1028,6 +1245,8 @@ export function ChatPage() {
       }
 
       setActiveRunId(runId);
+      setResumableRun(null);
+      void client.invalidateQueries({ queryKey: agentKeys.runs(conversationId) });
 
       /*
         The streamed text accumulates locally and is flushed as one bubble. The
@@ -1039,9 +1258,14 @@ export function ChatPage() {
     },
     [
       activeInstance,
+      client,
+      settings.model,
+      settings.modelKey,
       toolRoot,
+      settings.knowledgeBaseIds,
       settings.params,
       settings.systemPrompt,
+      settings.thinking,
       permissionLevel,
       // The subscriber owns the event mapping; without it in the list this callback
       // keeps a stale one and a second run in the same page session would render
@@ -1049,6 +1273,60 @@ export function ChatPage() {
       subscribeToRun,
     ],
   );
+
+  /** Manually clear the artifact cache after the user confirmed the dialog. */
+  const clearAgentCache = useCallback(async (): Promise<boolean> => {
+    if (clearingCache || cacheClearInFlight.current) return false;
+    cacheClearInFlight.current = true;
+    setClearingCache(true);
+    try {
+      const result = await agentApi.clearCache();
+      toast.success(
+        translate('chat.agentCacheCleared', {
+          count: result.deleted,
+          freed: formatGibibytes(result.freed_bytes),
+        }),
+      );
+      await client.invalidateQueries({ queryKey: agentKeys.cacheStatus() });
+      return true;
+    } catch (error) {
+      toast.error(
+        `${translate('chat.agentCacheClearFailed')}: ${localizeBackendError(
+          error instanceof Error ? error.message : error,
+        )}`,
+      );
+      return false;
+    } finally {
+      cacheClearInFlight.current = false;
+      setClearingCache(false);
+    }
+  }, [clearingCache, client]);
+
+  /**
+   * Resume the latest failed run as a new run and attach through the same
+   * cursor-based subscription every other run uses. No local run id is invented
+   * on failure; the banner simply stays available for a retry.
+   */
+  const resumeRun = useCallback(async () => {
+    if (!resumableRun || resumingRunId !== null || activeRunId !== null) return;
+    const run = resumableRun;
+    setResumingRunId(run.id);
+    try {
+      const resumed = await agentApi.resume(run.id);
+      setResumableRun(null);
+      setModelLoadNotice(null);
+      setActiveRunId(resumed.run_id);
+      setRunLive({ content: '', reasoning: '' });
+      subscribeToRun(resumed.run_id, run.conversation_id);
+      void client.invalidateQueries({ queryKey: agentKeys.runs(run.conversation_id) });
+      void client.invalidateQueries({ queryKey: agentKeys.notifications() });
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+      void client.invalidateQueries({ queryKey: agentKeys.runs(run.conversation_id) });
+    } finally {
+      setResumingRunId(null);
+    }
+  }, [activeRunId, client, resumableRun, resumingRunId, subscribeToRun]);
 
   /*
     Self-reference for the auto-run continuation. `streamTurn` is a `useCallback`
@@ -1080,10 +1358,18 @@ export function ChatPage() {
       attachments: Parameters<typeof run>[0]['attachments'],
       explicitText?: string,
     ) => {
-      // 2026-12-07：唯一的模型来源是本机运行中的实例，所以条件回到只有实例。
+      // Plain chats still need a running local instance. A project (Agent)
+      // conversation may instead rely on its explicit model binding, which the
+      // backend acquires through residency; only "no binding at all" is an error.
       if (!activeInstance) {
-        toast.error(translate('chat.newChatNeedsInstance'));
-        return;
+        const agentContext =
+          Boolean(activeId) && runsAsAgent({ projectId: settings.projectId, toolRoot });
+        if (!agentContext || !agentModelReady) {
+          toast.error(
+            translate(agentContext ? 'chat.agentNeedsModel' : 'chat.newChatNeedsInstance'),
+          );
+          return;
+        }
       }
 
       let conversationId = activeId;
@@ -1149,6 +1435,7 @@ export function ChatPage() {
     [
       activeId,
       activeInstance,
+      agentModelReady,
       createConversation,
       draft,
       messages,
@@ -1509,7 +1796,7 @@ export function ChatPage() {
 
   const composerPills = (
     <ComposerPills
-      disabled={!activeInstance}
+      disabled={!composerModelReady}
       params={settings.params}
       knowledgeBaseIds={settings.knowledgeBaseIds}
       onPatchParams={async (changes) => {
@@ -1654,6 +1941,59 @@ export function ChatPage() {
           AGENTS §4 records the removal so it is not re-proposed. A future external
           agent binary starts from that section, not from this comment.
         */}
+        <AgentCacheBanner
+          status={agentCache.data}
+          clearing={clearingCache}
+          onClear={clearAgentCache}
+        />
+        {resumableRun && !activeRunId ? (
+          <div
+            data-testid="agent-resume-banner"
+            role="region"
+            aria-label={translate('chat.agentResumeButton')}
+            className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface-sunken)] px-3 py-2"
+          >
+            <div className="min-w-[14rem] flex-1">
+              <p className="text-[length:var(--text-xs)] font-medium text-[var(--text)]">
+                {translate('chat.agentResumeTitle')}
+              </p>
+              <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                {translate('chat.agentResumeHint')}
+              </p>
+            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              data-testid="agent-resume-button"
+              loading={resumingRunId === resumableRun.id}
+              disabled={resumingRunId !== null}
+              onClick={() => void resumeRun()}
+            >
+              {resumingRunId === resumableRun.id
+                ? translate('chat.agentResuming')
+                : translate('chat.agentResumeButton')}
+            </Button>
+          </div>
+        ) : null}
+        {modelLoadNotice ? (
+          <div
+            data-testid="agent-model-loading"
+            role="status"
+            aria-live="polite"
+            className="border-b border-[var(--border)] bg-[var(--surface-sunken)] px-3 py-1.5 text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
+          >
+            {translate('chat.agentModelLoading')}
+          </div>
+        ) : null}
+        {agentUsesResidency ? (
+          <div
+            data-testid="agent-model-binding-note"
+            role="status"
+            className="border-b border-[var(--border)] bg-[var(--accent-subtle)] px-3 py-1.5 text-[length:var(--text-2xs)] text-[var(--accent-text)]"
+          >
+            {translate('chat.modelBindingResidencyHint')}
+          </div>
+        ) : null}
         <ChatThread
           messages={messages}
           /*
@@ -1675,6 +2015,8 @@ export function ChatPage() {
           streaming={streaming || activeRunId !== null}
           loading={loadingConversation}
           instance={activeInstance}
+          modelReady={composerModelReady}
+          boundModelLabel={agentModelReady ? settings.model : null}
           reasoningMode={reasoningMode}
           sendKey={config.data?.chat_send_key === 'ctrl-enter' ? 'ctrl-enter' : 'enter'}
           showStats={config.data?.chat_show_stats !== 'never'}
@@ -1773,9 +2115,8 @@ export function ChatPage() {
           }}
           composerRef={composerRef}
           /*
-            语音输入/朗读/连续对话在 2026-12-07 随多引擎一起移除。这里不再传
-            `onToggleDictation` / `onTranscribeAudio` / `onSpeak` / `speaking`，
-            `ChatThread` 也就不会渲染麦克风与朗读键——界面不提供做不到的按钮。
+            语音输入/朗读/实时语音已全部撤下。这里不再传 `onToggleDictation` /
+            `onTranscribeAudio`，`ChatThread` 也不渲染麦克风——界面不提供做不到的按钮。
           */
           /*
             First-run guide: shown only while the backend says it has not been
@@ -1833,8 +2174,13 @@ export function ChatPage() {
         ? createPortal(
             <ChatSidebarList
               activeId={activeId}
+              unreadByConversation={unreadByConversation}
               onSelect={(id) => {
                 clearLaunchTarget();
+                if (id === activeId) {
+                  void markNotificationsRead(id);
+                  return;
+                }
                 setActiveId(id);
               }}
               onNew={() => void createConversation()}

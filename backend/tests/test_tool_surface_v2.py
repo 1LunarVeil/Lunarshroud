@@ -315,7 +315,7 @@ def test_the_ui_risk_mirror_cannot_drift_from_the_backend():
         BACKEND_DIR.parent / "ui" / "src" / "lib" / "ported" / "chatTools.ts"
     ).read_text(encoding="utf-8")
     block = source.split("export const TOOL_RISK", 1)[1].split("});", 1)[0]
-    mirrored = dict(re.findall(r"([a-z_]+):\s*'(normal|write|command)'", block))
+    mirrored = dict(re.findall(r"([a-z_]+):\s*'(normal|write|command|high)'", block))
     assert mirrored, "could not extract TOOL_RISK from chatTools.ts"
 
     for name, risk in mirrored.items():

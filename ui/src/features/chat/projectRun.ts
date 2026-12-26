@@ -1,4 +1,5 @@
-import type { ChatMessage } from '@/lib/api/types';
+import type { AgentArtifactMetadata, ChatMessage, ChatToolCall } from '@/lib/api/types';
+import type { RunMessage } from '@/lib/agent/client';
 
 /**
  * Project-mode agent run: the "Agent workbench" half of the product.
@@ -26,8 +27,14 @@ import type { ChatMessage } from '@/lib/api/types';
 export interface ProjectRunHandlers {
   /** Incremental assistant text (content or reasoning), appended in arrival order. */
   onDelta?: (kind: 'content' | 'reasoning', text: string) => void;
-  /** One completed assistant turn: replaces the streamed buffer. */
-  onAssistant?: (content: string, reasoning: string) => void;
+  /**
+   * One completed assistant turn: replaces the streamed buffer.
+   *
+   * `toolCalls` is the turn's `tool_calls` array (possibly empty). A turn that only
+   * requested tools has empty `content` but non-empty `toolCalls`; the page still
+   * records it so its card can be paired and the next run can replay the history.
+   */
+  onAssistant?: (content: string, reasoning: string, toolCalls: ChatToolCall[]) => void;
   /** A tool the run wants to execute; the page renders an approval card. */
   onApprovalRequested?: (request: {
     approvalId: string;
@@ -36,8 +43,14 @@ export interface ProjectRunHandlers {
     arguments: Record<string, unknown>;
     risk: string;
   }) => void;
-  /** A tool finished, with its already-truncated output. */
-  onToolResult?: (call: { callId: string; tool: string; ok: boolean; output: string }) => void;
+  /** A tool finished, with its already-truncated output and optional cache metadata. */
+  onToolResult?: (call: {
+    callId: string;
+    tool: string;
+    ok: boolean;
+    output: string;
+    artifact?: AgentArtifactMetadata;
+  }) => void;
   /**
    * The model proposed a plan for the user to approve.
    *
@@ -46,7 +59,21 @@ export interface ProjectRunHandlers {
    * JSON out of a transcript row is how "I approved a plan" and "the agent did seven
    * things" drift apart.
    */
-  onPlanProposed?: (plan: { goal: string; steps: string[] }) => void;
+  onPlanProposed?: (plan: {
+    goal: string;
+    steps: string[];
+    status?: string[];
+    done?: number;
+    total?: number;
+  }) => void;
+  /** The same run's plan steps changed state; upsert by run id, do not append twice. */
+  onPlanUpdated?: (plan: {
+    goal: string;
+    steps: string[];
+    status: string[];
+    done: number;
+    total: number;
+  }) => void;
   /** A call was refused by the user or by policy. */
   onToolDenied?: (call: { callId: string; tool: string }) => void;
   /** The run ended. `status` is the loop's terminal status. */
@@ -61,6 +88,25 @@ export interface ProjectRunHandlers {
    * it is information, and the retry may well succeed.
    */
   onRetry?: (info: { attempt: number; delaySeconds: number; reason: string }) => void;
+  /**
+   * Replay from the cursor lost events the server has already trimmed.
+   *
+   * A notice, not a terminal error: the stream continues and retained control
+   * events (approvals, plans) are still delivered after this callback.
+   */
+  onGap?: (info: RunEventGap) => void;
+  /** The run worker is acquiring the bound model through residency. */
+  onModelLoading?: (info: { model: string }) => void;
+  /** The residency worker loaded (or reused) the instance for this run. */
+  onModelLoaded?: (info: { instanceId: string; model: string }) => void;
+}
+
+/** Retention metadata from a synthetic `gap` frame (no `seq`, never moves a cursor). */
+export interface RunEventGap {
+  requestedAfter: number;
+  earliestSeq: number;
+  trimmedBefore: number;
+  lastSeq: number;
 }
 
 /** Events the loop emits that this driver understands. Anything else is ignored. */
@@ -69,6 +115,76 @@ type RunEvent = {
   seq?: number;
   [key: string]: unknown;
 };
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : [];
+}
+
+/** Validate the artifact metadata attached to a `tool_result` event. */
+export function readArtifactMetadata(value: unknown): AgentArtifactMetadata | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.id !== 'string' ||
+    typeof record.run_id !== 'string' ||
+    typeof record.conversation_id !== 'string' ||
+    typeof record.call_id !== 'string' ||
+    typeof record.tool !== 'string' ||
+    typeof record.sha256 !== 'string' ||
+    typeof record.bytes !== 'number' ||
+    !Number.isFinite(record.bytes) ||
+    typeof record.lines !== 'number' ||
+    !Number.isFinite(record.lines) ||
+    typeof record.truncated !== 'boolean' ||
+    typeof record.created_at !== 'string'
+  ) {
+    return undefined;
+  }
+  return {
+    id: record.id,
+    run_id: record.run_id,
+    conversation_id: record.conversation_id,
+    call_id: record.call_id,
+    tool: record.tool,
+    sha256: record.sha256,
+    bytes: record.bytes,
+    lines: record.lines,
+    truncated: record.truncated,
+    created_at: record.created_at,
+  };
+}
+
+/**
+ * Read the `tool_calls` array out of an event or a stored stats record.
+ *
+ * The wire is untyped JSON; a malformed entry is dropped rather than rendered (or
+ * sent back to the model) as a call without an id or function name.
+ */
+function readToolCalls(value: unknown): ChatToolCall[] {
+  if (!Array.isArray(value)) return [];
+  const calls: ChatToolCall[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const fn = record.function;
+    if (!fn || typeof fn !== 'object') continue;
+    const fnRecord = fn as Record<string, unknown>;
+    const id = typeof record.id === 'string' ? record.id : '';
+    const name = typeof fnRecord.name === 'string' ? fnRecord.name : '';
+    if (!id || !name) continue;
+    const rawArguments = fnRecord.arguments;
+    const args =
+      typeof rawArguments === 'string'
+        ? rawArguments
+        : rawArguments === undefined || rawArguments === null
+          ? '{}'
+          : JSON.stringify(rawArguments);
+    calls.push({ id, type: 'function', function: { name, arguments: args } });
+  }
+  return calls;
+}
 
 /**
  * Translate one run event into a handler call.
@@ -93,6 +209,7 @@ export function dispatchRunEvent(event: RunEvent, handlers: ProjectRunHandlers):
       handlers.onAssistant?.(
         typeof event.content === 'string' ? event.content : '',
         typeof event.reasoning === 'string' ? event.reasoning : '',
+        readToolCalls(event.tool_calls),
       );
       return;
     }
@@ -130,18 +247,63 @@ export function dispatchRunEvent(event: RunEvent, handlers: ProjectRunHandlers):
         handlers.onError?.('plan event without steps');
         return;
       }
+      const status = Array.isArray(event.status) ? stringList(event.status) : undefined;
+      const done =
+        typeof event.done === 'number' && Number.isFinite(event.done) ? event.done : undefined;
+      const total =
+        typeof event.total === 'number' && Number.isFinite(event.total) ? event.total : undefined;
       handlers.onPlanProposed?.({
         goal: typeof event.goal === 'string' ? event.goal : '',
         steps,
+        ...(status ? { status } : {}),
+        ...(done !== undefined ? { done } : {}),
+        ...(total !== undefined ? { total } : {}),
+      });
+      return;
+    }
+    case 'plan_updated': {
+      const steps = stringList(event.steps);
+      if (steps.length === 0) {
+        handlers.onError?.('plan event without steps');
+        return;
+      }
+      const status = stringList(event.status);
+      handlers.onPlanUpdated?.({
+        goal: typeof event.goal === 'string' ? event.goal : '',
+        steps,
+        status,
+        done:
+          typeof event.done === 'number' && Number.isFinite(event.done)
+            ? event.done
+            : status.filter((item) => item === 'done').length,
+        total:
+          typeof event.total === 'number' && Number.isFinite(event.total)
+            ? event.total
+            : steps.length,
       });
       return;
     }
     case 'tool_result': {
+      const artifact = readArtifactMetadata(event.artifact);
       handlers.onToolResult?.({
         callId: typeof event.call_id === 'string' ? event.call_id : '',
         tool: typeof event.tool === 'string' ? event.tool : '',
         ok: event.ok === true,
         output: typeof event.output === 'string' ? event.output : '',
+        ...(artifact ? { artifact } : {}),
+      });
+      return;
+    }
+    case 'model_loading': {
+      handlers.onModelLoading?.({
+        model: typeof event.model === 'string' ? event.model : '',
+      });
+      return;
+    }
+    case 'model_loaded': {
+      handlers.onModelLoaded?.({
+        instanceId: typeof event.instance_id === 'string' ? event.instance_id : '',
+        model: typeof event.model === 'string' ? event.model : '',
       });
       return;
     }
@@ -166,6 +328,15 @@ export function dispatchRunEvent(event: RunEvent, handlers: ProjectRunHandlers):
       });
       return;
     }
+    case 'gap': {
+      handlers.onGap?.({
+        requestedAfter: typeof event.requested_after === 'number' ? event.requested_after : 0,
+        earliestSeq: typeof event.earliest_seq === 'number' ? event.earliest_seq : 0,
+        trimmedBefore: typeof event.trimmed_before === 'number' ? event.trimmed_before : 0,
+        lastSeq: typeof event.last_seq === 'number' ? event.last_seq : 0,
+      });
+      return;
+    }
     default:
       // `turn_started`, `tool_call`, `tool_started`, `done`, `cancelled` and any
       // future type: the page has no separate rendering for them.
@@ -176,25 +347,182 @@ export function dispatchRunEvent(event: RunEvent, handlers: ProjectRunHandlers):
 /**
  * Build the message list a run expects.
  *
- * The loop takes `{role, content}` objects and re-attaches the system prompt itself,
+ * The loop takes OpenAI-shaped messages and re-attaches the system prompt itself,
  * so the conversation's own prompt is passed separately (see `agentApi.start`).
- * Anything else in a stored message — stats, attachments, ids — is not part of the
- * model-facing transcript and is dropped here rather than forwarded as noise.
+ *
+ * **Tool history is part of the transcript.** An assistant row's persisted
+ * `stats.tool_calls` is forwarded as `tool_calls`, and a `role: 'tool'` row is
+ * forwarded with its `tool_call_id` only when that id was announced by an earlier
+ * assistant turn and has not already been answered (first result wins). UI-only
+ * rows are skipped: plan cards (role `tool` without a `tool_call_id`), orphan or
+ * mismatched results, duplicate results, and empty text turns. An assistant turn
+ * with empty content but non-empty `tool_calls` is kept — it is the request that
+ * the paired tool result answers.
  */
 export function toRunMessages(
   messages: readonly ChatMessage[],
-): Array<{ role: 'user' | 'assistant'; content: string }> {
-  return messages
-    .filter(
-      (message): message is ChatMessage & { role: 'user' | 'assistant' } =>
-        message.role === 'user' || message.role === 'assistant',
-    )
-    .map((message) => ({
-      role: message.role,
-      // `content` is `string | unknown` on the wire; the model-facing form is text.
-      content: typeof message.content === 'string' ? message.content : '',
-    }))
-    .filter((message) => message.content.trim().length > 0);
+): RunMessage[] {
+  const result: RunMessage[] = [];
+  // Call ids announced by an earlier assistant turn. A tool result only pairs when
+  // its id is in here, so an orphan result can never be sent ahead of its call.
+  const announced = new Set<string>();
+  // Call ids that already have a result in the output; duplicate results for the
+  // same call are dropped (first one wins).
+  const answered = new Set<string>();
+
+  for (const message of messages) {
+    if (message.role === 'user') {
+      const content = typeof message.content === 'string' ? message.content : '';
+      if (content.trim().length > 0) result.push({ role: 'user', content });
+      continue;
+    }
+    if (message.role === 'assistant') {
+      // Approval preview rows are UI-only: their synthetic `agent-approval-*` call
+      // only renders the Approve/Deny card. The real assistant turn (with the
+      // actual tool calls) and the paired tool result are persisted separately.
+      if (message.stats?.approvalPreview === true) continue;
+      const content = typeof message.content === 'string' ? message.content : '';
+      const toolCalls = readToolCalls(message.stats?.tool_calls);
+      if (toolCalls.length > 0) {
+        for (const call of toolCalls) announced.add(call.id);
+        result.push({ role: 'assistant', content, tool_calls: toolCalls });
+      } else if (content.trim().length > 0) {
+        result.push({ role: 'assistant', content });
+      }
+      continue;
+    }
+    if (message.role === 'tool') {
+      const callId = typeof message.tool_call_id === 'string' ? message.tool_call_id : '';
+      // Plan cards and other UI-only tool rows have no call id; orphan results have
+      // a call id no earlier assistant announced; duplicates are already answered.
+      if (!callId || !announced.has(callId) || answered.has(callId)) continue;
+      answered.add(callId);
+      result.push({
+        role: 'tool',
+        content: typeof message.content === 'string' ? message.content : '',
+        tool_call_id: callId,
+      });
+      continue;
+    }
+    // `system` and unknown roles are not part of this model-facing list: the
+    // conversation's prompt is passed separately as `system_prompt`.
+  }
+  return result;
+}
+
+/**
+ * Append or update the paired `role: 'tool'` row for one call id.
+ *
+ * Live runs used to have no such row at all (only a search for an existing row
+ * whose content contained the call id), so the transcript before a reload could
+ * never pair the result and the next run had no tool history. This writes the
+ * same shape a reload reads from the database: `tool_call_id`, the output as
+ * `content`, and `stats.ok`. A failed or denied call is represented the same way
+ * with `ok: false`. Re-reporting the same call updates the row in place.
+ */
+export function upsertToolResultMessage(
+  messages: readonly ChatMessage[],
+  conversationId: string,
+  result: {
+    callId: string;
+    tool?: string;
+    ok: boolean;
+    output: string;
+    artifact?: AgentArtifactMetadata;
+  },
+): ChatMessage[] {
+  const callId = typeof result.callId === 'string' ? result.callId : '';
+  const output = typeof result.output === 'string' ? result.output : '';
+  let found = false;
+  const updated = messages.map((message) => {
+    if (callId && message.role === 'tool' && message.tool_call_id === callId) {
+      found = true;
+      const stats = { ...message.stats, ok: result.ok };
+      if (result.artifact) stats.artifact = result.artifact;
+      else delete stats.artifact;
+      return {
+        ...message,
+        content: output,
+        stats,
+      } as ChatMessage;
+    }
+    return message;
+  });
+  if (found) return updated;
+  return [
+    ...messages,
+    {
+      id: callId ? `agent-tool-${callId}` : `agent-tool-${Date.now()}-${messages.length}`,
+      conversation_id: conversationId,
+      role: 'tool',
+      content: output,
+      reasoning: '',
+      tool_call_id: callId || null,
+      stats: { ok: result.ok, ...(result.artifact ? { artifact: result.artifact } : {}) },
+      created_at: Date.now(),
+      attachments: [],
+    } as ChatMessage,
+  ];
+}
+
+export interface PlanRowInput {
+  runId: string;
+  goal: string;
+  steps: readonly string[];
+  status?: readonly string[];
+  done?: number;
+  total?: number;
+  updatedAt?: number;
+}
+
+/**
+ * Render a plan (live `plan_proposed`/`plan_updated`, or the latest plan loaded
+ * from the conversation route) as the single stable transcript row per run.
+ *
+ * The row is `role: 'tool'` with no `tool_call_id`, so `ChatThread` renders it via
+ * the orphan-tool path and `toRunMessages` skips it. The JSON body is identical
+ * for live updates and reloads: `{plan, goal, steps, status, done, total, runId}`.
+ */
+export function upsertPlanMessage(
+  messages: readonly ChatMessage[],
+  plan: PlanRowInput,
+  conversationId: string,
+): ChatMessage[] {
+  const steps = stringList(plan.steps);
+  const rawStatus = stringList(plan.status);
+  // Keep status aligned with steps: a first proposal may omit it, in which case
+  // every step starts pending.
+  const status = steps.map((_step, index) => rawStatus[index] ?? 'pending');
+  const done =
+    typeof plan.done === 'number' && Number.isFinite(plan.done)
+      ? plan.done
+      : status.filter((item) => item === 'done').length;
+  const total =
+    typeof plan.total === 'number' && Number.isFinite(plan.total) ? plan.total : steps.length;
+  const id = `agent-plan-${plan.runId}`;
+  const content = JSON.stringify({
+    plan: true,
+    goal: typeof plan.goal === 'string' ? plan.goal : '',
+    steps,
+    status,
+    done,
+    total,
+    runId: plan.runId,
+  });
+  const row: ChatMessage = {
+    id,
+    conversation_id: conversationId,
+    role: 'tool',
+    content,
+    reasoning: '',
+    tool_call_id: null,
+    stats: {},
+    created_at: typeof plan.updatedAt === 'number' ? plan.updatedAt : Date.now(),
+    attachments: [],
+  };
+  const index = messages.findIndex((message) => message.id === id);
+  if (index === -1) return [...messages, row];
+  return messages.map((message, current) => (current === index ? row : message));
 }
 
 /**
@@ -209,4 +537,41 @@ export function runsAsAgent(settings: { projectId: string | null; toolRoot: stri
   // so there is nothing for the workbench loop to do that the chat loop cannot. That
   // is the documented meaning of `working_folder: null`.
   return Boolean(settings.projectId) && Boolean(settings.toolRoot);
+}
+
+/**
+ * The newest run when it is a resumable failed run.
+ *
+ * Only the latest run can be resumed: a newer done/cancelled/running run means
+ * the conversation moved on. A failed run that already has a successor
+ * (`restarted_from === candidate.id`) is history, not an offer — resuming it
+ * again would duplicate the work. The backend still validates every rule; this
+ * only decides whether the UI offers the button.
+ */
+export interface ResumableRunLike {
+  id: string;
+  status: string;
+  started_at?: number;
+  restarted_from?: string | null;
+}
+
+export function findResumableRun<T extends ResumableRunLike>(
+  runs: readonly T[],
+): T | null {
+  if (runs.length === 0) return null;
+  let latest = runs[0]!;
+  for (const run of runs) {
+    const at = typeof run.started_at === 'number' && Number.isFinite(run.started_at)
+      ? run.started_at
+      : 0;
+    const latestAt = typeof latest.started_at === 'number' && Number.isFinite(latest.started_at)
+      ? latest.started_at
+      : 0;
+    if (at > latestAt) latest = run;
+  }
+  if (latest.status !== 'failed') return null;
+  if (runs.some((run) => run.id !== latest.id && run.restarted_from === latest.id)) {
+    return null;
+  }
+  return latest;
 }

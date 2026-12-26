@@ -57,10 +57,18 @@ type McpType = 'stdio' | 'sse' | 'streamableHttp';
 // Pills
 // ---------------------------------------------------------------------------
 
-/** Risk class → pill colour: normal neutral, write warning, command danger. */
+/** Risk class → pill colour: normal neutral, write warning, command/high danger. */
 function RiskPill({ risk }: { risk: ToolRisk }) {
   return (
-    <Badge tone={risk === 'write' ? 'warning' : risk === 'command' ? 'danger' : 'neutral'}>
+    <Badge
+      tone={
+        risk === 'write'
+          ? 'warning'
+          : risk === 'command' || risk === 'high'
+            ? 'danger'
+            : 'neutral'
+      }
+    >
       {translate(`tools.risk.${risk}`)}
     </Badge>
   );

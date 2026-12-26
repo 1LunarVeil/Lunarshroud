@@ -160,6 +160,7 @@ def test_every_declared_tool_can_be_previewed(tmp_path):
     root.mkdir()
     placeholders: dict[str, dict[str, Any]] = {
         "plan_write": {"steps": ["step one"]},
+        "sub_agent": {"task": "placeholder investigation"},
         "sequential_thinking": {"thought": "placeholder"},
         "memory_add_note": {"text": "placeholder"},
         "memory_remove_note": {"index": 1},
@@ -1313,10 +1314,12 @@ def test_cancelling_a_run_reaches_the_running_command(project: Path):
         cwd=None,
         cancel=None,
         *,
+        deadline=None,
         confined=True,
         program_confined=None,
     ):
         seen["cancel"] = cancel
+        seen["deadline"] = deadline
         seen["program_confined"] = program_confined
         return {"exit_code": 0, "stdout": "", "stderr": "", "cancelled": False}
 
@@ -2015,3 +2018,80 @@ def test_the_loop_passes_the_keyword_request_reply_actually_accepts():
         "the retry wrapper does not forward to request_reply; the loop would call "
         "nothing"
     )
+
+
+# ---------------------------------------------------------------------------
+# Usage reaches the persisted stats
+# ---------------------------------------------------------------------------
+
+
+def test_an_agent_run_records_usage_on_the_assistant_turn(project: Path):
+    """`usage_stats.summarize` reads `messages.stats_json`; the loop used to drop it.
+
+    The keys are the ones the summariser reads (`prompt_tokens` /
+    `completion_tokens` / `total_tokens`, plus `predicted_per_second` when timings
+    exist), so a run's tokens were invisible on the usage page while the identical
+    request counted for chat.
+    """
+    from core import agent_progress, agent_state
+
+    recorded: list[dict] = []
+
+    class _RecordingState(agent_state.RunState):
+        def record(self, *turns, role: str, content: str, **kwargs):  # noqa: ANN001
+            recorded.append({"role": role, "stats": kwargs.get("stats")})
+            return super().record(*turns, role=role, content=content, **kwargs)
+
+    model_reply = reply(content="hi")
+    model_reply["usage"] = {
+        "prompt_tokens": 11,
+        "completion_tokens": 7,
+        "total_tokens": 18,
+        "predicted_per_second": 42.5,
+    }
+
+    state = _RecordingState(
+        id="run-usage",
+        conversation_id="c",
+        instance_id="i",
+        root=str(project),
+        transcript=[agent_transcript.user_turn("hi")],
+        params={},
+    )
+    agent_progress.RunProgress(state, FakeModel([model_reply])).take_turn()
+
+    assistant_rows = [row for row in recorded if row["role"] == "assistant"]
+    assert assistant_rows, "the assistant turn was never recorded"
+    assert assistant_rows[0]["stats"] == {
+        "prompt_tokens": 11,
+        "completion_tokens": 7,
+        "total_tokens": 18,
+        "predicted_per_second": 42.5,
+    }
+
+
+def test_request_reply_forwards_the_usage_it_was_given(monkeypatch):
+    """`chat_collect` already measures usage; `request_reply` used to drop it."""
+    from core import agent_turn, chat_proxy
+
+    monkeypatch.setattr(chat_proxy, "normalize_chat_payload", lambda body: body)
+
+    async def fake_collect(instance, validated, on_delta=None):  # noqa: ANN001
+        return {
+            "content": "x",
+            "reasoning": "",
+            "tool_calls": [],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            "finish_reason": "stop",
+        }
+
+    monkeypatch.setattr(agent_turn, "_collect_within_context", fake_collect)
+
+    out = agent_turn.request_reply(
+        "ignored",
+        [agent_transcript.user_turn("hi")],
+        {},
+        instance=object(),
+    )
+
+    assert out["usage"] == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}

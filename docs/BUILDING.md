@@ -33,7 +33,7 @@ Set-Location ..\src-tauri
 #     两次带 /Brepro 的构建在源码未变时得到同一个哈希 7eae1d96…。
 #     **只设 SOURCE_DATE_EPOCH 不管用。**
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo-registry -C link-arg=/Brepro"
-cargo tauri build --ci -- --locked
+cargo tauri build --ci --no-bundle -- --locked
 ```
 
 PyInstaller writes an **onedir** backend to `backend/dist/backend/`: `backend.exe`
@@ -48,12 +48,12 @@ Earlier claims that `SOURCE_DATE_EPOCH` alone made the launcher reproducible
 were wrong — the PE timestamp kept tracking the wall clock, which is exactly the
 kind of claim that only a second build disproves.
 The 2026-10-18 onedir backend also reproduced `08C8FAFC…` across two builds.
-(An NSIS installer was also measured at one point; that channel has since been
-removed — see `AGENTS.md` §4 — so it is no longer built or verified.)
+(An NSIS installer was also measured at one point; that channel was removed on
+2026-11-05, so it is no longer built or verified.)
 
 Release builds require the `backend/dist/backend/` directory (`backend.exe` plus its `_internal/` runtime). `src-tauri/build.rs` stages the whole directory beside the compiled launcher and aborts a release build when it is absent; never copy a previously built backend across source revisions, and never copy only the exe. The sidecar is **onedir** so startup does not extract to `%TEMP%` — see `backend/backend.spec` for the rationale (a redirectable or read-only temp directory makes a onefile bootloader hang with no usable error).
 
-Before publishing, byte-scan the built launcher and backend sidecar for builder identity (user names, `C:\Users` paths, local directories). The remap above covers the known source of such strings; the scan is the verification.
+`tools/package_portable.py` byte-scans every staged file (launcher, backend executable, `_internal` runtime and docs) for builder identity (user home paths, `C:\Users` profile paths, workspace path and workspace name) before creating the zip and refuses to publish on a hit. The remap above covers the known source of such strings; this scan is the automated verification.
 
 For reproducible review, build from a clean checkout, retain the source commit/tag and `Cargo.lock`, capture tool versions, and publish SHA-256 checksums. Python runtime and dev dependencies are hash-locked (`backend/requirements.lock` / `requirements-dev.lock`) and CI plus `setup.ps1` install with `--require-hashes`; when a pin changes, regenerate both the `.txt` and the corresponding lock (see the lock header for the exact commands).
 
@@ -82,6 +82,23 @@ symptom is that a newly added backend module is missing from the shipped exe —
 valid onedir runtime. Measured 2026-11-26: `backend.exe` in `backend/dist/` was nine
 minutes older than the source it was supposed to contain.
 
+## Portable smoke without remote debugging
+
+For a repeatable non-GUI smoke of an extracted portable zip, run:
+
+```powershell
+python tools\verify_portable_smoke.py --zip release\LunarShroud-2.3.1-portable-x64.zip --output tmp\portable-smoke
+```
+
+The script validates the archive and executable hashes, extracts into an isolated
+temporary directory, starts the packaged launcher with isolated
+`APPDATA`/`LOCALAPPDATA`/`TEMP`/`TMP`, waits for the backend-ready log line, checks
+the listener is loopback-only and unauthenticated `/api/system/health` is 401,
+requires the launcher boot log to show a visible main window, posts native
+`WM_CLOSE`, and verifies the launcher, backend and port are gone. It uses no CDP
+or remote-debugging port; interactive GUI/model acceptance remains a separate
+manual or CUA checklist.
+
 ## Running the browser gate locally
 
 The gate is what CI runs; run it the same way or it will report failures that
@@ -99,21 +116,22 @@ LUNARSHROUD_ALLOW_INSECURE_DEV=1 LUNARSHROUD_LAUNCHER_PORT=17520 \
 node node_modules/playwright-core/cli.js install chromium
 
 # 3. the gate
-npm run test:browser          # core paths, axe accessibility, first paint
-npm run test:browser:diagnose # same boot probe, dumps console/DOM on failure
+npm run test:browser        # full browser gate; workers:1, fullyParallel:false (shared backend state)
+npm run test:browser:core   # playwright test --grep @core — the fast subset
 ```
 
 Two things that produce **false reds** if skipped:
 
 - `LUNARSHROUD_LAUNCHER_PORT` must equal the port the tests use.
   `trusted_origins()` derives the WebSocket allow-list from the *configured*
-  port (AGENTS §2.7), so a mismatch returns HTTP 200 for REST but
-  `403 Forbidden` for every WebSocket handshake.
+  port, so a mismatch returns HTTP 200 for REST but `403 Forbidden` for every
+  WebSocket handshake.
 - Use `tools/dev_backend.py`, not `python -m uvicorn`: it points `DATA_DIR` at
   a temp directory, so the suite cannot rewrite your real chats/history.
 
-`LUNARSHROUD_BROWSER_CHANNEL=msedge` runs against the installed Edge instead of
-the bundled Chromium, which is useful for checking WebView-adjacent behaviour.
+`ui/playwright.config.ts` pins a single `chromium` project and reads only
+`LUNARSHROUD_TEST_URL`. There is no browser-channel switch: to run against the
+installed Edge you currently have to edit that `projects` entry yourself.
 
 ### Branches your machine cannot reach
 

@@ -2,7 +2,371 @@
 
 Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) structure.
 
-## [Unreleased]
+## [2.3.1] - Unreleased
+
+### Removed — all voice features withdrawn from 2.3.1 before release
+
+* **Speech is not part of 2.3.1.** Native TTS synthesis and voice cloning, reply
+  read-aloud, the sidebar Voice page and Speech settings tab, realtime voice
+  conversation and the `/ws/realtime` proxy are all removed from this release. The
+  management backend mounts no `/api/voice/*` routes and the local API gateway
+  mounts no speech synthesis endpoint. Earlier unreleased notes that described
+  those features have been removed together with their implementation.
+* Configuration keys `tts_model_path`, `tts_mmproj_path`, `tts_lang`, `tts_speed`
+  and `tts_voice`, the `voiceApi` client surface and all speech `voice.*` interface
+  strings are gone. External voice engines (third-party STT/TTS processes) remain
+  unsupported, as since 2026-12-07.
+* A llama.cpp build directory that has speech capability on its own still reports
+  `speech` in its package capabilities; because the launcher does not drive it, its
+  interface status is reported as `registered` (recognized, not connected) and no
+  TTS model gaps are added to the `model` bucket. Model-library badges may still
+  show `is_tts_model` from GGUF metadata.
+
+### Fixed — default runtime preference response and merge semantics
+
+* `/api/runtimes/preferences` returns `{schema_version, defaults}` and the UI now
+  reads `defaults.gguf` (previously it read a non-existent `preferences` wrapper,
+  so "set as default" never reflected and General fell back to the first profile).
+  `PUT /api/runtimes/preferences` now merges its `defaults` patch into existing
+  preferences instead of replacing the whole map, so setting `gguf` no longer
+  wipes `embedding`/`rerank`/`llm`; explicit `null` or `""` removes a key. Removing
+  a runtime still clears every preference key pointing at it.
+
+### Fixed — composer keeps its local state across layout changes
+
+* The chat composer used to move between two JSX positions (inside the home
+  scroller vs. docked below it) when sending the first message or switching
+  loading state. React unmounted and remounted it, losing selected attachments
+  and closing open pill panels. It now has a single React mount position and
+  only changes CSS classes for home-centering, bottom dock or top dock.
+
+### Fixed — portable instructions, freshness gates and CI/release checks
+
+* The portable archive's `使用说明.txt` now correctly says data lives in the
+  package-root `data/` folder (due to `portable.txt`), uses current settings names
+  (「设置 → 常规」「设置 → 系统与引擎」「模型库」), warns to back up `data/` before
+  deleting the folder on uninstall, and describes web search accurately (default
+  on, Wikipedia provider, per-call approval).
+* Portable packaging now also verifies that `LunarShroud.exe` is newer than both
+  `ui/dist/index.html` and the newest `ui/src` file, and byte-scans all staged
+  files for builder identity (home path, workspace path/name) before creating the zip.
+* Both CI and Release workflows now run frontend `npm run lint`; Release also runs
+  an extracted portable smoke test (`tools/verify_portable_smoke.py`) and states
+  accurately that release artifacts are unsigned and that the full browser gate
+  runs in pre-tag CI. CI runs packaging freshness contracts after PyInstaller so
+  they do not silently skip, and backend runtime-family/device tests run against
+  synthetic fixtures instead of skipping when `study/` builds are absent.
+
+### Added — legacy knowledge indexes point to a full rebuild (2.3.1)
+
+* Knowledge base details now report how many unlabelled chunks begin a line with
+  an article marker. When that count is non-zero, the Knowledge page shows a
+  read-only hint that the index predates article-label inheritance and offers
+  **Rebuild all** (with the existing confirmation) to re-extract the old
+  documents. Nothing is rewritten or scheduled automatically; normal text and
+  inline article citations are not flagged. The page also exposes the existing
+  API-backed **Rebuild all** action beside **Update index**.
+
+### Fixed — auto-assigned instance ports retry only bind races (2.3.1)
+
+* When an auto-assigned port is taken after the launcher's free-port probe and
+  before llama-server binds, startup now retries the next unreserved port within
+  the configured range instead of failing. Explicit ports still fail fast with
+  the `host:port` error, non-bind failures are not retried, and a stop request
+  or a range exhaustion ends the retry loop cleanly. Only the final instance is
+  recorded in launch history.
+
+### Added — Agent runs continue, delegate read-only work and keep full logs (2.3.1)
+
+* **Background notifications without duplicates.** Finished, failed and cancelled
+  runs leave one durable notification per run; pending approvals appear while they
+  are live and disappear once resolved, timed out or cancelled. The feed carries a
+  cursor and read state, survives a backend restart, and the chat sidebar marks
+  unread conversations until they are opened. A process-wide cap refuses a third
+  simultaneous run with a readable busy response; each conversation still allows
+  one run at a time.
+* **Resume a failed run and bind the model explicitly.** A failed run can be
+  continued from its saved transcript with a fresh budget; the old run stays
+  readable and unchanged, and a run can be resumed at most once. Project runs can
+  start with a bound model instead of a running instance: the worker asks model
+  residency to reuse or load that model and holds it for the run, while a zero
+  on-demand limit or a load failure produces a clear failure rather than a ghost
+  running record. The inspector saves the chosen model with the conversation, and
+  the UI offers "continue" only when the latest run is resumable.
+* **Serial, read-only sub-agents.** A new `sub_agent` tool lets the main model hand
+  one self-contained investigation to a child. The child can only read files,
+  search and read memory/knowledge; it cannot write, run commands, reach the
+  network, use MCP/packs or spawn another child. Only one child runs at a time,
+  it has its own smaller turn/tool/wall-clock budgets, and only its final answer
+  is returned to the parent's log for the parent model to integrate — there is no
+  second persisted transcript. The call is high risk and asks at the request and
+  delegate levels.
+* **Agent cache and full tool output.** A separate agent cache under the data
+  directory keeps the full output of long commands and truncated text results as
+  opaque artifacts, with an independent 3 GiB quota and a 2.5 GiB warning. Storage
+  is bounded and partial when necessary (`truncated` says so); quota pressure
+  never deletes existing files. Reaching 2.5 GiB shows a persistent warning with
+  an explicit clear-cache action, and tool rows can open the stored output on
+  demand. Only explicit deletion removes artifacts; conversation history is never
+  pruned automatically.
+
+### Added — project Agent runs keep their context, tools and plans (2.3.1)
+
+Project conversations run on the server-side Agent loop, and that loop now gets
+the same context and tool authority as chat instead of assembling its own request:
+
+* **Context and policy parity.** Bound knowledge bases, memory, the active skill,
+  the global prompt and the conversation prompt reach the run in the same order as
+  plain chat; the three-state thinking control becomes
+  `chat_template_kwargs.enable_thinking`. The server resolves the conversation's
+  tool selection, MCP bindings, web-search switch and skill allow-list from stored
+  records and enforces them on both declarations and dispatch. An empty tool list
+  exposes no tools, and web search still asks on every call.
+* **Durable tool history.** Assistant rows persist their `tool_calls`, and tool
+  results persist their `tool_call_id` and success flag. Reloading reconstructs the
+  tool cards, and the next run sends the paired call/result history back to the
+  model. Missing or duplicated model call ids are normalised once before either
+  half is written; oversized output keeps the configured character cap.
+* **Reconnect without silent loss.** The retained event window evicts streaming
+  fragments first and keeps plans and pending approvals while a run is alive.
+  Reconnecting from a cursor behind the evicted window gets an explicit gap notice
+  and still receives the surviving control events; refresh resumes from the
+  authoritative last sequence. A stream that exhausts its retries now reports a
+  visible transport error.
+* **Budgets that actually bound the run.** The 900 s wall clock now reaches
+  approval waits and command execution (the effective command timeout is the
+  smaller of 300 s and the time left; expiry kills the process tree). Repeated
+  identical calls are counted across turns for the whole run, and failures record
+  paired refusals for every call the assistant declared.
+* **Durable run records and plans.** Runs write an additive `agent_runs` row with
+  status, timestamps and the latest schema-versioned plan.
+  `GET /api/agent/runs/{id}` falls back to that record after a restart,
+  `GET /api/agent/conversations/{id}/plan` returns the latest plan, and deleting a
+  conversation cascades to its runs. `plan_write` accepts 1-based
+  `completed_steps`, emits plan progress events, and persists each update.
+
+### Added — the gateway speaks Responses and Messages, streaming included (2.3.1)
+
+The local API server is a model provider, so the protocols clients actually use now
+exist next to `/v1/chat/completions`:
+
+* `POST /v1/responses` (OpenAI Responses) and `POST /v1/messages` (Anthropic) are
+  converted into the same chat completion as every other request, so context fitting,
+  the field whitelist and tool-call merging apply identically. `stream: true` emits
+  each protocol's **native** event vocabulary — `response.created` /
+  `response.output_text.delta` / `response.completed` (`response.incomplete` when the
+  budget ran out), and the full `message_start` … `message_stop` lifecycle.
+* `POST /v1/embeddings` forwards to an embedding instance.
+* Three token-count routes (`/v1/chat/completions/input_tokens`,
+  `/v1/responses/input_tokens`, `/v1/messages/count_tokens`) measure against the
+  instance's own tokenizer.
+
+Verified against the real gateway with the official SDKs, streaming and not. Two
+defects were found that way and are fixed: a reasoning model whose `content` is empty
+(its budget went to `reasoning_content`, `finish_reason: length`) returned a blank
+answer on both protocols, and streamed replies reported `usage: 0` because the usage
+chunk arrives *after* the finish chunk.
+
+### Added — developer mode completes its debug surface (2.3.1)
+
+Developer mode already showed `/props` facts, `/slots` and loaded LoRA scales.
+It now also covers the remaining P1 controls, still default-off and gated by
+`developer_mode` (only `/api/developer/status` stays readable while off):
+
+* **Prometheus metrics.** Toggle `--metrics` for a running instance from
+  Developer tools. The flag is a launch argument, so the switch restarts the
+  instance through `ProcessManager` after validation; the scrape URL is shown
+  only when the running argv actually contains `--metrics`.
+* **LoRA management.** `--lora` and `--lora-scaled` are launch parameters. The
+  panel lists loaded adapters and edits scales at runtime (`POST /lora-adapters`);
+  adding or removing an adapter file updates the launch list and restarts the
+  instance, because upstream's runtime endpoint only changes scales.
+* **Safe launch overrides.** `POST /api/developer/instance/{id}/launch` restarts
+  an instance with schema-known overrides (`metrics`, LoRA lists, `extra_args`,
+  other parameters). The merged parameters go through `param_builder` and
+  `_validate_start` **before** the old process is stopped, so a bad override
+  leaves it running and launcher-managed flags remain protected. Developer tools
+  shows the redacted command and edits the argv tail (`extra_args`).
+* **Recent request capture.** While developer mode is on, the gateway and Chat
+  (including project Agent runs) keep at most 50 redacted request bodies (32 KB
+  per body, larger payloads become a preview) at `GET /api/developer/requests`,
+  with a clear action. Credential-looking keys and Bearer/secret-shaped strings
+  are replaced; the existing metadata-only `/api/api-server/logs` is unchanged.
+
+### Added — models load on demand, with LRU eviction and idle unload (2.3.1)
+
+A client can now name a model that is on disk but not running: the gateway loads it,
+waits for readiness, and answers. llama.cpp's router does this by owning the process;
+the launcher does it with its own `ProcessManager`, so 1 instance = 1 model = 1 port
+stays true everywhere else.
+
+Three limits replace what the router's flags do: `resident_max` (how many chat models
+stay loaded; the least recently used is unloaded past it), `resident_idle_seconds`
+(an idle on-demand model is unloaded to free VRAM) and
+`resident_vram_headroom_gib` (a load that cannot fit is refused with a readable 503
+**before** anything is spawned, instead of OOM-ing after startup). Only instances the
+launcher started on demand are ever stopped — a model you started by hand is reused
+but never unloaded behind your back.
+
+Measured on a real model: 0 instances → first request answered in 5.2 s;
+`resident_max=1` → a third distinct model evicted the others; a 5 s idle window let
+the reaper unload it. The picker runs off the event loop, so a long load no longer
+freezes the management API.
+
+### Fixed — the wallpaper's rounded corner was a covering mask (2.3.1)
+
+**The rounded corner was painted on top of the wallpaper instead of clipping it.**
+The picture was a fixed `body::before` filling the viewport, with the content pane
+tinting over it at 34% — so outside the pane's arc the *picture* still showed, and the
+curve read as a mask laid on the wallpaper. The reference
+(`study/unsloth界面设计/桌面1.png`) has **page ground** outside the arc: measured, its
+sidebar is pure white, the content pane starts at a hard vertical boundary, and the
+top-left corner curves in about 12 px. The picture is now `.page-wallpaper`, an
+absolutely positioned layer *inside* `<main>`, clipped by the pane's own
+`overflow-hidden` and `border-radius`; the body and shell stay opaque.
+
+The fade was also a covering gradient (`--wallpaper-gradient-*` held a 58%
+`--surface` wash composited over the image), which desaturates the whole picture —
+a film, not a fade. It is now carried entirely by `--wallpaper-mask`, which fades the
+image's own alpha into the page ground, and those two gradient tokens are `none`.
+
+Both are pinned: `scheduled-and-projects.spec.ts` asserts the layer is inside the
+pane and clipped by it, `wallpaper.test.ts` asserts no covering gradient returns.
+
+### Fixed — agent runs now record their token usage (2.3.1)
+
+`chat_collect` already measured it and `usage_stats` already read it from
+`messages.stats_json`; the agent loop dropped it on the way, so a run's tokens were
+invisible on the usage page while the same request counted for chat. Both the pass-through
+and the persisted row are pinned by tests that go red when either line is removed.
+
+### Fixed — a freshly saved build made the parameter editor blank (2.3.1)
+
+Saving `llama_server_path` deliberately registers the build without probing it
+(`probe=False`: a settings write must not spawn `--help`), so the profile status is
+`unprobed`. The launch resolver treated anything but `ok` as unusable, so
+`GET /api/params/schema` answered **400 "runtime probe failed"** for every
+freshly-registered build — the editor rendered no parameters at all, and the message
+blamed a probe the user never asked for. `probe_failed` still blocks; `unprobed` with
+an existing executable is now usable, which is what the moment after picking a build
+actually is.
+
+### Changed — one screen manages the llama.cpp build (2.3.1)
+
+"Which llama.cpp do I run" had three representations: a single-file path field in
+**General**, a runtime list in **System & engines**, and the integration-package
+panel beside it. Saving the path field also registered a runtime, so the same fact
+appeared in three places and the user had to work out which one was authoritative.
+The path field is gone; General reports the active build and links to System &
+engines, which owns both forms (one exe per row, or a whole bound directory).
+
+That move fixed a second defect: because the settings sheet PUTs the whole GET
+response back, *every* save carried `llama_server_path`, so saving the appearance
+or speech tab answered with "the path is registered in System & engines; the build
+has not been probed yet" — a claim about a control the user never touched. The
+mirror now runs only when the path actually changed.
+
+### Changed — the instance port range moves off 8080 (2.3.1)
+
+llama.cpp moved `--port`'s default from 8080 to 9931 because 8080 is the most
+common *tool* port on a developer machine; a model server that grabs it breaks the
+surrounding environment. The launcher always writes `--port` explicitly, so its own
+starting value is what users actually collide with. The shipped range is now
+9931–10031, and an existing `config.json` is migrated once by marker 3 — only when
+it still carries the exact old pair 8080–8090, so a range the user chose is never
+rewritten.
+
+### Added — llama.cpp integration packages are detected and bound as a whole (2.3.1)
+
+A directory of llama.cpp build output can now be selected as one unit. The
+launcher inventories every artifact, groups it by layer (runtime / server / tool
+impl / tool exe / media / test), probes the entry point in a child process — it
+never loads a third-party DLL into the backend — and reports what is missing in
+four separate buckets: components, runtime libraries, model-side files and
+build-flag limits. Every gap carries a stable code, so the report reads the same
+in both interface languages.
+
+Three verdicts are kept apart because the user acts differently on each:
+**usable here** (the entry point runs on this machine), **distributable** (usable
+*and* free of build and runtime gaps, i.e. safe to hand to someone else) and
+**unavailable** (the directory is gone). A `llama-server.exe` that cannot start —
+wrong architecture, a loader failure (`0xC0000135`, `0xC000007B`, `0xC000001D`),
+a `--version` probe that fails or never returns — is a gap, not a pass.
+
+Runtime libraries a CUDA build needs but does not ship (cuBLAS, OpenMP) are looked
+up in the loader's own order: the package, then the system directory, then
+`PATH`. Found on `PATH` runs here and is reported as a distribution limit; found
+nowhere blocks launching. The runtime libraries of the other GPU backends are not
+checked.
+
+The report also says which entry points the launcher **drives** and which it
+merely **found**. A build output holds a dozen executables and most of them are
+not features of the product: chat, the OpenAI-compatible endpoints, embeddings
+and the memory-fit preview are connected; `llama-quantize`,
+`llama-bench`, `llama-gguf-split` and `llama-imatrix` are listed and never run.
+
+Binding uses the package's own `llama-server.exe` and makes it the default
+runtime. `llama.exe` is not used: it is a multi-command dispatcher that links
+eight `*-impl.dll` libraries, so it fails to load when any one of them is
+missing, and it carries `download` and `update` subcommands. Bound records live in
+the data directory and follow it to another machine or a restored backup.
+
+### Added — preview of the engine's own memory fit
+
+The parameter editor can ask llama.cpp's fitter what `--fit` would choose for the
+selected model, right now. It runs `llama-fit-params.exe` from the directory of
+the runtime that would launch, so the answer describes that engine and includes
+the memory free at the moment it ran — which the arithmetic estimate above the
+editor cannot know.
+
+A usable answer can be written into the form as explicit context and GPU-layer
+values. Two answers come with a reason instead of a button: one measured without
+the GPU in sight (the build ships a GPU backend, the fitter saw only system
+memory), and one that needed `-ot` or `-ts`. The editor has no control for
+either, and writing back only `-c` and `-ngl` from such a fit would produce a
+configuration that does not start.
+
+### Changed — parameters and capability probes follow the installed build
+
+Fourteen parameters this build exposes were unreachable from the editor,
+including the whole `--fit` family (`--fit`, `--fit-target`, `--fit-ctx`), which is
+what makes zero-tuning launches possible on small GPUs. `ctx_size` gained an
+optional value — `0` — that leaves `-c` unset so `--fit` can size the context.
+**The default stays 8192**: an automatic context grows to fill the VRAM and
+leaves nothing for the speech and knowledge services. On a build without `--fit`,
+`0` is replaced by the default and the command preview says so.
+
+`--spec-type` gained `draft-dflash2` and `draft-lilicorr`. Options whose help text
+says `the argument has been removed` are now reported as unsupported. This build
+still prints `--draft`, `--draft-n` and `--draft-max` in its help and rejects them
+at launch, and only `DEPRECATED` was recognised before, so they looked usable.
+
+GGUF probing reports `is_tts_model` from the architecture name, and
+`has_audio_encoder` — parsed since earlier but never passed on — now reaches the
+model list's capability summary and the capabilities payload.
+
+The help parser reads a default that the build prints without parentheses, in
+front of its environment-variable note. Such a default used to read as
+undeclared, and an undeclared default is always written to the command line.
+
+### Changed — the public tree no longer ships maintainer-only material (2026-12-11)
+
+Seven internal documents left the published mirror: the coding-agent instruction
+set and its invariant reference, plus the maintainer manuals for pushing,
+releasing, dependency auditing, mirror sanitisation and contributing.
+
+The first two enumerate each safety boundary, the attack chain that broke it, and
+the test that turns red when it breaks again — useful to whoever maintains the
+code, and a map of where to push for anyone else. The manuals carry internal
+release and push procedure plus the history of its failures.
+
+Published documentation that cited them now states its own reasoning inline
+rather than pointing at a file a reader cannot open, and the contribution rules a
+reader can actually follow moved into `README.md` / `README.en.md`.
+
+Forward-only: published history is not rewritten, so earlier mirror commits still
+contain these files. The exclusion gate enforces it from this point on, and a new
+gate forbids published files from naming them.
 
 ### Fixed — interrupted test runs leaked a temp directory each (2026-12-10)
 
@@ -31,6 +395,7 @@ fixtures left behind, and every later run added another layer. The configure hoo
 clears it before the run starts, and `pytest_sessionfinish` removes it afterwards; a
 failed case keeps the two files pytest deliberately preserves, which is the behaviour
 worth keeping.
+
 
 ## [2.2.1] - 2026-12-10
 

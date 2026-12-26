@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Play } from 'lucide-react';
 import { useHandoffStore } from '@/lib/stores/handoff';
 import { useUiStore } from '@/lib/stores/ui';
 import { instancesApi, modelsApi, paramsApi, runtimesApi, systemApi } from '@/lib/api';
 import type { PathFilter } from '@/lib/api/client';
-import type { ParamMeta, RuntimeProfile } from '@/lib/api/types';
+import type { FitPreview, ParamMeta, RuntimeProfile } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { basename, cn } from '@/lib/utils';
 import { useShortcutBindings } from '@/lib/shortcuts';
@@ -21,6 +21,14 @@ import {
   paramsInScope,
   withoutLauncherOwnedKeys,
 } from '@/features/params/dependencies';
+import { FitPreviewBlock } from '@/features/params/FitPreviewBlock';
+import {
+  fitBackfill,
+  fitLayersLabel,
+  fitOutcome,
+  fitPreviewRequest,
+} from '@/features/params/fitPreview';
+import type { FitPreviewRequest } from '@/features/params/fitPreview';
 import { rememberLaunchedInstance } from '@/features/chat/queries';
 
 /**
@@ -178,9 +186,23 @@ export function ParamsPage() {
    * with a `q8_0` cache, so the panel could report "fits comfortably" for a
    * configuration it had never actually estimated.
    */
+  /**
+   * `ctx_size` = 0 means "leave `-c` unset so `--fit` sizes the context at launch".
+   * There is nothing to estimate beforehand: `--fit` starts from the model's trained
+   * limit and only shrinks it if that does not fit, so the answer depends on the VRAM
+   * free at launch time. `Number(0) || 8192` used to turn the sentinel into a
+   * confident number for a context the launch would not use.
+   */
+  const contextIsAuto = String(values.ctx_size ?? '').trim() === '0';
+
   const estimateInputs = useMemo(
     () => ({
-      ctx_size: Number(values.ctx_size ?? 8192) || 8192,
+      // With the auto sentinel the request still needs a concrete length (the route
+      // rejects 0). The reply is then used only for `context_length`, never for the
+      // totals — see the band that renders `contextIsAuto` first.
+      ctx_size: contextIsAuto
+        ? Number(defaults.data?.ctx_size ?? 8192)
+        : Number(values.ctx_size ?? 8192) || 8192,
       n_gpu_layers: String(values.n_gpu_layers ?? '99'),
       cache_type_k: String(values.cache_type_k ?? 'f16'),
       cache_type_v: String(values.cache_type_v ?? 'f16'),
@@ -188,6 +210,8 @@ export function ParamsPage() {
       mmproj: typeof values.mmproj === 'string' && values.mmproj ? values.mmproj : undefined,
     }),
     [
+      contextIsAuto,
+      defaults.data?.ctx_size,
       values.ctx_size,
       values.n_gpu_layers,
       values.cache_type_k,
@@ -394,6 +418,17 @@ export function ParamsPage() {
   const nativeContextKnown = nativeContext > 0;
   const ctxTooHigh = nativeContextKnown && Number(values.ctx_size ?? 0) > nativeContext;
 
+  /**
+   * Write several parameters at once.
+   *
+   * The merge the remembered-settings restore uses, lifted so that a second
+   * writer — the fit preview's backfill — changes the form the same way and the
+   * two cannot drift apart.
+   */
+  const applyValues = useCallback((patch: Record<string, unknown>) => {
+    setValues((current) => ({ ...current, ...patch }));
+  }, []);
+
   /*
     **Restore the remembered draft** once per (runtime, model) pair.
 
@@ -412,13 +447,62 @@ export function ParamsPage() {
       .map(([key]) => key);
     setRestoredFor(probedPath);
     if (userKeys.length === 0) return;
-    setValues((current) => {
-      const next = { ...current };
-      for (const key of userKeys) next[key] = data.params[key];
-      return next;
-    });
+    applyValues(Object.fromEntries(userKeys.map((key) => [key, data.params[key]])));
     toast.info(translate('params.memoryRestored', { count: userKeys.length }));
-  }, [probedPath, modelDefaults.data, rememberForModel, restoredFor]);
+  }, [probedPath, modelDefaults.data, rememberForModel, restoredFor, applyValues]);
+
+  /*
+    **Ask the engine what it would choose.**
+
+    The VRAM band above the form is arithmetic on the file. The fitter that
+    ships with the runtime knows better: compute buffers, and the memory free at
+    this moment. The answer is filed under the request that produced it and
+    shown only while that is still the form on screen — another model, runtime
+    or `--fit` knob makes it describe a launch the user is no longer looking at.
+  */
+  const fitRequest = fitPreviewRequest(values, probedPath);
+  const fitRequestKey = JSON.stringify(fitRequest);
+  const [fit, setFit] = useState<{
+    requestKey: string;
+    answer: FitPreview | null;
+    /** The backend's message as sent; localized when rendered. */
+    error: string | null;
+  } | null>(null);
+  const fitPreview = useMutation({
+    mutationFn: (request: FitPreviewRequest) => paramsApi.fitPreview(request),
+    onSuccess: (answer, request) =>
+      setFit({ requestKey: JSON.stringify(request), answer, error: null }),
+    onError: (error, request) =>
+      setFit({
+        requestKey: JSON.stringify(request),
+        answer: null,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+  });
+  const fitIsCurrent = fit !== null && fit.requestKey === fitRequestKey;
+  const fitAnswer = fitIsCurrent ? fit.answer : null;
+  const fitError = fitIsCurrent ? fit.error : null;
+  const fitVerdict = fitAnswer ? fitOutcome(fitAnswer) : null;
+  const fitCanRun = probedPath.toLowerCase().endsWith('.gguf') && selectedRuntimeUsable;
+  /*
+    A backfill must not lose to the restore above: that merge writes the same two
+    keys. While this model's remembered settings are still on their way, the
+    button waits, so what the user wrote back is what stays in the form.
+  */
+  const rememberedSettingsLoading =
+    rememberForModel && Boolean(probedPath) && modelDefaults.isPending;
+
+  const applyFit = () => {
+    if (!fitAnswer || fitVerdict?.kind !== 'apply') return;
+    const fitted = fitBackfill(fitAnswer);
+    applyValues(fitted);
+    toast.info(
+      translate('params.fit.applied', {
+        ctx: fitted.ctx_size.toLocaleString(),
+        layers: fitLayersLabel(fitAnswer.n_gpu_layers),
+      }),
+    );
+  };
 
   const launch = async () => {
     if (!modelPath.trim()) {
@@ -636,7 +720,14 @@ export function ParamsPage() {
                 <span className="text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
                   {translate('params.vramEstimate')}
                 </span>
-                {estimateReady && vramGpuGib !== null ? (
+                {contextIsAuto ? (
+                  <span
+                    data-testid="vram-auto-context"
+                    className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+                  >
+                    {translate('params.vramAutoContext')}
+                  </span>
+                ) : estimateReady && vramGpuGib !== null ? (
                   <span className="flex flex-wrap items-center gap-x-[var(--space-3)] gap-y-[var(--space-1)] tnum text-[length:var(--text-xs)]">
                     <span className="text-[var(--text-tertiary)]">
                       GPU <span className="text-[var(--text)]">{vramGpuGib.toFixed(2)} GiB</span>
@@ -948,6 +1039,20 @@ export function ParamsPage() {
                         />
                       ))}
                     </div>
+                    {['ctx_size', 'n_gpu_layers'].every((key) =>
+                      section.rows.some((row) => row.key === key),
+                    ) ? (
+                      <FitPreviewBlock
+                        canRun={fitCanRun}
+                        busy={fitPreview.isPending}
+                        answer={fitAnswer}
+                        error={fitError ? localizeBackendError(fitError) : null}
+                        outcome={fitVerdict}
+                        canApply={!rememberedSettingsLoading}
+                        onRun={() => fitPreview.mutate(fitRequest)}
+                        onApply={applyFit}
+                      />
+                    ) : null}
                   </section>
                 ))}
                 {visibleSections.sections.length === 0 ? (
@@ -1037,9 +1142,19 @@ export function ParamsPage() {
                       <pre className="max-h-[14rem] overflow-auto whitespace-pre-wrap break-anywhere rounded-[var(--radius-sm)] bg-[var(--code-bg)] p-[var(--space-2)] font-mono text-[length:var(--text-2xs)] text-[var(--code-fg)]">
                         {command.data.command}
                       </pre>
-                      {command.data.suppressed.length ? (
+                      {command.data.suppressed?.length ? (
                         <p className="mt-[var(--space-1)] text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
                           {translate('params.suppressedTitle')}: {command.data.suppressed.join(', ')}
+                        </p>
+                      ) : null}
+                      {command.data.adjusted?.length ? (
+                        <p
+                          data-testid="params-adjusted-notice"
+                          className="mt-[var(--space-1)] text-[length:var(--text-2xs)] text-[var(--warning)]"
+                        >
+                          {translate('params.adjustedContext', {
+                            value: String(defaults.data?.ctx_size ?? ''),
+                          })}
                         </p>
                       ) : null}
                     </>

@@ -1,9 +1,10 @@
 import { ChevronRight } from 'lucide-react';
 import { useEffect, useRef } from 'react';
-import type { ChatToolCall } from '@/lib/api/types';
+import type { AgentArtifactMetadata, ChatToolCall } from '@/lib/api/types';
 import { translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { Markdown } from '@/components/chat/Markdown';
+import { ArtifactLink } from '@/components/chat/ArtifactDialog';
 
 /**
  * A `tool` message: the result of a call the model made.
@@ -22,12 +23,15 @@ export function ToolResultBlock({
   content,
   toolCallId,
   status,
+  artifact,
 }: {
   name?: string | null;
   content: string;
   toolCallId?: string | null;
   /** `undefined` = the outcome was never recorded; render neutral, claim nothing. */
   status?: 'ok' | 'error' | 'unknown';
+  /** Cached full-output metadata; the body is fetched only when the viewer opens. */
+  artifact?: AgentArtifactMetadata | null;
 }) {
   const title = name || translate('chat.toolResult');
   const isError = status === 'error';
@@ -68,6 +72,7 @@ export function ToolResultBlock({
           className="shrink-0 transition-transform duration-100 group-open:rotate-90"
         />
         <span className="truncate">{title}</span>
+        <ArtifactLink artifact={artifact} />
         {isError ? (
           <span
             data-testid="tool-result-status"

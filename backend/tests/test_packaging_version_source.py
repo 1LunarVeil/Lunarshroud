@@ -260,3 +260,100 @@ def test_packager_inspects_the_finished_zip_and_refuses_leaks():
         finally:
             dirty.unlink()
 
+
+
+def test_portable_readme_template_matches_real_layout_and_navigation():
+    """`使用说明.txt` 不得再写错数据目录、过时导航或“绝不联网”。"""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("packager_doc", PACKAGER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    text = module.README.format(version="9.9.9")
+
+    assert "portable.txt" in text and "data\\" in text
+    assert "删除前请先备份" in text
+    assert "默认在 %APPDATA%" not in text and "backend\\data" not in text
+    for label in ("设置 → 常规", "设置 → 系统与引擎", "模型库", "加载模型"):
+        assert label in text, f"missing real UI label: {label}"
+    for stale in ("设置 → 路径", "模型工作区"):
+        assert stale not in text, f"stale UI label still present: {stale}"
+    assert "联网搜索" in text and "逐次批准" in text
+    assert "不联网、" not in text
+
+
+def test_launcher_freshness_gate_compares_ui_dist_and_ui_src(tmp_path):
+    import importlib.util
+    import os
+
+    spec = importlib.util.spec_from_file_location("packager_fresh", PACKAGER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    (tmp_path / "ui" / "src").mkdir(parents=True)
+    (tmp_path / "ui" / "dist").mkdir(parents=True)
+    src_file = tmp_path / "ui" / "src" / "App.tsx"
+    src_file.write_text("export {};", encoding="utf-8")
+    dist_file = tmp_path / "ui" / "dist" / "index.html"
+    dist_file.write_text("<html></html>", encoding="utf-8")
+    launcher = tmp_path / "LunarShroud.exe"
+    launcher.write_bytes(b"MZ")
+
+    os.utime(src_file, (1000, 1000))
+    os.utime(dist_file, (2000, 2000))
+    os.utime(launcher, (3000, 3000))
+    assert module.launcher_freshness_problem(launcher, tmp_path) is None
+
+    # Older than built bundle -> rejected even if newer than src.
+    os.utime(launcher, (1500, 1500))
+    assert module.launcher_freshness_problem(launcher, tmp_path) is not None
+
+    # Newer than dist but older than a src edit -> rejected.
+    os.utime(launcher, (2500, 2500))
+    os.utime(src_file, (2600, 2600))
+    assert module.launcher_freshness_problem(launcher, tmp_path) is not None
+
+    # Missing dist bundle -> fail closed.
+    dist_file.unlink()
+    assert module.launcher_freshness_problem(launcher, tmp_path) is not None
+
+    source = PACKAGER.read_text(encoding="utf-8")
+    assert "launcher_freshness_problem(launcher)" in source
+    gate_idx = source.index("if launcher_ui_problem is not None:")
+    assert "return 7" in source[gate_idx : gate_idx + 300]
+
+
+def test_builder_identity_scan_blocks_injected_home_path(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("packager_id", PACKAGER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    bs = chr(92)
+    needles = {"home-0": f"C:{bs}Users{bs}builder_secret_99".encode()}
+    (tmp_path / "backend").mkdir()
+    clean = tmp_path / "LunarShroud.exe"
+    clean.write_bytes(b"clean binary")
+    dirty = tmp_path / "backend" / "_internal" / "leak.pyd"
+    dirty.parent.mkdir()
+    dirty.write_bytes(b"x" * 100 + b"prefix " + needles["home-0"] + b"\\file.py")
+
+    hits = module.scan_builder_identity(tmp_path, needles)
+    assert len(hits) == 1 and "leak.pyd" in hits[0]
+
+    source = PACKAGER.read_text(encoding="utf-8")
+    assert "scan_builder_identity(STAGE" in source
+    gate_idx = source.index("if identity_hits:")
+    assert "return 8" in source[gate_idx : gate_idx + 400]
+
+
+def test_workflows_run_ui_lint_smoke_and_real_packaging_contracts():
+    ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    release = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "npm run lint" in ci
+    assert "npm run lint" in release
+    assert "verify_portable_smoke.py" in release
+    assert "发布签名由后续步骤统一处理" not in release
+    # CI 必须在 PyInstaller 之后补跑打包契约，消除新鲜度测试的 CI 恒 skip。
+    assert ci.index("PyInstaller backend.spec") < ci.index("pytest backend/tests/test_packaging_contracts.py")

@@ -43,6 +43,7 @@ export const CHAT_TOOLS_NEEDING_ROOT: ReadonlySet<string> = new Set([
   'write_file',
   'edit_file',
   'run_command',
+  'sub_agent',
 ]);
 
 export interface ToolDeclaration {
@@ -70,6 +71,8 @@ export interface ToolDeclaration {
            */
           minItems?: number;
           maxItems?: number;
+          minLength?: number;
+          maxLength?: number;
           enum?: string[];
         }
       >;
@@ -444,6 +447,26 @@ export const TOOL_DECLARATIONS: ToolDeclaration[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'sub_agent',
+      description:
+        '把一个自包含的小任务交给只读子代理，取回它的最终结论。适合只读查文件、搜索和汇总；子代理不能修改文件、执行命令或再派生子代理。一次只运行一个子代理；简单问题不要调用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          task: {
+            type: 'string',
+            description: '清楚、简短的小任务，说明要看什么以及需要返回什么',
+            minLength: 1,
+            maxLength: 2000,
+          },
+        },
+        required: ['task'],
+      },
+    },
+  },
 ];
 
 /** Byte cap for one read; must stay below `chat_store.MAX_CONTENT_CHARS`. */
@@ -718,6 +741,12 @@ export function describeToolExecution(
       summary: `${resolved.path ?? ''}> ${argv.join(' ')}`,
       ...(resolved.path ? { path: resolved.path } : {}),
     };
+  }
+
+  if (tool === 'sub_agent') {
+    const task = String(args.task ?? '').trim();
+    if (!task) return { ok: false, tool, summary: '', reason: 'bad-arguments' };
+    return { ok: true, tool, summary: task };
   }
 
   if (tool === 'web_search') {
@@ -1198,6 +1227,26 @@ export const AGENT_TOOL_DECLARATIONS: ToolDeclaration[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'sub_agent',
+      description:
+        '把一个自包含的小任务交给只读子代理，取回它的最终结论。适合只读查文件、搜索和汇总；子代理不能修改文件、执行命令或再派生子代理。一次只运行一个子代理；简单问题不要调用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          task: {
+            type: 'string',
+            description: '清楚、简短的小任务，说明要看什么以及需要返回什么',
+            minLength: 1,
+            maxLength: 2000,
+          },
+        },
+        required: ['task'],
+      },
+    },
+  },
 ];
 
 /** The web-search declaration; sent only when settings enable it. */
@@ -1218,7 +1267,7 @@ export const WEB_SEARCH_DECLARATION: ToolDeclaration = {
 };
 
 /** Risk class per tool, mirroring `backend/core/agent_tools.RISK_LEVELS`. */
-export const TOOL_RISK: Readonly<Record<string, 'normal' | 'write' | 'command'>> = Object.freeze({
+export const TOOL_RISK: Readonly<Record<string, 'normal' | 'write' | 'command' | 'high'>> = Object.freeze({
   read_file: 'normal',
   file_glob_search: 'normal',
   grep_search: 'normal',
@@ -1241,6 +1290,9 @@ export const TOOL_RISK: Readonly<Record<string, 'normal' | 'write' | 'command'>>
   memory_add_note: 'write',
   memory_remove_note: 'write',
   run_command: 'command',
+  // Read-only helper, but it runs a nested model loop over the workspace: ask
+  // at request/delegate and keep it out of standing session grants.
+  sub_agent: 'high',
   web_search: 'command',
   web_fetch: 'command',
 });

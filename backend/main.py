@@ -16,11 +16,13 @@ from pathlib import Path
 from typing import Any
 
 from api import agent as agent_api
+from api import agent_artifacts as agent_artifacts_api
 from api import api_server_admin as api_server_admin_api
 from api import backups as backups_api
 from api import chat as chat_api
 from api import chats as chats_api
 from api import computer_use as computer_use_api
+from api import developer as developer_api
 from api import history as history_api
 from api import instances as instances_api
 from api import knowledge as knowledge_api
@@ -28,6 +30,7 @@ from api import lifecycle as lifecycle_api
 from api import memory as memory_api
 from api import middleware as middleware_api
 from api import models as models_api
+from api import packages as packages_api
 from api import params as params_api
 from api import projects as projects_api
 from api import runtimes as runtimes_api
@@ -471,10 +474,20 @@ app.include_router(tools_api.router)
 app.include_router(scheduled_api.router)
 app.include_router(chats_api.router)
 app.include_router(runtimes_api.router)
+# Integration packages: a whole llama.cpp build output directory, detected and
+# bound as one unit (see docs/LLAMA_CPP_INTEGRATION.md).
+app.include_router(packages_api.router)
+# Developer-mode diagnostics: /props-derived facts, /slots, LoRA launch/scales,
+# Prometheus target and recent requests. Every route except /status refuses with
+# 403 unless `developer_mode` is on, so the mode is a real gate, not a UI convention.
+app.include_router(developer_api.router)
 app.include_router(backups_api.router)
 app.include_router(instances_api.router)
 app.include_router(chat_api.router)
 app.include_router(agent_api.router)
+# Agent artifact cache: status, manual read and explicit DELETE cleanup only.
+# Storage/quota/partial-retention rules live in `core/agent_artifacts.py`.
+app.include_router(agent_artifacts_api.router)
 app.include_router(computer_use_api.router)
 app.include_router(usage_api.router)
 app.include_router(streams_api.router)
@@ -610,7 +623,15 @@ def _runtime_for_launch(
         profile = runtime_registry.get_runtime_profile(candidate_id)
         if profile is None:
             return None
-        if profile.get("status") != "ok":
+        # **`unprobed` is usable.** Saving a path deliberately does not probe it
+        # (`probe=False`, so a settings write never spawns `--help`), and `unprobed`
+        # is therefore the normal state right after the user picks a build. Treating
+        # it as unusable made `/api/params/schema` answer 400 "runtime probe failed"
+        # for every freshly registered build: the parameter editor rendered nothing
+        # and the message blamed a probe the user never asked for. What still blocks
+        # is an explicit `probe_failed`, or a file that is gone.
+        status = str(profile.get("status") or "")
+        if status == "probe_failed":
             return None
         path = str(profile.get("executable_path") or "")
         if not path or not Path(path).is_file():
@@ -630,7 +651,10 @@ def _runtime_for_launch(
             )
         path = str(profile.get("executable_path") or "<unset>")
         name = str(profile.get("display_name") or selected)
-        if profile.get("status") != "ok":
+        # Only an explicit failure is reported as one. `unprobed` reaches this branch
+        # exclusively when the file is missing (the usability check above accepts
+        # `unprobed`), so falling through to the missing-executable message is right.
+        if profile.get("status") == "probe_failed":
             raise HTTPException(
                 400,
                 f"runtime probe failed: {selected} ({name}, {path}); re-probe it or "

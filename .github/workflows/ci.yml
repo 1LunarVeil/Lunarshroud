@@ -69,6 +69,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'UI build failed.' }
       - name: Backend tests and product-code coverage
         run: python -m pytest --cov=backend --cov-config=.coveragerc --cov-report=term-missing --cov-fail-under=75
+      - name: UI lint (eslint)
+        working-directory: ui
+        shell: pwsh
+        run: |
+          npm run lint
+          if ($LASTEXITCODE -ne 0) { throw 'UI lint failed.' }
       - name: UI typecheck
         working-directory: ui
         shell: pwsh
@@ -141,6 +147,11 @@ jobs:
       - name: Build bundled Python backend
         working-directory: backend
         run: python -m PyInstaller backend.spec --clean -y
+      - name: Packaging freshness contracts against the built runtime
+        # 主 pytest 步骤排在 PyInstaller 之前，那条新鲜度测试在干净检出上
+        # 只能 skip。这里在刚产出 backend/dist/backend/backend.exe 之后补跑，
+        # 让"运行时不得早于源码"在 CI 真正执行一次。
+        run: python -m pytest backend/tests/test_packaging_contracts.py -q
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy
       - name: Rust formatting

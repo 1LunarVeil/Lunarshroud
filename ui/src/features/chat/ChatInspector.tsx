@@ -87,8 +87,21 @@ export function ChatInspector({
       if (draft.systemPrompt.trim()) params.system = draft.systemPrompt;
       else delete params.system;
 
+      // The instance picker and the model binding move together. A selected
+      // running instance always supplies its own path/key (never a stale binding
+      // left from a previous pick); choosing "no instance" keeps the
+      // conversation's bound model so residency can still load it on demand.
+      const selectedInstance = draft.instanceId
+        ? instances.find((instance) => instance.id === draft.instanceId)
+        : undefined;
+      const model = selectedInstance ? selectedInstance.model_path || null : draft.model;
+      const modelKey = selectedInstance ? selectedInstance.model_key ?? null : draft.modelKey;
+      const next: ResolvedChatSettings = { ...draft, model, modelKey };
+
       await chatsApi.update(conversation.id, {
         instance_id: draft.instanceId,
+        model,
+        model_key: modelKey,
         /*
           The array is the only binding field on the wire. The backend mirrors
           `knowledge_base_id = ids[0]` itself (both columns are written from one
@@ -99,7 +112,7 @@ export function ChatInspector({
         knowledge_base_ids: draft.knowledgeBaseIds,
         params,
       });
-      onSaved(draft);
+      onSaved(next);
       toast.success(translate('chat.settingsSaved'));
     } catch (error) {
       toast.error(localizeBackendError(error instanceof Error ? error.message : error));
@@ -204,8 +217,28 @@ export function ChatInspector({
             <Field label={<IconLabel icon={<Cpu size={12} />} text={translate('chat.contextSection')} />}>
               <select
                 aria-label={translate('chat.contextSection')}
-                value={draft.instanceId ?? activeInstanceId ?? ''}
-                onChange={(event) => setDraft({ ...draft, instanceId: event.target.value || null })}
+                value={draft.instanceId ?? (draft.model ? '' : activeInstanceId) ?? ''}
+                onChange={(event) => {
+                  const instanceId = event.target.value || null;
+                  if (!instanceId) {
+                    // Keep the conversation's existing binding; only detach the
+                    // instance selection.
+                    setDraft({
+                      ...draft,
+                      instanceId: null,
+                      model: resolved.model,
+                      modelKey: resolved.modelKey,
+                    });
+                    return;
+                  }
+                  const selected = instances.find((instance) => instance.id === instanceId);
+                  setDraft({
+                    ...draft,
+                    instanceId,
+                    model: selected ? selected.model_path || null : draft.model,
+                    modelKey: selected ? selected.model_key ?? null : draft.modelKey,
+                  });
+                }}
                 className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-xs)]"
               >
                 <option value="">{translate('chat.noInstance')}</option>
@@ -216,6 +249,35 @@ export function ChatInspector({
                 ))}
               </select>
             </Field>
+
+            <div
+              data-testid="inspector-model-binding"
+              className="rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-sunken)] px-2.5 py-2"
+            >
+              <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                {translate('chat.modelBindingLabel')}
+              </p>
+              <p
+                data-testid="inspector-model-binding-value"
+                title={draft.model ?? undefined}
+                className="mt-0.5 break-all font-mono text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
+              >
+                {draft.model || translate('chat.modelBindingNone')}
+              </p>
+              {draft.modelKey ? (
+                <p className="mt-0.5 break-all text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                  {translate('chat.modelBindingKey', { key: draft.modelKey })}
+                </p>
+              ) : null}
+              {draft.model && !instances.some((instance) => instance.id === draft.instanceId) ? (
+                <p
+                  data-testid="inspector-model-binding-residency"
+                  className="mt-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+                >
+                  {translate('chat.modelBindingResidencyHint')}
+                </p>
+              ) : null}
+            </div>
 
             {/* 多引擎通道 2026-12-07 移除：会话的模型来源只有正在运行的实例。 */}
 

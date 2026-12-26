@@ -1,4 +1,4 @@
-import { Download, FolderOpen, FolderPlus, MessageSquarePlus, MoreHorizontal, Pencil, Pin, Search, Trash2, Upload, X } from 'lucide-react';
+import { AlertTriangle, Download, FolderOpen, FolderPlus, MessageSquarePlus, MoreHorizontal, Pencil, Pin, Search, Trash2, Upload, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -12,6 +12,7 @@ import { EmptyState, Skeleton } from '@/components/ui/Feedback';
 import { Button } from '@/components/ui/Button';
 import { Field, Input, PathInput } from '@/components/ui/Input';
 import { Dialog, DialogContent, DialogFooter } from '@/components/ui/Dialog';
+import type { ConversationUnread } from '@/features/chat/agentNotifications';
 
 /**
  * Conversation list, rendered into the sidebar.
@@ -29,12 +30,15 @@ export function ChatSidebarList({
   onSelect,
   onNew,
   onNewInProject,
+  unreadByConversation,
 }: {
   activeId: string | null;
   onSelect: (id: string) => void;
   onNew: () => void;
   /** Create a chat *inside* a project so it inherits the project's folder. */
   onNewInProject: (projectId: string) => void;
+  /** Unread terminal results and live pending approvals, keyed by conversation id. */
+  unreadByConversation?: Readonly<Record<string, ConversationUnread>>;
 }) {
   const conversations = useConversations();
   const [query, setQuery] = useState('');
@@ -636,8 +640,14 @@ export function ChatSidebarList({
                       hit.conversation_id === activeId && 'bg-[var(--selected)]',
                     )}
                   >
-                    <span className="block truncate text-[length:var(--text-xs)] font-medium text-[var(--text)]">
-                      {hit.title || translate('chat.newChat')}
+                    <span className="flex items-center gap-1">
+                      <span className="min-w-0 flex-1 truncate text-[length:var(--text-xs)] font-medium text-[var(--text)]">
+                        {hit.title || translate('chat.newChat')}
+                      </span>
+                      <UnreadBadges
+                        conversationId={hit.conversation_id}
+                        unread={unreadByConversation?.[hit.conversation_id]}
+                      />
                     </span>
                     <span className="block truncate text-[length:var(--text-2xs)] text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
                       {hit.snippet}
@@ -671,6 +681,7 @@ export function ChatSidebarList({
             onRemove={(conversation) => void remove(conversation)}
             onAssign={assignProject}
             onNewInProject={onNewInProject}
+            unreadByConversation={unreadByConversation}
           />
         ) : (
           <EmptyState
@@ -694,6 +705,50 @@ export function ChatSidebarList({
 }
 
 /** Exported for the page header's relative-time summary. */
+
+/**
+ * Unread terminal runs and live approvals for one sidebar row.
+ *
+ * Kept as a tiny always-visible badge pair rather than a hover control: a run
+ * that finished while the user was away must be discoverable without pointing
+ * at the row first. Pending approvals use a distinct warning icon and label so
+ * they cannot be mistaken for an informational unread count.
+ */
+function UnreadBadges({
+  conversationId,
+  unread,
+}: {
+  conversationId: string;
+  unread?: ConversationUnread;
+}) {
+  if (!unread || (unread.unread === 0 && unread.pending === 0)) return null;
+  return (
+    <span className="ms-auto flex shrink-0 items-center gap-1">
+      {unread.pending > 0 ? (
+        <span
+          role="img"
+          data-testid={`conversation-pending-${conversationId}`}
+          aria-label={translate('chat.pendingApprovalBadge', { count: unread.pending })}
+          title={translate('chat.pendingApprovalBadge', { count: unread.pending })}
+          className="grid size-4 shrink-0 place-items-center rounded-full bg-[var(--danger-subtle)] text-[var(--danger)]"
+        >
+          <AlertTriangle size={10} aria-hidden="true" />
+        </span>
+      ) : null}
+      {unread.unread > 0 ? (
+        <span
+          role="status"
+          data-testid={`conversation-unread-${conversationId}`}
+          aria-label={translate('chat.unreadBadge', { count: unread.unread })}
+          title={translate('chat.unreadBadge', { count: unread.unread })}
+          className="min-w-4 shrink-0 rounded-[var(--radius-pill)] bg-[var(--accent-subtle)] px-1 text-center text-[length:var(--text-2xs)] font-medium leading-4 text-[var(--accent-text)] tnum"
+        >
+          {unread.unread > 99 ? '99+' : unread.unread}
+        </span>
+      ) : null}
+    </span>
+  );
+}
 
 /**
  * Conversations grouped by project.
@@ -722,6 +777,7 @@ function ConversationGroups({
   onRemove,
   onAssign,
   onNewInProject,
+  unreadByConversation,
 }: {
   conversations: Conversation[];
   projects: Project[];
@@ -739,6 +795,7 @@ function ConversationGroups({
   onExport: (conversation: Conversation, format: 'json' | 'md') => void;
   onRemove: (conversation: Conversation) => void;
   onAssign: (conversation: Conversation, projectId: string | null) => Promise<void>;
+  unreadByConversation?: Readonly<Record<string, ConversationUnread>>;
 }) {
   // Pinned conversations are pinned **within the list they belong to**, so a
   // pinned project chat must not surface here. Projects get their own rows above
@@ -914,7 +971,13 @@ function ConversationGroups({
             {conversation.pinned ? (
               <Pin size={11} aria-hidden="true" className="shrink-0 text-[var(--accent-text)]" />
             ) : null}
-            <span className="truncate">{conversation.title || translate('chat.newChat')}</span>
+            <span className="min-w-0 flex-1 truncate">
+              {conversation.title || translate('chat.newChat')}
+            </span>
+            <UnreadBadges
+              conversationId={conversation.id}
+              unread={unreadByConversation?.[conversation.id]}
+            />
           </button>
           {projects.length ? (
             /*

@@ -10,11 +10,13 @@ that only calls tools. Every limit produces a reported failure, never a hang.
 """
 from __future__ import annotations
 
-import time
+import logging
 from typing import Any
 
-from core import agent_approvals, agent_batch, agent_state, agent_turn
+from core import agent_approvals, agent_batch, agent_history, agent_state, agent_turn
 from core.agent_transcript import assistant_turn
+
+LOGGER = logging.getLogger("lunarshroud.agent")
 
 MAX_TURNS = 24
 MAX_SECONDS = 900
@@ -38,17 +40,19 @@ class RunProgress:
         """Whether another turn is allowed, reporting a wall-clock overrun."""
         if self.state.cancel.tripped():
             return False
-        elapsed = time.time() - self.state.started_at
-        if elapsed > MAX_SECONDS:
-            self.fail("the run exceeded " + str(MAX_SECONDS) + " seconds")
+        if self.state.remaining_seconds() <= 0:
+            self.fail(
+                "the run exceeded " + str(self.state.wall_clock_limit) + " seconds"
+            )
             return False
         return True
 
     def take_turn(self) -> bool:
         """One model turn plus its tool batch. False means the run is over."""
         self.state.turns = self.state.turns + 1
-        if self.state.turns > MAX_TURNS:
-            self.fail("the run exceeded " + str(MAX_TURNS) + " turns")
+        turn_limit = self.state.turn_limit or MAX_TURNS
+        if self.state.turns > turn_limit:
+            self.fail("the run exceeded " + str(turn_limit) + " turns")
             return False
 
         self.state.emit("turn_started", turn=self.state.turns)
@@ -86,6 +90,10 @@ class RunProgress:
                 # 中途改设置不会把用户开局没看到的服务器注入声明表。
                 mcp_server_ids=self.state.mcp_server_ids,
                 include_packs=self.state.include_tool_packs,
+                allowed_tools=self.state.allowed_tools,
+                enabled_tools=self.state.enabled_tools,
+                web_search_enabled=self.state.web_search_enabled,
+                sub_agent_allowed=self.state.sub_agent_allowed,
                 # `client` (the test seam) returns a whole reply and never streams,
                 # so the callback simply never fires there.
                 on_delta=on_delta,
@@ -97,20 +105,42 @@ class RunProgress:
 
         if self.state.cancel.tripped():
             return False
+        if self.state.remaining_seconds() <= 0:
+            self.fail(
+                "the run exceeded " + str(self.state.wall_clock_limit) + " seconds"
+            )
+            return False
 
+        # Persist and execute the same call objects. The batch may fill in a
+        # missing id, but it must use the id already written with the assistant
+        # turn — otherwise every tool result would point at a call the history
+        # never contained.
+        reply["tool_calls"] = agent_history.normalize_tool_calls(
+            reply["tool_calls"]
+        )[: agent_batch.MAX_TOOL_CALLS]
         self.state.emit(
             "assistant_message",
             content=reply["content"],
             reasoning=reply["reasoning"],
+            tool_calls=reply["tool_calls"],
         )
         # `record` writes both halves in one place: the transcript the model sees
         # next turn, and (when `state.persist`) the row the user sees in the
         # conversation. Splitting them is how a run becomes invisible after it ends.
+        #
+        # `stats` carries the turn's usage: `usage_stats.summarize` reads
+        # `prompt_tokens` / `completion_tokens` / `total_tokens` /
+        # `predicted_per_second` from `messages.stats_json`, so without this a run's
+        # tokens never reached the usage page even though the same request counted
+        # for chat.
+        usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else {}
+        stats = agent_history.assistant_turn_stats(usage, reply["tool_calls"])
         self.state.record(
             assistant_turn(reply["content"], reply["reasoning"], reply["tool_calls"]),
             role="assistant",
             content=reply["content"] or "",
             reasoning=reply["reasoning"] or "",
+            stats=stats,
         )
 
         if not reply["tool_calls"]:
@@ -120,10 +150,11 @@ class RunProgress:
     def tools(self, calls: list[dict[str, Any]]) -> bool:
         """Run one batch, translating a limit into a reported failure."""
         try:
-            agent_batch.run_batch(self.state, calls)
+            agent_batch.run_batch(self.state, calls, client=self.client)
             return True
         except agent_batch.ToolBudgetExceeded:
-            self.fail("the run exceeded " + str(agent_batch.MAX_TOOL_CALLS) + " tool calls")
+            limit = self.state.tool_call_limit or agent_batch.MAX_TOOL_CALLS
+            self.fail("the run exceeded " + str(limit) + " tool calls")
             return False
         except agent_batch.ToolRepetitionDetected:
             self.fail(
@@ -133,6 +164,11 @@ class RunProgress:
             )
             return False
         except agent_batch.ToolRunCancelled:
+            return False
+        except agent_batch.ToolDeadlineExceeded:
+            self.fail(
+                "the run exceeded " + str(self.state.wall_clock_limit) + " seconds"
+            )
             return False
 
     def fail(self, message: str) -> None:
@@ -181,12 +217,59 @@ class AgentRun:
         The `finally` publishes the terminal event and releases pending approvals, so
         an exception cannot leave the run looking alive while its thread is gone.
         """
+        held_instance: str | None = None
         try:
-            while self.progress.allowed():
-                if not self.progress.take_turn():
-                    break
+            if self.state.instance is None and self.state.model_binding:
+                from core import model_residency, process_manager
+
+                self.state.emit("model_loading", model=self.state.model_binding)
+                handle = model_residency.acquire(self.state.model_binding)
+                instance = process_manager.get_process_manager().get_instance(
+                    handle.instance_id
+                )
+                if instance is None:
+                    from core.model_residency import ResidencyError
+
+                    raise ResidencyError(
+                        "the bound model instance disappeared while it was loading"
+                    )
+                model_residency.begin_use(handle.instance_id)
+                held_instance = handle.instance_id
+                with self.state.lock:
+                    self.state.instance = instance
+                    self.state.instance_id = handle.instance_id
+                self.state.emit(
+                    "model_loaded",
+                    instance_id=handle.instance_id,
+                    model=getattr(instance, "model_path", "") or handle.model_path,
+                )
+            elif self.state.instance is not None:
+                from core import model_residency
+
+                instance_id = (
+                    getattr(self.state.instance, "id", None) or self.state.instance_id
+                )
+                if isinstance(instance_id, str) and instance_id:
+                    model_residency.begin_use(instance_id)
+                    held_instance = instance_id
+            if not self.state.cancel.tripped():
+                while self.progress.allowed():
+                    if not self.progress.take_turn():
+                        break
         except Exception as error:  # noqa: BLE001 - reported, never swallowed
-            self.progress.fail(INTERNAL_ERROR.format(error))
+            from core.model_residency import ResidencyError
+
+            if isinstance(error, ResidencyError):
+                self.progress.fail(str(error))
+            else:
+                self.progress.fail(INTERNAL_ERROR.format(error))
         finally:
+            if held_instance is not None:
+                try:
+                    from core import model_residency
+
+                    model_residency.end_use(held_instance)
+                except Exception:  # noqa: BLE001 - never leak a hold
+                    LOGGER.debug("failed to release model residency hold", exc_info=True)
             self.progress.settle()
             agent_approvals.get_registry().cancel_run(self.state.id)

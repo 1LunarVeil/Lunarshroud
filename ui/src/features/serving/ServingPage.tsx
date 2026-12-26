@@ -344,16 +344,36 @@ export function ServingPage() {
               <dd className="font-mono break-anywhere">{recipes.data.base_url}</dd>
               <dt className="text-[var(--text-tertiary)]">{translate('apiServer.keyEnvVar')}</dt>
               <dd className="font-mono break-anywhere">{recipes.data.key_env_var}</dd>
+              {/*
+                Endpoints whose protocol has no snippet or that a client may want
+                to hit directly. `embeddings` has none because it needs an embedding
+                instance to exist; the URL is still worth showing.
+              */}
+              <dt className="text-[var(--text-tertiary)]">Responses</dt>
+              <dd className="font-mono break-anywhere">{recipes.data.responses_url}</dd>
+              <dt className="text-[var(--text-tertiary)]">Messages</dt>
+              <dd className="font-mono break-anywhere">{recipes.data.messages_url}</dd>
+              <dt className="text-[var(--text-tertiary)]">Audio speech</dt>
+              <dt className="text-[var(--text-tertiary)]">Embeddings</dt>
+              <dd className="font-mono break-anywhere">{recipes.data.embeddings_url}</dd>
             </dl>
             <p className="mb-3 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
               {recipes.data.note}
             </p>
             <div className="flex flex-col gap-2">
+              {/*
+                The other protocol families get their own snippet instead of a line
+                in a table: each one is a *shape* a client has to change, and the
+                launcher converts all three into the same chat completion. Labels are
+                protocol names, not UI copy, so they stay untranslated like `curl`.
+              */}
               {(
                 [
                   ['curl', recipes.data.curl],
                   ['Python', recipes.data.python],
                   ['PowerShell', recipes.data.powershell],
+                  ['Responses · Python', recipes.data.responses_python],
+                  ['Messages · Python', recipes.data.messages_python],
                 ] as const
               ).map(([label, code]) => (
                 <div key={label} className="rounded-[var(--radius-sm)] bg-[var(--code-bg)] p-2">

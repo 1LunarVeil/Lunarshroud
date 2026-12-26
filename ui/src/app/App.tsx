@@ -355,9 +355,17 @@ export function App() {
       '--wallpaper-mask',
       config.data?.wallpaper_fade === false ? 'none' : WALLPAPER_FADE_MASK,
     );
-    // Let the fixed layer show through the body ground and the shell.
-    bodyStyle.setProperty('--wallpaper-background', 'transparent');
-    rootStyle.setProperty('--shell-ground', 'transparent');
+    /*
+      **The picture lives inside the content pane now, so the page ground stays
+      opaque.** The wallpaper is no longer a fixed layer behind the whole window:
+      it is painted by `.page-wallpaper` inside `<main>`, which clips it to the
+      pane's rounded corner. Keeping the body and the shell transparent would let
+      something show *outside* that arc — and the reference shows page ground there,
+      not picture. That is the difference between the interface having a rounded
+      corner and a rounded mask sitting on top of a wallpaper.
+    */
+    bodyStyle.removeProperty('--wallpaper-background');
+    rootStyle.removeProperty('--shell-ground');
 
     /*
       **Translucency, never an opaque coat, over the picture.**

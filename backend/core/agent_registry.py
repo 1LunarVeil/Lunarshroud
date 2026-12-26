@@ -23,6 +23,37 @@ LOGGER = logging.getLogger("lunarshroud.agent.registry")
 AgentRun = agent_progress.AgentRun
 
 
+class AgentBusyError(agent_progress.AgentLoopError):
+    """The process-wide agent concurrency cap is already occupied."""
+
+
+def _active_run_count_locked() -> int:
+    return sum(1 for item in _RUNS.values() if not item.finished()) + _STARTING
+
+
+def _reserve_run_slot(conversation_id: str) -> None:
+    """Atomically enforce one run per conversation and the process-wide cap."""
+    global _STARTING
+    with _LOCK:
+        for run in _RUNS.values():
+            if run.state.conversation_id == conversation_id and not run.finished():
+                raise agent_progress.AgentLoopError(
+                    "this conversation already has a run in flight; stop it first"
+                )
+        if _active_run_count_locked() >= MAX_CONCURRENT_RUNS:
+            raise AgentBusyError(
+                f"{MAX_CONCURRENT_RUNS} agent runs are already active; "
+                "wait for one to finish before starting another"
+            )
+        _STARTING += 1
+
+
+def _release_run_slot() -> None:
+    global _STARTING
+    with _LOCK:
+        _STARTING = max(0, _STARTING - 1)
+
+
 def _configured_permission_level() -> str:
     """The level from config, or the strict default.
 
@@ -69,8 +100,10 @@ def _drive(run: AgentRun) -> None:
 def start_run(
     *,
     conversation_id: str,
-    instance_id: str,
+    instance_id: str = "",
     instance: Any | None = None,
+    model_binding: str | None = None,
+    model_key: str | None = None,
     root: str,
     transcript: list[Turn],
     params: dict[str, Any],
@@ -79,8 +112,12 @@ def start_run(
     permission_level: str | None = None,
     mcp_server_ids: list[str] | None = None,
     include_tool_packs: bool = False,
+    allowed_tools: list[str] | None = None,
+    enabled_tools: list[str] | None = None,
+    web_search_enabled: bool = False,
     persist: bool = False,
     parent_run_id: str | None = None,
+    restarted_from: str | None = None,
 ) -> AgentRun:
     """Create a run and start it on a worker thread.
 
@@ -105,55 +142,62 @@ def start_run(
     # single stop button. Refused rather than queued — the caller asked to start a
     # run, and silently serialising it behind an existing one would make the second
     # send appear to do nothing for up to fifteen minutes.
-    existing = _running_for_conversation(conversation_id)
-    if existing is not None:
-        raise agent_progress.AgentLoopError(
-            "this conversation already has a run in flight; stop it first"
+    # The same critical section also reserves one of the process-wide slots, so
+    # two simultaneous route requests cannot both observe a free slot.
+    _reserve_run_slot(conversation_id)
+
+    try:
+        level = tool_permissions.normalize(
+            permission_level if permission_level else _configured_permission_level()
         )
 
-    level = tool_permissions.normalize(
-        permission_level if permission_level else _configured_permission_level()
-    )
-
-    state = agent_state.RunState(
-        id="run_" + uuid.uuid4().hex[:16],
-        conversation_id=conversation_id,
-        instance_id=instance_id,
-        instance=instance,
-        root=root,
-        transcript=list(transcript),
-        params=dict(params),
-        system_prompt=system_prompt,
-        permission_level=level,
-        mcp_server_ids=[str(item) for item in (mcp_server_ids or [])],
-        include_tool_packs=bool(include_tool_packs),
-        # **The recursion guard, in place before any caller can violate it.**
-        #
-        # A sub-run must never spawn its own children: one 24-turn budget would
-        # otherwise become an arbitrary tree, each level multiplying model calls and
-        # wall clock. `parent_run_id` being set is the entire condition, so no future
-        # caller has to remember a separate flag.
-        #
-        # Nothing sets `parent_run_id` yet — sub-agents are not implemented (see the
-        # note on the field in agent_state.py for why the trade-off was declined at
-        # this stage). The constraint is here so the invariant is already true when
-        # something does.
-        parent_run_id=parent_run_id,
-        sub_agent_allowed=parent_run_id is None,
-        # Off unless the caller says the conversation is real. `api/agent.py`
-        # sets it after confirming the row exists; tests and e2e scripts leave it
-        # alone so they never write into a user's `chats.db`.
-        persist=bool(persist),
-    )
-    run = AgentRun(state, client=client)
-    _remember(run)
-    worker = threading.Thread(target=_drive, args=(run,), name="agent-run", daemon=True)
-    worker.start()
-    return run
+        state = agent_state.RunState(
+            id="run_" + uuid.uuid4().hex[:16],
+            conversation_id=conversation_id,
+            instance_id=instance_id,
+            instance=instance,
+            root=root,
+            transcript=list(transcript),
+            params=dict(params),
+            system_prompt=system_prompt,
+            permission_level=level,
+            mcp_server_ids=[str(item) for item in (mcp_server_ids or [])],
+            include_tool_packs=bool(include_tool_packs),
+            allowed_tools=list(allowed_tools) if allowed_tools is not None else None,
+            enabled_tools=list(enabled_tools) if enabled_tools is not None else None,
+            web_search_enabled=bool(web_search_enabled),
+            parent_run_id=parent_run_id,
+            sub_agent_allowed=parent_run_id is None,
+            restarted_from=restarted_from,
+            model_binding=model_binding,
+            model_key=model_key,
+            # Off unless the caller says the conversation is real. `api/agent.py`
+            # sets it after confirming the row exists; tests and e2e scripts leave it
+            # alone so they never write into a user's `chats.db`.
+            persist=bool(persist),
+        )
+        state.deadline = state.started_at + agent_progress.MAX_SECONDS
+        run = AgentRun(state, client=client)
+        _remember(run)
+        # The durable row exists from the first moment the run is visible, so a
+        # backend crash leaves an inspectable `running` record instead of nothing.
+        state.persist_run_record()
+        worker = threading.Thread(target=_drive, args=(run,), name="agent-run", daemon=True)
+        worker.start()
+        return run
+    finally:
+        _release_run_slot()
 
 
 _RUNS: dict[str, AgentRun] = {}
 _LOCK = threading.Lock()
+_STARTING = 0
+
+# One local model instance should not be flooded with background conversations.
+# Two slots are deliberate: enough for the notification acceptance case (one
+# run in each of two conversations) while still bounding local resource use; a
+# third start is refused readably instead of queued invisibly.
+MAX_CONCURRENT_RUNS = 2
 
 # Cap on retained runs.
 #

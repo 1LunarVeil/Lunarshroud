@@ -208,17 +208,22 @@ class ApprovalRegistry:
         request._event.set()
         return True
 
-    def wait(self, approval_id: str) -> Decision:
+    def wait(self, approval_id: str, timeout: float | None = None) -> Decision:
         """Block until the decision arrives or the timeout expires.
 
         Returns `deny` on timeout: the absence of an answer is not consent.
+        ``timeout`` is an upper bound supplied by a caller with a run deadline;
+        it can shorten the registry's own approval timeout, never extend it.
         """
         with self._lock:
             request = self._pending.get(approval_id)
         if request is None:
             return "deny"
 
-        request._event.wait(timeout=self._timeout)
+        effective = self._timeout
+        if timeout is not None:
+            effective = min(effective, max(0.0, float(timeout)))
+        request._event.wait(timeout=effective)
         with self._lock:
             decision = request.decision
         return decision if decision is not None else "deny"
@@ -248,6 +253,14 @@ class ApprovalRegistry:
     def pending_for_run(self, run_id: str) -> list[ApprovalRequest]:
         with self._lock:
             return [item for item in self._pending.values() if item.run_id == run_id and item.decision is None]
+
+    def pending_all(self) -> list[ApprovalRequest]:
+        """All still-undecided approvals, oldest first (feed display)."""
+        with self._lock:
+            return sorted(
+                (item for item in self._pending.values() if item.decision is None),
+                key=lambda item: item.created_at,
+            )
 
     def cancel_run(self, run_id: str) -> int:
         """Deny every pending approval for a cancelled run and drop its allowances.

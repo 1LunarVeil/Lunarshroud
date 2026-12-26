@@ -1,4 +1,4 @@
-import type { ChatToolCall } from '@/lib/api/types';
+import type { AgentArtifactMetadata, ChatToolCall } from '@/lib/api/types';
 
 /**
  * Splitting one assistant turn into the blocks it should be drawn as.
@@ -33,7 +33,12 @@ import type { ChatToolCall } from '@/lib/api/types';
 export interface SegmentCall {
   call: ChatToolCall;
   /** Resolved result for this call id, when one exists (live or reloaded). */
-  result?: { ok: boolean; content: string; unknown?: boolean };
+  result?: {
+    ok: boolean;
+    content: string;
+    unknown?: boolean;
+    artifact?: AgentArtifactMetadata;
+  };
   /** Server/client preview verdict, when the caller has one. */
   plan?: { ok: boolean; summary: string; reason?: string; risk?: string };
   /** Parsed arguments; `null` when the JSON was unparseable. */

@@ -58,6 +58,21 @@ rather than silently launching another build. Instances expose
 migrated with idempotent `ALTER TABLE`), and history relaunch reuses the runtime
 when it still exists.
 
+## Integration packages
+
+A **package manifest** is a third record, not a third registry. It describes a
+whole llama.cpp build output directory — every artifact, the entry points it
+ships and the gaps that decide which features work — and is stored under
+`DATA_DIR/packages/` as `pk_<id>.json`, where the id is derived from the
+directory path. A model manifest says what a model is, a runtime profile says
+which executable launches, and a package says what the build *around* that
+executable can do.
+
+Binding adds no launch path: it registers the package's own `llama-server.exe`
+through the Runtime Registry and makes it the default for GGUF. Everything above
+then applies unchanged. The contract — layers, gap categories, the memory-fit
+preview and speech — is in [`LLAMA_CPP_INTEGRATION.md`](LLAMA_CPP_INTEGRATION.md).
+
 ## Model manifests
 
 Accepted files, in priority order, beside the `.gguf`:
@@ -285,8 +300,15 @@ switches.
 | GET | `/api/params/schema?runtime_id=` | schema for the selected build |
 | GET | `/api/params/recipes?runtime_id=` | recipes marked unsupported by that build |
 | POST | `/api/params/build-command` | `{params, runtime_id?}` → argv preview |
+| POST | `/api/params/fit-preview` | `{model, runtime_id?, fit_target?, fit_ctx?}` → what `--fit` would choose, measured now |
+| GET | `/api/packages` | saved package manifests, each re-checked against the disk |
+| POST | `/api/packages/detect` | `{path}` → inventory without saving |
+| POST | `/api/packages` | `{path}` → detect and save |
+| GET | `/api/packages/{id}` | one saved manifest |
+| POST | `/api/packages/{id}/bind` | register its `llama-server.exe` and make it the default |
+| DELETE | `/api/packages/{id}` | remove the record, not the directory |
 | GET | `/api/system/capabilities?model=&runtime_id=` | build × model capabilities |
-| POST | `/api/diagnose` | preflight with `runtime_id` / preset-pinned runtime |
+| POST | `/api/diagnose` | read-only preflight; `runtime_id` picks the build, falls back to the configured preference |
 | POST | `/api/instances` | launch with optional `runtime_id` |
 
 All routes are behind the existing session-token middleware. Runtime paths must
@@ -308,6 +330,8 @@ are skipped, not fatal.
   explicit “Apply model defaults” button.
 - **Launch request**: optional `runtime_id`; absent means "default preference,
   then configured path". History and instance cards show the runtime label.
+- **System & engines** settings: the integration-package panel — pick a build
+  output directory, read what it can do and what is missing, bind it.
 
 ## Security boundaries
 

@@ -313,8 +313,51 @@ def _plan_declarations() -> list[dict[str, Any]]:
                             "maxItems": 40,
                             "description": "按执行顺序排列的步骤；每步一句具体的动作",
                         },
+                        "completed_steps": {
+                            "type": "array",
+                            "items": {"type": "integer", "minimum": 1, "maximum": 40},
+                            "description": (
+                                "可选：已经完成的步骤编号（从 1 开始）。"
+                                "同一份计划再次调用 plan_write 时用它上报进度。"
+                            ),
+                        },
                     },
                     "required": ["steps"],
+                },
+            },
+        }
+    ]
+
+
+def _sub_agent_declarations() -> list[dict[str, Any]]:
+    """One serial, read-only helper for self-contained reading/search tasks.
+
+    Only the main agent receives this declaration; `tool_declarations` drops it
+    when `sub_agent_allowed` is false, and the dispatch gate refuses an echoed
+    call as well. The child cannot see write/command tools, so a mistaken call
+    cannot become a mistaken deletion.
+    """
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "sub_agent",
+                "description": (
+                    "把一个自包含的小任务交给只读子代理，取回它的最终结论。"
+                    "适合只读查文件、搜索和汇总；子代理不能修改文件、执行命令或再派生子代理。"
+                    "一次只运行一个子代理；简单问题不要调用。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": {
+                            "type": "string",
+                            "description": "清楚、简短的小任务，说明要看什么以及需要返回什么",
+                            "minLength": 1,
+                            "maxLength": 2000,
+                        }
+                    },
+                    "required": ["task"],
                 },
             },
         }
@@ -541,6 +584,7 @@ def tool_declarations(
     enabled_tools: list[str] | None = None,
     mcp_server_ids: list[str] | None = None,
     include_packs: bool = False,
+    sub_agent_allowed: bool = True,
 ) -> list[dict[str, Any]]:
     """Every tool the workbench may offer the model, in a stable order.
 
@@ -578,6 +622,8 @@ def tool_declarations(
     declarations.extend(_command_declarations())
     declarations.extend(_sequential_thinking_declarations())
     declarations.extend(_plan_declarations())
+    if sub_agent_allowed:
+        declarations.extend(_sub_agent_declarations())
     declarations.extend(_memory_declarations())
     declarations.extend(_knowledge_declarations())
     if web_search_enabled:

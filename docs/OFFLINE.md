@@ -27,6 +27,11 @@ mean "the app never sends a request", and search ships on. The automated guard i
   no remote chat, analytics or sync service.
 - Backups are local files under `DATA_DIR/backups/`; restore is verified and
   applied at the next startup. No cloud backup or remote account is involved.
+- Integration packages and tools are local. Detecting a build directory reads
+  its files and runs the package's own `llama-server.exe --version`; the memory-fit
+  preview runs the package's own `llama-fit-params.exe`. The launcher never runs
+  `llama.exe`, whose `download` and `update` subcommands reach the network, and
+  never passes `-hf` / `--hf-repo`. No speech model or TTS service is launched.
 
 ## The one non-opted-in external interaction
 
@@ -59,7 +64,8 @@ the user registers explicitly.
 The user still needs:
 
 - Windows WebView2 Runtime (usually present on Windows 11);
-- a local `llama-server.exe` build matching the GPU;
+- a local `llama-server.exe` build matching the GPU — picked as a single file, or
+  a whole build output directory bound as an integration package;
 - local GGUF model/draft/mmproj files;
 - GPU drivers and CUDA/Vulkan runtime DLLs as required by that build.
 
@@ -176,5 +182,5 @@ it is on, all of the following are enforced in code, not just described here:
 - **No silent installs.** A download never modifies `llama_server_path` and never
   starts an instance; both stay separate, explicit actions.
 
-`test_offline_contract.py` and `test_model_download.py` pin all of the above;
-`AGENTS.md` §4 records the boundary.
+`test_offline_contract.py` and `test_model_download.py` pin all of the above,
+including the "no built-in browser" decision and the loopback-only defaults.

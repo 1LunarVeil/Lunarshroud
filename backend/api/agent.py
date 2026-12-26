@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 
 from core import tool_permissions
 from fastapi import APIRouter, HTTPException
@@ -49,12 +50,12 @@ def _run_or_404(run_id: str):
     return run
 
 
-async def _with_project_context(
+async def _project_context(
     system_prompt: str,
     body: dict,
     turns: list,
     conversation_id: str,
-) -> str:
+) -> tuple[str, dict | None]:
     """Merge knowledge / memory / skill / global prompt into one system string.
 
     The four injectors live in `api/chat.py` and operate on OpenAI-shaped
@@ -83,17 +84,121 @@ async def _with_project_context(
             *messages,
         ]
 
-    await chat_api._inject_skill_context(payload, body, payload["messages"])
-    await chat_api._inject_memory_context(payload, body)
+    # The proxy applies them in this order; because ``_merge_system_context``
+    # prepends, the resulting string reads global → skill → memory → knowledge
+    # → the conversation's own prompt. Keep the calls in proxy order so the
+    # two paths cannot disagree on precedence.
     await chat_api._inject_knowledge_context(payload, body)
+    await chat_api._inject_memory_context(payload, body)
+    skill = await chat_api._inject_skill_context(payload, body, payload["messages"])
     chat_api._inject_global_system_prompt(payload)
 
     # Lift the merged system message back out. Injectors guarantee at most one
     # leading system turn, so the first element is it when anything was injected.
     head = payload["messages"][0] if payload["messages"] else None
     if isinstance(head, dict) and head.get("role") == "system":
-        return str(head.get("content") or "")
-    return system_prompt
+        return str(head.get("content") or ""), skill
+    return system_prompt, skill
+
+
+async def _with_project_context(
+    system_prompt: str,
+    body: dict,
+    turns: list,
+    conversation_id: str,
+) -> str:
+    """Backward-compatible string-only wrapper for tests and internal callers."""
+    merged, _skill = await _project_context(system_prompt, body, turns, conversation_id)
+    return merged
+
+
+def _agent_sampling_params(raw: object, thinking: object) -> dict:
+    """Strip UI policy keys and apply the three-state thinking switch.
+
+    The chat page converts ``thinking`` to ``chat_template_kwargs``; the agent
+    route receives the same top-level value, so it has to do the same conversion
+    before the payload reaches llama-server.
+    """
+    params = dict(raw) if isinstance(raw, dict) else {}
+    for key in (
+        "system",
+        "system_prompt",
+        "thinking",
+        "enabled_tools",
+        "enabled_mcp_servers",
+        "web_search",
+        "memory",
+        "memory_scope",
+        "skill_id",
+    ):
+        params.pop(key, None)
+    if thinking in ("on", "off"):
+        existing = params.get("chat_template_kwargs")
+        template_args = dict(existing) if isinstance(existing, dict) else {}
+        template_args["enable_thinking"] = thinking == "on"
+        params["chat_template_kwargs"] = template_args
+    return params
+
+
+def _resolved_tool_policy(
+    conversation: dict,
+    active_skill: dict | None,
+) -> dict:
+    """Derive the run's tool authority from stored records, never the request.
+
+    ``allowed_tools`` comes from the skill the server itself resolved;
+    ``enabled_tools`` / MCP bindings / web-search choice come from the
+    conversation row. A client can ask for different values in ``params`` but
+    none of them reaches this function.
+    """
+    from config import get_config
+    from core import skills as skills_module
+    from core import tools_dir
+
+    params = conversation.get("params")
+    params = params if isinstance(params, dict) else {}
+    stored_tools = params.get("enabled_tools")
+    enabled_tools = (
+        [str(item) for item in stored_tools]
+        if isinstance(stored_tools, list)
+        else None
+    )
+    stored_mcp = params.get("enabled_mcp_servers")
+    mcp_server_ids = (
+        [str(item) for item in stored_mcp] if isinstance(stored_mcp, list) else []
+    )
+    try:
+        web_search_enabled = bool(get_config().get("web_search_enabled")) and (
+            params.get("web_search") is True
+        )
+    except Exception:  # noqa: BLE001 - a broken config must fail closed
+        web_search_enabled = False
+    try:
+        include_tool_packs = bool(tools_dir.pack_tool_declarations())
+    except Exception:  # noqa: BLE001 - unavailable packs simply stay undeclared
+        include_tool_packs = False
+    return {
+        "allowed_tools": skills_module.allowed_tools(active_skill),
+        "enabled_tools": enabled_tools,
+        "web_search_enabled": web_search_enabled,
+        "mcp_server_ids": mcp_server_ids,
+        "include_tool_packs": include_tool_packs,
+    }
+
+
+def _clean_model_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _same_model_path(left: str, right: str) -> bool:
+    """Compare two model paths without caring about slash style/case on Windows."""
+    def norm(value: str) -> str:
+        try:
+            return os.path.normcase(os.path.abspath(os.path.normpath(value)))
+        except (OSError, ValueError):
+            return os.path.normcase(value.replace("/", "\\"))
+
+    return bool(left and right and norm(left) == norm(right))
 
 
 @router.post("/api/agent/runs")
@@ -105,7 +210,7 @@ async def api_start_agent_run(body: dict):
     open for the whole agent loop.
     """
     import main
-    from core import agent_registry, agent_transcript
+    from core import agent_history, agent_registry, agent_transcript
 
     conversation_id = body.get("conversation_id")
     instance_id = body.get("instance_id")
@@ -127,48 +232,167 @@ async def api_start_agent_run(body: dict):
     #
     # `get_conversation` raises `KeyError` for a missing id rather than returning None.
     try:
-        main.chat_store.get_conversation(conversation_id)
+        conversation = await asyncio.to_thread(
+            main.chat_store.get_conversation, conversation_id
+        )
     except KeyError:
         raise HTTPException(404, "conversation not found") from None
     except Exception:  # noqa: BLE001 - storage unavailable is a 503, not a 500
         raise HTTPException(503, "the conversation store is unavailable") from None
 
-    # **A run targets a running local llama-server instance.**
+    # **A run targets a running local llama-server instance, or an explicitly
+    # bound model that residency may acquire.**
     #
     # 2026-12-07 product narrowing: the multi-engine channel is gone. An Agent run
     # could also point at a registered OpenAI-compatible engine (`EngineTarget`), but
     # that meant one streaming path serving two protocols, two failure vocabularies
     # and two sources of truth for the API key. The decision is to make llama.cpp
     # alone solid, so this is the **only** model source again: a running instance.
-    if not isinstance(instance_id, str) or not instance_id:
-        raise HTTPException(400, "instance_id is required")
+    if instance_id is not None and not isinstance(instance_id, str):
+        raise HTTPException(400, "instance_id must be a string")
+    instance_id = instance_id.strip() if isinstance(instance_id, str) else ""
     if not isinstance(root, str) or not root.strip():
         raise HTTPException(400, "an authorized folder is required")
 
-    instance = main.get_process_manager().get_instance(instance_id)
-    if instance is None:
-        raise HTTPException(404, "instance not found")
-    if instance.status.value != "running":
-        raise HTTPException(409, "the instance is not running")
+    raw_model = body.get("model")
+    raw_model_key = body.get("model_key")
+    if raw_model is not None and not isinstance(raw_model, str):
+        raise HTTPException(400, "model must be a string")
+    if raw_model_key is not None and not isinstance(raw_model_key, str):
+        raise HTTPException(400, "model_key must be a string")
+    explicit_model = _clean_model_text(raw_model)
+    explicit_key = _clean_model_text(raw_model_key)
+    conversation_model = _clean_model_text(conversation.get("model"))
+    conversation_key = _clean_model_text(conversation.get("model_key"))
+    if explicit_model:
+        binding_model = explicit_model
+        binding_key = explicit_key or conversation_key
+    elif explicit_key and explicit_key != conversation_key:
+        raise HTTPException(
+            400, "a model path is required when binding a different model"
+        )
+    else:
+        binding_model = conversation_model
+        binding_key = explicit_key or conversation_key
+
+    instance = None
+    if instance_id:
+        instance = main.get_process_manager().get_instance(instance_id)
+        if instance is None:
+            raise HTTPException(404, "instance not found")
+        if instance.status.value != "running":
+            raise HTTPException(409, "the instance is not running")
+        # An explicit model in the body must agree with the named instance: a
+        # small local model must not silently answer from a different loaded
+        # model than the one the user bound.
+        if explicit_model:
+            instance_path = getattr(instance, "model_path", "") or ""
+            if binding_model and instance_path and not _same_model_path(binding_model, instance_path):
+                raise HTTPException(
+                    409, "the bound model does not match the running instance"
+                )
+            instance_key = _clean_model_text(getattr(instance, "model_key", None))
+            if explicit_key and instance_key and explicit_key != instance_key:
+                raise HTTPException(
+                    409, "the bound model does not match the running instance"
+                )
+    else:
+        if not binding_model:
+            raise HTTPException(
+                400, "instance_id is required unless the conversation binds a model"
+            )
+        from config import get_config
+
+        resident_max = get_config().get("resident_max", 0)
+        if isinstance(resident_max, bool) or not isinstance(resident_max, int) or resident_max <= 0:
+            raise HTTPException(
+                409,
+                "on-demand model loading is off (resident_max is 0); start the model first",
+            )
+    from core import developer_log
+
+    developer_log.capture_request(
+        source="chat",
+        method="POST",
+        path="/api/agent/runs",
+        body=body,
+        instance_id=getattr(instance, "id", "") or "",
+        instance_name=getattr(instance, "name", None),
+    )
 
     raw_messages = body.get("messages")
     if not isinstance(raw_messages, list) or not raw_messages:
         raise HTTPException(400, "messages must be a non-empty list")
 
     turns: list[agent_transcript.Turn] = []
+    known_calls: set[str] = set()
+    answered_calls: set[str] = set()
     for item in raw_messages:
         if not isinstance(item, dict):
             raise HTTPException(400, "each message must be an object")
         role = item.get("role")
         content = item.get("content")
-        if role not in ("user", "assistant", "system"):
-            raise HTTPException(400, "message role must be user, assistant or system")
+        if role not in ("user", "assistant", "system", "tool"):
+            raise HTTPException(
+                400, "message role must be user, assistant, system or tool"
+            )
         if not isinstance(content, str):
             raise HTTPException(400, "message content must be a string")
+        if role == "tool":
+            call_id = item.get("tool_call_id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise HTTPException(400, "tool messages require a tool_call_id")
+            clean_call_id = call_id.strip()[:128]
+            if clean_call_id not in known_calls:
+                raise HTTPException(
+                    400, "tool message must answer an earlier assistant tool call"
+                )
+            if clean_call_id in answered_calls:
+                raise HTTPException(400, "tool message duplicates a tool_call_id")
+            answered_calls.add(clean_call_id)
+            turns.append(
+                agent_transcript.Turn(
+                    role="tool", content=content, tool_call_id=clean_call_id
+                )
+            )
+            continue
+        if role == "assistant":
+            raw_calls = item.get("tool_calls")
+            calls = agent_history.normalize_tool_calls(raw_calls) if raw_calls else []
+            for call in calls:
+                known_calls.add(str(call["id"]))
+            turns.append(
+                agent_transcript.Turn(
+                    role="assistant", content=content, tool_calls=tuple(calls)
+                )
+            )
+            continue
         turns.append(agent_transcript.Turn(role=role, content=content))
 
-    params = body.get("params")
-    params = params if isinstance(params, dict) else {}
+    policy_params = conversation.get("params")
+    policy_params = policy_params if isinstance(policy_params, dict) else {}
+
+    # Top-level fields are what the ChatPage sends; fall back to the stored
+    # conversation so a reconnecting or narrow client does not silently lose the
+    # bindings the user configured. The allow-list is resolved separately below.
+    context_body = dict(body)
+    if not context_body.get("knowledge_base_ids") and not context_body.get("knowledge_base_id"):
+        stored_ids = conversation.get("knowledge_base_ids")
+        if isinstance(stored_ids, list) and stored_ids:
+            context_body["knowledge_base_ids"] = list(stored_ids)
+    if "memory" not in context_body and "memory" in policy_params:
+        context_body["memory"] = policy_params.get("memory") is True
+    if not context_body.get("memory_scope") and isinstance(
+        policy_params.get("memory_scope"), str
+    ):
+        context_body["memory_scope"] = policy_params["memory_scope"]
+    if not context_body.get("skill_id") and policy_params.get("skill_id"):
+        context_body["skill_id"] = policy_params["skill_id"]
+
+    thinking = body.get("thinking", policy_params.get("thinking", "auto"))
+    if thinking not in ("on", "off", "auto"):
+        raise HTTPException(400, "thinking must be 'on', 'off' or 'auto'")
+    params = _agent_sampling_params(body.get("params"), thinking)
     system_prompt = body.get("system_prompt")
     system_prompt = system_prompt if isinstance(system_prompt, str) else ""
 
@@ -191,9 +415,10 @@ async def api_start_agent_run(body: dict):
     # They operate on OpenAI-shaped `payload["messages"]`, so the transcript is
     # converted in and the merged system message is lifted back out: the loop takes
     # `system_prompt` separately and re-attaches it per turn.
-    system_prompt = await _with_project_context(
-        system_prompt, body, turns, conversation_id
+    system_prompt, active_skill = await _project_context(
+        system_prompt, context_body, turns, conversation_id
     )
+    policy = _resolved_tool_policy(conversation, active_skill)
 
     # Per-run override of the configured consent level. `normalize` inside
     # `start_run` raises on an unknown value rather than coercing it — a typo must
@@ -223,23 +448,331 @@ async def api_start_agent_run(body: dict):
     try:
         run = agent_registry.start_run(
             conversation_id=conversation_id,
-            instance_id=instance_id,
+            instance_id=getattr(instance, "id", "") or "",
             instance=instance,
+            model_binding=binding_model or None,
+            model_key=binding_key or None,
             root=root,
             transcript=turns,
             params=params,
             system_prompt=system_prompt,
             permission_level=requested_level,
-            mcp_server_ids=mcp_server_ids,
-            include_tool_packs=include_tool_packs,
+            # Request-level binding fields are validated above for API
+            # compatibility, but the run's authority is the stored policy.
+            mcp_server_ids=policy["mcp_server_ids"],
+            include_tool_packs=policy["include_tool_packs"],
+            allowed_tools=policy["allowed_tools"],
+            enabled_tools=policy["enabled_tools"],
+            web_search_enabled=policy["web_search_enabled"],
             persist=True,
         )
     except tool_permissions.UnknownLevel as error:
         raise HTTPException(400, str(error)) from error
+    except agent_registry.AgentBusyError as error:
+        raise HTTPException(429, str(error)) from error
     except agent_registry.AgentLoopError as error:
         raise HTTPException(400, str(error)) from error
 
     return {"run_id": run.state.id, "status": run.state.status}
+
+
+@router.get("/api/agent/notifications")
+async def api_agent_notifications(
+    after: int = 0,
+    limit: int = 50,
+    unread_only: bool = False,
+    conversation_id: str | None = None,
+):
+    """Unread terminal notifications plus live pending approvals.
+
+    Terminal notifications come from `chats.db` (the in-memory 32-run window is
+    not the feed). Pending approvals are live-only and vanish as soon as the
+    request is resolved, times out or its run is cancelled.
+    """
+    from core import agent_approvals, agent_registry, chat_store
+
+    cursor_after = max(0, int(after or 0))
+    bound = max(1, min(int(limit or 50), 200))
+    conversation_filter = (
+        conversation_id.strip()
+        if isinstance(conversation_id, str) and conversation_id.strip()
+        else None
+    )
+    notifications = await asyncio.to_thread(
+        chat_store.list_agent_notifications,
+        unread_only=bool(unread_only),
+        conversation_id=conversation_filter,
+        after=cursor_after,
+        limit=bound,
+    )
+    unread = await asyncio.to_thread(chat_store.unread_agent_notification_count)
+    cursor = await asyncio.to_thread(chat_store.latest_agent_notification_id)
+    pending: list[dict] = []
+    for request in agent_approvals.get_registry().pending_all():
+        run = agent_registry.get_run(request.run_id)
+        if run is None or run.finished():
+            continue
+        pending.append(
+            {
+                "kind": "approval_pending",
+                "approval_id": request.id,
+                "run_id": request.run_id,
+                "conversation_id": run.state.conversation_id,
+                "tool": request.tool,
+                "summary": str(request.preview.get("summary") or request.tool),
+                "created_at": request.created_at,
+            }
+        )
+    return {
+        "notifications": notifications,
+        "pending_approvals": pending,
+        "unread_count": int(unread) + len(pending),
+        "cursor": cursor,
+    }
+
+
+@router.post("/api/agent/notifications/read")
+async def api_read_agent_notifications(body: dict):
+    """Mark selected terminal notifications read (ids or a whole conversation)."""
+    from core import chat_store
+
+    raw_ids = body.get("ids")
+    conversation_id = body.get("conversation_id")
+    ids: list[int] | None = None
+    if raw_ids is not None:
+        if not isinstance(raw_ids, list) or not all(
+            isinstance(item, int) and not isinstance(item, bool) and item > 0
+            for item in raw_ids
+        ):
+            raise HTTPException(400, "ids must be a list of positive integers")
+        ids = list(raw_ids)
+    if conversation_id is not None:
+        if not isinstance(conversation_id, str) or not conversation_id.strip():
+            raise HTTPException(400, "conversation_id must be a non-empty string")
+        conversation_id = conversation_id.strip()
+    if ids is None and not conversation_id:
+        raise HTTPException(400, "ids or conversation_id is required")
+    marked = await asyncio.to_thread(
+        chat_store.mark_agent_notifications_read,
+        ids=ids,
+        conversation_id=conversation_id,
+    )
+    return {"marked": int(marked)}
+
+
+def _resume_transcript(record: dict) -> list:
+    """Rebuild the model transcript up to this run's persisted message boundary."""
+    from core import agent_history, agent_transcript, chat_store
+
+    boundary = record.get("last_message_id")
+    if isinstance(boundary, bool) or not isinstance(boundary, int):
+        raise HTTPException(409, "this run has no durable transcript to resume")
+    try:
+        detail = chat_store.get_conversation(record["conversation_id"])
+    except KeyError as error:
+        raise HTTPException(409, "the run's conversation no longer exists") from error
+    messages = [
+        message
+        for message in detail.get("messages", [])
+        if isinstance(message, dict)
+        and isinstance(message.get("id"), int)
+        and message["id"] <= boundary
+    ]
+    if not messages:
+        raise HTTPException(409, "this run has no durable transcript to resume")
+    turns: list = []
+    known_calls: set[str] = set()
+    answered_calls: set[str] = set()
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content")
+        content = content if isinstance(content, str) else ""
+        if role == "assistant":
+            stats = message.get("stats")
+            stats = stats if isinstance(stats, dict) else {}
+            if stats.get("tool_calls_truncated"):
+                raise HTTPException(
+                    409, "the saved transcript is incomplete because its tool calls were truncated"
+                )
+            calls = (
+                agent_history.normalize_tool_calls(stats.get("tool_calls"))
+                if stats.get("tool_calls")
+                else []
+            )
+            for call in calls:
+                known_calls.add(str(call["id"]))
+            turns.append(
+                agent_transcript.Turn(
+                    role="assistant", content=content, tool_calls=tuple(calls)
+                )
+            )
+        elif role == "tool":
+            call_id = message.get("tool_call_id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise HTTPException(
+                    409, "the saved transcript has a tool result without a call id"
+                )
+            call_id = call_id.strip()
+            if call_id not in known_calls or call_id in answered_calls:
+                raise HTTPException(
+                    409, "the saved transcript has an unpaired tool result"
+                )
+            answered_calls.add(call_id)
+            turns.append(
+                agent_transcript.Turn(
+                    role="tool", content=content, tool_call_id=call_id
+                )
+            )
+        elif role in ("user", "system"):
+            turns.append(agent_transcript.Turn(role=role, content=content))
+        else:
+            raise HTTPException(
+                409, "the saved transcript contains a message role that cannot be resumed"
+            )
+    if known_calls - answered_calls:
+        raise HTTPException(
+            409, "the saved transcript has unanswered tool calls and cannot be resumed"
+        )
+    return turns
+
+
+def _running_instance_for_model(preferred_id: object, model_path: str):
+    from core import process_manager
+
+    manager = process_manager.get_process_manager()
+    preferred = str(preferred_id) if isinstance(preferred_id, str) and preferred_id else ""
+    if preferred:
+        instance = manager.get_instance(preferred)
+        if instance is not None and instance.status.value == "running":
+            if not model_path or _same_model_path(
+                model_path, getattr(instance, "model_path", "") or ""
+            ):
+                return instance
+    if model_path:
+        for instance in manager.list_instances():
+            if instance.status.value == "running" and _same_model_path(
+                model_path, getattr(instance, "model_path", "") or ""
+            ):
+                return instance
+    return None
+
+
+@router.post("/api/agent/runs/{run_id}/resume")
+async def api_resume_agent_run(run_id: str, body: dict | None = None):
+    """Resume a failed run as a new run with a fresh budget.
+
+    The old run's row and transcript are never mutated. The new run reads the
+    persisted messages only up to the old run's recorded message boundary and
+    stores `restarted_from`. A run may be resumed at most once.
+    """
+    del body  # reserved for future per-resume overrides; today all context is durable
+    from config import get_config
+    from core import agent_registry, chat_store, tool_permissions
+
+    live = agent_registry.get_run(run_id)
+    if live is not None and not live.finished():
+        raise HTTPException(409, "the run is still active; wait for it to finish or cancel it")
+    record = await asyncio.to_thread(chat_store.get_agent_run, run_id)
+    if record is None:
+        raise HTTPException(404, "agent run not found")
+    status = record.get("status")
+    if status == "running":
+        raise HTTPException(409, "the run is still marked active; it cannot be resumed")
+    if status == "cancelled":
+        raise HTTPException(
+            409, "a cancelled run is not resumed; send a new message instead"
+        )
+    if status == "done":
+        raise HTTPException(409, "the run already completed; there is nothing to resume")
+    if status != "failed":
+        raise HTTPException(409, "only failed runs can be resumed")
+    if await asyncio.to_thread(chat_store.agent_run_has_successor, run_id):
+        raise HTTPException(409, "this run was already resumed by another run")
+    config = record.get("config")
+    if not isinstance(config, dict):
+        raise HTTPException(409, "this run has no saved configuration to resume")
+    root = config.get("root")
+    if not isinstance(root, str) or not root.strip():
+        raise HTTPException(409, "this run has no authorized folder to resume")
+    try:
+        conversation = await asyncio.to_thread(
+            chat_store.get_conversation, record["conversation_id"]
+        )
+    except KeyError as error:
+        raise HTTPException(409, "the run's conversation no longer exists") from error
+    except Exception:  # noqa: BLE001 - storage unavailable is a 503
+        raise HTTPException(503, "the conversation store is unavailable") from None
+    turns = await asyncio.to_thread(_resume_transcript, record)
+
+    conversation_model = _clean_model_text(conversation.get("model"))
+    conversation_key = _clean_model_text(conversation.get("model_key"))
+    old_model = _clean_model_text(config.get("model_binding"))
+    old_key = _clean_model_text(config.get("model_key"))
+    model_path = conversation_model or old_model
+    model_key = conversation_key or old_key
+    preferred_instance = (
+        conversation.get("instance_id") or config.get("instance_id")
+    )
+    instance = await asyncio.to_thread(
+        _running_instance_for_model, preferred_instance, model_path
+    )
+    if instance is None:
+        if not model_path:
+            raise HTTPException(
+                409,
+                "no model is bound to this run; start the model first or bind one to the conversation",
+            )
+        resident_max = get_config().get("resident_max", 0)
+        if (
+            isinstance(resident_max, bool)
+            or not isinstance(resident_max, int)
+            or resident_max <= 0
+        ):
+            raise HTTPException(
+                409,
+                "on-demand model loading is off (resident_max is 0); start the model first",
+            )
+
+    params = config.get("params") if isinstance(config.get("params"), dict) else {}
+    allowed = config.get("allowed_tools")
+    enabled = config.get("enabled_tools")
+    stored_mcp = config.get("mcp_server_ids")
+    stored_mcp = [str(item) for item in stored_mcp] if isinstance(stored_mcp, list) else []
+    try:
+        run = agent_registry.start_run(
+            conversation_id=record["conversation_id"],
+            instance_id=getattr(instance, "id", "") or "",
+            instance=instance,
+            model_binding=model_path or None,
+            model_key=model_key or None,
+            root=root,
+            transcript=turns,
+            params=dict(params),
+            system_prompt=config.get("system_prompt")
+            if isinstance(config.get("system_prompt"), str)
+            else "",
+            permission_level=config.get("permission_level")
+            if isinstance(config.get("permission_level"), str)
+            else None,
+            mcp_server_ids=stored_mcp,
+            include_tool_packs=bool(config.get("include_tool_packs", False)),
+            allowed_tools=list(allowed) if isinstance(allowed, list) else None,
+            enabled_tools=list(enabled) if isinstance(enabled, list) else None,
+            web_search_enabled=bool(config.get("web_search_enabled", False)),
+            persist=True,
+            restarted_from=run_id,
+        )
+    except tool_permissions.UnknownLevel as error:
+        raise HTTPException(400, str(error)) from error
+    except agent_registry.AgentBusyError as error:
+        raise HTTPException(429, str(error)) from error
+    except agent_registry.AgentLoopError as error:
+        raise HTTPException(409, str(error)) from error
+    return {
+        "run_id": run.state.id,
+        "status": run.state.status,
+        "restarted_from": run_id,
+    }
 
 
 @router.get("/api/agent/runs")
@@ -258,20 +791,79 @@ async def api_list_agent_runs(conversation_id: str | None = None, active_only: b
     `active_only` defaults to **true**: the retained-but-finished tail is diagnostic
     history, not something a page attaches to.
     """
-    from core import agent_registry
+    from core import agent_registry, chat_store
 
     runs = agent_registry.list_runs()
     if conversation_id:
         runs = [run for run in runs if run.state.conversation_id == conversation_id]
     if active_only:
         runs = [run for run in runs if not run.finished()]
-    return {"runs": [run.state.summary() for run in runs]}
+        return {"runs": [run.state.summary() for run in runs]}
+
+    summaries = [run.state.summary() for run in runs]
+    live_ids = {item["id"] for item in summaries}
+    persisted = await asyncio.to_thread(
+        chat_store.list_agent_runs, conversation_id, 50
+    )
+    for record in persisted:
+        if record["id"] in live_ids:
+            continue
+        summaries.append(
+            {
+                "id": record["id"],
+                "conversation_id": record["conversation_id"],
+                "status": record["status"],
+                "error": record["error"],
+                "turns": record["turns"],
+                "tool_calls": record["tool_calls"],
+                "started_at": record["started_at"],
+                "restarted_from": record["restarted_from"],
+                "model_binding": (record.get("config") or {}).get("model_binding"),
+                "model_key": (record.get("config") or {}).get("model_key"),
+                "last_seq": 0,
+                "earliest_seq": 1,
+                "trimmed_before": 0,
+                "plan": record["plan"],
+                "persisted": True,
+            }
+        )
+    summaries.sort(key=lambda item: float(item.get("started_at") or 0), reverse=True)
+    return {"runs": summaries[:50]}
 
 
 @router.get("/api/agent/runs/{run_id}")
 async def api_get_agent_run(run_id: str):
     """Current status plus every event so far. A polling fallback for the stream."""
-    return _run_or_404(run_id).state.as_snapshot()
+    from core import agent_registry, chat_store
+
+    run = agent_registry.get_run(run_id)
+    if run is not None:
+        return run.state.as_snapshot()
+    record = await asyncio.to_thread(chat_store.get_agent_run, run_id)
+    if record is None:
+        raise HTTPException(404, "agent run not found")
+    # The live event log died with the process. The durable identity, terminal
+    # status and latest plan remain readable; there is no fake replay of events.
+    return {
+        "id": record["id"],
+        "conversation_id": record["conversation_id"],
+        "status": record["status"],
+        "error": record["error"],
+        "turns": record["turns"],
+        "tool_calls": record["tool_calls"],
+        "started_at": record["started_at"],
+        "ended_at": record["ended_at"],
+        "restarted_from": record["restarted_from"],
+        "model_binding": (record.get("config") or {}).get("model_binding"),
+        "model_key": (record.get("config") or {}).get("model_key"),
+        "last_message_id": record.get("last_message_id"),
+        "last_seq": 0,
+        "earliest_seq": 1,
+        "trimmed_before": 0,
+        "plan": record["plan"],
+        "events": [],
+        "persisted": True,
+    }
 
 
 @router.get("/api/agent/runs/{run_id}/events")
@@ -282,12 +874,48 @@ async def api_agent_run_events(run_id: str, after: int = 0):
     ever asks for events with a higher sequence number, so a second connection cannot
     cause duplicates or gaps.
     """
-    run = _run_or_404(run_id)
+    from core import agent_registry, chat_store
+
+    run = agent_registry.get_run(run_id)
+    if run is None:
+        record = await asyncio.to_thread(chat_store.get_agent_run, run_id)
+        if record is None:
+            raise HTTPException(404, "agent run not found")
+
+        async def persisted_end():
+            final = json.dumps({"type": "end", "status": record["status"]})
+            yield f"data: {final}\n\n"
+
+        return StreamingResponse(
+            persisted_end(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     async def events():
         cursor = max(0, after)
         idle = 0.0
+        last_gap: tuple[int, int] | None = None
         while True:
+            trimmed = run.state.trimmed_before
+            if run.state.gap_after(cursor) and last_gap != (cursor, trimmed):
+                # The cursor points into a window that was evicted. Say so
+                # explicitly; returning only the surviving suffix would make a
+                # missing approval look like it never existed.
+                idle = 0.0
+                gap = {
+                    "type": "gap",
+                    "requested_after": cursor,
+                    "earliest_seq": run.state.earliest_seq,
+                    "trimmed_before": trimmed,
+                    "last_seq": run.state.last_seq,
+                }
+                last_gap = (cursor, trimmed)
+                yield f"data: {json.dumps(gap, ensure_ascii=False)}\n\n"
             pending = run.state.events_after(cursor)
             if pending:
                 idle = 0.0
@@ -316,6 +944,22 @@ async def api_agent_run_events(run_id: str, after: int = 0):
             "Connection": "keep-alive",
         },
     )
+
+
+@router.get("/api/agent/conversations/{conversation_id}/plan")
+async def api_latest_agent_plan(conversation_id: str):
+    """The latest durable plan for one conversation, with the run that owns it."""
+    import main
+    from core import chat_store
+
+    try:
+        await asyncio.to_thread(main.chat_store.get_conversation, conversation_id)
+    except KeyError:
+        raise HTTPException(404, "conversation not found") from None
+    except Exception:  # noqa: BLE001 - storage unavailable is a 503
+        raise HTTPException(503, "the conversation store is unavailable") from None
+    plan = await asyncio.to_thread(chat_store.latest_agent_plan, conversation_id)
+    return {"plan": plan}
 
 
 @router.post("/api/agent/runs/{run_id}/approve")

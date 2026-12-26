@@ -7,7 +7,10 @@ import { translate, localizeBackendError } from '@/lib/i18n';
 import { cn, formatBytes } from '@/lib/utils';
 import type { CacheClearResult, LogCleanupResult } from '@/lib/api/types';
 import { Button } from '@/components/ui/Button';
+import { Switch } from '@/components/ui/Input';
 import { LoadingState, SectionHeader } from '@/components/ui/Feedback';
+import { DeveloperPanel } from '@/features/settings/DeveloperPanel';
+import { SaveRow, useConfigForm } from '@/features/settings/useConfigForm';
 
 /**
  * Developer facts: paths, Python version, and per-database writability.
@@ -22,6 +25,20 @@ export function DiagnosticsTab() {
   const paths = useQuery({ queryKey: ['system', 'paths'], queryFn: systemApi.paths });
   const storage = useQuery({ queryKey: ['system', 'storage'], queryFn: systemApi.storage });
   const backups = useQuery({ queryKey: ['backups'], queryFn: backupsApi.list });
+  // The developer switch is a normal config value, so it saves through the same form
+  // every other tab uses (draft seeding, dirty tracking, error localisation).
+  const { draft, patch, save, saving, dirty } = useConfigForm();
+  /*
+    The **saved** value, not the draft, decides whether the panel renders.
+
+    The draft is seeded when the sheet opens. A `developer_mode` written from anywhere
+    else — the API, an earlier session, a config-file edit — would then not show up
+    until the sheet was reopened, and the switch would read "off" on a mode that is on.
+    Reading the query keeps the panel and the backend agreeing; the switch still edits
+    the draft, so unsaved toggles are visible before they are applied.
+  */
+  const savedConfig = useQuery({ queryKey: ['system', 'config'], queryFn: systemApi.getConfig });
+  const developerModeSaved = Boolean(savedConfig.data?.developer_mode);
   const [downloading, setDownloading] = useState(false);
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [cleanupResult, setCleanupResult] = useState<LogCleanupResult | null>(null);
@@ -233,6 +250,30 @@ export function DiagnosticsTab() {
       <p className="text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
         {translate('settings.devBackups', { count: backups.data?.backups.length ?? 0 })}
       </p>
+
+      {/*
+        **Developer mode is a setting, not a hidden page.** The switch is here; what it
+        reveals (`DeveloperPanel`) is gated on the backend too, so a page left open
+        cannot keep calling those routes after it is turned off. Saving goes through the
+        normal config form so the value lives in `config.json` with every other setting.
+      */}
+      <div className="border-t border-[var(--border)] pt-4">
+        <SectionHeader title={translate('developer.modeTitle')} />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <Switch
+              checked={Boolean(draft?.developer_mode)}
+              onCheckedChange={(value) => patch({ developer_mode: value })}
+              label={translate('developer.modeSwitch')}
+              description={translate('developer.modeHelp')}
+              testId="developer-mode-switch"
+            />
+          </div>
+          <SaveRow onSave={() => void save()} saving={saving} dirty={dirty} />
+        </div>
+      </div>
+
+      {developerModeSaved ? <DeveloperPanel /> : null}
     </div>
   );
 }

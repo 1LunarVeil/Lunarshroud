@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils';
 import { Markdown } from '@/components/chat/Markdown';
 import { MessageBoundary } from '@/components/chat/MessageBoundary';
 import { ToolCallCard } from '@/components/chat/ToolBlocks';
+import { ArtifactLink } from '@/components/chat/ArtifactDialog';
 import { ToolGlyph, ToolView, summaryOf, toolViewKind } from '@/components/chat/toolViews';
 import { describeRunCalls, type SegmentCall } from '@/features/chat/turnSegments';
 import { normalizePermissionLevel, requiresApproval } from '@/features/chat/permissions';
@@ -353,6 +354,11 @@ function RunCallRow({
       <div className="ps-[calc(11px+0.375rem)]">
         <ToolView name={name} args={args} content={result?.content} status={status} />
       </div>
+      {result?.artifact ? (
+        <div className="ps-[calc(11px+0.375rem)]">
+          <ArtifactLink artifact={result.artifact} />
+        </div>
+      ) : null}
       {toolViewKind(name) === 'generic' && !result?.content ? (
         <p className="ps-[calc(11px+0.375rem)] text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
           {translate('chat.toolNoOutput')}

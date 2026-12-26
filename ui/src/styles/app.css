@@ -133,84 +133,40 @@
   }
 
   /*
-     Whole-window wallpaper.
+     Wallpaper: a layer **inside the content pane**, not behind the whole window.
 
-     A fixed layer behind everything instead of a `background-image` on a React node:
-     every surface (sidebar, toolbar, panels) sits on top of it without needing to
-     know it exists, and the transcript keeps its own readable ground.
+     Three revisions got this wrong the same way. The picture used to be a fixed
+     `body::before` filling the viewport, with the content pane painting a 34%
+     translucent tint over it. The pane's `border-radius` therefore had nothing to
+     clip — outside the arc the *picture* still showed, so the corner read as "a
+     rounded mask laid on top of the wallpaper" rather than the interface having a
+     rounded corner. The user's words, twice: 「蒙版上搞个弧度来骗我」.
 
-     The custom properties are set from JS only while the feature is on; with them
-     absent the layer is fully transparent, so the default cost is one empty fixed
-     element. `z-index: -1` puts it behind `body`'s own background painting, so the
-     properties are only honoured because the body background is `--canvas` — a
-     surface colour is still painted on top by each pane.
+     Measured against the reference (`study/unsloth界面设计/桌面1.png`): the sidebar
+     is pure white, the content pane starts at a hard vertical boundary, and the
+     pixels outside the pane's top-left arc are white page ground — the picture
+     exists only inside the card, and the card's own `overflow: hidden` +
+     `border-radius` is what produces the curve.
+
+     So the picture is now painted by `.page-wallpaper`, an absolutely positioned
+     layer inside `<main>` (which already clips to its rounded corners). The pane's
+     tint sits *above* it as a light material, not as the thing making it visible.
   */
-  body::before {
-    content: '';
-    position: fixed;
+  .page-wallpaper {
+    position: absolute;
     inset: 0;
-    /*
-      **`z-index: 0`, not `-1`** (2026-11-29).
-
-      At `-1` the layer painted *behind the root element's own canvas*, which the
-      browser fills before any author background — so the image was present, fully
-      sized, 0.95 opaque, and invisible (measured with a solid magenta test image:
-      `beforeOpacity: 0.95`, screenshot entirely grey). `0` keeps the image above
-      the root canvas and below the app: every pane is a positioned/z-indexed
-      descendant that paints on top, and `pointer-events: none` means it still
-      cannot intercept a click.
-    */
     z-index: 0;
     pointer-events: none;
-    /*
-      **Two background *layers*, one picture** (2026-12-05).
-
-      The first layer is a translucent wash (`--wallpaper-gradient`, a token), the
-      second is the user's one image. This is a *gradient treatment*, not a second
-      wallpaper: the picture is painted once, and the wash only adds the light the
-      reference apps put under their composer. A single `background-size` applies to
-      both layers, so `wallpaper_fit` still governs the picture's scaling.
-    */
-    background-image: var(--wallpaper-gradient, none), var(--wallpaper-image, none);
+    background-image: var(--wallpaper-image, none);
     background-size: var(--wallpaper-fit, cover);
     background-position: var(--wallpaper-position, center);
     background-repeat: var(--wallpaper-repeat, no-repeat);
-    /*
-      **Opacity is the user's visibility, not its complement** (2026-11-29).
-
-      The slider used to mean "how much theme colour covers the picture", so the
-      image's alpha was `1 - value` and the settings page had to document the
-      inversion. Nobody reads a slider that way; Unsloth's "可见度 70%" is what a
-      user expects, and the stored key now says exactly that.
-
-      `blur` is the only other filter. The `saturate`/`brightness` lift that used to
-      ride here was never wired to a control and only made the light theme look
-      bleached — if it is worth having, it belongs to a setting.
-    */
     filter: blur(var(--wallpaper-blur, 0px));
-    /*
-      **Scaling policy, in one place** (2026-12-05). Blur leaves soft transparent
-      edges, and the home screen sits at a light 1.04 while an open conversation is
-      pulled to 1.08 — a slightly tighter crop that, together with the stronger
-      bottom wash, makes "same picture, two states" visibly true. The factor is a
-      token chosen by `wallpaperPresentation()`, so the difference is explainable
-      rather than incidental.
-    */
-    transform: scale(var(--wallpaper-scale, 1.04));
     opacity: var(--wallpaper-opacity, 0);
-    /*
-      **Fade is a mask, not a grey overlay.**
-
-      The previous veil was a canvas-coloured gradient painted over the picture at
-      46% opacity at both ends — a semi-transparent theme colour over the whole
-      image. That both desaturates it and (measured) reduces it to a flat film at
-      the default slider position. A mask fades the picture's own alpha into the
-      ground, which is what "渐隐至背景" means: the image dissolves, the colours
-      between the fade zones stay untouched.
-
-      `--wallpaper-mask` is `none` when the switch is off, so this one declaration
-      covers both states without a second pseudo-element.
-    */
+    /* A slightly tighter crop in a conversation, without a covering layer.
+       Unitless: it is a transform, not a length. */
+    transform: scale(var(--wallpaper-scale, 1.04));
+    /* Fade is the image's own alpha, so the visible colours stay untouched. */
     mask-image: var(--wallpaper-mask, none);
     -webkit-mask-image: var(--wallpaper-mask, none);
     transition:
@@ -218,20 +174,6 @@
       filter 180ms ease,
       transform 180ms ease;
   }
-
-  /*
-     There is deliberately **no `body::after` veil any more**.
-
-     The home/conversation wash lives on the *same* `body::before` element, as the
-     first of its two background layers — still one picture, still one layer node.
-     Readability over a wallpaper is carried by three things that already exist and
-     are tested: the panels' translucency (derived from the same visibility number
-     in `App.tsx`), the opaque `--surface` behind message bubbles and the composer,
-     and the transcript's own scrim. A second, unconditional pseudo-element gradient
-     was the layer that made the picture look washed out, and it could not be turned
-     off.
-  */
-
   /* Numeric columns, counters and timings line up only with tabular figures. */
   .tnum,
   table,

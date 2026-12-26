@@ -59,6 +59,8 @@ jobs:
           # 发布路径必须自己把门禁跑一遍：打 tag 时不一定有对应的 push CI。
           npm ci
           if ($LASTEXITCODE -ne 0) { throw 'npm ci failed in ui/.' }
+          npm run lint
+          if ($LASTEXITCODE -ne 0) { throw 'UI lint failed.' }
           npm run typecheck
           if ($LASTEXITCODE -ne 0) { throw 'TypeScript typecheck failed.' }
           npm test
@@ -75,8 +77,10 @@ jobs:
           python -m pip install --require-hashes -r backend/requirements-dev.lock
           python -m pytest --cov=backend --cov-config=.coveragerc --cov-fail-under=75
       - name: Lint backend and tools (ruff)
-        # 发布路径不能只跑 pytest：lint 与前端/Rust 门禁在 ci.yml 里有，但打 tag
-        # 时可能没有对应的 push CI。发布作业必须自己把同一套门禁再跑一遍。
+        # 发布路径本地执行的静态门禁集合：镜像一致性、ruff、前端
+        # lint/typecheck/单测/build 与下方 Rust 门禁都在这里跑。完整的
+        # Playwright 浏览器套件不在本工作流重复执行，由打 tag 前必须通过的
+        # push CI（ci.yml）覆盖（见 docs/RELEASE.md 的打 tag 前置条件）。
         run: python -m ruff check backend tools
       - name: Build Python backend
         working-directory: backend
@@ -122,7 +126,9 @@ jobs:
           # 作为**一个整体**复制到仓库根，并逐文件比 SHA-256；缺 _internal/ 直接失败。
           # -Destination 是必填参数（默认值刻意不写，见脚本里 5.1/$PSScriptRoot 的说明），
           # 传仓库根：package_portable.py 从那里取 LunarShroud.exe 与 backend/。
-          # 传 -SkipSigning：发布签名由后续步骤统一处理，这里只求"文件已就位且完整"。
+          # 本工作流不做代码签名，发布的 zip 内二进制保持未签名（未签名限制已在
+          # README / RELEASE 文档披露）。传 -SkipSigning 明确跳过本机证书签名，
+          # 部署脚本只负责原子部署并逐文件核对 SHA-256。
           .\tools\Publish-PortableRuntime.ps1 -Destination . -SkipSigning -SkipDesktopShortcut
           if ($LASTEXITCODE -ne 0) { throw 'portable runtime deployment failed' }
       - name: Build portable zip
@@ -157,6 +163,16 @@ jobs:
             throw "portable zip has only $($internal.Count) _internal entries; the onedir runtime was not copied"
           }
           Write-Host "portable zip verified: $($names.Count) entries, $($internal.Count) runtime files"
+      - name: Smoke-test the extracted portable zip
+        shell: pwsh
+        run: |
+          # 解到隔离临时目录真实启动一次：校验数据落在包内 data/、健康端点鉴权、
+          # 回环监听以及 WM_CLOSE 后 launcher/backend/端口全部退出。
+          $zips = @(Get-ChildItem release -File -Filter '*-portable-x64.zip')
+          if ($zips.Count -ne 1) { throw "Expected exactly one portable zip, found $($zips.Count)." }
+          $outDir = Join-Path $env:RUNNER_TEMP 'portable-smoke'
+          python tools/verify_portable_smoke.py --zip $zips[0].FullName --output $outDir
+          if ($LASTEXITCODE -ne 0) { throw 'portable smoke test failed' }
       - name: Create checksums
         shell: pwsh
         run: |

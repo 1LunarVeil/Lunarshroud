@@ -161,6 +161,11 @@ const ERROR_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/attachment .* is too large/, 'err.attachmentTooLarge'],
   [/too many launch parameters/, 'err.tooManyParams'],
   [/llama-server executable is not configured/, 'err.serverNotConfigured'],
+  // llama.cpp's fitter, run for the editor's memory-fit preview. A tool that
+  // fails keeps its own stderr in the message, which is not translated.
+  [/llama-fit-params\.exe is not part of this build/, 'err.fitToolMissing'],
+  [/llama-fit-params\.exe did not finish within/, 'err.fitToolTimeout'],
+  [/the model must be an existing file/, 'err.modelNotFound'],
   [
     /previous launcher session ended while this instance was still running/,
     'err.instanceInterrupted',
@@ -206,6 +211,39 @@ const ERROR_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   // the user guess.
   [/data directory is not writable|readonly database|read-only database/, 'err.storageReadonly'],
   [/database is busy|database is locked/, 'err.storageBusy'],
+  // Agent runs: model residency, explicit bindings and resume (P4 Phase 2–6).
+  [/on-demand model loading is off/, 'err.modelLoadingOff'],
+  [/the bound model does not match the running instance/, 'err.modelMismatch'],
+  [
+    /instance_id is required unless the conversation binds a model|a model path is required when binding a different model/,
+    'err.modelOrInstanceRequired',
+  ],
+  [/the instance is not running/, 'err.instanceNotRunning'],
+  [/no model is bound to this run/, 'err.noBoundModel'],
+  [/the run is still active|the run is still marked active/, 'err.runStillActive'],
+  [/this run was already resumed|already resumed by another run/, 'err.runAlreadyResumed'],
+  [/a cancelled run is not resumed/, 'err.runCancelledNotResumed'],
+  [/the run already completed; there is nothing to resume/, 'err.runAlreadyCompleted'],
+  [/only failed runs can be resumed/, 'err.runNotFailed'],
+  [/this run has no durable transcript to resume/, 'err.runNoTranscript'],
+  [/the run's conversation no longer exists/, 'err.runConversationGone'],
+  [/the saved transcript is incomplete because its tool calls were truncated/, 'err.runTranscriptIncomplete'],
+  [/this run has no saved configuration to resume/, 'err.runNoConfig'],
+  [/this run has no authorized folder to resume/, 'err.runNoRoot'],
+  [/artifact not found/, 'err.artifactNotFound'],
+  [/agent runs are already active/, 'err.agentBusy'],
+  [/already has a run in flight/, 'err.conversationRunActive'],
+  // Realtime tool approvals (Phase 6). The route answers 409 for a non-pending
+  // or already-resolved approval and 400 for a bad body; the panel adds a
+  // status-based fallback, these patterns keep the server's own wording readable.
+  [
+    /approval (?:is )?not pending|approval (?:was |is )?already (?:resolved|handled|decided)|not pending or already (?:resolved|handled|decided)|already (?:resolved|handled) or not pending/i,
+    'err.realtimeApprovalResolved',
+  ],
+  [
+    /invalid approval (?:decision|request)|approval_id is required|approval_id must|invalid approval_id|decision must be (?:one of )?allow_once|invalid decision|body must be an object/i,
+    'err.realtimeApprovalInvalid',
+  ],
   // Generic field-type error, last. Callers append the backend's own message so
   // the offending field name survives.
   [

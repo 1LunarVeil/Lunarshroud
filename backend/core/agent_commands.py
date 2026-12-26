@@ -29,17 +29,23 @@ Execution only happens after a human approves the call; that gate lives in
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core import agent_kill, agent_writes, chat_tools
 from core.agent_writes import AgentToolError
 from core.server_probe import sanitized_child_env, which_on_path
+
+if TYPE_CHECKING:
+    from core.agent_artifacts import ArtifactWriter
+
+LOGGER = logging.getLogger(__name__)
 
 # Command output budget. The result is stored as a `tool` message, and
 # `chat_store.MAX_CONTENT_CHARS` is 200,000 — this keeps a wide margin.
@@ -508,13 +514,22 @@ class _BoundedReader(threading.Thread):
     于是这一次工具调用连同它的工作线程一起挂死。EOF/被杀时由 finally 自己收尾。
     """
 
-    def __init__(self, stream: Any, limit: int) -> None:
+    def __init__(
+        self,
+        stream: Any,
+        limit: int,
+        *,
+        artifact: ArtifactWriter | None = None,
+        channel: str = "",
+    ) -> None:
         super().__init__(daemon=True)
         self._stream = stream
         self._limit = limit
         self._data = bytearray()
         self._truncated = False
         self._lock = threading.Lock()
+        self._artifact = artifact
+        self._channel = channel
 
     def run(self) -> None:
         try:
@@ -522,6 +537,21 @@ class _BoundedReader(threading.Thread):
                 chunk = self._stream.read(8192)
                 if not chunk:
                     break
+                # The full raw stream goes to the optional artifact writer before
+                # the in-memory cap trims it; this does not enlarge `_data` or
+                # change what the model sees.  A broken hook must never break
+                # reading the command's pipes.
+                artifact = self._artifact
+                if artifact is not None:
+                    try:
+                        artifact.write(self._channel, chunk)
+                    except Exception:
+                        LOGGER.warning(
+                            "artifact writer raised on channel %s; continuing without it",
+                            self._channel,
+                            exc_info=True,
+                        )
+                        self._artifact = None
                 with self._lock:
                     room = self._limit - len(self._data)
                     if room > 0:
@@ -551,8 +581,10 @@ def run_command(
     cwd: Any = None,
     cancel: Any | None = None,
     *,
+    deadline: float | None = None,
     confined: bool = True,
     program_confined: bool | None = None,
+    artifact: ArtifactWriter | None = None,
 ) -> dict[str, Any]:
     """Run one program inside the authorized root, without a shell.
 
@@ -570,6 +602,21 @@ def run_command(
     ``cancel`` is an optional flag with a ``tripped()`` method: a long command must stop
     when the run is cancelled, otherwise the run reports "cancelled" while the process
     keeps writing files.
+
+    ``deadline`` is an absolute epoch timestamp from the owning agent run. The
+    effective timeout is the smaller of the per-command budget and the time left
+    in the run, so a 300 s command cannot silently carry a 900 s run to 1200 s.
+    A deadline hit is still reported as ``timed_out`` and also carries
+    ``deadline_exceeded`` so the batch can fail the run with its own reason.
+
+    ``artifact`` is an optional streaming writer from
+    ``core.agent_artifacts.create_writer``.  When supplied, every raw chunk read
+    from stdout/stderr (before the 64,000-byte in-memory cap) is fed to
+    ``writer.write(channel, chunk)`` in the reader threads.  Nothing about the
+    returned result, timeout, cancellation or kill paths changes.  The caller
+    owns finalisation: after this function returns, call ``writer.finish()``
+    (or ``writer.discard()``); ``finish`` is idempotent.  ``None`` performs no
+    artifact I/O at all.
     """
     if not isinstance(argv, list) or not argv:
         raise AgentToolError("argv must be a non-empty list of strings")
@@ -602,6 +649,16 @@ def run_command(
             raise AgentToolError("timeout_seconds must be positive")
         budget = min(requested, MAX_COMMAND_SECONDS)
 
+    deadline_budget: float | None = None
+    if deadline is not None:
+        try:
+            remaining = float(deadline) - time.time()
+        except (TypeError, ValueError) as error:
+            raise AgentToolError("deadline must be a number") from error
+        if remaining <= 0:
+            raise AgentToolError("the run exceeded its wall-clock budget")
+        deadline_budget = remaining
+
     try:
         process = subprocess.Popen(  # noqa: S603 - argv list, shell=False, allow-listed env
             command,
@@ -618,20 +675,37 @@ def run_command(
     except OSError as error:
         raise AgentToolError("could not start command: " + str(error)) from error
 
-    out_reader = _BoundedReader(process.stdout, MAX_COMMAND_OUTPUT_BYTES)
-    err_reader = _BoundedReader(process.stderr, MAX_COMMAND_OUTPUT_BYTES)
+    out_reader = _BoundedReader(
+        process.stdout,
+        MAX_COMMAND_OUTPUT_BYTES,
+        artifact=artifact,
+        channel="stdout",
+    )
+    err_reader = _BoundedReader(
+        process.stderr,
+        MAX_COMMAND_OUTPUT_BYTES,
+        artifact=artifact,
+        channel="stderr",
+    )
     out_reader.start()
     err_reader.start()
 
     started = time.monotonic()
     timed_out = False
+    deadline_exceeded = False
     was_cancelled = False
     while process.poll() is None:
         if cancel is not None and cancel.tripped():
             was_cancelled = True
             agent_kill.kill_process_tree(process.pid)
             break
-        if time.monotonic() - started > budget:
+        elapsed = time.monotonic() - started
+        if deadline_budget is not None and elapsed >= deadline_budget:
+            timed_out = True
+            deadline_exceeded = True
+            agent_kill.kill_process_tree(process.pid)
+            break
+        if elapsed > budget:
             timed_out = True
             agent_kill.kill_process_tree(process.pid)
             break
@@ -678,6 +752,7 @@ def run_command(
         "cwd": str(workdir),
         "exit_code": None if (timed_out or was_cancelled) else process.returncode,
         "timed_out": timed_out,
+        "deadline_exceeded": deadline_exceeded,
         "cancelled": was_cancelled,
         "stdout": stdout,
         "stderr": stderr,

@@ -325,6 +325,20 @@ def _plan_write_plan(args: dict[str, Any]) -> dict[str, Any]:
     goal = args.get("goal")
     if goal is not None and not isinstance(goal, str):
         raise PreviewError("goal must be a string when provided")
+    raw_completed = args.get("completed_steps", [])
+    if raw_completed is None:
+        raw_completed = []
+    if not isinstance(raw_completed, list):
+        raise PreviewError("completed_steps must be a list of step numbers")
+    completed: list[int] = []
+    for item in raw_completed:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise PreviewError("completed_steps must contain integer step numbers")
+        if item < 1 or item > len(steps):
+            raise PreviewError(
+                f"completed step {item} is out of range for a {len(steps)}-step plan"
+            )
+        completed.append(item)
 
     heading = str(goal or "").strip() or steps[0]
     summary = f"{len(steps)} 步：{heading}"[:PREVIEW_CHARS]
@@ -335,6 +349,21 @@ def _plan_write_plan(args: dict[str, Any]) -> dict[str, Any]:
         "goal": str(goal or "").strip()[:MAX_PLAN_STEP_CHARS],
         "steps": steps,
         "total_steps": len(steps),
+        "completed_steps": sorted(set(completed)),
+    }
+
+
+def _sub_agent_plan(args: dict[str, Any]) -> dict[str, Any]:
+    task = args.get("task")
+    if not isinstance(task, str) or not task.strip():
+        raise PreviewError("task must be a non-empty string")
+    clean = " ".join(task.split())
+    if len(clean) > 2000:
+        raise PreviewError("task is longer than 2000 characters")
+    return {
+        "ok": True,
+        "summary": "只读子代理：" + clean[:120],
+        "risk": "high",
     }
 
 
@@ -573,6 +602,8 @@ def describe(
             plan = _sequential_thinking_plan(args)
         elif name == "plan_write":
             plan = _plan_write_plan(args)
+        elif name == "sub_agent":
+            plan = _sub_agent_plan(args)
         elif name in ("memory_read_notes", "memory_add_note", "memory_remove_note"):
             plan = _memory_plan(name, args)
         elif name in ("kb_list", "kb_search", "kb_read", "kb_manage"):

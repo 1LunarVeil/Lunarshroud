@@ -143,6 +143,10 @@ def request_body(
     system_prompt: str = "",
     mcp_server_ids: list[str] | None = None,
     include_packs: bool = False,
+    allowed_tools: list[str] | None = None,
+    enabled_tools: list[str] | None = None,
+    web_search_enabled: bool = False,
+    sub_agent_allowed: bool = True,
 ) -> dict[str, Any]:
     """Assemble one chat request body from the transcript.
 
@@ -161,6 +165,10 @@ def request_body(
     tools = agent_declarations.tool_declarations(
         mcp_server_ids=list(mcp_server_ids) if mcp_server_ids else None,
         include_packs=include_packs,
+        allowed_tools=allowed_tools,
+        enabled_tools=enabled_tools,
+        web_search_enabled=bool(web_search_enabled),
+        sub_agent_allowed=bool(sub_agent_allowed),
     )
     if tools:
         body["tools"] = tools
@@ -177,6 +185,10 @@ def request_reply(
     instance: Any | None = None,
     mcp_server_ids: list[str] | None = None,
     include_packs: bool = False,
+    allowed_tools: list[str] | None = None,
+    enabled_tools: list[str] | None = None,
+    web_search_enabled: bool = False,
+    sub_agent_allowed: bool = True,
     on_delta: Any | None = None,
 ) -> dict[str, Any]:
     """Ask for one reply: ``{content, reasoning}`` plus ``tool_calls``.
@@ -194,6 +206,10 @@ def request_reply(
         system_prompt,
         mcp_server_ids=mcp_server_ids,
         include_packs=include_packs,
+        allowed_tools=allowed_tools,
+        enabled_tools=enabled_tools,
+        web_search_enabled=web_search_enabled,
+        sub_agent_allowed=sub_agent_allowed,
     )
 
     if client is not None:
@@ -220,10 +236,16 @@ def request_reply(
         raise TurnError("model request failed: " + str(error)) from error
 
     calls = reply.get("tool_calls")
+    usage = reply.get("usage")
     return {
         "content": str(reply.get("content") or ""),
         "reasoning": str(reply.get("reasoning") or ""),
         "tool_calls": calls if isinstance(calls, list) else [],
+        # Passed through instead of dropped: `chat_collect.collect_reply` already
+        # measures it, and `usage_stats.summarize` reads exactly these keys out of
+        # `messages.stats_json`. Dropping it here made agent traffic invisible on the
+        # usage page while the same tokens counted for chat.
+        "usage": usage if isinstance(usage, dict) else {},
     }
 
 

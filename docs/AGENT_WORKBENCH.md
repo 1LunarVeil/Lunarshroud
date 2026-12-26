@@ -3,9 +3,9 @@
 > **The separate Agent workbench page no longer exists.** Agent mode is a property of
 > a conversation inside **Chat**, driven by the composer's pills and the approval cards
 > in the transcript. This file keeps its old name for link stability;
-> `ui/src/lib/agent/client.ts` remains only as the reference client for the external
-> run API, and `ui/src/lib/agent/runOptions.ts` was deleted with the page. Do not
-> describe or rebuild a dedicated workbench screen.
+> `ui/src/lib/agent/client.ts` is the client used by project runs in Chat, and
+> `ui/src/lib/agent/runOptions.ts` was deleted with the old page. Do not describe or
+> rebuild a dedicated workbench screen.
 
 Agent mode lets a local model read, write and run commands inside **one folder you
 authorize** — and, when you opt in, call tools advertised by MCP servers you already
@@ -42,7 +42,7 @@ silently dropped.
 
 ## The tools
 
-The static catalogue holds **19 tools**; `web_search` / `web_fetch` join it when
+The static catalogue holds **20 tools**; `web_search` / `web_fetch` join it when
 the egress gate is open, and `mcp_resource_list` / `mcp_resource_read` join it when
 `mcp_enabled` is on with at least one bound server. The catalogue API (not this
 table) is the authority for what ships in a given build.
@@ -61,13 +61,19 @@ renders what `GET /api/tools/catalog` sends, never a hard-coded copy:
 | `list_directory` | normal | no prompt | direct children of one subfolder |
 | `get_file_info` | normal | no prompt | size, modification time and type of one path |
 | `sequential_thinking` | normal | no prompt | structured reasoning only — touches nothing |
+| `plan_write` | normal | per the consent dial (asks at **Ask every time**) | records a plan for this run; optional `completed_steps` reports progress; touches nothing on disk |
+| `sub_agent` | high | every call at **Ask every time** and **Approve for me** | one serial, read-only child investigating a self-contained task; returns only its final conclusion; cannot write, run commands, use the network, or spawn another child |
 | `memory_read_notes` | normal | no prompt | reads the persistent memory notes |
+| `kb_list` | normal | no prompt | lists local knowledge bases or one base's indexed documents |
+| `kb_search` | normal | no prompt | keyword/semantic search over existing knowledge-base indexes |
+| `kb_read` | normal | no prompt | reads an indexed document by paged character offsets |
 | `write_file` | write | **every call** | creates or replaces one file inside the folder |
 | `edit_file` | write | **every call** | replaces an exact substring in one file inside the folder |
 | `create_directory` | write | **every call** | creates a directory (with parents) inside the folder |
 | `move_path` | write | **every call** | moves or renames; both ends must stay inside the folder |
 | `memory_add_note` | write | **every call** | appends one note to persistent memory |
 | `memory_remove_note` | write | **every call** | deletes one note by its index |
+| `kb_manage` | write | **every call** | creates/imports/deletes/refreshes a knowledge base (requires the authorized folder) |
 | `run_command` | command | **every call** (at the default level; the consent dial decides) | one program, no shell, inside the folder |
 | `web_search` | command | **every call** (at the default level), and only when the gate passes | the search endpoint you configured |
 | `web_fetch` | command | **every call**, gate-gated | one http(s) URL; the card shows the full URL |
@@ -76,14 +82,29 @@ Reads skip the prompt because the worst outcome of a wrong read is reading a fil
 was already in a folder you chose. They still pass through the same path sandbox and are still
 logged as events, so the transcript shows every file the model opened.
 
+The declarations are not the grant. For a project run the server resolves the
+conversation's `enabled_tools`, MCP binding and web-search switch, plus the active
+skill's allow-list, from stored records rather than from request-supplied policy
+fields. The same lists narrow both the declarations and dispatch, so a stale or
+invented tool name is refused even when the model echoes it. A fixed skill's
+`allowed_tools=[]` and a conversation's `enabled_tools=[]` both mean "no tools".
+Enabled tool packs are merged only while they survive those filters.
+
+Project runs receive the same server-side context as plain chat: bound knowledge
+bases, persistent memory when enabled, the active skill's instructions, the global
+system prompt, and the conversation's own prompt, merged in the same precedence
+order. The three-state `thinking` choice becomes
+`chat_template_kwargs.enable_thinking`; it never travels as a bare upstream field.
+
 Two facts the table cannot show:
 
 - **The memory tools and the memory panel are the same store.** `memory_add_note` /
   `memory_remove_note` write the notes the panel displays and every later
   conversation injects, so the approval card shows the exact text that will persist.
-- `sequential_thinking` and the three memory tools need **no authorized folder at
-  all** (`ROOTLESS_TOOLS` in `core/agent_tools.py`): they touch nothing on disk.
-  Requiring a tool root for them would be a fiction.
+- `sequential_thinking`, `plan_write`, the three memory tools and `kb_list` / `kb_search` /
+  `kb_read` need **no authorized folder** (`ROOTLESS_TOOLS` in `core/agent_tools.py`):
+  they have no filesystem side effect. `kb_manage` is deliberately **not** rootless — it
+  imports arbitrary absolute paths, so it stays behind the authorized folder.
 
 Dynamic names — `mcp__<server>__<tool>` and `tool_<pack>` — are deliberately **not**
 in this table or in the frontend mirror. They are data-driven: a static list that
@@ -94,8 +115,9 @@ below describe what those names point at.
 
 An MCP (Model Context Protocol) server is a **separate process or endpoint you
 already run** whose tools the model may call. The launcher never installs,
-downloads or bundles one — a registry entry is a description, the same rule the
-external engine registry follows. Entries live in `mcp_servers.json` inside the
+downloads or bundles one — a registry entry is a description, nothing more. It
+keeps the same "describe, never install" rule the retired external-engine
+registry followed. Entries live in `mcp_servers.json` inside the
 data directory: a `stdio` command, or an `sse` / `streamableHttp` URL, plus the
 tools you disabled on that server.
 
@@ -122,8 +144,9 @@ The guards are the built-ins' guards, re-applied on the new channel:
   is merged **on top** — your value wins.
 - **No shell, no window.** `Popen(..., shell=False)`; the working directory is the
   data directory, not the backend's (user-writable in packaged mode) CWD.
-- **HTTP transports are loopback-only by default.** A remote host needs the same
-  explicit opt-in the engine registry uses (`LUNARSHROUD_ALLOW_REMOTE_ENGINES=1`),
+- **HTTP transports are loopback-only by default.** A remote host needs an
+  explicit opt-in, `LUNARSHROUD_ALLOW_REMOTE_ENGINES=1` (the variable name is a
+  leftover from the retired engine registry; MCP reads it today),
   re-checked on **every** call, not only at save time. `trust_env=False` and
   `follow_redirects=False`: a loopback RPC must not detour through a half-dead
   system proxy or silently follow a redirect to a host the approval card never
@@ -218,7 +241,8 @@ screen readers). It is purely informative — every decision still lives in the
 transcript's approval cards.
 
 Those cards offer a third decision: **"本会话总是允许此工具"** — in-memory, per
-conversation. It is offered **only for the 19 static built-ins**: MCP and pack
+conversation. It is offered **only for the static built-ins** (never `sub_agent`):
+MCP and pack
 names are never eligible, and neither are `web_search` / `web_fetch`, whose
 consent contract is per call. The auto-run loop it unlocks is capped at **8**
 executions per send and aborts on Stop — a misbehaving model hits a wall instead
@@ -230,7 +254,7 @@ scope** — target path, argv, server and arguments (`agent_approvals._scope_key
 so approving `write_file a.txt` does not approve `write_file b.exe`. The chat page
 keeps its own per-tool-name set for the auto-run loop described above, which is
 narrower in a different direction (one name, any target) but only ever covers the
-19 static built-ins. The two are not the same mechanism, and this document used
+static built-ins. The two are not the same mechanism, and this document used
 to describe only the name-based one.
 
 ## How a turn is drawn in the transcript
@@ -335,7 +359,9 @@ is the common case. Reading a directory is meaningless, so `read_file` rejects i
   inherit it (AGENTS §2.4), and an inherited `OPENAI_API_KEY` must not leak into a
   tool result either.
 - **Bounded.** 300 s wall clock, 64 KB of captured output; exceeding either is reported,
-  not silently truncated.
+  not silently truncated. The model-facing output stays capped; the raw command
+  stream is additionally written to the separate agent cache (below) when room is
+  available, and the tool row offers to open that retained text.
 - **Fixed working directory**, resolved through the same sandbox, so a command cannot be
   pointed outside the folder.
 
@@ -349,16 +375,20 @@ and not a safety guarantee — it is a signal.
 | Decision | Effect |
 |---|---|
 | Allow once | this call only |
-| Allow for this tool | this **tool** for the rest of the run — not this argument set |
+| Allow for this tool | this **tool plus its resolved target** for the rest of the run |
 | Deny | the call does not run, and a structured refusal goes back to the model so it can choose another path |
 
-Session approval is scoped to the tool name rather than to the arguments, because the
-alternative is surprising: approving `npm test` would silently approve every later
-command. The UI labels it "this tool" for that reason.
+Session approval is keyed by the tool **and its resolved scope** — path, argv, MCP
+server/tool or the resolved arguments (`agent_approvals.approval_scope`), never the
+tool name alone. Approving `write_file a.txt` therefore does not approve
+`write_file autoexec.bat`, and approving `npm test` does not approve `npm publish`.
+The UI label is shortened to "this tool", but the target is part of the identity.
 
 A pending approval **parks the run**. It never proceeds, and it never silently drops the
 call either — dropping it would leave the model waiting for a result that never arrives.
-A timeout (600 s) counts as **deny**: the absence of an answer is not consent.
+A timeout (600 s) counts as **deny**: the absence of an answer is not consent. The wait
+is also bounded by the run's remaining wall-clock budget; if that expires first, the run
+fails with the wall-clock reason and records paired tool refusals rather than hanging.
 
 ## Stop conditions
 
@@ -367,26 +397,153 @@ Each limit produces a reported failure, never a hang:
 | Budget | Value | Why |
 |---|---|---|
 | turns | 24 | a model can loop |
-| wall clock | 900 s | catches a model that streams very slowly |
+| wall clock | 900 s | a live deadline across model turns, tool batches and approval waits |
 | tool calls | 60 | catches a loop that only calls tools |
-| identical calls | 3 | a repeated call is not progress, and each repeat costs a round trip |
+| identical calls | more than 3 per run | counted across turns, not reset by each assistant batch |
 
-Cancellation is checked between turns, after a model reply and inside a tool batch — so
-the stop button works even while a run is parked on an approval. A cancelled run reports
-`cancelled` and can never also report `done`.
+The wall-clock deadline reaches approval waits and the command loop: a command's
+effective timeout is the smaller of its own 300 s budget and the run time left, and
+an expired budget kills the process tree. The identical-call map lives on the run; a
+successful **different** call clears the other signatures' counters, while repeating
+the successful call itself still hits the limit. Completion and budget failures leave
+paired tool result rows for every call the assistant turn declared.
+
+Cancellation is checked between turns, after a model reply and inside approval/tool
+waits — so the stop button works even while a run is parked on an approval. A cancelled
+run reports `cancelled` and can never also report `done`.
+
+## Durable run records, plans and tool history
+
+A real project run writes one additive `agent_runs` row to `chats.db` (run id,
+conversation id, status/error, counters, timestamps, `restarted_from`, and the latest
+schema-versioned plan). Live events stay in memory; the durable record is what
+`GET /api/agent/runs/{id}` falls back to after a restart or registry eviction, and
+`GET /api/agent/conversations/{id}/plan` returns the latest plan with its owning run id.
+Deleting the conversation cascades to its runs. Plan writes are best-effort like message
+persistence: a storage failure is logged and never kills the loop.
+
+`plan_write` records the goal and steps; passing 1-based `completed_steps` marks progress
+without replacing the plan. A repeated write with the same steps and no new progress
+keeps the statuses already recorded. Each change emits `plan_proposed` (new plan) or
+`plan_updated` (progress on the same plan).
+
+Tool history is durable in the transcript itself: each assistant row stores its
+`tool_calls` in `stats_json`, and every result is a `role="tool"` row with the matching
+`tool_call_id` (and `stats.ok`). Reloading reconstructs the tool cards, and the next run
+sends the assistant calls plus paired results back to the model. Ids are normalised
+once before either half is persisted, so a missing id in a model reply cannot orphan its
+result; the model-visible tool output keeps the configured character cap.
+
+## Agent cache and full tool output
+
+Long tool output is kept separately from conversation history, under
+`<DATA_DIR>/agent-cache/` in whatever data directory the backend is using (including
+the portable build). Artifacts are opaque `art_<32 hex>` files plus JSON metadata:
+run/conversation/call id, tool, sha256, bytes, lines, created time and a `truncated`
+flag. They are read by `GET /api/agent/artifacts/{id}` (session token required;
+plain text, no-store, integrity headers) and shown on demand from a tool row; the
+full text is never added to the model prompt or the message DOM just because it is
+stored.
+
+The whole cache directory counts against a **3 GiB quota** and a **2.5 GiB warning
+threshold**. At the warning threshold the chat shows a persistent banner with an
+explicit clear action; at/above quota new artifacts are refused rather than evicting
+existing files. A single artifact is capped at 64 MiB; if only a prefix fits, the
+retained bytes and metadata are marked `truncated: true` (the sha256 and byte/line
+counts describe the retained prefix, not the original stream). Clearing is always
+explicit: `DELETE /api/agent/cache` (optionally scoped by `conversation_id`) or
+`DELETE /api/agent/artifacts/{id}`. Deleting a conversation never deletes artifacts,
+and conversation history is never pruned automatically. The quota value is a
+configurable-by-change default, not a measured recommendation for every disk.
+
+## Notifications, unread state and concurrency
+
+Every persisted run that reaches `done`, `failed` or `cancelled` gets exactly one
+row in `agent_notifications` (FK to the conversation). The row keeps its read time;
+the feed is also backfilled from terminal `agent_runs` rows so a restart or an
+evicted in-memory run cannot lose the badge. `GET /api/agent/notifications` returns
+the durable terminal rows plus a separate `pending_approvals` list that exists only
+while a live approval is still undecided; resolving, timing out or cancelling removes
+the pending entry without inventing a terminal result. `read` is persisted per
+notification or per conversation. The chat page polls when open, marks a
+conversation read when opened and shows unread/pending counts in the sidebar.
+
+One conversation still has at most one live run. Across the process, at most **two**
+live runs are admitted (a third gets a readable 429 busy response); the limit is a
+local resource guard, not a measured throughput claim.
+
+## Resuming a failed run
+
+`POST /api/agent/runs/{id}/resume` creates a new run from a terminal **failed** run
+and records `restarted_from`. The old row, status and transcript are immutable. A
+run is resumable only while it has no successor, its conversation still exists, its
+saved transcript boundary (`last_message_id`) yields a complete paired tool history
+and its saved config/root/model are still usable. Active, done, cancelled,
+already-resumed, truncated/unpaired-history and missing-model cases return a readable
+4xx. `config_json` stores the root, params, prompts, policy and model binding; the
+resumed run gets a fresh 24-turn/60-tool/900 s budget and the same context policy.
+The UI shows a continue action only for the latest run when it is failed and not
+superseded, and attaches to the new run through the existing event stream.
+
+## Explicit model binding and no-instance starts
+
+A project run may start with a `model` path / `model_key` (from the request or the
+conversation) instead of a running `instance_id`. If the bound model is already
+served, the run uses that running instance; otherwise the worker asks
+`model_residency.acquire` to reuse or load it, holds `begin_use` for the run and
+balances `end_use` in `finally`. `model_loading`/`model_loaded` events expose the
+wait. `resident_max=0` and missing bindings are refused before a run starts; an
+acquire failure (missing file, VRAM refusal, load timeout) ends the run as `failed`
+with the residency message instead of leaving a ghost `running` row. An explicit
+model sent together with `instance_id` must match that instance, otherwise the route
+returns 409 rather than silently using a different loaded model. The inspector saves
+`model`/`model_key` when the user chooses an instance; a bound model that is not
+currently running can still start through residency when the page has no matching
+active instance. Resume prefers the conversation's current binding.
+
+## Sub-agents
+
+`sub_agent` is offered only to a main run. It takes a single `task` string (up to
+2000 characters) and is risk `high`: it asks at `request` and `delegate`, and a
+session grant cannot widen it. The child runs synchronously on the parent worker
+thread with its own in-memory `RunState`, `persist=False`, no registry entry and no
+second persisted transcript. It can use only the read-only subset (file reads,
+listing/info/glob/grep, `sequential_thinking`, memory read and knowledge reads)
+intersected with the parent's server-resolved allow/enabled lists. It never sees
+writes, commands, network, MCP, tool packs, planning or `sub_agent`; a direct or
+echoed call is refused at dispatch as well. A single process-wide turnstile permits
+one child at a time, and its budgets are the smaller of 8 turns / 16 tool calls /
+300 s and the parent's remaining deadline. Only its final text is returned as
+`{"summary": ..., "note": ...}` in the parent's next tool result; the parent model
+then integrates it into its reply. Grandchildren are impossible by declaration,
+`parent_run_id` and dispatch policy.
 
 ## Events
 
-The UI renders exactly these event types, in order:
+The UI renders these event types:
 
 ```
-turn_started · assistant_message · tool_call · approval_requested · tool_started
-tool_result · tool_denied · error · done · cancelled
+turn_started · assistant_delta · assistant_message · turn_retry · plan_proposed
+plan_updated · model_loading · model_loaded · tool_call · approval_requested · tool_started · tool_result
+tool_denied · error · done · cancelled
 ```
+
+`model_loading` / `model_loaded` bracket an explicit model binding acquired through
+residency; a normal `tool_result` may carry `artifact` metadata when full output
+was retained.
 
 `GET /api/agent/runs/{id}/events?after=<seq>` replays from a cursor and then follows the
 run. That single path serves both live streaming and reconnect, so a dropped connection
-resumes with no gap and no duplicates.
+resumes with no duplicates. On overflow the retained window (target 400 events) evicts
+per-fragment `assistant_delta` entries first, then the oldest unpinned control event;
+`plan_proposed`, `plan_updated` and `approval_requested` stay pinned while the run is
+alive. Snapshots and summaries expose
+`earliest_seq`, `trimmed_before` and `last_seq`; when a cursor is behind
+`trimmed_before`, the stream sends an explicit `gap` frame (a transport notice without
+a `seq`, not a run event) before the surviving events, and the UI shows a gap notice
+while continuing to surface approvals. A completed stream ends with an `end` frame; a
+stream whose retries are exhausted surfaces a visible transport error instead of
+silently stopping.
 
 ## Limits worth knowing
 

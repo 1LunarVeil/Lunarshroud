@@ -38,9 +38,16 @@ LOGGER = logging.getLogger("lunarshroud.backend.data_migration")
 # `engines.json` was removed from this list on 2026-12-08 (third-party audit F9):
 # the multi-engine registry is gone (AGENTS §2.38), so copying that file would
 # carry a dead artifact forward into every migrated data directory.
+#
+# `packages` holds integration-package manifests (AGENTS §2.76). Like `runtimes`, it
+# is a set of machine-local pointers, so it belongs here and **not** in the user
+# backup (`core.user_backup`), which carries content between machines and leaves
+# `runtimes` behind too. Moving the data directory on one machine must take it
+# along: without it the runtime a package registered survives the move while the
+# package record does not, which silently undoes the binding.
 SQLITE_FILES = ("chats.db", "history.db", "knowledge.db")
 COPY_FILES = ("config.json", "runtime-preferences.json")
-COPY_DIRS = ("runtimes", "model-defaults", "manifest-backups")
+COPY_DIRS = ("runtimes", "model-defaults", "manifest-backups", "packages")
 
 _LOCK = threading.Lock()
 

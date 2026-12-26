@@ -4,12 +4,12 @@
 
 LunarShroud 是一个面向 Windows 的 **AI 全能工作台兼本地模型启动器**（具备完善的 Agent 与 AI Chatbot 能力）：接入你自己准备的 llama.cpp 构建与 GGUF 模型，无账号、无遥测，默认数据与推理都留在本机；联网搜索默认开启（免密钥的维基百科），每次出站调用逐次批准。使用 Tauri、FastAPI 与 React 19 + TypeScript 构建，内置流式 Chat（**对话即 Agent**：内置工具集 + MCP 服务器 + 本地工具包，写操作与命令在对话里逐次批准，没有独立工作台页面）、聊天输入框即能力控制面（**四个 pill**：权限 / 工具 / 联网搜索 / 知识库）、参数编辑器（分组侧栏 + 单组设置行，按模型记住上次的参数）、多实例与可观测性（实例管理 / 日志 / 资源监控 / 启动历史）、本地知识库/RAG（可绑定多个库）、本地 OpenAI 兼容 API 服务、本地备份与托盘生命周期。
 
-推理后端**只有 llama.cpp / llama-server 一条路径**（2026-12-07 产品收窄）。此前的多引擎注册表与语音（STT/TTS）已整条移除，理由与替代方式见 [docs/ENGINES.md](docs/ENGINES.md)。
+推理后端**只有 llama.cpp / llama-server 一条路径**（2026-12-07 产品收窄）。此前的多引擎注册表已整条移除；**外部**语音引擎（GPT-SoVITS 等第三方 STT/TTS 进程）不再支持，理由是它们把承诺分散在几条都不完整的路径上（见 [docs/ENGINES.md](docs/ENGINES.md)）。**`2.3.1` 不提供语音功能**：曾开发的 llama.cpp 原生语音合成/克隆、聊天朗读与实时语音对话已于发布前全部撤下（本地显存占用与部署链路成本原因），不保留语音配置键或隐藏入口。
 
-> 当前版本：`2.2.1`，已于 2026-12-10 作为 tag `v2.2.1` 正式发布（`LunarShroud-2.2.1-portable-x64.zip`，解压即用），取代 `2.1.1`。本项目不提供安装包（NSIS 通道已移除）；产物**未做代码签名**，下载后请按发布页给出的 SHA-256 校验再运行；详见 [docs/RELEASE.md](docs/RELEASE.md)。
+> 当前版本：`2.3.1`（`2.2.1` 于 2026-12-10 作为 tag `v2.2.1` 发布，取代 `2.1.1`）。本项目不提供安装包（NSIS 通道已移除）；产物**未做代码签名**，下载后请按发布页给出的 SHA-256 校验再运行；详见 [docs/RELEASE.md](docs/RELEASE.md)。
 >
-> 版本定位：`2.2.1` 表示**功能完整、可日常使用**，不是"生产级稳定"的无保留结论。
-> **8 小时长稳与多硬件矩阵尚未完成**（4 小时真实模型 soak 已通过），未签名的便携包
+> 版本定位：`2.3.1` 表示**功能完整、可日常使用**，不是"生产级稳定"的无保留结论。
+> **8 小时长稳与多硬件矩阵尚未完成**（4 小时真实模型 soak 于 2.0.0 通过，2.3.1 未重做），未签名的便携包
 > 仍会触发 SmartScreen 未知发布者提示。这两条是已披露的限制，见下方「已知限制」。
 
 ## 主要能力
@@ -27,11 +27,12 @@ LunarShroud 是一个面向 Windows 的 **AI 全能工作台兼本地模型启�
 - **回复渲染**：思考与工具调用折进一个可折叠的运行块（不再每次调用一张全宽卡片）；知识库检索显示为「文件名 + 页码 + 条文」，命令行显示参数与输出，联网结果显示标题与域名；正文支持 Markdown 表格（可复制 / 导出 CSV）、KaTeX 公式、Shiki 代码高亮，以及 ` ```mermaid ` 流程图与时序图（按需加载，没有图表就不下载）
 - **一键停止当前模型**：顶栏模型胶囊右侧的停止按钮，无需切到可观测性页
 - **本地 API 服务**：独立端口上的 OpenAI 兼容网关，可开关、设端口与 Bearer 密钥、限制跨域来源，并实时查看 / 导出接口请求日志
-- **设置页十七个分类**：按四组归类并带搜索框。**个人**（个人资料 / 常规 / 外观 / 聊天 / 快捷键）、**连接**（本地 API 服务 / 服务与端口 / 系统与引擎）、**能力**（知识库 / 联网搜索 / 工具与 MCP / 定时任务 / 用量统计）、**数据与诊断**（安全 / 数据 / 开发者 / 关于）。系统与引擎含实时 CPU/内存/显存/数据目录占用，以及 llama-server 运行环境的登记、探测与设备枚举
+- **设置页十七个分类**：按四组归类并带搜索框。**个人**（个人资料 / 常规 / 外观 / 聊天 / 快捷键）、**连接**（本地 API 服务 / 服务与端口 / 系统与引擎）、**能力**（知识库 / 联网搜索 / 工具与 MCP / 定时任务 / 用量统计）、**数据与诊断**（安全 / 数据 / 开发者 / 关于）。系统与引擎含实时 CPU/内存/显存/数据目录占用，**llama.cpp 集成包的目录识别/缺口反馈/绑定**，以及 llama-server 运行环境的登记、探测与设备枚举
 - **Chat 右侧检查器**：实例、知识库、系统提示词、思考模式、采样、工具授权目录（也可在输入框上方的工具图标里直接授权），以及会话级的联网搜索与记忆开关
 - **逐条消息统计**：每条回复下方显示 tokens · tok/s · 耗时
 - **联网搜索（默认可用）**：内置服务商目录，默认维基百科（免密钥、免端点，装好即可搜），也可选 DuckDuckGo、自建 SearXNG、Tavily（需 Key）或任意兼容 JSON 端点；在应用内开关由你决定，每次搜索逐次批准并显示查询词。远端服务商走系统代理（浏览器能上网就能搜），用户自填的回环端点则不走代理。`web_fetch` 在同一门禁下抓取单个 URL 正文，并拒绝云元数据等链路本地地址
-- **Agent 工具 + MCP + 工具包**：内置工具集（当前静态目录 19 个，扩容中）涵盖文件读写、目录检索、无 shell 命令、持久记忆笔记等，全部经授权目录沙箱；MCP 服务器（stdio / SSE / streamableHttp）与本地工具目录（`DATA_DIR/tools`）默认关闭、由你自行配置。MCP 工具固定按最高风险分级——`request` 与 `delegate` 档每次都问，`auto`/`full` 档按四档授权不再询问（这是档位本身的定义，见 [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md)）。联网搜索与网页抓取是唯一例外：任何档位都逐次批准。
+- **Agent 工具 + MCP + 工具包**：内置工具集（当前静态目录 20 个，扩容中）涵盖文件读写、目录检索、无 shell 命令、持久记忆笔记与只读串行子代理等，全部经授权目录沙箱；MCP 服务器（stdio / SSE / streamableHttp）与本地工具目录（`DATA_DIR/tools`）默认关闭、由你自行配置。MCP 工具固定按最高风险分级——`request` 与 `delegate` 档每次都问，`auto`/`full` 档按四档授权不再询问（这是档位本身的定义，见 [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md)）。联网搜索与网页抓取是唯一例外：任何档位都逐次批准。
+- **可恢复的 Agent 运行与只读子代理**：失败的运行可从已保存的对话与工具记录继续（新预算、旧记录不变）；完结、失败和待审批会在会话侧栏提醒。主模型可把一次只读调查交给串行子代理，只取回最终结论；子代理不能写文件、执行命令、联网或再派生子代理。会话可以显式绑定模型，未运行时可经按需加载取得；超长工具输出进入独立的 Agent 缓存（3 GiB 上限、2.5 GiB 提醒、部分留存并标明截断），由你手动清理，不会自动删除会话历史（见 [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md)）。
 - **聊天输入框即控制面**：输入框上方的四个 pill（权限 / 工具 / 联网搜索 / 知识库）直接管理本会话能力（与右侧检查器写同一条会话记录）；联网搜索 pill 始终显示，不可用时以 `aria-disabled` 呈现后端给出的原因并可点击跳到设置。工具运行中在输入框上方显示实时状态条，审批卡支持"本会话总是允许此工具"（仅限静态内置工具）
 - 本机数据备份/恢复：配置、历史与聊天（含附件和提示词）快照，SHA-256 校验，恢复在下次启动应用
 - **数据目录可迁移**：便携包把数据放在解压目录；也可以复制到别的盘（保留原目录，删指针即回滚）
@@ -76,17 +77,18 @@ LunarShroud 是一个面向 Windows 的 **AI 全能工作台兼本地模型启�
    ROCm 包只对 AMD 官方支持列表内的独显生效（gfx9/gfx10 系列）；核显与未列入
    列表的型号在 `--list-devices` 里为空，请改用 Vulkan 包。OpenVINO 包走 Intel
    的 CPU/GPU 插件，设备名以 `OPENVINO` 开头（其中 CPU 设备通常排第一）。
-   注册后到「运行环境」页可以看到这份构建在**本机实际枚举到的设备**，参数面板的
+   在「系统与引擎」里可以看到这份构建在**本机实际枚举到的设备**，参数面板的
    「计算设备」（`--device`）就填那里列出的名字。
 
 2. 解压到一个**固定位置**（例如 `D:\llama`），解压后里面就有 `llama-server.exe`。
 3. 用 NVIDIA 时需要 CUDA 运行库：装 NVIDIA 官网的 CUDA Toolkit 运行组件，或把发布包
    附带的 `cudart64_*.dll` / `cublas64_*.dll` 一并放进 `llama-server.exe` 所在目录。
-4. 启动 LunarShroud → 设置 → 「llama-server 路径」→ 选中刚解压的那个 exe。
+4. 启动 LunarShroud → 设置 → 「系统与引擎」：把刚解压的 `llama-server.exe` 登记为运行环境，
+   或直接绑定整个 llama.cpp 构建目录（集成包）。「常规」页只显示当前构建，并给出管理入口。
 
-> 启动器**故意不给这个路径设默认值**。设了默认值，就等于每次启动都自动执行
+> 启动器**故意不给 llama-server 设默认路径**：设了默认值，就等于每次启动都自动执行
 > "某个安装目录里恰好叫这个名字的文件" —— 而那个目录通常用户可写，见
-> docs/SECURITY_MODEL.md。代价就是上面这一步要你来做一次。
+> [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md)。这一步需要你亲手选定一次。
 
 源码构建还需要：Python 3.11+、Node.js 22、Rust `1.97.1` MSVC、Tauri CLI `2.11.4`，以及 Visual Studio C++ Build Tools 的“Desktop development with C++”工作负载。详细步骤见 [docs/BUILDING.md](docs/BUILDING.md)。
 
@@ -133,29 +135,13 @@ SDK 和源码均无关。CI 里同一条门禁通过 `--locked` 安装的工具�
 测试数量随回归测试增长，门禁始终是 **0 失败 + 覆盖率 ≥75%**，以实际运行为准。
 测试不替代真实模型和长时间压力测试。
 
-## 构建便携包
+## 构建与部署
 
-本项目**只有便携包一个发布通道**（安装包已在 2026-11-05 移除，理由见
-[docs/RELEASE.md](docs/RELEASE.md) 与 [AGENTS.md](AGENTS.md) §4）。
+本项目**只有便携包一个发布通道**（NSIS 安装包通道已移除）。源码构建、PyInstaller、
+前端内嵌、`CARGO_TARGET_DIR` 与 `/Brepro` 的完整顺序和要求见 [docs/BUILDING.md](docs/BUILDING.md)；
+发布通道、下载校验与产物边界见 [docs/RELEASE.md](docs/RELEASE.md)。
 
-```powershell
-# 固定构建元数据：否则连续两次 PyInstaller 构建的哈希会不同
-$env:SOURCE_DATE_EPOCH = '1790000000'
-$env:PYTHONHASHSEED = '0'
-Set-Location backend
-..\.venv\Scripts\python.exe -m PyInstaller backend.spec --clean -y
-Set-Location ..\src-tauri
-# 把 cargo registry 的本机路径（含构建机用户名）改写成中性前缀，
-# 避免公开产物嵌出构建者身份 —— 每次构建都要带上这个 RUSTFLAGS
-$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo-registry"
-# --no-bundle：只产 launcher 可执行文件，不产任何安装包
-cargo tauri build --ci --no-bundle -- --locked
-```
-
-产物是 `src-tauri/target/release/lunarshroud.exe`。打包成 zip 与校验清单见
-[docs/RELEASE.md](docs/RELEASE.md)。
-
-如需在构建工作区直接运行，请不要复用旧的根目录 EXE。构建完成后使用发布器生成匹配的启动器和侧车后端，并更新桌面快捷方式：
+不要在源码工作区复用旧的根目录 EXE。构建完成后用发布器生成匹配的启动器与侧车后端：
 
 ```powershell
 .\tools\Publish-PortableRuntime.ps1 -Destination . -BackupDirectory .\tmp\portable-backups
@@ -183,7 +169,7 @@ docs/           架构、构建、发布与安全说明
 - 不同 llama.cpp 版本的参数可能变化，升级后应检查生成命令。
 - llama.cpp 默认 `--cache-ram 8192` 会启用宿主侧提示词缓存。实测 4B 模型运行 10 分钟后 llama-server 内存从 5.2 GB 升至 11.4 GB 并平台化；这不是启动器泄漏。内存较小的机器请把 `--cache-ram` 调低或设为 0（代价是重复提示词不再复用）。
 - 实例端口默认不设 API 密钥。Windows 回环端口不按用户隔离，共享机器上的其他本地进程可以直接调用模型；共享环境请在参数中设置 `api_key`。
-- 实例端口范围（默认 8080–8090，共 11 个）由模型实例与知识库的嵌入/重排/OCR 服务**共用**：同时运行多个实例并建知识库索引时可能耗尽，表现为"端口范围内没有可用端口"；在设置里放宽范围即可。
+- 实例端口范围（默认 9931–10031）由模型实例与知识库的嵌入/重排/OCR 服务**共用**：同时运行多个实例并建知识库索引时可能耗尽，表现为"端口范围内没有可用端口"；在设置里放宽范围即可。
 - OpenVINO 构建的设备不走 `--device`，而是 `GGML_OPENVINO_DEVICE` 环境变量（启动器会自动翻译，一次只能选一个设备）；实测部分显卡上其 GPU 插件加载模型后会崩溃（0xC0000409），遇到就换 `OPENVINO0`（CPU）或改用 Vulkan/CUDA 构建。
 - ROCm 构建在没有受支持 AMD 独显的机器上会**静默退回 CPU 推理**并照常启动（实测生成速度慢一个数量级）；启动器会在实例卡片上给出提示，但不会阻止启动。
 - Windows 上总路径超过 260 个字符的模型/草稿/mmproj 无法被 llama.cpp 打开；启动前检查会报 `path_too_long`，请把文件移到更短的目录。
@@ -191,21 +177,28 @@ docs/           架构、构建、发布与安全说明
 - Chat 默认使用原生模式；切到 WebUI 模式后会把 llama-server Web UI 嵌在沙箱 iframe 里（脚本、表单、同源），沙箱不含下载权限，因此 v0.7.0 模型管理器的下载功能请点工具栏的「在浏览器中打开」。
 - 聊天与会话消息达到固定上限（500）时会**明确拒绝新建**，不会自动删除旧内容；请先导出或手动删除。启动历史仍按配置的 `history_max_records` 保留最近记录。
 - 命令行备份/恢复工具要求应用与 `backend.exe` 均已关闭；备份清单统一为 UTF-8。应用内备份可在运行中通过 SQLite 快照完成。
-- 恢复前会创建 `pre-restore-*` 快照；如果恢复过程中失败，当前版本需要从该快照手动恢复，尚未实现自动回滚。
+- 恢复前会创建 `pre-restore-*` 快照；恢复中途失败时会自动把已替换的文件回滚到恢复前状态，并保留失败诊断，不会带着混合数据继续。
 - 启动历史按 `history_max_records` 保留最近记录；超过上限会裁剪最旧诊断记录，不影响聊天记录。
-- 4 小时真实模型 soak 已通过；**8 小时长稳与多硬件矩阵仍未完成**，因此 `2.2.1` 不宣称"生产级稳定"。这两项是发布前明确披露的未验证项。
+- 4 小时真实模型 soak 在 `2.0.0`（2026-11-23）通过，`2.3.1` 未重做该测试；**8 小时长稳与多硬件矩阵仍未完成**，因此 `2.3.1` 不宣称"生产级稳定"。这两项是发布前明确披露的未验证项。
+- **语音功能在 `2.3.1` 中不提供**：语音合成、声音克隆、聊天回复朗读、实时语音对话以及网关的语音合成接口均已撤下。若 llama.cpp 构建目录本身具备语音能力，集成包界面会将其如实标为「已识别、未接入」（`registered`）。
 
 ## 参与和许可
 
-提交改动前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。项目使用 [MIT License](LICENSE)，第三方说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+欢迎提交 issue 与 pull request。项目使用 [MIT License](LICENSE)，第三方说明见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，社区行为准则见
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 
-当前依赖安全审计基线见 [DEPENDENCY_AUDIT.md](DEPENDENCY_AUDIT.md)。
+**提交改动前请自行确认**：`python -m pytest backend/tests -q`、
+`python -m ruff check backend tools`、`cd ui && npm run typecheck && npm test && npm run lint`
+全部通过。涉及界面的改动还要跑 `cd ui && npm run build`。
+
+安全漏洞请**不要**开公开 issue，按 [SECURITY.md](SECURITY.md) 的渠道私下报告。
 
 ## 致谢与来源
 
 ### AI 辅助开发
 
-本项目的开发过程由 **DeepSeek-V4.1-Flash**（`deepseek-v4.1-flash-10-17`）作为编码代理全程辅助：缺陷定位、回归测试编写、文档整理与发布验证均有人机协作的环节。所有由辅助工具提出的结论都经过实际复现才被采纳——本仓库的 `AGENTS.md` §6「验证纪律」与 `CHANGELOG.md` 中标注"实测/measured"的条目，就是这条约定的产物。
+本项目的开发过程由 **DeepSeek-V4.1-Flash**（`deepseek-v4.1-flash-10-17`）作为编码代理全程辅助：缺陷定位、回归测试编写、文档整理与发布验证均有人机协作的环节。所有由辅助工具提出的结论都经过实际复现才被采纳——`CHANGELOG.md` 中标注"实测/measured"的条目，就是这条约定的产物。
 
 代码本身不包含云端推理调用：运行时无账号、无遥测、不自动上报；默认只与回环后端和 `llama-server` 通信。联网搜索（默认开启、开箱可用）、`web_fetch`、用户配置的 MCP 服务器与可选的模型下载器是仅有的出站通道，且搜索/抓取逐次批准。
 

@@ -88,13 +88,13 @@ def test_catalog_returns_builtins_mcp_and_dir_sections(api_client):
     assert response.status_code == 200
     payload = response.json()
     builtins = {item["name"]: item for item in payload["builtins"]}
-    # 静态目录 = 19 个内置（含 `plan_write`）+ 2 个 MCP 资源名 + 2 个网络工具。
+    # 静态目录 = 20 个内置（含 `plan_write` / `sub_agent`）+ 2 个 MCP 资源名 + 2 个网络工具。
     # `plan_write` 曾经漏在这里（第三方审计 F2，2026-12-08）：可声明、可预览、
     # 可执行，却不在用户能看到的目录里。
     assert set(builtins) == {
         "read_file", "file_glob_search", "grep_search", "list_directory", "get_file_info",
         "write_file", "edit_file", "create_directory", "move_path", "run_command",
-        "sequential_thinking", "plan_write",
+        "sequential_thinking", "plan_write", "sub_agent",
         "memory_read_notes", "memory_add_note", "memory_remove_note",
         "kb_list", "kb_search", "kb_read", "kb_manage",
         "mcp_resource_list", "mcp_resource_read",
@@ -107,6 +107,8 @@ def test_catalog_returns_builtins_mcp_and_dir_sections(api_client):
     # 档要批准。只按风险推导曾把它报成 `never`，与四档拨盘矛盾（审计 F2）。
     assert builtins["plan_write"]["approval"] == "per_dial"
     assert builtins["plan_write"]["risk"] == "normal"
+    assert builtins["sub_agent"]["approval"] == "per_dial"
+    assert builtins["sub_agent"]["risk"] == "high"
     assert builtins["web_fetch"]["approval"] == "every_call"
     assert builtins["web_fetch"]["risk"] == "command"
     # 知识库工具默认可用（无根工具）；kb_manage 是逐次批准的写工具。
@@ -349,4 +351,3 @@ def test_the_three_tool_tables_agree_on_the_static_names(api_client):
     assert static_catalogued <= runnable, (
         f"catalogued but not runnable: {sorted(static_catalogued - runnable)}"
     )
-

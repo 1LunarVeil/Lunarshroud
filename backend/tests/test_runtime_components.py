@@ -340,6 +340,48 @@ def test_gpu_monitor_degrades_when_nvidia_smi_is_unavailable(monkeypatch):
     assert monitor.get_gpu_processes() == []
 
 
+def test_an_unprobed_build_is_usable_but_a_failed_probe_is_not(tmp_path, monkeypatch):
+    """登记但未探测的构建**可用**；只有明确探测失败才拦。
+
+    保存 `llama_server_path` 刻意不探测（`probe=False`，设置写入不能起子进程跑
+    `--help`），所以 `unprobed` 是用户刚选完构建时的**正常状态**。把它当不可用，
+    `/api/params/schema` 就对每个新登记的构建回 400「runtime probe failed」——
+    参数编辑器一片空白，而错误指责了一次用户从没发起的探测。
+    """
+    import main
+    from fastapi import HTTPException
+
+    exe = tmp_path / "build" / "llama-server.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"fake")
+    unprobed = {
+        "id": "rt_unprobed",
+        "display_name": "Fresh build",
+        "status": "unprobed",
+        "executable_path": str(exe),
+    }
+    monkeypatch.setattr(main.runtime_registry, "get_runtime_preferences", lambda: {"defaults": {}})
+    monkeypatch.setattr(
+        main.runtime_registry,
+        "get_runtime_profile",
+        lambda rid: unprobed if rid == "rt_unprobed" else None,
+    )
+
+    resolved = main._runtime_for_launch("rt_unprobed")
+    assert resolved == ("rt_unprobed", "Fresh build", str(exe))
+
+    # A probe that actually failed still blocks, with the actionable message.
+    failed = {**unprobed, "status": "probe_failed"}
+    monkeypatch.setattr(
+        main.runtime_registry,
+        "get_runtime_profile",
+        lambda rid: failed if rid == "rt_unprobed" else None,
+    )
+    with pytest.raises(HTTPException) as error:
+        main._runtime_for_launch("rt_unprobed")
+    assert "runtime probe failed" in str(error.value.detail)
+
+
 def test_runtime_for_launch_errors_name_the_id_path_and_action(tmp_path, monkeypatch):
     """失效运行环境的报错必须可执行：id + 路径 + 建议动作。
 

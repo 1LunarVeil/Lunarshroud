@@ -198,7 +198,14 @@ function CheckRow({
 }
 
 function riskBadge(risk: string): React.ReactNode {
-  const key = risk === 'write' ? 'tools.risk.write' : risk === 'command' ? 'tools.risk.command' : 'tools.risk.normal';
+  const key =
+    risk === 'write'
+      ? 'tools.risk.write'
+      : risk === 'command'
+        ? 'tools.risk.command'
+        : risk === 'high'
+          ? 'tools.risk.high'
+          : 'tools.risk.normal';
   return (
     <span className="shrink-0 rounded-[var(--radius-pill)] bg-[var(--surface-sunken)] px-1.5 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
       {translate(key)}
@@ -297,7 +304,7 @@ function ToolsPopoverBody({
           }}
         />
         {builtins.map((tool) => {
-          const writeOrCommand = tool.risk === 'write' || tool.risk === 'command';
+          const writeOrCommand = tool.risk !== 'normal';
           const needsRootButNone =
             writeOrCommand && !hasRoot && !ROOTLESS_TOOL_NAMES.has(tool.name);
           const disabled = !tool.available || needsRootButNone;

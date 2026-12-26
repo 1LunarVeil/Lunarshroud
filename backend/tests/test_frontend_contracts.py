@@ -786,7 +786,10 @@ def test_no_copy_points_at_a_page_that_no_longer_exists():
 def test_wallpaper_scope_is_enforced_where_the_picture_is_painted():
     """`wallpaper_scope` must be read by the layer that paints the wallpaper.
 
-    The picture is `body::before`, written by `App.tsx`. The scope used to be read
+    The picture is painted by `.page-wallpaper` inside the content pane, with the
+    custom properties written by `App.tsx`. (It used to be a window-wide
+    `body::before`; the pane's rounded corner had nothing to clip there, which is the
+    "rounded mask over a wallpaper" look the user rejected.) The scope used to be read
     only inside `ChatPage`, where it could do nothing but fade the transcript's own
     scrim — so "every page / new chat only / conversations only" produced three
     identical screens, which is exactly what the user reported.
@@ -1544,6 +1547,198 @@ def test_the_backup_entry_type_matches_user_backup_rows():
     assert "entry.size" not in tab, "the backup row still reads the never-sent `size`"
 
 
+# ---------------------------------------------------------------------------
+# Integration packages, speech and the command preview (2.3.1)
+#
+# `apiGet<T>` does not validate (AGENTS §2.41 / §2.46), so a handwritten response
+# type is only as good as its reconciliation. These compare the fields the code
+# **actually returns** with the fields the type declares, in both directions, so a
+# field added on one side without the other fails loudly.
+# ---------------------------------------------------------------------------
+
+
+def _interface_fields(source: str, name: str) -> set[str]:
+    """Top-level fields of one `export interface` in a TypeScript source."""
+    block = source.split(f"export interface {name} ", 1)[1].split("\n}", 1)[0]
+    fields = set(re.findall(r"^\s{2}(\w+)\??:", block, re.M))
+    assert fields, f"cannot extract the field names from {name}"
+    return fields
+
+
+def _same_fields(returned: set[str], declared: set[str], what: str) -> None:
+    missing = sorted(returned - declared)
+    invented = sorted(declared - returned)
+    assert not missing, f"{what} is missing fields the backend sends: {missing}"
+    assert not invented, f"{what} declares fields the backend never sends: {invented}"
+
+
+def _api_index() -> str:
+    return (UI_SRC / "lib" / "api" / "index.ts").read_text(encoding="utf-8")
+
+
+def test_runtime_preferences_contract_matches_routes_and_ui_consumers(monkeypatch, tmp_path):
+    """`/api/runtimes/preferences` returns `{schema_version, defaults}` (D1)."""
+    import asyncio
+
+    from api import runtimes as runtimes_api
+    from core import runtime_registry
+
+    monkeypatch.setattr(runtime_registry._config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(runtimes_api, "update_config", lambda _body: {})
+
+    expected_shape = {"schema_version", "defaults"}
+    types_source = (UI_SRC / "lib" / "api" / "types.ts").read_text(encoding="utf-8")
+    _same_fields(
+        expected_shape,
+        _interface_fields(types_source, "RuntimePreferences"),
+        "RuntimePreferences",
+    )
+
+    fetched = asyncio.run(runtimes_api.api_get_runtime_preferences())
+    assert set(fetched) == expected_shape
+    stored = asyncio.run(runtimes_api.api_set_runtime_preferences({"defaults": {}}))
+    assert set(stored) == expected_shape
+
+    index_source = _api_index()
+    assert "apiGet<RuntimePreferences>('/api/runtimes/preferences')" in index_source
+    assert "'/api/runtimes/preferences', { defaults: body }" in index_source
+    for consumer in (
+        "features/settings/tabs/SystemTab.tsx",
+        "features/settings/SettingsSheet.tsx",
+    ):
+        text = (UI_SRC / consumer).read_text(encoding="utf-8")
+        assert "preferences?.gguf" not in text, f"{consumer} still reads .preferences.gguf"
+        assert "defaults?.gguf" in text, f"{consumer} does not read defaults.gguf"
+
+
+def test_the_knowledge_detail_type_matches_the_route_and_legacy_diagnostic(
+    monkeypatch, tmp_path
+):
+    import asyncio
+
+    from api import knowledge as knowledge_api
+    from core import knowledge_store
+
+    monkeypatch.setattr(knowledge_store, "KNOWLEDGE_DB", tmp_path / "knowledge.db")
+    monkeypatch.setattr(knowledge_store, "_initialized_paths", set())
+    base = knowledge_store.create_base("contract-base")
+    result = asyncio.run(knowledge_api.api_get_knowledge(base["id"]))
+    types = (UI_SRC / "lib" / "api" / "types.ts").read_text(encoding="utf-8")
+    _same_fields(
+        set(result),
+        _interface_fields(types, "KnowledgeDetail"),
+        "KnowledgeDetail",
+    )
+    assert result["legacy_article_chunks"] == 0
+    assert isinstance(result["legacy_article_chunks"], int)
+
+
+def test_the_package_manifest_type_names_the_fields_the_detector_returns(tmp_path):
+    from core import llama_package
+
+    # A complete closure, so the entry point is probed and every list has one row.
+    # The files are shaped stubs: the probe cannot start them, which is a finding
+    # and not what this test is about.
+    root = tmp_path / "pkg"
+    for name in (
+        "llama.dll", "llama-common.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll",
+        "mtmd.dll", "llama-server-impl.dll", "llama-fit-params.exe",
+    ):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(b"x")
+    (root / "llama-server.exe").write_bytes(
+        b"MZ" + b"\0" * 58 + (0x40).to_bytes(4, "little") + b"PE\0\0" + (0x8664).to_bytes(2, "little")
+    )
+    detected = llama_package.with_live_gaps(llama_package.detect_package(root))
+
+    source = _api_index()
+    # `list_packages` adds the last three; they are not in the stored manifest.
+    returned = set(detected) | {"directory_exists", "available", "availability_reason"}
+    _same_fields(returned, _interface_fields(source, "PackageManifest"), "PackageManifest")
+
+    assert detected["gaps"], "the fixture is meant to produce gaps"
+    _same_fields(set(detected["gaps"][0]), _interface_fields(source, "PackageGap"), "PackageGap")
+
+    flags_block = source.split("  build_flags: {", 1)[1].split("};", 1)[0]
+    _same_fields(
+        set(detected["build_flags"]),
+        set(re.findall(r"^\s{4}(\w+)\??:", flags_block, re.M)),
+        "PackageManifest.build_flags",
+    )
+    assert detected["components"] and detected["probes"] and detected["interfaces"]
+    for field, row in (
+        ("components", detected["components"][0]),
+        ("probes", detected["probes"][0]),
+        ("interfaces", detected["interfaces"][0]),
+    ):
+        inline = re.search(rf"{field}: Array<\{{([^}}]*)\}}>", source)
+        assert inline, f"PackageManifest.{field} is no longer an inline object type"
+        _same_fields(set(row), set(re.findall(r"(\w+):", inline.group(1))), f"PackageManifest.{field}")
+
+
+def test_the_command_preview_type_names_the_fields_the_route_returns():
+    import asyncio
+
+    from api import params as params_api
+
+    returned = asyncio.run(
+        params_api.api_build_command({"params": {"model": "m.gguf", "ctx_size": 4096}})
+    )
+    types = (UI_SRC / "lib" / "api" / "types.ts").read_text(encoding="utf-8")
+
+    _same_fields(set(returned), _interface_fields(types, "BuildCommandResult"), "BuildCommandResult")
+    # Both lists must always be present: the page reads `.length` on them.
+    assert isinstance(returned["suppressed"], list) and isinstance(returned["adjusted"], list)
+
+
+def test_the_fit_preview_type_names_the_fields_the_fitter_returns(tmp_path, monkeypatch):
+    """`FitPreview` against the route's real reply, the device rows included.
+
+    The route tests replace `preview_fit` with a hand-written dict, so they
+    cannot notice when the fitter starts returning a field of its own. Here the
+    process is replaced one level lower, by the tool's recorded output, and the
+    real code builds the reply.
+    """
+    import asyncio
+
+    from api import params as params_api
+    from core import llama_tools
+
+    build = tmp_path / "bin"
+    build.mkdir()
+    for name in ("llama-server.exe", "llama-fit-params.exe"):
+        (build / name).write_bytes(b"x")
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    # Recorded from `llama-fit-params.exe` (build 13127) on one CUDA device.
+    replies = iter(
+        [
+            llama_tools.ToolResult(exit_code=0, stdout="-c 32768 -ngl -1\n", stderr=""),
+            llama_tools.ToolResult(
+                exit_code=0, stdout="CUDA0 811 3584 647 \nHost 170 0 48 \n", stderr=""
+            ),
+        ]
+    )
+    monkeypatch.setattr(llama_tools, "_run", lambda exe, argv, *, timeout: next(replies))
+    monkeypatch.setattr(
+        params_api, "_resolve_launch", lambda runtime_id: (None, "test", str(build / "llama-server.exe"))
+    )
+
+    returned = asyncio.run(
+        params_api.api_fit_preview({"model": str(model), "runtime_id": "rt_x"})
+    )
+
+    types = (UI_SRC / "lib" / "api" / "types.ts").read_text(encoding="utf-8")
+    _same_fields(set(returned), _interface_fields(types, "FitPreview"), "FitPreview")
+    # Scoped to this interface: other types in the file also have a `devices` row.
+    block = types.split("export interface FitPreview ", 1)[1].split("\n}", 1)[0]
+    inline = re.search(r"devices: Array<\{([^}]*)\}>", block)
+    assert inline, "FitPreview.devices is no longer an inline object type"
+    _same_fields(
+        set(returned["devices"][0]), set(re.findall(r"(\w+):", inline.group(1))), "FitPreview.devices"
+    )
+
+
 def test_the_edit_message_call_matches_the_route_reply():
     """Editing a message returns `{message, deleted, conversation_title}`.
 
@@ -1611,7 +1806,13 @@ def test_the_chat_send_path_carries_message_attachments_to_the_model():
        `PendingAttachment`, whose `id`/`size` do not exist on a stored row.
     """
     page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
-    stream_turn = page.split("const streamTurn = useCallback(", 1)[1].split("const send = useCallback(", 1)[0]
+    # Slice *only* `streamTurn`. Ending at `send` included the unrelated
+    # project-run subscription between them, so any legitimate UI-only assistant
+    # row (for example the approval preview with `attachments: []`) tripped a
+    # test that is specifically about the chat send path.
+    stream_turn = page.split("const streamTurn = useCallback(", 1)[1].split(
+        "const subscribeToRun = useCallback(", 1
+    )[0]
 
     assert "message.attachments" in stream_turn or "lastUser?.attachments" in stream_turn, (
         "streamTurn no longer reads attachments off the transcript; vision chat will "
@@ -1856,10 +2057,27 @@ RUNTIME_ONLY_CONFIG: dict[str, str] = {
     "backend:history_max_records": "launch-history trimming in history_store",
     "backend:instance_port_start": "port allocator input",
     "backend:instance_port_end": "port allocator input",
+    "backend:resident_max": (
+        "the on-demand loader's LRU cap, enforced by core/model_residency.acquire. "
+        "The page edits the number; the eviction decision never leaves the backend"
+    ),
+    "backend:resident_idle_seconds": (
+        "idle-unload window checked by core/model_residency.release_idle; the page only "
+        "edits the number because whether a model is idle is residency bookkeeping"
+    ),
+    "backend:resident_vram_headroom_gib": (
+        "load-time refusal threshold in core/model_residency._vram_refusal. Deliberately "
+        "not rendered as a live verdict: `fit_verdict` (warn-only) feeds the editor, and "
+        "two previews of the same number would disagree"
+    ),
     "backend:persist_instance_logs": "instance log persistence switch",
     "backend:launcher_port": "the page learns it from the URL it was served on",
     "backend:launcher_host": "pinned to loopback by validate_config; rendered read-only",
     "backend:api_server_log_requests": "gateway request-log switch",
+    "backend:developer_mode": (
+        "enforced by api/developer.py (`_require_developer` → 403) — the switch only "
+        "decides whether those routes answer, so the backend is the only consumer"
+    ),
     "backend:web_search_max_results": "per-call ceiling in core/web_search.py",
     "backend:web_search_timeout_seconds": "per-call timeout in core/web_search.py",
     "backend:web_search_provider": (
@@ -2476,15 +2694,25 @@ def test_the_pi_integration_is_gone_from_every_layer():
                 "pi_max_sessions", "pi_restart_limit"):
         assert f'"{key}"' not in config_source, f"{key} is back in the config"
 
-    # AGENTS.md must still record the decision, or it gets re-proposed.
+    # AGENTS.md must still record *why* the second runtime is gone, or the next
+    # agent re-proposes it. But the assertion has to name the **shape of the
+    # decision**, not a phrasing: the previous version required the literal string
+    # "pi 集成已整条移除", which asserted that pi's *capability* had been removed —
+    # the opposite of what happened. Nine capabilities were internalised into the
+    # native loop on 2026-12-06 (see CHANGELOG); what was deleted is the duplicate
+    # runtime, because two Agent runtimes in one pane produce two failure modes and
+    # no way to tell which one answered.
+    #
+    # So: assert the rule (one runtime per pane) and assert that AGENTS points a
+    # reader at the capability comparison, which is where the real detail lives.
     agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    # `"pi" in agents.lower()` would be **tautological** — `pi` is a substring of
-    # `api`, which appears dozens of times. Measured 2026-12-08: replacing every
-    # standalone `pi` token with `XX` still passed. Match the removal statement
-    # instead, which is the fact the reader needs.
-    assert "pi 集成已整条移除" in agents or "pi 已整条移除" in agents, (
-        "AGENTS.md no longer states that pi was removed end to end; the next agent "
-        "will read the remaining mentions as a live integration"
+    assert "同一窗格只能有一个 Agent 运行时" in agents, (
+        "AGENTS.md no longer states the one-runtime-per-pane rule; the next agent "
+        "will read a removed integration as a removed capability and rebuild it"
+    )
+    assert "CHANGELOG.md" in agents, (
+        "AGENTS.md stopped pointing at the changelog entry that carries the "
+        "nine-capability comparison; without it the deletion has no rationale"
     )
 
     # **The client surface too.** The first version of this test checked
@@ -2746,7 +2974,7 @@ def test_an_agent_reply_reaches_the_transcript_not_just_the_live_buffer():
     dead code).
     """
     page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
-    start = page.index("onAssistant: (content, reasoning) => {")
+    start = page.index("onAssistant: (content, reasoning, toolCalls) => {")
     end = page.index("onApprovalRequested:", start)
     body = page[start:end]
     assert "setMessages" in body, (
@@ -2764,28 +2992,98 @@ def test_an_agent_reply_reaches_the_transcript_not_just_the_live_buffer():
 
 
 def test_the_speech_config_keys_are_gone_from_the_config_and_the_client():
-    """2026-12-07：语音与多引擎一起移除，配置层与客户端都不得残留。
+    """语音全关（2026-12-26）：配置层与 API 客户端都不得残留任何语音契约。
 
-    与 `test_the_multi_engine_channel_is_gone_from_every_layer` 互补：那条看文件
-    与路由是否消失，这条看**配置契约**是否还承诺一个已经不存在的能力。
-
-    为什么值得单独钉：`speech_*` 键一旦留在 `DEFAULT_CONFIG` 里，`GET
-    /api/system/config` 就会继续回传它们，设置页的 `AppConfig` 类型也会继续声明
-    它们，于是"语言/朗读/连续对话"看起来仍是可用设置，改完之后没有任何效果。
-    这正是 §2.45 记录的那类"有开关、无实现"缺陷。
+    `speech_*`（外部引擎）、`tts_*`（2.3.1 原生 `/tts`）、`voiceApi` 均不得再出现在
+    默认配置与前端客户端里；否则 `GET /api/system/config` 回传这些键、TS 类型声明
+    它们，用户看到的却是没有实现的开关——正是 §2.41 禁的"有开关、无实现"。
     """
     config_source = (REPO_ROOT / "backend" / "config.py").read_text(encoding="utf-8")
-    for stale in ('"speech_engine_id"', '"speech_tts_enabled"', '"speech_language"',
-                  '"tts_gpt_sovits_root"'):
+    for stale in (
+        '"speech_engine_id"', '"speech_tts_enabled"', '"speech_language"',
+        '"tts_gpt_sovits_root"', '"tts_model_path"', '"tts_mmproj_path"',
+        '"tts_lang"', '"tts_speed"', '"tts_voice"',
+    ):
         assert stale not in config_source, (
-            f"{stale} is still a config key; the voice feature it configures is gone"
+            f"{stale} is still a config key; all voice features are shelved"
         )
 
+    types_source = (UI_SRC / "lib" / "api" / "types.ts").read_text(encoding="utf-8")
+    for stale in ("tts_model_path", "tts_mmproj_path", "tts_lang", "tts_speed", "tts_voice"):
+        assert stale not in types_source, f"{stale} still declared in TS AppConfig"
+
     client = (UI_SRC / "lib" / "api" / "index.ts").read_text(encoding="utf-8")
-    for stale in ("speechApi", "ttsApi", "enginesApi"):
+    for stale in ("speechApi", "ttsApi", "enginesApi", "voiceApi", "'/api/voice", "`/api/voice"):
         assert stale not in client, (
-            f"{stale} is still exported by the API client; nothing implements it now"
+            f"{stale} is still exported or called by the API client; voice is shelved"
         )
+
+
+def test_voice_synthesis_and_realtime_are_shelved_across_every_layer():
+    """2026-12-26 用户决定「语音全关」：语音文件、路由挂载、入口与按钮链全部撤净。
+
+    不是把入口藏起来留下能打的 API：无前端入口的语音后端会腐烂，且继续保留
+    TTS 模型参数会诱导后续维护者以为语音仍受支持。
+    """
+    for gone in (
+        "api/voice.py",
+        "api/realtime.py",
+        "core/llama_tts.py",
+        "core/realtime_proxy.py",
+        "core/realtime_probe.py",
+    ):
+        assert not (REPO_ROOT / "backend" / gone).exists(), f"{gone} must be removed"
+
+    for gone in (
+        "features/voice",
+        "features/settings/tabs/SpeechTab.tsx",
+        "features/chat/useReadAloud.ts",
+    ):
+        assert not (UI_SRC / gone).exists(), f"{gone} must be removed"
+
+    import main
+
+    route_paths = {getattr(r, "path", "") for r in main.app.routes}
+    for path in list(route_paths):
+        assert not path.startswith("/api/voice"), f"voice route still mounted: {path}"
+        assert path != "/ws/realtime", "/ws/realtime still mounted"
+
+    from api import gateway as gateway_api
+
+    def _all_paths(routes):
+        for route in routes:
+            path = getattr(route, "path", "")
+            if path:
+                yield path
+            yield from _all_paths(getattr(route, "routes", []) or [])
+
+    gw_paths = set(_all_paths(gateway_api.create_gateway_app().routes))
+    assert "/v1/audio/speech" not in gw_paths
+
+    admin_source = (REPO_ROOT / "backend" / "api" / "api_server_admin.py").read_text(encoding="utf-8")
+    assert "audio_speech" not in admin_source
+
+    import config as backend_config
+
+    stale_voice_keys = [
+        key for key in backend_config.DEFAULT_CONFIG
+        if key.startswith(("tts_", "speech_")) or key in {"voice_enabled", "realtime_enabled"}
+    ]
+    assert stale_voice_keys == [], f"voice config keys still present: {stale_voice_keys}"
+
+    nav_source = (UI_SRC / "app" / "navigation.ts").read_text(encoding="utf-8")
+    assert "id: 'voice'" not in nav_source and "id: \"voice\"" not in nav_source
+    assert "'voice'" not in (UI_SRC / "lib" / "stores" / "ui.ts").read_text(encoding="utf-8").split("navOrder:", 1)[0]
+
+    settings_source = (UI_SRC / "features" / "settings" / "SettingsSheet.tsx").read_text(encoding="utf-8")
+    assert "SpeechTab" not in settings_source
+    for source_path in (
+        "features/chat/ChatPage.tsx",
+        "features/chat/ChatThread.tsx",
+        "components/chat/MessageRow.tsx",
+    ):
+        text = (UI_SRC / source_path).read_text(encoding="utf-8")
+        assert "readAloud" not in text and "onSpeak" not in text and "message-speak" not in text
 
 
 def test_saving_the_settings_form_registers_the_server_path_and_refreshes_the_list():
@@ -2969,7 +3267,7 @@ def test_the_documented_tool_count_matches_the_code():
     from core import agent_declarations  # noqa: E402
 
     static = len(agent_declarations.tool_declarations())
-    assert static == 19, (
+    assert static == 20, (
         f"the static catalogue is now {static} tools; update the count everywhere "
         "this gate names — it exists because those documents drifted from 16 to 19 "
         "unnoticed, and because a previous version of this assertion accepted "
@@ -3053,3 +3351,186 @@ def test_the_readiness_probe_uses_a_fresh_nonce_per_attempt():
         "readiness_proof is computed from a nonce generated elsewhere"
     )
 
+
+def test_the_agents_md_section_numbers_are_frozen_and_resolvable():
+    """Every `AGENTS §2.x` cited from source must resolve to a real heading.
+
+    Why this exists: §2's numbers are **frozen, append-only** (AGENTS §0.1). They
+    are cited from ~200 places in `backend/`, `ui/`, `src-tauri/` and `tools/`, so
+    renumbering for tidiness silently dangles every one of them — the reader lands
+    on a heading about something else and cannot tell whether the rule moved or
+    disappeared. That is §2.34's "document says A, code does B" in its
+    hardest-to-see form, because nothing about the code changes.
+
+    Since 2026-12-11 the bodies live in `docs/INVARIANTS.md` and `AGENTS.md` keeps
+    an index (the file had reached 2170 lines, 79% of it invariant prose). The
+    headings therefore moved, so this gate reads **the body**, not AGENTS.md —
+    an earlier version scanned AGENTS.md and would have reported "no headings"
+    after the split, i.e. a green-looking file with zero rules.
+
+    Three directions, all required:
+    * every cited number still exists (a deletion or renumber turns this red);
+    * the headings are strictly increasing with no duplicates (copy-pasting
+      `### 2.5` where `### 2.35` was meant turns this red);
+    * `docs/INVARIANTS.md` is actually where the bodies are, so a future move
+      cannot leave both files looking plausible.
+
+    Sub-item citations like `§2.14.3` and `§2.39.1` resolve to their parent
+    section: those are ordinals inside a numbered list, so they have no heading
+    of their own.
+    """
+    root = Path(__file__).resolve().parents[2]
+    body_path = root / "docs" / "INVARIANTS.md"
+    assert body_path.is_file(), (
+        "docs/INVARIANTS.md is missing; AGENTS.md §2 is an index into it, so the "
+        "rules would have no body at all"
+    )
+    body = body_path.read_text(encoding="utf-8")
+
+    headings = re.findall(r"^### (2\.\d+) ", body, re.MULTILINE)
+    assert headings, (
+        "no `### 2.x` headings in docs/INVARIANTS.md; the scan is broken or the "
+        "bodies were moved again without updating this gate"
+    )
+
+    duplicates = sorted({h for h in headings if headings.count(h) > 1})
+    assert not duplicates, f"duplicate AGENTS §2.x numbers: {duplicates}"
+
+    keys = [tuple(int(part) for part in heading.split(".")) for heading in headings]
+    assert keys == sorted(keys), (
+        "AGENTS §2.x headings are out of order; the numbers are append-only, so a "
+        f"reordering means a rule was moved rather than appended: {headings}"
+    )
+
+    cited: set[str] = set()
+    for pattern in (
+        "backend/**/*.py",
+        "ui/src/**/*.ts",
+        "ui/src/**/*.tsx",
+        "ui/tests/**/*.ts",
+        "src-tauri/src/**/*.rs",
+        "tools/**/*.py",
+        "tools/**/*.mjs",
+    ):
+        for path in root.glob(pattern):
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):  # pragma: no cover - binary/locked
+                continue
+            cited.update(re.findall(r"AGENTS(?:\.md)? §(2\.\d+)", text))
+
+    assert cited, "no `AGENTS §2.x` citations found; the scan is broken"
+
+    dangling = sorted(number for number in cited if number not in set(headings))
+    assert not dangling, (
+        "source code cites AGENTS sections that no longer exist: "
+        f"{dangling}. Do not renumber to fix this — restore the heading (mark it "
+        "`（已废弃）` if the rule is retired) so the citations keep resolving."
+    )
+
+
+def test_agents_md_index_matches_the_invariant_body():
+    """AGENTS.md §2 is an index; every row must point at a real body entry.
+
+    This is the gate that makes "read the full text via AGENTS.md" *true* rather
+    than aspirational. Without it, the two files drift in the two directions that
+    are both invisible to a reader:
+
+    * a rule whose body exists but is missing from the index — nobody following
+      AGENTS.md will ever reach it, which is the same as deleting it;
+    * an index row with no body — the summary is all that exists, so the reader
+      believes they have the rule and does not know the boundaries are missing.
+
+    Titles must match too. If they diverge, the index advertises one rule and the
+    body enforces another, which is §2.34 in its purest form.
+
+    Bidirectional by construction: both sets are compared, and both counts.
+    """
+    root = Path(__file__).resolve().parents[2]
+    index_text = (root / "AGENTS.md").read_text(encoding="utf-8")
+    body_text = (root / "docs" / "INVARIANTS.md").read_text(encoding="utf-8")
+
+    # `| §2.1 | 绝不用裸名解析可执行文件 |`
+    index = dict(re.findall(r"^\| §(2\.\d+) \| (.+?) \|$", index_text, re.MULTILINE))
+    # `### 2.1 绝不用裸名解析可执行文件`
+    body = dict(re.findall(r"^### (2\.\d+) (.+)$", body_text, re.MULTILINE))
+
+    assert index, "no index rows found in AGENTS.md §2; the scan is broken"
+    assert body, "no `### 2.x` headings found in docs/INVARIANTS.md; the scan is broken"
+
+    # De-duplicate while still reporting repeats, so a copy-paste is named rather
+    # than silently collapsed by the dict above.
+    index_rows = re.findall(r"^\| §(2\.\d+) \|", index_text, re.MULTILINE)
+    assert len(index_rows) == len(index), (
+        "AGENTS.md §2 lists the same invariant twice: "
+        f"{sorted({n for n in index_rows if index_rows.count(n) > 1})}"
+    )
+
+    def _norm(title: str) -> str:
+        return re.sub(r"\s+", "", title.replace("**", "").replace("`", ""))
+
+    missing_from_index = sorted(
+        (n for n in body if n not in index),
+        key=lambda x: tuple(int(p) for p in x.split(".")),
+    )
+    missing_body = sorted(
+        (n for n in index if n not in body),
+        key=lambda x: tuple(int(p) for p in x.split(".")),
+    )
+    assert not missing_from_index, (
+        "these rules have a body in docs/INVARIANTS.md but no row in the AGENTS.md "
+        f"index, so a reader following AGENTS.md never reaches them: {missing_from_index}"
+    )
+    assert not missing_body, (
+        "these index rows have no body in docs/INVARIANTS.md — only the one-line "
+        f"summary exists, so the boundaries and the pinning test are gone: {missing_body}"
+    )
+
+    mismatched = {
+        number: (index[number], body[number])
+        for number in index
+        if _norm(index[number]) != _norm(body[number])
+    }
+    assert not mismatched, (
+        "index and body disagree on what rule §2.x is; the index advertises one "
+        "thing and the body enforces another:\n"
+        + "\n".join(
+            f"  §{n}: index={i!r} body={b!r}" for n, (i, b) in sorted(mismatched.items())
+        )
+    )
+
+
+def test_agents_md_stays_within_its_size_budget():
+    """AGENTS.md is an instruction file, not an archive — keep it readable.
+
+    Measured 2026-12-11: the file had grown to 2170 lines / 148 KB, of which 79%
+    was invariant prose. Each invariant had accreted a dated incident narrative
+    ("I chased this red CI dot for six rounds"), but the *fact* a future reader
+    needs is one sentence; the investigation story belongs in `CHANGELOG.md`.
+    `docs/README.md` already forbids freezing numbers per document for the same
+    reason.
+
+    The bodies moved to `docs/INVARIANTS.md` on 2026-12-11, which is why the
+    budget for AGENTS.md is now tight (450 lines). The body file has its own,
+    looser budget: it is the long-form reference and is expected to grow by one
+    entry per rule, not to be skimmed in one sitting.
+    """
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "AGENTS.md").read_text(encoding="utf-8")
+    lines = text.count("\n") + (0 if text.endswith("\n") else 1)
+
+    assert lines <= 450, (
+        f"AGENTS.md is {lines} lines; the budget is 450. This file is the map, not "
+        "the manual: put rule bodies in `docs/INVARIANTS.md` and keep a one-line row "
+        "here. Compress narrative rather than deleting rules."
+    )
+
+    body = (root / "docs" / "INVARIANTS.md").read_text(encoding="utf-8")
+    body_lines = body.count("\n") + (0 if body.endswith("\n") else 1)
+    assert body_lines <= 1800, (
+        f"docs/INVARIANTS.md is {body_lines} lines; the budget is 1800. It grows by "
+        "one entry per rule, so hitting this means old entries accumulated incident "
+        "narrative — compress the 'why' to the measured fact, not the investigation."
+    )

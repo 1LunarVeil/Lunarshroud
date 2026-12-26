@@ -43,6 +43,7 @@ import type {
   ConversationDetail,
   DiagnoseResult,
   DiagnosisReport,
+  FitPreview,
   HistoryRecord,
   Instance,
   KnowledgeBase,
@@ -59,6 +60,7 @@ import type {
   ParamRecipe,
   VramEstimate,
   ParamSchema,
+  RuntimePreferences,
   RuntimeProfile,
   StorageReport,
   SystemOverview,
@@ -183,6 +185,18 @@ export const paramsApi = {
       params,
       runtime_id: runtimeId || undefined,
     }),
+  /**
+   * Ask llama.cpp's own fitter what `--fit` would choose for a model on this
+   * machine. It starts `llama-fit-params.exe` beside the runtime that would
+   * launch, so it can take as long as reading a large GGUF from a cold disk
+   * (the backend gives the tool 90 s per run and runs it twice).
+   */
+  fitPreview: (body: {
+    model: string;
+    runtime_id?: string;
+    fit_target?: string;
+    fit_ctx?: number;
+  }) => apiPost<FitPreview>('/api/params/fit-preview', body, { timeoutMs: LONG_TIMEOUT_MS * 5 }),
 };
 
 // ---------------------------------------------------------------------------
@@ -364,10 +378,9 @@ export const runtimesApi = {
   rename: (id: string, displayName: string) =>
     apiPut<RuntimeProfile>(`/api/runtimes/${enc(id)}`, { display_name: displayName }),
   remove: (id: string) => apiDelete<Record<string, unknown>>(`/api/runtimes/${enc(id)}`),
-  preferences: () =>
-    apiGet<{ preferences: Record<string, string | null> }>('/api/runtimes/preferences'),
+  preferences: () => apiGet<RuntimePreferences>('/api/runtimes/preferences'),
   setPreferences: (body: Record<string, string | null>) =>
-    apiPut<{ preferences: Record<string, string | null> }>('/api/runtimes/preferences', body),
+    apiPut<RuntimePreferences>('/api/runtimes/preferences', { defaults: body }),
 };
 
 // ---------------------------------------------------------------------------
@@ -392,6 +405,121 @@ export const instancesApi = {
     watchSocket(`/ws/instances/${enc(id)}/logs`, handlers),
   watchMetrics: (handlers: SocketHandlers): SocketWatcher =>
     watchSocket('/ws/system/metrics', handlers),
+};
+
+// ---------------------------------------------------------------------------
+// Developer mode (gated server-side by `developer_mode`)
+// ---------------------------------------------------------------------------
+
+/** One instance's scrape target, as `/api/developer/status` reports it. */
+export interface DeveloperInstance {
+  id: string;
+  name: string;
+  status: string;
+  port: number | null;
+  /** Present only when the instance was started with `--metrics`. */
+  metrics_url: string | null;
+  serves_chat: boolean;
+}
+
+/** `/props` + `/slots` + `/lora-adapters` for one running instance. */
+export interface DeveloperInstanceDetail {
+  id: string;
+  name: string;
+  model_path: string;
+  /** Redacted argv/command of the running generation (for debug display). */
+  argv: string[];
+  command: string;
+  /** Tail typed in `extra_args`; editable from DeveloperPanel. */
+  extra_args: string;
+  /** Actual running argv contains `--metrics` (not just a requested param). */
+  metrics_enabled: boolean;
+  /** Launch-time LoRA fields; adding/removing requires a restart. */
+  lora_launch: string[];
+  lora_scaled: string;
+  /** `null` = this build/model does not answer; the editor keeps its static list. */
+  reasoning_effort_levels: string[] | null;
+  reasoning_effort_rejected: string[];
+  is_sleeping: boolean | null;
+  /** `null` when the build was started with `--no-slots`. */
+  slots:
+    | Array<{
+        id: number;
+        is_processing: boolean;
+        n_ctx: number | null;
+        n_past: number | null;
+        id_task: number | null;
+        timings: Record<string, unknown> | null;
+      }>
+    | null;
+  /** `null` when the build has no LoRA support (no `--lora` given). */
+  lora_adapters: Array<{ id: number; path: string; scale: number }> | null;
+  metrics_url: string | null;
+}
+
+export interface DeveloperRequestLogEntry {
+  seq: number;
+  at: string;
+  source: 'gateway' | 'chat' | string;
+  method: string;
+  path: string;
+  status: number | null;
+  ms: number | null;
+  instance_id: string | null;
+  instance_name: string | null;
+  body: unknown;
+  body_chars: number;
+  truncated: boolean;
+}
+
+export interface DeveloperRequestLogResponse {
+  entries: DeveloperRequestLogEntry[];
+  capacity: number;
+  body_chars: number;
+}
+
+export const developerApi = {
+  /**
+   * Mode state plus each instance's scrape target.
+   *
+   * Reachable while the mode is **off** (it answers `enabled: false`) so the page
+   * can render the switch itself; every other developer route refuses with 403.
+   */
+  status: () =>
+    apiGet<{ enabled: boolean; instances: DeveloperInstance[] }>('/api/developer/status'),
+  instance: (id: string) =>
+    apiGet<DeveloperInstanceDetail>(`/api/developer/instance/${enc(id)}`, {
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
+  /**
+   * Change adapter scales on a **running** process. A new adapter file needs a
+   * restart (`--lora` is a launch argument), so this only takes `{id, scale}`.
+   */
+  setLora: (id: string, adapters: Array<{ id: number; scale: number }>) =>
+    apiPost<{ adapters: Array<{ id: number; path: string; scale: number }> }>(
+      `/api/developer/instance/${enc(id)}/lora`,
+      { adapters },
+      { timeoutMs: LONG_TIMEOUT_MS },
+    ),
+  /** Restart with schema-known launch overrides (metrics, LoRA list, extra_args, …). */
+  launch: (id: string, overrides: Record<string, unknown>) =>
+    apiPost<Instance>(
+      `/api/developer/instance/${enc(id)}/launch`,
+      { overrides },
+      { timeoutMs: LONG_TIMEOUT_MS },
+    ),
+  /** Add/remove a launch-time LoRA adapter; both actions restart the instance. */
+  loraAdapter: (id: string, action: 'add' | 'remove', path: string) =>
+    apiPost<Instance>(
+      `/api/developer/instance/${enc(id)}/lora/adapters`,
+      { action, path },
+      { timeoutMs: LONG_TIMEOUT_MS },
+    ),
+  /** Redacted Gateway/Chat requests captured while developer mode is on. */
+  requests: (limit = 30, source?: 'gateway' | 'chat') =>
+    apiGet<DeveloperRequestLogResponse>(`/api/developer/requests${qs({ limit, source })}`),
+  clearRequests: (source?: 'gateway' | 'chat') =>
+    apiDelete<{ cleared: boolean }>(`/api/developer/requests${qs({ source })}`),
 };
 
 // ---------------------------------------------------------------------------
@@ -936,6 +1064,101 @@ export const toolsApi = {
 // caller would have trusted.
 
 // ---------------------------------------------------------------------------
+// Integration packages and speech synthesis (2.3.1)
+// ---------------------------------------------------------------------------
+
+/** One thing that stops a feature from working, and the features it stops. */
+export interface PackageGap {
+  category: 'component' | 'runtime' | 'model' | 'build';
+  key: string;
+  /**
+   * Stable identifier: the page shows `packages.gapText.<code>` with `params`
+   * interpolated, and falls back to `detail` only when there is no translation.
+   * `detail` is Chinese, written for the API and the log.
+   */
+  code: string;
+  detail: string;
+  /** A `name` param here is itself a key suffix: `packages.dep.<name>`. */
+  params: Record<string, string>;
+  /**
+   * Runtime gaps only. `missing` = not loadable anywhere on this machine; `path` =
+   * loadable here because an installation outside the package is on PATH, which
+   * says nothing about the next machine. Empty for every other kind of gap.
+   */
+  resolution: '' | 'missing' | 'path';
+  blocks: string[];
+}
+
+/**
+ * Whether the launcher has a working path for an entry point a package ships.
+ * `registered` means the build ships the tool and no feature runs it.
+ */
+export type PackageInterfaceStatus = 'wired' | 'registered';
+
+/**
+ * A whole llama.cpp build output directory, inventoried as one unit.
+ *
+ * Deliberately not a `RuntimeProfile`: a profile is one executable, a package is
+ * many artifacts plus the gaps that decide which features work.
+ */
+export interface PackageManifest {
+  schema_version: number;
+  id: string;
+  path: string;
+  version: string | null;
+  build: number | null;
+  components: Array<{ name: string; layer: string; size: number | null }>;
+  layers: Record<string, string[]>;
+  counts: Record<string, number>;
+  total_bytes: number;
+  build_flags: {
+    cpu_variants: number;
+    cpu_multiversion: boolean;
+    backends: string[];
+    has_openmp_lib: boolean;
+    has_gguf_quantize: boolean;
+    cuda_has_ptx: boolean | null;
+  };
+  capabilities: string[];
+  /**
+   * One row per capability, saying whether this launcher has a working path for
+   * it. A file in the directory is not a feature: `llama-quantize.exe` is listed
+   * as `registered`, and nothing in the product runs it.
+   */
+  interfaces: Array<{ name: string; status: PackageInterfaceStatus }>;
+  gaps: PackageGap[];
+  gaps_by_category?: Record<string, PackageGap[]>;
+  /** Launchable on this machine. */
+  ready: boolean;
+  /** `ready` **and** free of build/runtime gaps — safe to hand to someone else. */
+  distributable: boolean;
+  server_executable: string | null;
+  probes: Array<{ name: string; ok: boolean; exit_code: number | null; error: string | null }>;
+  /** Present only when read from the saved list. */
+  directory_exists?: boolean;
+  available?: boolean;
+  availability_reason?: string;
+}
+
+export const packagesApi = {
+  list: () => apiGet<{ packages: PackageManifest[] }>('/api/packages'),
+  /** Inventory a directory without saving it, so the page can show the result first. */
+  detect: (path: string) =>
+    apiPost<PackageManifest>('/api/packages/detect', { path }, { timeoutMs: LONG_TIMEOUT_MS }),
+  create: (path: string) =>
+    apiPost<PackageManifest>('/api/packages', { path }, { timeoutMs: LONG_TIMEOUT_MS }),
+  detail: (id: string) => apiGet<PackageManifest>(`/api/packages/${enc(id)}`),
+  /** Register the package's own llama-server.exe; also makes it the default. */
+  bind: (id: string) =>
+    apiPost<{ package: PackageManifest; runtime: RuntimeProfile }>(
+      `/api/packages/${enc(id)}/bind`,
+      undefined,
+      { timeoutMs: LONG_TIMEOUT_MS },
+    ),
+  remove: (id: string) => apiDelete<{ removed: string }>(`/api/packages/${enc(id)}`),
+};
+
+// ---------------------------------------------------------------------------
 // Aggregate export, for call sites that prefer one object
 // ---------------------------------------------------------------------------
 
@@ -945,6 +1168,7 @@ export const api = {
   models: modelsApi,
   runtimes: runtimesApi,
   instances: instancesApi,
+  developer: developerApi,
   chats: chatsApi,
   chat: chatApi,
   knowledge: knowledgeApi,
@@ -957,6 +1181,7 @@ export const api = {
   skills: skillsApi,
   scheduled: scheduledApi,
   tools: toolsApi,
+  packages: packagesApi,
   streamChatCompletion,
 } as const;
 
@@ -970,5 +1195,6 @@ export type {
   Instance,
   ModelEntry,
   ParamSchema,
+  RuntimePreferences,
   RuntimeProfile,
 };

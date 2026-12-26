@@ -21,7 +21,7 @@ import base64
 import json
 from typing import Any
 
-from core import knowledge_retrieval
+from core import developer_log, knowledge_retrieval
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
@@ -725,6 +725,17 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
         raise HTTPException(404, f"instance not found: {instance_id}")
     if inst.status != main.InstanceStatus.RUNNING:
         raise HTTPException(409, "instance is not running")
+    # Developer mode keeps a bounded, redacted copy of the request the page sent.
+    # Capture the raw incoming body here; knowledge/memory/skill injections below
+    # mutate `payload`, not `body`.
+    developer_log.capture_request(
+        source="chat",
+        method="POST",
+        path=f"/api/instances/{instance_id}/chat/completions",
+        body=body,
+        instance_id=inst.id,
+        instance_name=getattr(inst, "name", None),
+    )
     payload = main._normalize_chat_payload(body)
     knowledge_headers = await _inject_knowledge_context(payload, body)
     # Memory after knowledge, in a fixed order, through the same merge helper:

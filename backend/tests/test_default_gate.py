@@ -23,13 +23,22 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+import core.param_builder as param_builder  # noqa: E402
 import core.server_probe as server_probe  # noqa: E402
-from core.param_builder import DefaultGate, build_argv, suppressed_params  # noqa: E402
-from core.param_schema import PARAM_DEFINITIONS, get_default_params  # noqa: E402
+from core.capabilities import compare_param_default  # noqa: E402
+from core.param_builder import (  # noqa: E402
+    DefaultGate,
+    adjusted_params,
+    build_argv,
+    suppressed_params,
+)
+from core.param_schema import PARAM_DEFINITIONS, ParamGroup, ParamMeta, get_default_params  # noqa: E402
 from core.server_probe import (  # noqa: E402
     MIN_COMPLETE_OPTIONS,
     ServerProbe,
@@ -98,10 +107,210 @@ def test_golden_argv_is_token_stable_without_a_probe():
     # 注意这里**没有 -ngl**：n_gpu_layers 的默认值已改为哨兵 -1，即不写本参数、
     # 交给 llama-server 自己适配（显存不够时自动降层而不是崩）。把 -ngl 加回默认
     # 命令行等于重新关掉 llama.cpp 唯一的自救机制，需要显式的理由。
+    #
+    # **有 -c 8192**：ctx_size 的默认值是固定的 8192（2.3.1 曾把它改成哨兵 0，
+    # 当天按用户决定改回）。0 仍是可选值：不写 -c，交给 `--fit` 从模型训练上限
+    # 开始缩。它不是默认值，因为那会尽量占满显存，挤掉同样要显存的语音与知识库
+    # 实例。见 test_auto_context_needs_a_build_with_fit。
     assert argv[1:] == [
         "--jinja", "-c", "8192", "-np", "1", "-fa", "on",
-        "--host", "127.0.0.1", "--port", "8080", "--cors-origins", "localhost",
+        "--host", "127.0.0.1", "--port", "9931", "--cors-origins", "localhost",
     ]
+
+
+# ========== ctx_size=0（自动）依赖构建支持 --fit ==========
+
+
+def context_build(*extra: str) -> ServerProbe:
+    """一份声明了 `-c` 的完整构建。
+
+    `complete_probe()` 只有填充选项，连 `-c` 都不认，`-c` 会被"本机构建不支持"规则
+    丢掉 —— 那测的是丢弃规则，不是这里要测的替换规则。
+    """
+    return complete_probe("-c N   context size (default: 4096)", *extra)
+
+
+def test_auto_context_is_pinned_on_a_build_without_fit():
+    """`ctx_size=0` 的含义是"交给 --fit 决定"，构建没有 --fit 时这句话是空的。
+
+    不写 -c 并不等于"自动适配"：`common/fit.cpp` 写明核心库会把未设置的上下文
+    解析成训练上限（`llama_context would use only hp_nct in total for n_ctx == 0`），
+    只有 `--fit` 负责放不下时往下缩。于是在没有 --fit 的构建上，0 的实际效果是
+    "完整训练上下文、不缩" —— 比固定 8192 更容易起不来。
+    所以这种构建上按 schema 默认值钉住，并把替换告诉调用方。
+    """
+    without_fit = context_build()
+    with_fit = context_build("--fit [on|off]   whether to adjust unset arguments (default: on)")
+    params = {**get_default_params(), "model": "D:/models/main.gguf", "ctx_size": 0}
+
+    pinned = build_argv(params, FAKE_EXE, probe=without_fit)
+    assert value_of(pinned, "-c") == "8192"
+    assert adjusted_params(params, FAKE_EXE, probe=without_fit) == ["ctx_size"]
+
+    kept = build_argv(params, FAKE_EXE, probe=with_fit)
+    assert "-c" not in kept
+    assert adjusted_params(params, FAKE_EXE, probe=with_fit) == []
+
+
+def test_auto_context_is_left_alone_without_evidence():
+    """探测不可用或结果不完整时，没有依据说"这个构建没有 --fit"，不许改写。"""
+    params = {**get_default_params(), "model": "m.gguf", "ctx_size": 0}
+    # 不存在的 exe → 没有缓存 → 降级（-c 本身也因无探测而照旧省略：0 是哨兵）
+    assert "-c" not in build_argv(params, FAKE_EXE)
+    partial = build_probe_from_text(FAKE_EXE, "-c N   context size (default: 4096)\n")
+    assert "-c" not in build_argv(params, FAKE_EXE, probe=partial)
+    assert adjusted_params(params, FAKE_EXE, probe=partial) == []
+
+
+def test_a_fixed_context_is_never_rewritten():
+    """只有哨兵 0 走这条规则；用户填的具体长度与 schema 默认值都原样写。"""
+    without_fit = context_build()
+    explicit = {**get_default_params(), "model": "m.gguf", "ctx_size": 4096}
+    assert value_of(build_argv(explicit, FAKE_EXE, probe=without_fit), "-c") == "4096"
+    assert adjusted_params(explicit, FAKE_EXE, probe=without_fit) == []
+    # 键缺失 = schema 默认 8192，同样不是哨兵
+    assert adjusted_params({"model": "m.gguf"}, FAKE_EXE, probe=without_fit) == []
+    # 字符串形式的 "0" 与整数 0 是同一个哨兵
+    text_zero = {**get_default_params(), "model": "m.gguf", "ctx_size": "0"}
+    assert adjusted_params(text_zero, FAKE_EXE, probe=without_fit) == ["ctx_size"]
+
+
+# ========== 已移除的选项：帮助里还列着，传进去就退出 ==========
+
+
+def _removed_option_probe() -> ServerProbe:
+    """A probe that lists one tombstone, and is far too short to be `complete`."""
+    return build_probe_from_text(
+        FAKE_EXE, "--draft-max N   the argument has been removed. use --spec-draft-n-max\n"
+    )
+
+
+def _ghost_param() -> ParamMeta:
+    return ParamMeta(
+        key="draft_max",
+        label="draft",
+        cli="--draft-max",
+        group=ParamGroup.PERFORMANCE,
+        type="number",
+        default=8,
+    )
+
+
+def test_a_removed_option_is_dropped_without_waiting_for_a_complete_probe(monkeypatch):
+    """墓碑是**正面证据**，不受"探测不完整就不敢拦"的约束。
+
+    普通选项缺失时不敢拦，是因为 `--help` 可能被截断。而墓碑是构建自己印出来的
+    一句"已移除"——它出现在解析结果里这件事本身就成了证据。
+    """
+    probe = _removed_option_probe()
+    assert not probe.complete
+    monkeypatch.setattr(param_builder, "PARAM_DEFINITIONS", [*PARAM_DEFINITIONS, _ghost_param()])
+    params = {"model": "m.gguf", "draft_max": 8}
+
+    assert "--draft-max" not in build_argv(params, FAKE_EXE, probe=probe)
+    # 丢弃要留痕：与其它"本机构建不支持"的参数走同一条提示
+    assert suppressed_params(params, FAKE_EXE, probe=probe) == ["draft_max"]
+
+
+def test_a_removed_option_is_reported_as_unsupported_not_as_undecidable():
+    """界面置灰与"探测不完整、无法判定"是两种提示，墓碑属于前者。"""
+    result = compare_param_default(_ghost_param(), _removed_option_probe())
+
+    assert result["agrees"] is None
+    assert result["note"] == "本机构建已移除该选项"
+
+
+# ========== 真实帮助样本：skip_when_default 必须证得出"与上游相等" ==========
+
+# 照抄 `llama-server --help`（build 13127）里本轮新增选项的原文。
+REAL_HELP_2_3_1 = """\
+--swa-full                              use full-size SWA cache (default: false)
+                                        [(more
+                                        info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
+                                        (env: LLAMA_ARG_SWA_FULL)
+--moe-cache-cpu-share F                 share of the MoE cache misses that the CPU computes from the host
+                                        experts instead of uploading them to the GPU once the cache is full,
+                                        from 0 to 1 (default: 0.00)
+                                        (env: LLAMA_ARG_MOE_CACHE_CPU_SHARE)
+-fit,  --fit [on|off]                   whether to adjust unset arguments to fit in device memory ('on' or
+                                        'off', default: 'on')
+                                        (env: LLAMA_ARG_FIT)
+-fitt, --fit-target MiB0,MiB1,MiB2,...
+                                        target margin per device for --fit, comma-separated list of values,
+                                        single value is broadcast across all devices, default: 1024
+                                        (env: LLAMA_ARG_FIT_TARGET)
+-fitc, --fit-ctx N                      minimum ctx size that can be set by --fit option, default: 4096
+                                        (env: LLAMA_ARG_FIT_CTX)
+--ple, --shard FNAME,...                extra GGUF shards for the model, comma separated; may be given more
+                                        than once
+                                        paths may live anywhere, including on different drives; --ple is an
+                                        alias for --shard
+                                        (env: LLAMA_ARG_SHARD)
+--offline                               Offline mode: forces use of cache, prevents network access
+                                        (env: LLAMA_ARG_OFFLINE)
+-kvo,  --kv-offload, -nkvo, --no-kv-offload
+                                        whether to enable KV cache offloading (default: enabled)
+                                        (env: LLAMA_ARG_KV_OFFLOAD)
+--cache-idle-slots, --no-cache-idle-slots
+                                        save idle slots to the prompt cache on new task, and clear them when
+                                        using unified KV (default: enabled, requires cache-ram)
+                                        (env: LLAMA_ARG_CACHE_IDLE_SLOTS)
+-mmdev, --mmproj-device DEVICE          device to use for multimodal projector (none = don't offload, default:
+                                        follows --device)
+                                        use --list-devices to see a list of available devices
+                                        (env: MTMD_BACKEND_DEVICE)
+--reasoning-budget N                    token budget for thinking: -1 for unrestricted, 0 for immediate end,
+                                        N>0 for token budget (default: -1)
+                                        (env: LLAMA_ARG_THINK_BUDGET)
+--reasoning-budget-message MESSAGE      message injected before the end-of-thinking tag when reasoning budget
+                                        is exhausted (default: none)
+                                        (env: LLAMA_ARG_THINK_BUDGET_MESSAGE)
+--reasoning-preserve, --no-reasoning-preserve
+                                        preserve reasoning trace in the full history, not just the last
+                                        assistant message (default: enabled)
+                                        compatible with certain templates having 'supports_preserve_reasoning'
+                                        capability
+-sps,  --slot-prompt-similarity SIMILARITY
+                                        how much the prompt of a request must match the prompt of a slot in
+                                        order to use that slot (default: 0.10, 0.0 = disabled)
+"""
+
+PARAMS_ADDED_IN_2_3_1 = (
+    "moe_cache_cpu_share",
+    "fit",
+    "fit_target",
+    "fit_ctx",
+    "offline",
+    "cache_idle_slots",
+    "slot_prompt_similarity",
+    "swa_full",
+    "kv_offload",
+    "ple",
+    "mmproj_device",
+    "reasoning_budget",
+    "reasoning_budget_message",
+    "reasoning_preserve",
+)
+
+
+@pytest.mark.parametrize("key", PARAMS_ADDED_IN_2_3_1)
+def test_skip_when_default_is_provable_on_the_real_help(key):
+    """`skip_when_default` 是一句断言："我的默认值等于上游默认值"。
+
+    这条对账拿**真实帮助文本**当证据：标了它的参数必须证得出相等（`agrees is True`）。
+    `False` 意味着默认值被当成"有意覆盖"每次都写出去 —— 若它还是上游不接受的值，
+    每一次启动都失败。
+
+    实测（2026-12-12）：`reasoning_budget` 的默认值写成了 -2，而上游 `value < -1`
+    直接报 invalid value。真实构建上任何模型都起不来，全部单元测试却是绿的。
+    """
+    probe = build_probe_from_text(FAKE_EXE, REAL_HELP_2_3_1)
+    meta = next(item for item in PARAM_DEFINITIONS if item.key == key)
+
+    assert probe.supports(meta.cli), f"{meta.cli} is no longer in the recorded help"
+    result = compare_param_default(meta, probe)
+    if meta.skip_when_default:
+        assert result["agrees"] is True, (key, meta.default, result)
 
 
 def test_probe_with_probed_false_is_treated_as_unavailable():
@@ -239,11 +448,11 @@ def test_host_and_port_are_written_even_when_the_probe_agrees():
     probe = build_probe_from_text(
         FAKE_EXE,
         "--host IP                     host (default: 127.0.0.1)\n"
-        "--port N                      port (default: 8080)\n",
+        "--port N                      port (default: 9931)\n",
     )
     argv = build_argv({**get_default_params(), "model": "D:/m.gguf"}, FAKE_EXE, probe=probe)
     assert value_of(argv, "--host") == "127.0.0.1"
-    assert value_of(argv, "--port") == "8080"
+    assert value_of(argv, "--port") == "9931"
 
 
 def test_sentinel_values_are_not_gated_by_the_default_comparison():
@@ -608,7 +817,28 @@ def test_gate_decides_for_every_marked_param():
     marked = [m for m in PARAM_DEFINITIONS if m.skip_when_default]
     assert len(marked) >= 9  # 原来的 9 条 + 本次从硬编码迁进来的几条
 
-    lines = [f"{m.cli} N   something (default: {m.default})" for m in marked]
+    def _literal(value, kind: str) -> str:
+        """Render a default the way llama.cpp spells it **for this parameter type**.
+
+        Two spellings matter and they differ:
+
+        * a switch prints ``(default: enabled)`` / ``(default: disabled)`` — measured
+          on a real build; that is what ``compare_param_default`` normalises;
+        * numbers and text print the value itself.
+
+        Python's ``str(True)`` is ``True``, which matches neither, so a naive
+        fixture reports every boolean as "undecidable" — a limitation of the test
+        data, not of the code.
+        """
+        if kind == "switch":
+            return "enabled" if value else "disabled"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return str(value)
+
+    lines = [
+        f"{m.cli} N   something (default: {_literal(m.default, m.type)})" for m in marked
+    ]
     probe = build_probe_from_text(FAKE_EXE, "\n".join(lines))
 
     gate = DefaultGate(FAKE_EXE, probe)

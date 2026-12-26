@@ -116,6 +116,19 @@ describe('localizeBackendError', () => {
       translate('err.attachmentTooLarge'),
     );
   });
+
+  it('localizes both auto-port retry failure shapes', () => {
+    expect(
+      localizeBackendError(
+        'port 127.0.0.1:19400 is already in use (bind conflict during launch)',
+      ),
+    ).toBe(translate('err.portInUse'));
+    expect(
+      localizeBackendError(
+        'no available port in range 19400-19401 after 2 bind conflict retry attempt(s)',
+      ),
+    ).toBe(translate('err.noFreePort'));
+  });
 });
 
 /**

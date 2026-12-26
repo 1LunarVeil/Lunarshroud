@@ -53,6 +53,11 @@ async def api_api_server_status():
         }
         for inst in pm.list_instances()
         if inst.status == main.InstanceStatus.RUNNING
+        # The same predicate the gateway uses. Without it `[KB]`/`[TTS]`/embedding
+        # instances were listed here as "models you can call", while `/v1/models`
+        # (and therefore every real client) excluded them — the page promised a model
+        # the gateway would answer 404 for.
+        and getattr(inst, "is_serving_model", True)
     ]
 
     return {
@@ -180,8 +185,27 @@ async def api_api_server_recipes():
             '-Body \'{"model":"<model>","messages":[{"role":"user",'
             '"content":"hello"}]}\''
         ),
+        # Other protocol families exposed by the gateway. Responses and Messages
+        # convert into chat completions; embeddings forwards to llama-server.
+        "responses_url": f"{base}/responses",
+        "messages_url": f"{base}/messages",
+        "embeddings_url": f"{base}/embeddings",
+        "responses_python": (
+            "import os\n"
+            "from openai import OpenAI\n"
+            f'client = OpenAI(base_url="{base}", api_key=os.environ["{env_name}"])\n'
+            'print(client.responses.create(model="<model>", input="hello").output_text)'
+        ),
+        "messages_python": (
+            "import os, httpx\n"
+            f'response = httpx.post("{base}/messages",\n'
+            f'    headers={{"x-api-key": os.environ["{env_name}"]}},\n'
+            '    json={"model": "<model>", "max_tokens": 512,\n'
+            '          "messages": [{"role": "user", "content": "hello"}]})\n'
+            'print(response.json()["content"][0]["text"])'
+        ),
         "note": (
-            f"把网关访问密钥放进环境变量 {env_name}；未设置密钥时该请求头可省略。"
+            f"把网关访问密钥放进环境变量 {env_name}。"
             if has_key
             else "当前未设置访问密钥；网关在生成或填写密钥之前不会启动。"
         ),

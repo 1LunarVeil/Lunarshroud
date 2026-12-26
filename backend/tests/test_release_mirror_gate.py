@@ -46,6 +46,7 @@ INTERNAL_DOCS = [
     "独立代码审计报告.md",
     "docs/archive/HANDOVER-2026-08-02-legacy.md",
     "docs/archive/plans/x.md",
+    "docs/NEXT_WORK_PLAN.md",
 ]
 
 # Windows 快捷方式：目标绝对路径以 UTF-16LE 存在二进制里，内容隐私扫描走
@@ -802,4 +803,3 @@ def test_the_root_gitignore_does_not_re_include_reference_or_build_trees():
         assert "!.trae/**" not in lines, (
             "`!.trae/**` re-includes the whole agent-tool directory"
         )
-

@@ -197,6 +197,10 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'params.vramApprox': '约 {value}（近似值，实际取决于驱动与量化）',
   // Static caveat: no placeholder, so it can be rendered on its own line.
   'params.vramCaveat': '估算值仅供参考：实际占用取决于驱动、量化方式与批大小。',
+  'params.vramAutoContext':
+    '上下文为自动（0）：占用由 --fit 在启动时按当时的空闲显存决定，启动前无法估算。',
+  'params.adjustedContext':
+    '上下文长度填了 0（自动），但本机构建不支持 --fit，已按默认的 {value} 启动。',
   'params.showAdvanced': '显示高级设置',
   'params.rememberFor': '为 {model} 记住这些设置',
   'params.rememberNoModel': '（未选择模型）',
@@ -205,6 +209,25 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'params.ctxAboveNative': '上下文超过该模型的原生窗口（{native}），超出部分可能被截断。',
   'params.suppressedTitle': '已省略的默认值',
   'params.modelRequired': '先选择模型文件再启动',
+  // 预演显存适配：问 llama.cpp 自带的适配工具“留给你决定的话你会选多少”。
+  'params.fit.run': '预演显存适配',
+  'params.fit.runHelp':
+    '问引擎：把上下文和层数都留给它决定的话，它会选多少。按此刻的空闲显存测量。',
+  'params.fit.answer': '引擎会选：上下文 {ctx} · GPU 层数 {layers}',
+  'params.fit.layersAuto': '自动',
+  'params.fit.apply': '回填到表单',
+  'params.fit.applied': '已按预演结果回填：上下文 {ctx}，GPU 层数 {layers}',
+  'params.fit.caveat':
+    '按此刻的空闲显存测得。回填后这两个值固定下来，不再随显存占用变化；想让它每次启动时自行决定，把上下文填 0。',
+  'params.fit.device': '{name}：模型 {model} · 上下文 {context} · 计算 {compute} MiB',
+  'params.fit.gpuHidden':
+    '这份构建带 GPU 后端，但适配工具只看到了内存。数字按纯 CPU 计算，与真实启动无关；请先确认显卡运行库可用。',
+  'params.fit.needsOverrides':
+    '这次适配需要把部分张量留在内存里（-ot），而参数编辑器没有这个控件，无法回填。把上下文填 0，让引擎在启动时自行适配。',
+  'params.fit.needsSplit':
+    '这次适配需要指定各显卡的分摊比例（-ts），而参数编辑器没有这个控件，无法回填。把上下文填 0，让引擎在启动时自行适配。',
+  'err.fitToolMissing': '这份构建不带 llama-fit-params.exe，无法预演',
+  'err.fitToolTimeout': '预演超时，适配工具已被终止',
   'chat.droppedTurns': '为放入上下文，已丢弃 {count} 轮较早的对话。',
   'command.actions': '操作',
   'command.noResults': '没有匹配项',
@@ -226,68 +249,58 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   // Settings：2.0 的设置页长出了 1.0 字典里没有的分类。`settings.catRuntime`
   // 是**运行时与监控**，外观 tab 复用它导致"外观"页标题显示成"运行时与监控"。
   'settings.catAppearance': '外观',
-  'settings.catVoice': '语音',
-  'settings.voiceSubtitle':
-    '麦克风输入、语音转文字与朗读。转写需要一个你运行的 OpenAI 兼容引擎（whisper.cpp / faster-whisper 等）；朗读优先用本地 GPT-SoVITS，不可用时回退系统语音。两者都不联网。',
-  'settings.speechInputTitle': '语音输入',
-  'settings.speechOutputTitle': '朗读',
-  'settings.speechTestMic': '测试麦克风',
-  'settings.speechTestRecording': '正在录音（3 秒）…',
-  'settings.speechTestWorking': '正在转写…',
-  'settings.speechTestNoEngine': '先在下面选择一个语音引擎。',
-  'settings.speechTestMicDenied': '麦克风权限被拒绝，或系统没有可用的输入设备。',
-  'settings.speechTestEmpty': '没有识别到文字，换一段更长的语音再试。',
-  'settings.speechPreview': '试听',
-  'settings.speechPreviewSentence': '这是一段朗读试听，用来确认音色和语速。',
-  'settings.speechTtsAuto': '自动朗读新回复',
-  'settings.speechTtsAutoHelp': '每条回复完成后自动念一遍；默认关闭。',
-  'settings.speechConversationMode': '连续语音对话',
-  'settings.speechConversationModeHelp':
-    '开启后说话即发送，回复念完自动重新开麦；朗读期间不录音，避免把自己的声音转写回去。',
-  // GPT-SoVITS（本地服务，2026-12-05）：模型、权重与 CUDA 都不随产品分发，
-  // 但它是**本机**进程、由启动器管理，不是"外部服务"。
-  'settings.ttsGptSovitsTitle': 'GPT-SoVITS（本地服务）',
-  'settings.ttsGptSovitsHelp': '先填写并保存，再检查环境并启动；模型与 CUDA 不随产品分发',
-  'settings.ttsRoot': '安装根目录',
-  'settings.ttsRootHelp': '含 api.py 与 runtime 的目录',
-  'settings.ttsInterpreter': '解释器',
-  'settings.ttsInterpreterHelp': '相对根或绝对路径，通常是 runtime\\python.exe',
-  'settings.ttsSovitsModel': 'SoVITS 权重',
-  'settings.ttsGptModel': 'GPT 权重',
-  'settings.ttsWeightHelp': '相对根或绝对路径；产品不分发权重',
-  'settings.ttsReferWav': '参考音频',
-  'settings.ttsReferWavHelp': '3–10 秒清晰人声 wav；缺失会返回 400',
-  'settings.ttsPromptText': '参考音频文本',
-  'settings.ttsPromptTextHelp': '逐字填写音频内容',
-  'settings.ttsPromptLanguage': '参考音频语言',
-  'settings.ttsDevice': '设备',
-  'settings.ttsPort': '端口',
-  'settings.ttsStreamMode': '上游流式模式',
-  // 这个开关**只影响上游返回的容器格式**，不影响本产品的播放时机：后端仍是一次
-  // 返回整段音频，前端再把长回复按句分段、边合成边播。写清楚是为了避免用户以为
-  // 打开就"首字更快"（2026-12-06）。
-  'settings.ttsStreamModeHelp':
-    '只决定 GPT-SoVITS 服务端返回 WAV 还是 Ogg，不改变本产品的播放时机。close 最稳（时长解析最准）；normal / keepalive 返回 Ogg，需服务端支持。',
-  'settings.ttsStreamModeClose': 'close（完整 WAV，推荐）',
-  'settings.ttsStreamModeNormal': 'normal（Ogg 流）',
-  'settings.ttsStreamModeKeepalive': 'keepalive（Ogg 流 + 保活）',
-  'settings.systemEngineKindHelp':
-    '所有 OpenAI 兼容服务都选这个：vLLM / SGLang / LM Studio / llama.cpp / whisper.cpp。区别只在进程由谁启动，由「运行环境」区块管理的是启动器拉起的 llama-server。',
-  'settings.ttsTimeout': '合成超时（秒）',
-  'settings.ttsTimeoutHelp': '默认 120',
-  'settings.ttsAutostart': '自动启动',
-  'settings.ttsAutostartHelp': '首次朗读时拉起服务',
-  'settings.ttsEnvCheck': '检查环境',
-  'settings.ttsStart': '启动服务',
-  'settings.ttsStop': '停止服务',
-  'settings.ttsAudition': '试听',
-  'settings.ttsAuditionSentence': '你好，这是语音合成试听。',
-  'settings.ttsStateRunning': '运行中',
-  'settings.ttsStateStarting': '启动中',
-  'settings.ttsStateError': '异常',
-  'settings.ttsStateStopped': '已停止',
-  'settings.ttsStateUnknown': '状态未知',
-  'settings.ttsMissing': '缺失',
+  // Speech synthesis (llama.cpp `/tts`, 2.3.1). Named `voice.*` on purpose: the
+  // removed external-engine channel used `speech*`, and a gate pins those keys as
+  // gone so they cannot quietly come back.
+  // 语音页（侧栏一级）：克隆与朗读是「工具」，不是设置项。
+  // Realtime voice (P5): /ws/realtime over the management proxy. The live
+  // session is never resumed; persisted rows use stats.realtime.kind.
+  // Realtime tools (Phase 6): approval cards, execution states and persisted rows.
+  // 开发者模式（设置 → 开发者工具）
+  'developer.modeTitle': '开发者模式',
+  'developer.modeSwitch': '启用开发者模式',
+  'developer.modeHelp':
+    '打开后本节额外显示：Prometheus 抓取地址、实时槽位、LoRA 缩放、以及运行中构建自己报告的能力。这些是诊断信息，会暴露内部状态，默认关闭。',
+  'developer.title': '运行中实例',
+  'developer.noRunningInstance': '没有正在运行的对话实例。',
+  'developer.metricsOff': '这份构建没带 --metrics，未开放该端点',
+  'developer.metricsToggle': '启用 Prometheus 指标（--metrics）',
+  'developer.metricsHint': '切换会重启该实例；若当前构建不支持 --metrics，重启后仍保持关闭。',
+  'developer.relaunchSuccess': '实例已按新的启动参数重启',
+  'developer.slotsUnavailable': '这份构建没开放 /slots（--no-slots）。',
+  'developer.slotsEmpty': '没有槽位。',
+  'developer.slotState': '状态',
+  'developer.slotBusy': '处理中',
+  'developer.slotIdle': '空闲',
+  'developer.sleeping': '休眠',
+  'developer.effortLevels': '模板支持的推理强度',
+  'developer.effortRejected': '会被拒绝',
+  'developer.unknown': '未知',
+  'developer.yes': '是',
+  'developer.no': '否',
+  'developer.loraNone': '这份构建没有加载 LoRA 适配器。',
+  'developer.loraSaved': '已更新 LoRA 缩放',
+  'developer.loraRemove': '移除',
+  'developer.loraAdd': '添加并重启',
+  'developer.loraAddPlaceholder': 'LoRA 适配器 .gguf 的完整路径',
+  'developer.loraAdded': '已添加 LoRA 并重启；可在列表中调整缩放',
+  'developer.loraRemoved': '已移除 LoRA 并重启',
+  'developer.loraRestartNote': '缩放只改已加载适配器的运行值；添加/移除适配器需要重启（--lora 是启动参数）。',
+  'developer.argvTitle': '调试 argv 追加（extra_args）',
+  'developer.argvHelp': '追加到命令末尾；托管 flag（--host/--port/--api-key/--path/--log-file/model/cors-origins）仍会被拒绝。',
+  'developer.argvPlaceholder': '例如 --cache-prompt --cont-batching',
+  'developer.argvSave': '保存并重启',
+  'developer.requestsTitle': '最近请求（脱敏）',
+  'developer.requestsHint': '仅在开发者模式开启期间捕获网关与 Chat 的最近请求：最多 50 条，正文每条最多 32 KB，密钥与令牌已脱敏。',
+  'developer.requestsEmpty': '还没有捕获到请求。',
+  'developer.requestsClear': '清空请求日志',
+  'developer.requestsCleared': '请求日志已清空',
+  'developer.requestsTruncated': '正文过长，仅显示前 {chars} 个字符的预览。',
+  // 抽卡与参数
+  // 2026-12-12：以下是旧语音通道的孤儿键（GPT-SoVITS 外部进程、whisper 转写、
+  // 连续语音对话、麦克风测试）。它们描述的能力已整条移除，留着的唯一效果是让
+  // "语音"看起来仍是一个带引擎选择与权重的子系统。本轮恢复的是 llama.cpp 原生
+  // `/tts`（上面的 `voice.*`），与这些键无关。
   'settings.catChat': '聊天',
   'settings.catSystem': '系统与引擎',
   'settings.catUsage': '用量统计',
@@ -327,6 +340,83 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.systemRuntimes': 'llama-server 运行环境',
   'settings.systemRuntimesHelp': '登记本机的 llama-server.exe 构建，便于多后端切换与能力探测。',
   'settings.systemRuntimesEmpty': '还没有登记任何运行环境',
+  // 构建只在「系统与引擎」管理；常规页只显示当前构建并给出入口。
+  'settings.generalBuild': '当前构建',
+  'settings.generalBuildHelp':
+    '运行环境（单个 llama-server.exe）与集成包（整个构建目录）都在「系统与引擎」里管理，绑定集成包会自动登记成运行环境。',
+  'settings.generalNoBuild': '尚未选择构建',
+  'settings.generalManageBuild': '去「系统与引擎」管理',
+  // Integration packages (2.3.1): a whole build output directory, not one exe.
+  'packages.title': 'llama.cpp 集成包',
+  'packages.help':
+    '选择一个 llama.cpp 构建产物目录（通常是 build/bin）。产品会清点里面的全部文件、识别它支持哪些功能、并列出缺什么；绑定后这个目录里的 llama-server 就成为默认运行环境。目录本身不会被改动。',
+  'packages.pickDirectory': '选择构建产物目录',
+  'packages.detect': '识别',
+  'packages.details': '详情',
+  'packages.bind': '绑定并设为默认',
+  'packages.bound': '已绑定集成包，默认运行环境现在是 {name}',
+  'packages.removed': '已移除集成包记录（目录未改动）',
+  'packages.ready': '本机可用',
+  'packages.notReady': '不可用',
+  'packages.notDistributable': '可在本机运行，但缺少分发所需的条件（见下方缺口）',
+  'packages.noGaps': '没有发现缺口。',
+  'packages.unknownVersion': '版本未知',
+  'packages.backends': '后端',
+  'packages.cpuOnly': '仅 CPU',
+  'packages.cpuVariants': 'CPU 变体',
+  'packages.cpuSingle': '单版本',
+  // 接入状态：包里带着某个工具，不等于启动器会去跑它。
+  'packages.status.wired': '已接入',
+  'packages.status.registered': '已识别，尚未接入',
+  'packages.interface.chat': '对话',
+  'packages.interface.openai.chat.completions': 'OpenAI 兼容对话接口',
+  'packages.interface.openai.completions': 'OpenAI 兼容补全接口',
+  'packages.interface.embedding': '嵌入',
+  'packages.interface.media': '多模态/语音工具',
+  'packages.interface.speech': '语音合成',
+  'packages.interface.quantize': '量化',
+  'packages.interface.bench': '性能测试',
+  'packages.interface.fit-params': '显存适配预演',
+  'packages.interface.gguf-split': 'GGUF 拆分',
+  'packages.interface.imatrix': '重要性矩阵',
+  'packages.layer.runtime': '运行时',
+  'packages.layer.server': '服务',
+  'packages.layer.tool-impl': '工具实现',
+  'packages.layer.tool-exe': '工具',
+  'packages.layer.media': '多模态/语音',
+  'packages.gap.component': '缺少组件',
+  'packages.gap.runtime': '缺少运行时库',
+  'packages.gap.model': '缺少模型侧文件',
+  'packages.gap.build': '构建方式限制',
+  // One entry per gap code the backend can emit. A contract test in
+  // backend/tests/test_llama_package.py reconciles these keys against that set.
+  'packages.gapText.component.core':
+    '缺少运行所需的核心组件：{missing}。这不是完整的构建产物目录。',
+  'packages.gapText.component.architecture':
+    '这份构建是 {machine} 的，本机是 {host}。跨架构的 exe 无法在本机加载；请下载对应架构的包。',
+  'packages.gapText.component.notPe':
+    'llama-server.exe 不是可识别的 Windows PE 文件（可能是包装脚本或下载不完整）。',
+  'packages.gapText.component.probeTimedOut':
+    'llama-server --version 在 {seconds} 秒内没有返回。入口程序在本机跑不起来，这不是一份可用的构建。',
+  'packages.gapText.component.probeFailed':
+    'llama-server --version 没有正常运行（{reason}）。入口程序在本机跑不起来，这不是一份可用的构建。',
+  'packages.gapText.runtime.dep.missing':
+    '缺少{name}：包内、系统目录与 PATH 上都没有。请从 CUDA Toolkit / VC 可再发行组件安装，或把 DLL 放到可执行文件旁边。',
+  'packages.gapText.runtime.dep.path':
+    '{name}不在包内：本机由 PATH 上的安装提供，可以运行；换一台没有它的机器就会缺。要交给别人，请把 DLL 放进包目录。',
+  'packages.gapText.runtime.loader.dllNotFound':
+    '缺少 DLL（0xC0000135）：包内没有该 DLL，系统目录与 PATH 里也没有。',
+  'packages.gapText.runtime.loader.badImage':
+    '位数不匹配（0xC000007B）：32/64 位混用，或某个依赖是另一种架构。',
+  'packages.gapText.build.loader.illegalInstruction':
+    '非法指令（0xC000001D）：这份构建要求的 CPU 指令集（常见是 AVX-512）本机不支持，且包内没有可回退的 CPU 变体。',
+  'packages.gapText.build.cpuSingleVariant':
+    '只有单个 ggml-cpu.dll（没有 ggml-cpu-*.dll 变体）：CPU 代码只针对构建机的指令集编译，换到较老的 CPU 上会直接崩溃。',
+  'packages.gapText.build.cudaSingleArch':
+    'CUDA 后端只带 SASS、不带 PTX：按构建机那一代 GPU 编译，别的显卡可能用不了。分发需重新构建并指定多个架构。',
+  'packages.dep.cublas': 'CUDA cuBLAS 运行库',
+  'packages.dep.cublasLt': 'CUDA cuBLASLt 运行库',
+  'packages.dep.openmp': 'OpenMP 运行库（vcomp140.dll / libomp.dll）',
   'settings.systemAddRuntime': '登记运行环境',
   'settings.systemRegister': '登记',
   'settings.systemRuntimeAdded': '运行环境已登记',
@@ -859,17 +949,8 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.downloadDirHelp': '留空则使用上面的默认模型目录；两者都空时下载会被拒绝。',
   'settings.downloadMaxBytes': '单次大小上限',
   'settings.downloadMaxBytesHelp': '以 MiB 为单位，1 MiB – 32 GiB。超过上限会在写入前被拒绝。',
-  'chat.speechStart': '语音输入',
-  'chat.speechSetupRequired': '语音输入尚未配置，点此打开语音设置',
-  'chat.speechStop': '停止录音',
-  'chat.speechUnavailable': '当前环境无法录音，或还没有选择语音引擎',
-  'chat.speechMicDenied': '麦克风权限被拒绝；请在系统或浏览器设置里允许后重试',
-  'chat.speechEmpty': '没有识别到文字',
-  'chat.speak': '朗读这条回复',
-  'chat.speechStopSpeaking': '停止朗读',
-  'chat.speechNoEngine': '没有可用的语音引擎',
-  'chat.speechSystemFailed': '系统语音播放失败',
-  'chat.speechBackendFallback': 'GPT-SoVITS 朗读失败，已改用系统语音',
+  // 只剩下朗读这条真的有用的两个键（新实现复用它们）。其余 `chat.speech*`
+  // （录音、转写、系统语音回退、GPT-SoVITS 回退）已随旧通道删除。
   'settings.speechTitle': '语音（可选）',
   'settings.speechDesc':
     '语音输入交给一个你自己运行的 OpenAI 兼容转写服务（whisper.cpp server、faster-whisper-server 等）。启动器不内置 whisper：那需要 torch/CUDA，会把便携包从 40 MB 变成数 GB。',
@@ -1037,6 +1118,8 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   // 通用拒绝文案：原生聊天拒绝工具调用时也用它（2026-12-08 起 pi 已整条移除，
   // 这条键留下是因为原生路径在用，不是 pi 的遗留）。
   'chat.piBlocked': '该工具调用已被拒绝',
+  // Agent 运行的事件日志被裁剪、游标已落后：保留的事件（审批/计划）仍会送达。
+  'chat.agentEventsGap': '部分运行事件已过期，界面可能缺少少量增量输出；审批与计划仍会正常显示。',
 
   // 网关密钥（2026-12-04）：空密钥不再等于“仅本机不校验”，而是拒绝启动。
   // `settings.apiServerKeyPh` 的旧文案因此是错的，界面改用它下面的新键说明。
@@ -1049,6 +1132,65 @@ export const ZH_CN_EXTRA: Record<string, string> = {
   'settings.webSearchApiKeyClear': '清除密钥',
   'settings.webSearchApiKeyCleared': '密钥已清除',
   'settings.webSearchApiKeyKeepHint': '留空表示保持现有密钥不变',
+
+  // P4 Phase 2–6: explicit model binding, notifications, cache, artifacts, resume.
+  'tools.risk.high': '高风险',
+  'chat.modelBindingLabel': 'Agent 模型绑定',
+  'chat.modelBindingNone': '未绑定模型',
+  'chat.modelBindingKey': '模型键：{key}',
+  'chat.modelBindingResidencyHint':
+    '已绑定模型可在本地未运行时由后端按需加载（需开启按需加载）。',
+  'chat.agentNeedsModel':
+    '此对话尚未绑定模型，且没有可用实例。请先启动本地模型，或在会话设置中绑定模型。',
+  'chat.agentModelLoading': '正在加载绑定的模型…',
+  'chat.agentModelLoaded': '已加载模型：{model}',
+  'chat.unreadBadge': '{count} 条未读运行结果',
+  'chat.pendingApprovalBadge': '{count} 个工具调用等待批准',
+  'chat.pendingApprovalShort': '待批准',
+  'chat.agentCacheWarning':
+    'Agent 缓存已使用 {used} GiB（上限 {quota} GiB，提醒阈值 {warn} GiB）。缓存只保存工具输出缓存，不会自动删除；请手动清理。',
+  'chat.agentCacheClear': '清理 Agent 缓存',
+  'chat.agentCacheClearTitle': '清理 Agent 缓存？',
+  'chat.agentCacheClearBody':
+    '只会删除缓存中的完整工具输出文件，不会删除会话或历史消息。清理后旧的「查看完整输出」入口将无法再读取。',
+  'chat.agentCacheClearConfirm': '确认清理',
+  'chat.agentCacheClearing': '正在清理…',
+  'chat.agentCacheCleared': '已清理 Agent 缓存：删除 {count} 个文件，释放 {freed} GiB。',
+  'chat.agentCacheClearFailed': '清理 Agent 缓存失败',
+  'chat.artifactViewFull': '查看完整输出',
+  'chat.artifactDialogTitle': '完整工具输出',
+  'chat.artifactDialogDescription': '{tool} · {bytes} 字节 · {lines} 行',
+  'chat.artifactTruncatedNotice':
+    '缓存内容本身是部分前缀（达到单文件或配额上限），并非完整输出。',
+  'chat.artifactLoading': '正在读取缓存输出…',
+  'chat.artifactLoadFailed': '无法读取完整输出',
+  'chat.artifactEmpty': '缓存输出为空',
+  'chat.agentResumeTitle': '上次运行失败，可以从中断处继续',
+  'chat.agentResumeHint':
+    '将从上次保存的位置继续，使用新的运行预算；旧记录不会被修改。',
+  'chat.agentResumeButton': '继续运行',
+  'chat.agentResuming': '正在继续…',
+  'err.modelMismatch':
+    '会话绑定的模型与当前运行的实例不一致，请选择匹配的实例或让后端按需加载。',
+  'err.modelLoadingOff': '按需加载已关闭（resident_max 为 0），请先手动启动模型。',
+  'err.modelOrInstanceRequired': '需要正在运行的实例，或为会话绑定模型。',
+  'err.instanceNotRunning': '实例尚未运行，请先启动模型。',
+  'err.noBoundModel': '此运行没有绑定模型：请先启动模型，或为会话绑定模型。',
+  'err.runStillActive': '该运行仍在进行中，请等待完成或先取消。',
+  'err.runAlreadyResumed': '这个运行已经续跑过，不能再次续跑。',
+  'err.runCancelledNotResumed': '已取消的运行不能续跑，请发送新消息。',
+  'err.runAlreadyCompleted': '该运行已成功完成，无需续跑。',
+  'err.runNoTranscript': '该运行没有可续跑的持久对话记录。',
+  'err.runNotFailed': '只有失败的运行才能续跑。',
+  'err.runNoConfig': '该运行没有保存可续跑的配置。',
+  'err.runNoRoot': '该运行没有保存授权目录，无法续跑。',
+  'err.runConversationGone': '该运行所属的会话已不存在。',
+  'err.runTranscriptIncomplete': '保存的对话记录不完整（工具调用被截断），无法续跑。',
+  'err.artifactNotFound': '缓存中的完整输出已不存在（可能已被清理）。',
+  'err.agentBusy': '同时运行的 Agent 任务已达上限（2 个），请等其中一个结束后再启动。',
+  'err.conversationRunActive': '此会话已有运行中的 Agent 任务，请等待结束或先取消。',
+  'err.realtimeApprovalResolved': '该审批已处理或已不再等待审批。',
+  'err.realtimeApprovalInvalid': '审批请求无效。',
 };
 
 export const EN_US_EXTRA: Record<string, string> = {
@@ -1237,6 +1379,10 @@ export const EN_US_EXTRA: Record<string, string> = {
   'params.vramEstimate': 'VRAM estimate',
   'params.vramApprox': '~{value} (approximate; depends on driver and quantization)',
   'params.vramCaveat': 'Estimates are indicative only: real usage depends on the driver, quantization and batch size.',
+  'params.vramAutoContext':
+    'Context is automatic (0): --fit sizes it at launch from the VRAM free at that moment, so there is nothing to estimate beforehand.',
+  'params.adjustedContext':
+    'Context is set to 0 (automatic), but this build has no --fit, so it launches with the default {value} instead.',
   'params.showAdvanced': 'Show advanced settings',
   'params.rememberFor': 'Remember settings for {model}',
   'params.rememberNoModel': '(no model selected)',
@@ -1246,6 +1392,26 @@ export const EN_US_EXTRA: Record<string, string> = {
     'The context exceeds this model’s native window ({native}); the excess may be truncated.',
   'params.suppressedTitle': 'Omitted default values',
   'params.modelRequired': 'Choose a model file before launching',
+  // Memory-fit preview: llama.cpp's own fitter answers "what would --fit choose".
+  'params.fit.run': 'Preview the automatic fit',
+  'params.fit.runHelp':
+    'Ask the engine what it would choose with context and layer count left to it, measured against the memory free right now.',
+  'params.fit.answer': 'The engine would choose: context {ctx} · GPU layers {layers}',
+  'params.fit.layersAuto': 'automatic',
+  'params.fit.apply': 'Write into the form',
+  'params.fit.applied': 'Written into the form: context {ctx}, GPU layers {layers}',
+  'params.fit.caveat':
+    'Measured against the memory free right now. Once written into the form the two values are fixed; to let the engine decide at every launch, set the context to 0.',
+  'params.fit.device': '{name}: model {model} · context {context} · compute {compute} MiB',
+  'params.fit.gpuHidden':
+    'This build ships a GPU backend, but the fitter saw only system memory. The numbers describe a CPU-only launch, not this machine; check that the GPU runtime libraries are usable first.',
+  'params.fit.needsOverrides':
+    'This fit needs some tensors to stay in system memory (-ot), which the editor has no control for, so it cannot be written back. Set the context to 0 and let the engine fit at launch.',
+  'params.fit.needsSplit':
+    'This fit needs a per-GPU split (-ts), which the editor has no control for, so it cannot be written back. Set the context to 0 and let the engine fit at launch.',
+  'err.fitToolMissing':
+    'This build does not ship llama-fit-params.exe, so there is nothing to preview with',
+  'err.fitToolTimeout': 'The preview timed out and its tool was stopped',
   'chat.droppedTurns': 'Dropped {count} earlier turns to fit the context window.',
   'command.actions': 'Actions',
   'command.noResults': 'No matches',
@@ -1269,69 +1435,59 @@ export const EN_US_EXTRA: Record<string, string> = {
   // means runtime/monitoring, so reusing it for the appearance tab labelled the
   // wrong page.
   'settings.catAppearance': 'Appearance',
-  'settings.catVoice': 'Voice',
-  'settings.voiceSubtitle':
-    'Microphone input, speech-to-text and read-aloud. Transcription needs an OpenAI-compatible engine you run (whisper.cpp / faster-whisper and so on); read-aloud prefers local GPT-SoVITS and falls back to the system voice. Neither one goes online.',
-  'settings.speechInputTitle': 'Voice input',
-  'settings.speechOutputTitle': 'Read aloud',
-  'settings.speechTestMic': 'Test microphone',
-  'settings.speechTestRecording': 'Recording (3 s)…',
-  'settings.speechTestWorking': 'Transcribing…',
-  'settings.speechTestNoEngine': 'Choose a speech engine first.',
-  'settings.speechTestMicDenied': 'Microphone permission was refused, or there is no input device.',
-  'settings.speechTestEmpty': 'No text recognised; try a longer sample.',
-  'settings.speechPreview': 'Preview',
-  'settings.speechPreviewSentence': 'This is a read-aloud preview, to check the voice and the rate.',
-  'settings.speechTtsAuto': 'Read new replies aloud',
-  'settings.speechTtsAutoHelp': 'Speak each reply once it completes. Off by default.',
-  'settings.speechConversationMode': 'Continuous voice conversation',
-  'settings.speechConversationModeHelp':
-    'Speak to send, and the microphone reopens once the reply is read. The mic is closed while speaking so the assistant does not transcribe itself.',
-  // GPT-SoVITS (local service, 2026-12-05): the models and CUDA are not bundled, but
-  // it is a **local** process the launcher manages — not an external service.
-  'settings.ttsGptSovitsTitle': 'GPT-SoVITS (local service)',
-  'settings.ttsGptSovitsHelp': 'Save first, then check and start; models and CUDA are not bundled',
-  'settings.ttsRoot': 'Install root',
-  'settings.ttsRootHelp': 'Folder containing api.py and runtime',
-  'settings.ttsInterpreter': 'Interpreter',
-  'settings.ttsInterpreterHelp': 'Relative or absolute; usually runtime\\python.exe',
-  'settings.ttsSovitsModel': 'SoVITS weight',
-  'settings.ttsGptModel': 'GPT weight',
-  'settings.ttsWeightHelp': 'Relative or absolute; weights are not bundled',
-  'settings.ttsReferWav': 'Reference audio',
-  'settings.ttsReferWavHelp': '3–10 s of clean speech; a missing file returns 400',
-  'settings.ttsPromptText': 'Reference transcript',
-  'settings.ttsPromptTextHelp': 'The exact words spoken',
-  'settings.ttsPromptLanguage': 'Reference language',
-  'settings.ttsDevice': 'Device',
-  'settings.ttsPort': 'Port',
-  'settings.ttsStreamMode': 'Upstream stream mode',
-  // This switch only changes the container the GPT-SoVITS server returns. The
-  // launcher still returns one complete clip per request and splits long replies
-  // into sentence-sized parts itself — so turning it on does **not** make the first
-  // word arrive sooner. Said plainly so the setting cannot be misread (2026-12-06).
-  'settings.ttsStreamModeHelp':
-    'Chooses whether the GPT-SoVITS server returns WAV or Ogg; it does not change when this app starts playing. close is the safest (exact duration); normal / keepalive need server-side support.',
-  'settings.ttsStreamModeClose': 'close (complete WAV, recommended)',
-  'settings.ttsStreamModeNormal': 'normal (Ogg stream)',
-  'settings.ttsStreamModeKeepalive': 'keepalive (Ogg stream + keepalive)',
-  'settings.systemEngineKindHelp':
-    'Every OpenAI-compatible server uses this: vLLM / SGLang / LM Studio / llama.cpp / whisper.cpp. The only difference is who starts the process; a llama-server the launcher starts is managed by the Runtimes section instead.',
-  'settings.ttsTimeout': 'Synthesis timeout (s)',
-  'settings.ttsTimeoutHelp': 'Default 120',
-  'settings.ttsAutostart': 'Autostart',
-  'settings.ttsAutostartHelp': 'Start on first read',
-  'settings.ttsEnvCheck': 'Check environment',
-  'settings.ttsStart': 'Start service',
-  'settings.ttsStop': 'Stop service',
-  'settings.ttsAudition': 'Audition',
-  'settings.ttsAuditionSentence': 'Hello, this is a speech synthesis test.',
-  'settings.ttsStateRunning': 'Running',
-  'settings.ttsStateStarting': 'Starting',
-  'settings.ttsStateError': 'Error',
-  'settings.ttsStateStopped': 'Stopped',
-  'settings.ttsStateUnknown': 'Unknown',
-  'settings.ttsMissing': 'Missing',
+  // Speech synthesis (llama.cpp `/tts`, 2.3.1). Named `voice.*` on purpose: the
+  // removed external-engine channel used `speech*`, and a gate pins those keys as
+  // gone so they cannot quietly come back.
+  // Voice page (top-level): cloning and speaking are a tool, not a setting.
+  // Realtime voice (P5): /ws/realtime over the management proxy. The live
+  // session is never resumed; persisted rows use stats.realtime.kind.
+  // Realtime tools (Phase 6): approval cards, execution states and persisted rows.
+  // Developer mode (Settings → Developer tools)
+  'developer.modeTitle': 'Developer mode',
+  'developer.modeSwitch': 'Enable developer mode',
+  'developer.modeHelp':
+    'Adds to this section: the Prometheus scrape target, live slots, LoRA scales, and what the running build says about itself. Diagnostics only — it exposes internal state, so it is off by default.',
+  'developer.title': 'Running instances',
+  'developer.noRunningInstance': 'No chat instance is running.',
+  'developer.metricsOff': 'this build was started without --metrics, so the endpoint is closed',
+  'developer.metricsToggle': 'Enable Prometheus metrics (--metrics)',
+  'developer.metricsHint': 'Toggling restarts this instance; if the build does not support --metrics it stays off after restart.',
+  'developer.relaunchSuccess': 'Instance restarted with the new launch parameters',
+  'developer.slotsUnavailable': 'this build disables /slots (--no-slots).',
+  'developer.slotsEmpty': 'No slots.',
+  'developer.slotState': 'State',
+  'developer.slotBusy': 'busy',
+  'developer.slotIdle': 'idle',
+  'developer.sleeping': 'Sleeping',
+  'developer.effortLevels': 'Effort levels this template accepts',
+  'developer.effortRejected': 'rejected',
+  'developer.unknown': 'unknown',
+  'developer.yes': 'yes',
+  'developer.no': 'no',
+  'developer.loraNone': 'This build has no LoRA adapters loaded.',
+  'developer.loraSaved': 'LoRA scale updated',
+  'developer.loraRemove': 'Remove',
+  'developer.loraAdd': 'Add & restart',
+  'developer.loraAddPlaceholder': 'Full path to the LoRA adapter .gguf',
+  'developer.loraAdded': 'LoRA added and instance restarted; adjust its scale in the list',
+  'developer.loraRemoved': 'LoRA removed and instance restarted',
+  'developer.loraRestartNote': 'Scale changes only affect loaded adapters at runtime; adding/removing an adapter restarts the instance (--lora is a launch argument).',
+  'developer.argvTitle': 'Debug argv tail (extra_args)',
+  'developer.argvHelp': 'Appended to the command; launcher-managed flags (--host/--port/--api-key/--path/--log-file/model/cors-origins) remain rejected.',
+  'developer.argvPlaceholder': 'e.g. --cache-prompt --cont-batching',
+  'developer.argvSave': 'Save & restart',
+  'developer.requestsTitle': 'Recent requests (redacted)',
+  'developer.requestsHint': 'Captured only while developer mode is on: the last 50 Gateway/Chat requests, each body up to 32 KB, with secrets and tokens redacted.',
+  'developer.requestsEmpty': 'No requests captured yet.',
+  'developer.requestsClear': 'Clear request log',
+  'developer.requestsCleared': 'Request log cleared',
+  'developer.requestsTruncated': 'Body was too large; showing the first {chars} characters only.',
+  // Takes and sampling controls
+  // 2026-12-12: the orphaned keys below belong to the removed voice channel (the
+  // GPT-SoVITS external process, whisper transcription, continuous voice
+  // conversation, microphone test). The capability is gone; keeping the strings
+  // only made "Voice" look like a subsystem with engine choices and weights. What
+  // this round restores is llama.cpp's own `/tts` (the `voice.*` keys above).
   'settings.catChat': 'Chat',
   'settings.catSystem': 'System & engines',
   'settings.catUsage': 'Usage',
@@ -1375,6 +1531,81 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.systemRuntimesHelp':
     'Register llama-server.exe builds on this machine so you can switch backends and probe capabilities.',
   'settings.systemRuntimesEmpty': 'No runtime registered yet',
+  // The build is managed in one place only; the general tab reports it and points there.
+  'settings.generalBuild': 'Current build',
+  'settings.generalBuildHelp':
+    'Runtimes (one llama-server.exe) and integration packages (a whole build directory) are managed under System & engines; binding a package registers it as a runtime.',
+  'settings.generalNoBuild': 'No build selected yet',
+  'settings.generalManageBuild': 'Manage under System & engines',
+  // Integration packages (2.3.1): a whole build output directory, not one exe.
+  'packages.title': 'llama.cpp integration packages',
+  'packages.help':
+    'Pick a llama.cpp build output directory (usually build/bin). The launcher inventories every file, works out which features it supports and lists what is missing; binding makes that directory llama-server the default runtime. The directory itself is never modified.',
+  'packages.pickDirectory': 'Build output directory',
+  'packages.detect': 'Detect',
+  'packages.details': 'Details',
+  'packages.bind': 'Bind and make default',
+  'packages.bound': 'Package bound; the default runtime is now {name}',
+  'packages.removed': 'Package record removed (the directory was not touched)',
+  'packages.ready': 'Usable here',
+  'packages.notReady': 'Not usable',
+  'packages.notDistributable': 'Runs here, but is missing what redistribution needs (see the gaps below)',
+  'packages.noGaps': 'No gaps found.',
+  'packages.unknownVersion': 'unknown version',
+  'packages.backends': 'Backends',
+  'packages.cpuOnly': 'CPU only',
+  'packages.cpuVariants': 'CPU variants',
+  'packages.cpuSingle': 'single',
+  // Interface status: a tool the package ships is not a tool the launcher runs.
+  'packages.status.wired': 'Connected',
+  'packages.status.registered': 'Recognized, not connected',
+  'packages.interface.chat': 'Chat',
+  'packages.interface.openai.chat.completions': 'OpenAI-compatible chat API',
+  'packages.interface.openai.completions': 'OpenAI-compatible completions API',
+  'packages.interface.embedding': 'Embeddings',
+  'packages.interface.media': 'Multimodal / speech tools',
+  'packages.interface.speech': 'Speech synthesis',
+  'packages.interface.quantize': 'Quantize',
+  'packages.interface.bench': 'Benchmark',
+  'packages.interface.fit-params': 'Memory-fit preview',
+  'packages.interface.gguf-split': 'GGUF split',
+  'packages.interface.imatrix': 'Importance matrix',
+  'packages.layer.runtime': 'Runtime',
+  'packages.layer.server': 'Server',
+  'packages.layer.tool-impl': 'Tool impl',
+  'packages.layer.tool-exe': 'Tools',
+  'packages.layer.media': 'Media/speech',
+  'packages.gap.component': 'Missing components',
+  'packages.gap.runtime': 'Missing runtime libraries',
+  'packages.gap.model': 'Missing model-side files',
+  'packages.gap.build': 'Build-flag limits',
+  'packages.gapText.component.core':
+    'Core components needed to run are missing: {missing}. This is not a complete build output directory.',
+  'packages.gapText.component.architecture':
+    'This build is for {machine} and this machine is {host}. A cross-architecture executable cannot be loaded here; download the package for this architecture.',
+  'packages.gapText.component.notPe':
+    'llama-server.exe is not a recognisable Windows PE file (a wrapper script, or an incomplete download).',
+  'packages.gapText.component.probeTimedOut':
+    'llama-server --version did not return within {seconds} seconds. The entry point does not run on this machine; this is not a usable build.',
+  'packages.gapText.component.probeFailed':
+    'llama-server --version did not run normally ({reason}). The entry point does not run on this machine; this is not a usable build.',
+  'packages.gapText.runtime.dep.missing':
+    '{name} is missing: not in the package, the system directory or PATH. Install it from the CUDA Toolkit / VC++ redistributable, or put the DLL beside the executables.',
+  'packages.gapText.runtime.dep.path':
+    '{name} is not in the package: an installation on PATH provides it here, so it runs, but a machine without that installation will lack it. To hand the package to someone, put the DLL in the package directory.',
+  'packages.gapText.runtime.loader.dllNotFound':
+    'A DLL is missing (0xC0000135): not in the package, the system directory or PATH.',
+  'packages.gapText.runtime.loader.badImage':
+    'Bitness mismatch (0xC000007B): 32- and 64-bit files are mixed, or a dependency is built for another architecture.',
+  'packages.gapText.build.loader.illegalInstruction':
+    'Illegal instruction (0xC000001D): this build needs a CPU instruction set (often AVX-512) this machine does not have, and the package has no CPU variant to fall back to.',
+  'packages.gapText.build.cpuSingleVariant':
+    'A single ggml-cpu.dll (no ggml-cpu-*.dll variants): the CPU code was compiled for the build machine, so an older CPU crashes outright.',
+  'packages.gapText.build.cudaSingleArch':
+    'The CUDA backend carries SASS but no PTX: it was compiled for the build machine’s GPU generation and may not run on others. Rebuild with several architectures to distribute it.',
+  'packages.dep.cublas': 'CUDA cuBLAS runtime',
+  'packages.dep.cublasLt': 'CUDA cuBLASLt runtime',
+  'packages.dep.openmp': 'OpenMP runtime (vcomp140.dll / libomp.dll)',
   'settings.systemAddRuntime': 'Register a runtime',
   'settings.systemRegister': 'Register',
   'settings.systemRuntimeAdded': 'Runtime registered',
@@ -1936,18 +2167,9 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.downloadMaxBytes': 'Per-download ceiling',
   'settings.downloadMaxBytesHelp':
     'In MiB, 1 MiB – 32 GiB. Anything larger is refused before a byte is written.',
-  'chat.speechStart': 'Voice input',
-  'chat.speechSetupRequired': 'Voice input is not configured yet — open voice settings',
-  'chat.speechStop': 'Stop recording',
-  'chat.speechUnavailable': 'This environment cannot record, or no speech engine is selected',
-  'chat.speechMicDenied':
-    'Microphone permission was denied; allow it in the system or browser settings and retry',
-  'chat.speechEmpty': 'No text was recognised',
-  'chat.speak': 'Read this reply aloud',
-  'chat.speechStopSpeaking': 'Stop reading',
-  'chat.speechNoEngine': 'No speech engine is available',
-  'chat.speechSystemFailed': 'System speech failed',
-  'chat.speechBackendFallback': 'GPT-SoVITS failed; using system speech',
+  // Only the two read-aloud keys survive (the new implementation reuses them). The
+  // rest of the old `chat.speech*` / `settings.speech*` channel — recording,
+  // transcription, system-voice fallback, GPT-SoVITS fallback — is gone.
   'settings.speechTitle': 'Voice (optional)',
   'settings.speechDesc':
     'Voice input goes to an OpenAI-compatible transcription server you run yourself (whisper.cpp server, faster-whisper-server, and so on). The launcher does not bundle whisper: that needs torch/CUDA and would take the portable package from 40 MB to gigabytes.',
@@ -2132,6 +2354,9 @@ export const EN_US_EXTRA: Record<string, string> = {
   // on 2026-12-08; this key stays because the native path reads it, not because pi
   // does).
   'chat.piBlocked': 'The tool call was blocked',
+  // The run's event log was trimmed past our cursor; retained events (approvals,
+  // plans) are still delivered after the gap notice.
+  'chat.agentEventsGap': 'Some run events have expired, so a little streamed output may be missing; approvals and plans will still appear.',
 
   // Gateway key (2026-12-04): an empty key no longer means “local only, no check”,
   // it means the gateway refuses to start. The old `apiServer.keyPh` text was wrong.
@@ -2144,4 +2369,63 @@ export const EN_US_EXTRA: Record<string, string> = {
   'settings.webSearchApiKeyClear': 'Clear key',
   'settings.webSearchApiKeyCleared': 'Key cleared',
   'settings.webSearchApiKeyKeepHint': 'Leave empty to keep the current key',
+
+  // P4 Phase 2–6: explicit model binding, notifications, cache, artifacts, resume.
+  'tools.risk.high': 'High risk',
+  'chat.modelBindingLabel': 'Agent model binding',
+  'chat.modelBindingNone': 'No model bound',
+  'chat.modelBindingKey': 'Model key: {key}',
+  'chat.modelBindingResidencyHint':
+    'The bound model can be loaded on demand by the backend when it is not running locally (on-demand loading must be enabled).',
+  'chat.agentNeedsModel':
+    'No model is bound to this conversation and no instance is running. Start a local model or bind one in the chat settings.',
+  'chat.agentModelLoading': 'Loading the bound model…',
+  'chat.agentModelLoaded': 'Model loaded: {model}',
+  'chat.unreadBadge': '{count} unread run results',
+  'chat.pendingApprovalBadge': '{count} tool calls awaiting approval',
+  'chat.pendingApprovalShort': 'Approval pending',
+  'chat.agentCacheWarning':
+    'Agent cache is using {used} GiB of {quota} GiB (warning threshold {warn} GiB). It stores cached tool output and is never cleared automatically; clean it manually.',
+  'chat.agentCacheClear': 'Clear Agent cache',
+  'chat.agentCacheClearTitle': 'Clear the Agent cache?',
+  'chat.agentCacheClearBody':
+    'Only cached full tool output files are deleted. Conversations and history are kept; existing "view full output" entries will no longer load.',
+  'chat.agentCacheClearConfirm': 'Clear cache',
+  'chat.agentCacheClearing': 'Clearing…',
+  'chat.agentCacheCleared': 'Agent cache cleared: {count} files deleted, {freed} GiB freed.',
+  'chat.agentCacheClearFailed': 'Could not clear the Agent cache',
+  'chat.artifactViewFull': 'View full output',
+  'chat.artifactDialogTitle': 'Full tool output',
+  'chat.artifactDialogDescription': '{tool} · {bytes} bytes · {lines} lines',
+  'chat.artifactTruncatedNotice':
+    'The cached file is only a partial prefix (per-file or quota limit), not the complete output.',
+  'chat.artifactLoading': 'Loading cached output…',
+  'chat.artifactLoadFailed': 'Could not load the full output',
+  'chat.artifactEmpty': 'The cached output is empty',
+  'chat.agentResumeTitle': 'The last run failed and can be resumed',
+  'chat.agentResumeHint':
+    'Continues from the saved transcript with a fresh run budget; earlier records stay unchanged.',
+  'chat.agentResumeButton': 'Resume run',
+  'chat.agentResuming': 'Resuming…',
+  'err.modelMismatch':
+    'The bound model does not match the running instance. Pick the matching instance or let the backend load the bound model.',
+  'err.modelLoadingOff': 'On-demand model loading is off (resident_max is 0). Start the model manually first.',
+  'err.modelOrInstanceRequired': 'A running instance or a bound model is required.',
+  'err.instanceNotRunning': 'The instance is not running. Start the model first.',
+  'err.noBoundModel': 'No model is bound to this run. Start a model or bind one to the conversation.',
+  'err.runStillActive': 'That run is still active — wait for it to finish or cancel it first.',
+  'err.runAlreadyResumed': 'This run was already resumed and cannot be resumed again.',
+  'err.runCancelledNotResumed': 'A cancelled run cannot be resumed; send a new message instead.',
+  'err.runAlreadyCompleted': 'That run already completed; there is nothing to resume.',
+  'err.runNoTranscript': 'This run has no durable transcript to resume.',
+  'err.runNotFailed': 'Only failed runs can be resumed.',
+  'err.runNoConfig': 'This run has no saved configuration to resume.',
+  'err.runNoRoot': 'This run has no saved authorized folder to resume.',
+  'err.runConversationGone': 'The conversation this run belongs to no longer exists.',
+  'err.runTranscriptIncomplete': 'The saved transcript is incomplete because its tool calls were truncated; it cannot be resumed.',
+  'err.artifactNotFound': 'The cached full output no longer exists (it may have been cleared).',
+  'err.agentBusy': 'The global limit of 2 live Agent runs is reached; wait for one to finish before starting another.',
+  'err.conversationRunActive': 'This conversation already has an Agent run in flight; stop it first.',
+  'err.realtimeApprovalResolved': 'This approval was already handled or is no longer pending.',
+  'err.realtimeApprovalInvalid': 'The approval request was invalid.',
 };

@@ -24,7 +24,8 @@
 ``history`` / ``chats``（会话 CRUD）/ ``chat``（SSE 代理）/ ``streams``（推送 WS）/
 ``knowledge`` / ``memory`` / ``projects`` / ``agent`` / ``skills`` /
 ``scheduled`` / ``computer_use`` / ``gateway``（OpenAI 兼容网关）/
-``api_server_admin`` / ``usage`` / ``backups`` / ``tools``（工具目录：内置/MCP/工具包）。
+``api_server_admin`` / ``usage`` / ``backups`` / ``tools``（工具目录：内置/MCP/工具包）/
+``packages``（llama.cpp 集成包：识别/绑定/缺口报告）。语音路由已撤下，不在产品内。
 
 装配层：``middleware``（认证/体积/缓存与安全头/CORS，**注册顺序是安全属性**）、
 ``lifecycle``（``lifespan`` 与启动预热线程）、``static_ui``（资产挂载与 SPA 回退）。
@@ -47,6 +48,7 @@ __all__ = [
     "memory",
     "middleware",
     "models",
+    "packages",
     "params",
     "projects",
     "runtimes",

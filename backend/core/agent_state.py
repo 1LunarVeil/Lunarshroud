@@ -46,9 +46,16 @@ EVENT_TYPES = frozenset({
     # artifact a human reads, and burying it in a transcript row is how "I approved
     # a plan" and "the agent did seven things" drift apart.
     "plan_proposed",
+    # Progress on the same plan: the model reported completed steps without
+    # replacing the goal/steps. The UI upserts the same plan card by run id.
+    "plan_updated",
     # A transient failure is being retried. Emitted so the wait is visible: a silent
     # retry is indistinguishable from a hang, and the loop can sit here for seconds.
     "turn_retry",
+    # Explicit model binding: the worker is asking residency to load/reuse the
+    # bound model, then reporting which instance it may talk to.
+    "model_loading",
+    "model_loaded",
     "tool_call",
     "approval_requested",
     "tool_started",
@@ -71,6 +78,14 @@ TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
 # events) ≈ 150) and the oldest entries only matter to a client that has been
 # disconnected for a very long time.
 MAX_RUN_EVENTS = 400
+
+#: Control events a reconnecting client must never lose while the run is alive.
+#: They are pinned against eviction until a terminal status is recorded.
+PINNED_RUNNING_EVENTS = frozenset({
+    "plan_proposed",
+    "plan_updated",
+    "approval_requested",
+})
 
 
 @dataclass
@@ -119,6 +134,12 @@ class RunState:
     #: start. Absent/empty means exactly the pre-MCP behaviour (builtins only).
     mcp_server_ids: list[str] = field(default_factory=list)
     include_tool_packs: bool = False
+    #: Server-resolved tool policy for this run. `allowed_tools` is the active
+    #: skill's allow-list (`None` = unrestricted, `[]` = no tools); `enabled_tools`
+    #: is the conversation's selection with the same two-state meaning.
+    allowed_tools: list[str] | None = None
+    enabled_tools: list[str] | None = None
+    web_search_enabled: bool = False
     #: Whether assistant/tool turns are written to `chats.db` as they happen.
     #:
     #: **Off by default, and that default is load-bearing.** The run loop is also
@@ -142,25 +163,43 @@ class RunState:
     plan_goal: str = ""
     plan_steps: list[str] = field(default_factory=list)
     plan_step_status: list[str] = field(default_factory=list)
-    #: The run that spawned this one, or None for a user-initiated run.
-    #:
-    #: **Reserved, not used.** Sub-agents were evaluated on 2026-12-06 and declined
-    #: at this stage: the only model instance a run can talk to is the one bound to
-    #: the conversation, so a sub-run would execute **serially** on the same server —
-    #: no parallelism, no isolation — while adding a blocking wait inside a worker
-    #: thread, a second transcript to merge, and a recursion surface. The 24-turn
-    #: budget already covers "do several things"; a tree of runs adds cost without a
-    #: capability the product lacks.
-    #:
-    #: The field and `sub_agent_allowed` exist anyway so the recursion constraint is
-    #: expressible and testable *before* any caller could violate it.
+    plan_updated_at: float | None = None
+    #: The run that spawned this one, or None for a user-initiated run. Sub-agents
+    #: are serial and in-memory: the child is never registered as a second
+    #: conversation transcript and only its final answer is returned to the parent.
     parent_run_id: str | None = None
     #: Whether this run may call the sub-agent tool. False for sub-runs by design.
     sub_agent_allowed: bool = True
     started_at: float = field(default_factory=time.time)
+    ended_at: float | None = None
+    #: Absolute wall-clock deadline. The registry sets this from `MAX_SECONDS`;
+    #: tests may move it without waiting for 900 real seconds.
+    deadline: float | None = None
+    restarted_from: str | None = None
+    #: Explicit model path this run must use through `model_residency.acquire`.
+    #: Empty/None means an already-running `instance` was supplied by the caller.
+    model_binding: str | None = None
+    #: Opaque model identity stored alongside the path for display/provenance.
+    model_key: str | None = None
+    #: Highest persisted message id this run appended. Resume reads the durable
+    #: transcript only up to this boundary, so later messages cannot leak in.
+    last_message_id: int | None = None
+    #: Optional per-run limits (sub-agents use a smaller own budget). None falls
+    #: back to the loop's module constants.
+    turn_limit: int | None = None
+    tool_call_limit: int | None = None
+    wall_clock_limit: int = 900
+    #: Identical-call counts for the whole run, not one batch. The batch module
+    #: owns the signature and updates this map; keeping it here is what makes a
+    #: repeated call in turn two visible to the same guard.
+    repeated_calls: dict[tuple[str, str], int] = field(default_factory=dict)
     cancel: CancelFlag = field(default_factory=CancelFlag)
     events: list[RunEvent] = field(default_factory=list)
     seq: int = 0
+    #: Highest sequence number evicted from the retained window. A cursor behind
+    #: this watermark missed at least one event; the SSE route sends an explicit
+    #: `gap` frame instead of silently returning a suffix.
+    trimmed_before: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def emit(self, event_type: str, **data: Any) -> RunEvent:
@@ -177,19 +216,77 @@ class RunState:
             event = RunEvent(type=event_type, data=data, seq=self.seq)
             self.events.append(event)
             overflow = len(self.events) - MAX_RUN_EVENTS
-            if overflow > 0:
-                del self.events[:overflow]
+            # Deltas are the only high-volume event and are reproducible from
+            # the final `assistant_message`; evict them first, then the oldest
+            # ordinary control event. Plan and approval events stay pinned while
+            # the run is alive, which is what a reconnecting client needs to
+            # render an actionable card. The cursor never moves backwards:
+            # `trimmed_before` records how far the dropped window reached.
+            while overflow > 0:
+                pinned = self.status not in TERMINAL_STATUSES
+                candidate = next(
+                    (
+                        index
+                        for index, item in enumerate(self.events)
+                        if item.type == "assistant_delta"
+                    ),
+                    None,
+                )
+                if candidate is None:
+                    candidate = next(
+                        (
+                            index
+                            for index, item in enumerate(self.events)
+                            if not (pinned and item.type in PINNED_RUNNING_EVENTS)
+                        ),
+                        None,
+                    )
+                if candidate is None:
+                    break
+                dropped = self.events.pop(candidate)
+                self.trimmed_before = max(self.trimmed_before, dropped.seq)
+                overflow -= 1
         return event
 
     def events_after(self, seq: int) -> list[RunEvent]:
         with self.lock:
             return [event for event in self.events if event.seq > seq]
 
+    @property
+    def last_seq(self) -> int:
+        with self.lock:
+            return self.seq
+
+    @property
+    def earliest_seq(self) -> int:
+        with self.lock:
+            if not self.events:
+                return self.seq + 1
+            return min(event.seq for event in self.events)
+
+    def gap_after(self, cursor: int) -> bool:
+        """Whether `cursor` is behind at least one evicted event."""
+        with self.lock:
+            return cursor < self.trimmed_before
+
+    def remaining_seconds(self) -> float:
+        """Seconds left in this run's wall-clock budget."""
+        deadline = self.deadline
+        if deadline is None:
+            deadline = self.started_at + self.wall_clock_limit
+        return deadline - time.time()
+
     def add_turns(self, *turns: Turn) -> None:
         """Record one or more transcript entries, producing a new list."""
         self.transcript = extend(self.transcript, *turns)
 
-    def set_plan(self, *, goal: str, steps: list[str]) -> None:
+    def set_plan(
+        self,
+        *,
+        goal: str,
+        steps: list[str],
+        completed_steps: list[int] | None = None,
+    ) -> None:
         """Record the plan this run will be held to.
 
         Every step starts `pending`; `mark_step_done` advances them. Stored as three
@@ -200,6 +297,12 @@ class RunState:
             self.plan_goal = goal
             self.plan_steps = list(steps)
             self.plan_step_status = ["pending"] * len(steps)
+            for number in completed_steps or []:
+                if isinstance(number, int) and not isinstance(number, bool):
+                    if 1 <= number <= len(steps):
+                        self.plan_step_status[number - 1] = "done"
+            self.plan_updated_at = time.time()
+        self.persist_run_record()
 
     def mark_step_done(self, index: int) -> bool:
         """Flip one step to `done`. Returns False for an out-of-range index.
@@ -212,7 +315,9 @@ class RunState:
             if not (0 <= index < len(self.plan_step_status)):
                 return False
             self.plan_step_status[index] = "done"
-            return True
+            self.plan_updated_at = time.time()
+        self.persist_run_record()
+        return True
 
     def plan_snapshot(self) -> dict[str, Any] | None:
         """The plan as the event stream and the UI see it, or None."""
@@ -244,6 +349,7 @@ class RunState:
         content: str,
         reasoning: str = "",
         tool_call_id: str | None = None,
+        stats: dict[str, Any] | None = None,
     ) -> None:
         """Append to the in-memory transcript **and**, when enabled, to `chats.db`.
 
@@ -263,19 +369,102 @@ class RunState:
         try:
             from core import chat_store
 
-            chat_store.append_message(
+            row = chat_store.append_message(
                 self.conversation_id,
                 role,
                 content,
+                stats=stats,
                 reasoning=reasoning,
                 tool_call_id=tool_call_id,
             )
+            message_id = row.get("id") if isinstance(row, dict) else None
+            if isinstance(message_id, int) and not isinstance(message_id, bool):
+                with self.lock:
+                    self.last_message_id = message_id
         except Exception as error:  # noqa: BLE001 - storage must not kill the run
             LOGGER.warning(
                 "agent run %s could not persist a %s message to %s: %s",
                 self.id,
                 role,
                 self.conversation_id,
+                error,
+            )
+
+    def persist_run_record(self) -> None:
+        """Upsert this run's small durable record, when persistence is enabled.
+
+        Best-effort like message recording: a storage failure is logged and
+        never kills the loop. The plan and terminal status are still visible on
+        the live object; they just will not survive a restart, and the log names
+        that fact instead of pretending the write succeeded.
+        """
+        if not self.persist:
+            return
+        with self.lock:
+            status = self.status
+            error = self.error
+            turns = self.turns
+            tool_calls = self.tool_calls
+            started_at = self.started_at
+            ended_at = self.ended_at
+            restarted_from = self.restarted_from
+            model_binding = self.model_binding
+            model_key = self.model_key
+            last_message_id = self.last_message_id
+            plan = self.plan_snapshot_locked()
+            plan_updated_at = self.plan_updated_at
+            plan_record = None
+            if plan is not None:
+                plan_record = {
+                    "schema": 1,
+                    "run_id": self.id,
+                    "goal": plan["goal"],
+                    "steps": list(plan["steps"]),
+                    "status": list(plan["status"]),
+                    "done": plan["done"],
+                    "total": plan["total"],
+                    "updated_at": plan_updated_at or time.time(),
+                }
+            config = {
+                "root": self.root,
+                "params": dict(self.params),
+                "system_prompt": self.system_prompt,
+                "permission_level": self.permission_level,
+                "allowed_tools": (
+                    list(self.allowed_tools) if self.allowed_tools is not None else None
+                ),
+                "enabled_tools": (
+                    list(self.enabled_tools) if self.enabled_tools is not None else None
+                ),
+                "web_search_enabled": self.web_search_enabled,
+                "mcp_server_ids": list(self.mcp_server_ids),
+                "include_tool_packs": self.include_tool_packs,
+                "model_binding": model_binding,
+                "model_key": model_key,
+                "instance_id": self.instance_id,
+            }
+        try:
+            from core import chat_store
+
+            chat_store.upsert_agent_run(
+                run_id=self.id,
+                conversation_id=self.conversation_id,
+                status=status,
+                error=error,
+                turns=turns,
+                tool_calls=tool_calls,
+                started_at=started_at,
+                ended_at=ended_at,
+                restarted_from=restarted_from,
+                plan=plan_record,
+                plan_updated_at=plan_updated_at,
+                last_message_id=last_message_id,
+                config=config,
+            )
+        except Exception as error:  # noqa: BLE001 - storage must not kill the run
+            LOGGER.warning(
+                "agent run %s could not persist its durable record: %s",
+                self.id,
                 error,
             )
 
@@ -291,7 +480,22 @@ class RunState:
             self.status = status
             if error is not None:
                 self.error = error
-            return True
+            self.ended_at = time.time()
+        self.persist_run_record()
+        if self.persist and status in TERMINAL_STATUSES:
+            try:
+                from core import chat_store
+
+                chat_store.record_agent_notification(
+                    self.id, self.conversation_id, status, error
+                )
+            except Exception as notification_error:  # noqa: BLE001
+                LOGGER.warning(
+                    "agent run %s could not persist its terminal notification: %s",
+                    self.id,
+                    notification_error,
+                )
+        return True
 
     def summary(self) -> dict[str, Any]:
         """Identity and progress, **without the event log**.
@@ -309,7 +513,12 @@ class RunState:
                 "turns": self.turns,
                 "tool_calls": self.tool_calls,
                 "started_at": self.started_at,
+                "restarted_from": self.restarted_from,
+                "model_binding": self.model_binding,
+                "model_key": self.model_key,
                 "last_seq": self.seq,
+                "earliest_seq": self.earliest_seq_locked(),
+                "trimmed_before": self.trimmed_before,
                 "plan": self.plan_snapshot_locked(),
             }
 
@@ -325,5 +534,20 @@ class RunState:
                 "turns": self.turns,
                 "tool_calls": self.tool_calls,
                 "started_at": self.started_at,
+                "ended_at": self.ended_at,
+                "restarted_from": self.restarted_from,
+                "model_binding": self.model_binding,
+                "model_key": self.model_key,
+                "last_message_id": self.last_message_id,
+                "last_seq": self.seq,
+                "earliest_seq": self.earliest_seq_locked(),
+                "trimmed_before": self.trimmed_before,
+                "plan": self.plan_snapshot_locked(),
                 "events": events,
             }
+
+    def earliest_seq_locked(self) -> int:
+        """`earliest_seq` for a caller holding the state lock."""
+        if not self.events:
+            return self.seq + 1
+        return min(event.seq for event in self.events)

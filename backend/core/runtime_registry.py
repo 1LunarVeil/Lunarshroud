@@ -670,9 +670,11 @@ def remove_runtime(profile_id: str) -> None:
         raise ValueError(f"could not remove runtime profile: {error}") from error
     prefs = get_runtime_preferences()
     defaults = prefs.get("defaults", {})
-    changed = {k: v for k, v in defaults.items() if v != profile_id}
-    if changed != defaults:
-        set_runtime_preferences({"defaults": changed})
+    if profile_id in defaults.values():
+        # set_runtime_preferences merges; omitted keys are kept, so deletion must
+        # be explicit (`None`).
+        updated = {k: (None if v == profile_id else v) for k, v in defaults.items()}
+        set_runtime_preferences({"defaults": updated})
 
 
 def get_runtime_preferences() -> dict[str, Any]:
@@ -693,19 +695,32 @@ def get_runtime_preferences() -> dict[str, Any]:
 
 
 def set_runtime_preferences(body: dict[str, Any]) -> dict[str, Any]:
-    defaults = body.get("defaults", body)
-    if not isinstance(defaults, dict):
+    """Merge `defaults` into the stored preferences.
+
+    Keys omitted from the patch keep their current values; a value of `None` or
+    `""` deletes that key. Every patch entry is validated before anything is
+    written, so a rejected patch cannot partially overwrite or wipe preferences.
+    """
+    patch = body.get("defaults", body)
+    if not isinstance(patch, dict):
         raise ValueError("defaults must be an object")
     known_ids = {item["id"] for item in list_runtime_profiles()}
-    cleaned: dict[str, str] = {}
-    for key, value in defaults.items():
+    cleaned: dict[str, str | None] = {}
+    for key, value in patch.items():
         if key not in PREFERENCE_KEYS:
             raise ValueError(f"unsupported runtime preference key: {key}")
         if value in (None, ""):
+            cleaned[str(key)] = None
             continue
         if not isinstance(value, str) or value not in known_ids:
             raise ValueError(f"unknown runtime id for {key}")
         cleaned[str(key)] = value
-    data = {"schema_version": SCHEMA_VERSION, "defaults": cleaned}
+    merged = dict(get_runtime_preferences()["defaults"])
+    for key, value in cleaned.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    data = {"schema_version": SCHEMA_VERSION, "defaults": merged}
     atomic_write_json(_preferences_path(), data)
     return data

@@ -354,34 +354,25 @@
   --tool-run-bg: color-mix(in srgb, var(--surface) 55%, var(--surface-sunken));
   --tool-run-border: var(--border-strong);
 
-  /* ---------- Wallpaper presentation (2026-12-05) ----------
+  /* ---------- Wallpaper presentation (2026-12-05, revised 2026-12-13) ----------
      One image layer stays the single source of truth (see `app.css`); these
      tokens describe *how it reads*, never a second copy of the picture. They are
      consumed by `wallpaperPresentation()` in `lib/utils.ts` and painted by
      `App.tsx` onto the same `body::before` layer.
 
-     - Home: a soft light wash rising from the bottom third, so the composer card
-       sits in daylight the way Unsloth's home screen does.
-     - Conversation: a stronger bottom wash plus a slight zoom, so a transcript
-       over the picture stays readable without a second opaque coat.
+     **There is no colour wash any more.** The previous pair were
+     `linear-gradient(to top, surface 58%, …)` layers composited *over* the image,
+     which is a veil: it desaturates the whole picture and makes it read as a tinted
+     film instead of a photograph. The reference (Unsloth's home screen) fades the
+     image's own alpha into the page ground — the colours where the picture is
+     visible are untouched.
 
-     Both derive from `--surface`, so the dark theme gets its own wash without a
-     duplicated block. The scale factors are unitless on purpose: they are a
-     transform, not a length, and must not follow the UI scale. */
-  --wallpaper-gradient-home:
-    linear-gradient(
-      to top,
-      color-mix(in srgb, var(--surface) 58%, transparent) 0%,
-      color-mix(in srgb, var(--surface) 24%, transparent) 44%,
-      transparent 78%
-    );
-  --wallpaper-gradient-conversation:
-    linear-gradient(
-      to top,
-      color-mix(in srgb, var(--surface) 78%, transparent) 0%,
-      color-mix(in srgb, var(--surface) 36%, transparent) 58%,
-      transparent 92%
-    );
+     So both entries are `none`, and the fade is carried entirely by
+     `--wallpaper-mask` (a mask, not a covering layer). The tokens stay declared
+     because `wallpaperPresentation()` and the appearance preview both read them;
+     `none` is a valid `background-image` value and keeps that contract intact. */
+  --wallpaper-gradient-home: none;
+  --wallpaper-gradient-conversation: none;
   --wallpaper-scale-home: 1.04;
   --wallpaper-scale-conversation: 1.08;
 }

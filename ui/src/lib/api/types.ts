@@ -290,6 +290,26 @@ export interface ChatToolCall {
   };
 }
 
+/**
+ * Metadata for one cached full tool output (`core/agent_artifacts.py`).
+ *
+ * The cache body is fetched on demand through `agentApi.artifact(id)`, never
+ * embedded in a transcript row. `truncated` means the retained cache file is a
+ * partial prefix (quota/per-file cap), not that the model saw a different limit.
+ */
+export interface AgentArtifactMetadata {
+  id: string;
+  run_id: string;
+  conversation_id: string;
+  call_id: string;
+  tool: string;
+  sha256: string;
+  bytes: number;
+  lines: number;
+  truncated: boolean;
+  created_at: string;
+}
+
 export interface ChatMessageStats {
   prompt_tokens?: number;
   completion_tokens?: number;
@@ -298,6 +318,8 @@ export interface ChatMessageStats {
   predicted_n?: number;
   timings?: Record<string, number>;
   tool_calls?: ChatToolCall[];
+  /** Present when the full tool output was retained in the agent cache. */
+  artifact?: AgentArtifactMetadata;
   sources?: Citation[];
   stopped?: boolean;
   [key: string]: unknown;
@@ -455,6 +477,18 @@ export interface ModelScanResult {
  * path is `executable_path` (not `path`), the backend family lives in
  * `backend.family`, and probe state is nested under `probe`.
  */
+/**
+ * Response of `GET`/`PUT /api/runtimes/preferences`.
+ *
+ * `defaults` maps capability keys (`gguf`, `embedding`, `rerank`, `llm`) to a
+ * runtime profile id. PUT merges its `defaults` patch into the stored map;
+ * `null` or `""` deletes a key.
+ */
+export interface RuntimePreferences {
+  schema_version: number;
+  defaults: Record<string, string>;
+}
+
 export interface RuntimeProfile {
   schema_version?: number;
   id: string;
@@ -581,6 +615,43 @@ export interface BuildCommandResult {
   command: string;
   /** Params the user set that this build does not accept. Must be shown. */
   suppressed: string[];
+  /**
+   * Params this build cannot honour, which the launcher replaced with its default
+   * instead of dropping them (today: `ctx_size` = 0 on a build without `--fit`).
+   * Must be shown — the command line differs from what the user typed.
+   */
+  adjusted: string[];
+}
+
+/**
+ * llama.cpp's own answer to "what would `--fit` choose for this model, here and
+ * now" (`POST /api/params/fit-preview`). The VRAM band above the editor is
+ * arithmetic on the file; these numbers come from the engine's fitter and
+ * include the memory free at this moment.
+ */
+export interface FitPreview {
+  model: string;
+  n_ctx: number;
+  n_gpu_layers: number;
+  /** Set only when the fit had to split the model across devices (`-ts`). */
+  tensor_split: number[] | null;
+  /** Set only when some tensors had to stay on the host (`-ot "pattern=CPU,…"`). */
+  tensor_overrides: string | null;
+  /**
+   * False when the fit needed `tensor_split` or `tensor_overrides`: the editor
+   * has no control for either, so `-c` / `-ngl` alone would not launch.
+   */
+  expressible_in_editor: boolean;
+  /** One row per device the fitter saw, then a `Host` row. All values are MiB. */
+  devices: Array<{ name: string; model_mib: number; context_mib: number; compute_mib: number }>;
+  gpu_visible: boolean;
+  build_has_gpu_backend: boolean;
+  /**
+   * The build ships a GPU backend but the fitter saw only the host, so the
+   * numbers describe a CPU-only launch and not this machine. Must be shown
+   * instead of the numbers.
+   */
+  devices_missing: boolean;
 }
 
 export interface DiagnoseResult {
@@ -680,6 +751,8 @@ export interface KnowledgeBase {
 export interface KnowledgeDetail {
   base: KnowledgeBase;
   documents: KnowledgeDocument[];
+  /** Unlabelled chunks that start a line with an article marker (legacy index). */
+  legacy_article_chunks: number;
 }
 
 export interface KnowledgeChunk {
@@ -769,6 +842,12 @@ export interface ApiServerRecipes {
   curl: string;
   python: string;
   powershell: string;
+  /** Other gateway endpoints: Responses and Messages convert to chat; embeddings forwards. */
+  responses_url: string;
+  messages_url: string;
+  embeddings_url: string;
+  responses_python: string;
+  messages_python: string;
   /** Human-readable statement about the key (set vs. not set). */
   note: string;
 }
@@ -921,6 +1000,12 @@ export interface AppConfig {
   launcher_port: number;
   instance_port_start: number;
   instance_port_end: number;
+  /** Max chat models kept loaded at once; `0` disables on-demand loading. */
+  resident_max: number;
+  /** Seconds an unused on-demand model stays loaded; `0` = never unload. */
+  resident_idle_seconds: number;
+  /** Free VRAM (GiB) the residency manager leaves before agreeing to load. */
+  resident_vram_headroom_gib: number;
   startup_timeout: number;
   health_check_interval_ms: number;
   log_buffer_lines: number;
@@ -1094,6 +1179,12 @@ export interface AppConfig {
   api_server_cors_origins: string;
   api_server_key: string;
   api_server_log_requests: boolean;
+  /**
+   * Reveals the developer sections under Settings → Developer tools (Prometheus
+   * target, live slots, LoRA scales, raw request bodies) and opens the matching
+   * `/api/developer/*` routes. Off by default: those answers expose internal state.
+   */
+  developer_mode: boolean;
   web_search_enabled: boolean;
   /** Provider id from the backend's closed set (`WEB_SEARCH_PROVIDERS`). */
   web_search_provider: 'wikipedia' | 'duckduckgo' | 'searxng' | 'tavily' | 'custom';
@@ -1200,7 +1291,7 @@ export interface BackupEntry {
 // ---------------------------------------------------------------------------
 
 /** Risk class of one tool; the same vocabulary `TOOL_RISK` in `chatTools.ts` uses. */
-export type ToolRisk = 'normal' | 'write' | 'command';
+export type ToolRisk = 'normal' | 'write' | 'command' | 'high';
 
 /**
  * When a call needs a human answer.

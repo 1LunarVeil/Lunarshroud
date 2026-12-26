@@ -347,6 +347,53 @@ export const apiDelete = <T>(path: string, options?: RequestOptions) =>
   request<T>('DELETE', path, undefined, options);
 
 /**
+ * GET a plain-text response (the cached agent tool output endpoint).
+ *
+ * Same authenticated transport as every other call: the session token rides in
+ * `X-LunarShroud-Token`, never in the URL. A JSON request helper would parse or
+ * JSON-decode the body, and an empty artifact must still resolve to `""` rather
+ * than `null`, so text is read here.
+ */
+export async function apiGetText(
+  path: string,
+  options: RequestOptions = {},
+): Promise<string> {
+  let response: Response;
+  try {
+    response = await attempt('GET', path, undefined, options);
+    if (response.status === 401 && !options.noRetry) {
+      resetBackendSession();
+      response = await attempt('GET', path, undefined, options);
+    }
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      if (options.signal?.aborted) throw error;
+      throw new ApiError('The request timed out', 0, null);
+    }
+    if (!options.noRetry) {
+      await new Promise((resolve) => setTimeout(resolve, SESSION_RETRY_DELAY_MS));
+      resetBackendSession();
+      response = await attempt('GET', path, undefined, options);
+    } else {
+      throw new ApiError(
+        error instanceof Error ? error.message : 'Network request failed',
+        0,
+        null,
+      );
+    }
+  }
+  if (!response.ok) {
+    const payload = await readBody(response);
+    throw new ApiError(
+      formatApiErrorPayload(payload, `HTTP ${response.status}`),
+      response.status,
+      payload,
+    );
+  }
+  return response.text();
+}
+
+/**
  * Open a streaming request (SSE chat completion).
  *
  * No client timeout: a single generation can run for minutes, and the caller
@@ -565,4 +612,44 @@ export async function downloadFile(
   anchor.download = filename;
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * POST to an endpoint that answers with raw bytes (speech synthesis).
+ *
+ * Same reason `downloadFile` exists: the token is a header, so the page cannot
+ * simply point an `<audio src>` at the endpoint. The bytes come back here and the
+ * caller decodes them.
+ *
+ * Deliberately **not** a blob URL fed to `<audio>`: the packaged CSP has no
+ * `media-src`, so `default-src` applies and a `blob:` URL is blocked. Web Audio's
+ * `decodeAudioData` is governed by `script-src` instead, so playback works without
+ * widening the policy.
+ *
+ * Error bodies are JSON even though successes are bytes, which is why the failure
+ * path parses them separately.
+ */
+export async function apiPostBinary(
+  path: string,
+  body: unknown,
+  options: RequestOptions = {},
+): Promise<ArrayBuffer> {
+  const response = await attempt('POST', path, body, {
+    ...options,
+    noRetry: true,
+    // Synthesis runs a model; a minute is the point at which something is wrong.
+    timeoutMs: options.timeoutMs ?? 120_000,
+  });
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const payload = await response.json();
+      const formatted = formatApiErrorPayload(payload, detail);
+      if (formatted) detail = formatted;
+    } catch {
+      /* not JSON; keep the status */
+    }
+    throw new ApiError(detail, response.status, null);
+  }
+  return response.arrayBuffer();
 }

@@ -85,7 +85,12 @@ def compare_param_default(meta: Any, probe: ServerProbe | None) -> dict[str, Any
     if probe is None or not probe.probed:
         result["note"] = "未探测到 llama-server"
         return result
-    if cli not in probe.options:
+    # A tombstone is positive evidence even when the help text was cut short, so
+    # it is answered before the "cannot tell" branch below.
+    if probe.is_removed(cli):
+        result["note"] = "本机构建已移除该选项"
+        return result
+    if not probe.supports(cli):
         # 只有探测结果完整时，"选项不存在"才可信。--help 截断/解析失败时
         # 说"不支持"会把整条命令行误判成不可用（MIN_COMPLETE_OPTIONS）。
         result["note"] = (
@@ -267,6 +272,12 @@ def model_capabilities(
         # 主模型自带 MTP 头 → --spec-type draft-mtp 不需要 -md
         "provides_builtin_mtp": info["provides_builtin_mtp"],
         "has_vision_encoder": info["has_vision_encoder"],
+        # Parsed since the multimodal work but never passed on. Both the list and the
+        # detail endpoint need them: a speech model is not a chat model, and "has an
+        # audio encoder" is what says so without parsing the architecture string in
+        # the page.
+        "has_audio_encoder": info["has_audio_encoder"],
+        "is_tts_model": info["is_tts_model"],
         # 编码器/嵌入/重排：直接启动时据此补上 embeddings/rerank 端点
         "is_encoder_model": info["is_encoder_model"],
         "is_embedding_model": info["is_embedding_model"],
@@ -308,6 +319,8 @@ def model_summary(model_path: str | Path) -> dict[str, Any]:
         "stopped_early": info["stopped_early"],
         "is_assistant_model": info["is_assistant_model"],
         "has_vision_encoder": info["has_vision_encoder"],
+        "has_audio_encoder": info["has_audio_encoder"],
+        "is_tts_model": info["is_tts_model"],
         "is_mmproj": info["is_mmproj"],
         # 编码器/嵌入/重排：模型库据此显示徽章并提示启动方式。
         "is_encoder_model": info["is_encoder_model"],

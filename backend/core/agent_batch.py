@@ -52,6 +52,10 @@ class ToolRunCancelled(Exception):
     """The user stopped the run while tools were running or awaiting approval."""
 
 
+class ToolDeadlineExceeded(Exception):
+    """The run's wall-clock budget expired inside a tool batch or approval wait."""
+
+
 def stringify(value: Any) -> str:
     if isinstance(value, str):
         return value
@@ -97,28 +101,92 @@ def needs_approval(tool: str) -> bool:
     return tool in agent_tools.WRITE_TOOLS or tool in agent_tools.COMMAND_TOOLS
 
 
-def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
+def _record_refusal(
+    state: RunState,
+    call: dict[str, Any],
+    reason: str,
+) -> None:
+    """Write one paired tool error row without executing the call."""
+    function = call.get("function") if isinstance(call, dict) else None
+    payload = function if isinstance(function, dict) else {}
+    tool = str(payload.get("name") or "")
+    call_id = str(call.get("id") or ("call_" + uuid.uuid4().hex[:12]))[:128]
+    content = stringify({"error": reason})
+    state.record(
+        tool_turn(call_id, content),
+        role="tool",
+        content=content,
+        tool_call_id=call_id,
+        stats={"ok": False},
+    )
+    state.emit("tool_result", call_id=call_id, tool=tool, ok=False, output=reason)
+
+
+def _refuse_remaining(state: RunState, calls: list[dict[str, Any]], reason: str) -> None:
+    for remaining in calls:
+        if isinstance(remaining, dict):
+            _record_refusal(state, remaining, reason)
+
+
+def _tool_policy_refusal(state: RunState, tool: str) -> str | None:
+    """The server-resolved allow-list, enforced again at dispatch.
+
+    Declarations narrow what the model is *offered*, which is not a capability
+    grant: a model can echo a tool name from an earlier turn or invent one. The
+    checks here use the run's start-time policy, never a request body field.
+    """
+    if tool == "sub_agent" and not state.sub_agent_allowed:
+        return "a sub-agent cannot spawn another sub-agent"
+    if tool in {"web_search", "web_fetch"} and not state.web_search_enabled:
+        return f"tool {tool!r} is not enabled for this run"
+    if state.allowed_tools is not None and tool not in state.allowed_tools:
+        return f"tool {tool!r} is not enabled by the active skill"
+    if state.enabled_tools is not None and tool not in state.enabled_tools:
+        return f"tool {tool!r} is not enabled for this conversation"
+    return None
+
+
+def run_batch(
+    state: RunState,
+    calls: list[dict[str, Any]],
+    *,
+    client: Any | None = None,
+) -> None:
     """Execute every call in one model turn.
 
     Raises the budget/repetition/cancel exceptions so the loop owns how each is
     reported; nothing here silently continues past a limit.
     """
     registry = agent_approvals.get_registry()
-    seen: dict[CallSignature, int] = {}
+    tool_call_limit = state.tool_call_limit or MAX_TOOL_CALLS
 
-    for call in calls:
+    for index, call in enumerate(calls):
         if state.cancel.tripped():
+            _refuse_remaining(state, calls[index:], "the run was cancelled")
             raise ToolRunCancelled
 
+        if state.remaining_seconds() <= 0:
+            _refuse_remaining(
+                state,
+                calls[index:],
+                "the run exceeded its wall-clock budget before this tool ran",
+            )
+            raise ToolDeadlineExceeded
+
         state.tool_calls += 1
-        if state.tool_calls > MAX_TOOL_CALLS:
+        if state.tool_calls > tool_call_limit:
+            _refuse_remaining(
+                state,
+                calls[index:],
+                "the run exceeded " + str(tool_call_limit) + " tool calls",
+            )
             raise ToolBudgetExceeded
 
         function = call.get("function") if isinstance(call, dict) else None
         payload = function if isinstance(function, dict) else {}
         tool = str(payload.get("name") or "")
         arguments = parse_arguments(payload.get("arguments"))
-        call_id = str(call.get("id") or ("call_" + uuid.uuid4().hex[:12]))
+        call_id = str(call.get("id") or ("call_" + uuid.uuid4().hex[:12]))[:128]
 
         if arguments is None:
             invalid = stringify({"error": "arguments are not valid JSON"})
@@ -127,6 +195,7 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
                 role="tool",
                 content=invalid,
                 tool_call_id=call_id,
+                stats={"ok": False},
             )
             state.emit(
                 "tool_result",
@@ -138,9 +207,20 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
             continue
 
         key = signature(tool, arguments)
-        seen[key] = seen.get(key, 0) + 1
-        if seen[key] > MAX_IDENTICAL_CALLS:
+        state.repeated_calls[key] = state.repeated_calls.get(key, 0) + 1
+        if state.repeated_calls[key] > MAX_IDENTICAL_CALLS:
+            message = (
+                "the model repeated the same tool call more than "
+                + str(MAX_IDENTICAL_CALLS)
+                + " times"
+            )
+            _refuse_remaining(state, calls[index:], message)
             raise ToolRepetitionDetected
+
+        policy_refusal = _tool_policy_refusal(state, tool)
+        if policy_refusal:
+            _record_refusal(state, call, policy_refusal)
+            continue
 
         # The preview decides whether the path is legal, so it has to know the level:
         # `full` is the one level at which an absolute path outside the authorized
@@ -159,6 +239,7 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
                 role="tool",
                 content=rejected,
                 tool_call_id=call_id,
+                stats={"ok": False},
             )
             state.emit("tool_result", call_id=call_id, tool=tool, ok=False, output=reason)
             continue
@@ -190,10 +271,21 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
         if gate and (forced or not registry.session_allows(state.id, tool, preview)):
             request = registry.register(state.id, tool, arguments, preview)
             state.emit("approval_requested", **request.to_dict())
-            decision = registry.wait(request.id)
-            registry.discard(request.id)
+            remaining = max(0.0, state.remaining_seconds())
+            try:
+                decision = registry.wait(request.id, timeout=remaining)
+            finally:
+                registry.discard(request.id)
             if state.cancel.tripped():
+                _refuse_remaining(state, calls[index:], "the run was cancelled")
                 raise ToolRunCancelled
+            if state.remaining_seconds() <= 0:
+                _refuse_remaining(
+                    state,
+                    calls[index:],
+                    "the run exceeded its wall-clock budget while waiting for approval",
+                )
+                raise ToolDeadlineExceeded
             if decision not in ("allow_once", "allow_session"):
                 state.emit("tool_denied", call_id=call_id, tool=tool)
                 denied = stringify({"denied": True, "reason": "the user denied this call"})
@@ -202,12 +294,28 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
                     role="tool",
                     content=denied,
                     tool_call_id=call_id,
+                    stats={"ok": False, "denied": True},
                 )
                 continue
 
         state.emit("tool_started", call_id=call_id, tool=tool)
         started = time.time()
+        result: Any = None
+        artifact_writer = None
+        artifact_meta: dict[str, Any] | None = None
         try:
+            if tool == "run_command":
+                try:
+                    from core import agent_artifacts
+
+                    artifact_writer = agent_artifacts.create_writer(
+                        run_id=state.id,
+                        conversation_id=state.conversation_id,
+                        call_id=call_id,
+                        tool=tool,
+                    )
+                except Exception:  # noqa: BLE001 - artifacts never break a tool call
+                    artifact_writer = None
             # `bound_mcp_server_ids` closes the gap found by the 2026-11-29 audit:
             # the declaration list is advice to the model, not a capability grant.
             # A run started with no MCP binding must not be able to execute
@@ -215,21 +323,44 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
             # `mcp_enabled` was turned off must not execute at all. Both are
             # re-checked per call here, because the registry is a hand-editable file
             # and the settings can change between two tool calls.
-            result = agent_tools.run(
-                tool,
-                arguments,
-                state.root,
-                permission_level=level,
-                bound_mcp_server_ids=list(state.mcp_server_ids),
-                # Stop must kill a running command, not just stop waiting for it.
-                cancel=state.cancel,
-            )
+            if tool == "sub_agent":
+                from core import agent_subagent
+
+                result = agent_subagent.run(state, arguments, client=client)
+            else:
+                result = agent_tools.run(
+                    tool,
+                    arguments,
+                    state.root,
+                    permission_level=level,
+                    bound_mcp_server_ids=list(state.mcp_server_ids),
+                    # Stop must kill a running command, not just stop waiting for it.
+                    cancel=state.cancel,
+                    # A command that outlives the run budget is killed by the
+                    # command loop; the batch then reports the run-level failure.
+                    deadline=state.deadline,
+                    artifact=artifact_writer,
+                )
             output = stringify(result)
             ok = True
         except Exception as error:  # noqa: BLE001 - reported, never swallowed
             output = str(error)
             result = {"error": output}
             ok = False
+        finally:
+            if artifact_writer is not None:
+                try:
+                    partial = not ok or (
+                        isinstance(result, dict)
+                        and bool(result.get("timed_out") or result.get("cancelled"))
+                    )
+                    artifact_meta = artifact_writer.finish(truncated=partial)
+                except Exception:  # noqa: BLE001 - output/result still matters
+                    artifact_meta = None
+                    try:
+                        artifact_writer.discard()
+                    except Exception:  # noqa: BLE001
+                        pass
         elapsed = round((time.time() - started) * 1000)
 
         # Everything below leaves this function as a `role: "tool"` row, and SQLite
@@ -244,23 +375,49 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
         # reader's byte cap stays where it is: that bounds memory, this bounds the
         # prompt.
         limit = tool_output.configured_limit()
-        payload = tool_output.truncate(
-            chat_tools.sanitize_text(stringify(result)), limit
-        )
+        sanitized_full = chat_tools.sanitize_text(stringify(result))
+        payload = tool_output.truncate(sanitized_full, limit)
+        if (
+            artifact_meta is None
+            and ok
+            and tool != "run_command"
+            and limit > 0
+            and len(sanitized_full) > limit
+        ):
+            # Non-command tools assemble their whole result in memory; the
+            # command path streams above because its full output never fits there.
+            try:
+                from core import agent_artifacts
+
+                artifact_meta = agent_artifacts.write_text_artifact(
+                    run_id=state.id,
+                    conversation_id=state.conversation_id,
+                    call_id=call_id,
+                    tool=tool,
+                    text=sanitized_full,
+                )
+            except Exception:  # noqa: BLE001
+                artifact_meta = None
+        stats: dict[str, Any] = {"ok": ok}
+        if artifact_meta is not None:
+            stats["artifact"] = artifact_meta
         state.record(
             tool_turn(call_id, payload),
             role="tool",
             content=payload,
             tool_call_id=call_id,
+            stats=stats,
         )
-        state.emit(
-            "tool_result",
+        tool_result_event: dict[str, Any] = dict(
             call_id=call_id,
             tool=tool,
             ok=ok,
             output=chat_tools.sanitize_text(tool_output.truncate(output, limit)),
             elapsed_ms=elapsed,
         )
+        if artifact_meta is not None:
+            tool_result_event["artifact"] = artifact_meta
+        state.emit("tool_result", **tool_result_event)
 
         # **A plan is a run-level contract, not just another tool result.**
         #
@@ -272,12 +429,64 @@ def run_batch(state: RunState, calls: list[dict[str, Any]]) -> None:
         if tool == "plan_write" and ok and isinstance(result, dict):
             steps = result.get("steps")
             if isinstance(steps, list):
+                goal = str(result.get("goal") or "")
+                previous = state.plan_snapshot()
+                same_plan = bool(
+                    previous
+                    and previous["goal"] == goal
+                    and previous["steps"] == [str(step) for step in steps]
+                )
+                completed = result.get("completed_steps")
+                completed_numbers = [
+                    int(item)
+                    for item in completed
+                    if isinstance(item, int) and not isinstance(item, bool)
+                ] if isinstance(completed, list) else []
+                if same_plan and previous:
+                    # Preserve progress already recorded unless the model sends
+                    # a genuinely new plan; a repeated `plan_write` with fresh
+                    # completed steps unions them with the existing done set.
+                    existing = [
+                        position
+                        for position, status in enumerate(previous["status"])
+                        if status == "done"
+                    ]
+                    completed_numbers = sorted(
+                        {item - 1 for item in completed_numbers} | set(existing)
+                    )
+                    completed_numbers = [item + 1 for item in completed_numbers]
                 state.set_plan(
-                    goal=str(result.get("goal") or ""),
+                    goal=goal,
                     steps=[str(step) for step in steps],
+                    completed_steps=completed_numbers,
                 )
+                plan = state.plan_snapshot() or {}
+                event_type = "plan_updated" if same_plan else "plan_proposed"
                 state.emit(
-                    "plan_proposed",
-                    goal=str(result.get("goal") or ""),
+                    event_type,
+                    goal=goal,
                     steps=[str(step) for step in steps],
+                    status=list(plan.get("status") or []),
+                    done=plan.get("done", 0),
+                    total=plan.get("total", len(steps)),
                 )
+
+        if ok:
+            # A successful *different* call is evidence the model moved on, so
+            # old repetition counts no longer describe the current direction.
+            # The successful call's own count stays: repeating it is still a loop.
+            for other in list(state.repeated_calls):
+                if other != key:
+                    state.repeated_calls.pop(other, None)
+
+        if state.cancel.tripped():
+            _refuse_remaining(state, calls[index + 1 :], "the run was cancelled")
+            raise ToolRunCancelled
+
+        if state.remaining_seconds() <= 0:
+            _refuse_remaining(
+                state,
+                calls[index + 1 :],
+                "the run exceeded its wall-clock budget after this tool ran",
+            )
+            raise ToolDeadlineExceeded

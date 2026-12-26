@@ -314,7 +314,7 @@ def _scan_tensor_names(reader: _Reader, tensor_count: int, max_tensors: int) -> 
     判据是张量名里的 ``attn_k``：只有真正的 attention 层才持有 K/V 投影张量，
     SSM 层有的是 ``ssm_*``。按层号去重后就是 KV 层数。
     """
-    stats = {"scanned": 0, "nextn": 0, "attn_layers": 0}
+    stats = {"scanned": 0, "nextn": 0, "attn_layers": 0, "tts_ref_encoder": 0}
     attn_layer_ids: set[str] = set()
     for _ in range(min(tensor_count, max_tensors)):
         name = reader.string()
@@ -326,6 +326,12 @@ def _scan_tensor_names(reader: _Reader, tensor_count: int, max_tensors: int) -> 
             layer = _layer_index(name)
             if layer is not None:
                 attn_layer_ids.add(layer)
+        # A TTS mmproj can encode a reference clip only when it carries this codebook;
+        # without it, cloning with a transcript silently falls back to the speaker
+        # embedding (`mtmd-model.h` `has_ref_encoder()` → `ref_quant_rest_cb != nullptr`,
+        # tensor `a.gen.enc.quant.rest.codebook.weight`).
+        if "a.gen.enc.quant.rest.codebook" in lowered:
+            stats["tts_ref_encoder"] = 1
         n_dims = reader.u32()
         reader.skip(n_dims * 8 + 4 + 8)  # dims + type + offset
     stats["attn_layers"] = len(attn_layer_ids)
@@ -405,7 +411,7 @@ def probe_gguf(
                 return None
             truncated = True
 
-        tensor_stats = {"scanned": 0, "nextn": 0, "attn_layers": 0}
+        tensor_stats = {"scanned": 0, "nextn": 0, "attn_layers": 0, "tts_ref_encoder": 0}
         if scan_tensors and not truncated and not stopped_early:
             try:
                 tensor_stats = _scan_tensor_names(reader, tensor_count, max_tensors)
@@ -497,6 +503,36 @@ def _normalize(
         )
     )
     is_reranker_model = bool(not is_mmproj and "rerank" in name_lower)
+    # Speech synthesis models, for the model-library badge only.
+    #
+    # **This list is not a gate and must not become one.** It decides a label in a
+    # list; nothing refuses to load a model because it is absent here. Upstream grows
+    # this set faster than we ship releases — its own `docs/multimodal/tts.md`
+    # documents fourteen families — so a model missing from this list still runs.
+    # What the build can actually do is answered by the build: `GET /v1/models`
+    # reports `output_modalities`, and `llama_tts.server_capabilities` reads it.
+    #
+    # Names taken from `gguf-py/gguf/constants.py` (the `*_GEN` entries), which is the
+    # authoritative spelling; the `*_spkenc` halves are encoders, not backbones.
+    _TTS_ARCH_NAMES = frozenset(
+        {
+            "qwen3tts",
+            "pockettts",
+            "moshi",
+            "zonos3",
+            "kokoro",
+            "tiny-voca",
+            "soprano",
+            "lfm3",
+            "chatterbox",
+            "drama3",
+            "fish_s2",
+            "yue2",
+            "minimax_music3",
+            "voxcpm2",
+        }
+    )
+    is_tts_model = bool(not is_mmproj and arch_lower in _TTS_ARCH_NAMES)
 
     return {
         "path": str(path),
@@ -563,6 +599,14 @@ def _normalize(
         "is_encoder_model": is_encoder_model,
         "is_embedding_model": is_embedding_model,
         "is_reranker_model": is_reranker_model,
+        "is_tts_model": is_tts_model,
+        # A TTS mmproj can encode a reference clip only when it carries the reference
+        # codebook; without it the server still answers, but cloning with a transcript
+        # silently degrades to the speaker embedding. `None` when tensors were not
+        # scanned (fast path) — unknown is not "no".
+        "tts_reference_encoder": (
+            None if not tensor_stats.get("scanned") else bool(tensor_stats.get("tts_ref_encoder"))
+        ),
         "tensor_count": tensor_count,
         "metadata_count": kv_count,
         "metadata_parsed": metadata_parsed,

@@ -2420,7 +2420,9 @@ def test_start_instance_holds_operation_lock_during_launch(
     "overrides,message",
     [
         ({"ctx_size": 10**12}, "exceeds the maximum"),
-        ({"ctx_size": 8}, "below the minimum"),
+        # `ctx_size` 的下界是 0（0 = 交给 --fit 自动决定），所以"低于最小值"要
+        # 用负数来触发；旧用例写的是 8，那是下界还是 512 的时代。
+        ({"ctx_size": -1}, "below the minimum"),
         ({"top_k": -5}, "below the minimum"),
         ({"flash_attn": "banana"}, "must be one of"),
         ({"ctx_size": "not-a-number"}, "must be a number"),
@@ -4159,6 +4161,38 @@ def test_the_all_scope_never_silently_hides_the_wallpaper_in_a_conversation():
         "the marker must stop the correction from overwriting a later choice"
     )
     assert again["_default_migrations"] == fixed["_default_migrations"]
+
+
+def test_the_port_range_moves_off_8080_without_overwriting_a_chosen_range():
+    """8080 是开发环境里最常见的工具端口；上游已把自己的默认移到 9931。
+
+    迁移只认**原配那一对**（8080–8090）：只要用户动过其中一端，说明那是他的
+    范围，改写半对数会让区间悄悄变窄或变宽。
+    """
+    import config as backend_config
+
+    assert backend_config.DEFAULT_CONFIG["instance_port_start"] == 9931
+
+    shipped = {
+        **backend_config.DEFAULT_CONFIG,
+        "instance_port_start": 8080,
+        "instance_port_end": 8090,
+        "_default_migrations": [1, 2],
+    }
+    moved = backend_config._apply_one_time_default_updates(shipped)
+    assert (moved["instance_port_start"], moved["instance_port_end"]) == (9931, 10031)
+    assert 3 in moved["_default_migrations"]
+
+    # A user who kept the start but moved the end made a choice: leave it alone.
+    chosen = {**shipped, "instance_port_end": 8180}
+    kept = backend_config._apply_one_time_default_updates(chosen)
+    assert (kept["instance_port_start"], kept["instance_port_end"]) == (8080, 8180)
+
+    # Re-running does not overwrite a range set after the migration.
+    again = backend_config._apply_one_time_default_updates(
+        {**moved, "instance_port_start": 12000, "instance_port_end": 12100}
+    )
+    assert (again["instance_port_start"], again["instance_port_end"]) == (12000, 12100)
 
 
 def test_chat_sidebar_widths_are_ranged_or_zero():
