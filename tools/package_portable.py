@@ -280,6 +280,18 @@ def launcher_freshness_problem(launcher: Path, repo: Path | None = None) -> str 
     return None
 
 
+def builder_identity_scan_enabled() -> bool:
+    """GitHub-hosted runners have no maintainer identity to leak.
+
+    Their home directory (the standard CI runner account) and workspace path
+    are ephemeral public values, and the workspace name equals the public
+    repository/product name, which legitimately appears in LICENSE, README and
+    the launcher. Scanning those values only rejects valid release builds.
+    Local and self-hosted builders still fail closed.
+    """
+    return os.environ.get("RUNNER_ENVIRONMENT", "").strip().lower() != "github-hosted"
+
+
 def builder_identity_needles(repo: Path) -> dict[str, bytes]:
     """Builder-specific strings that must never appear inside shipped binaries."""
     home = Path.home()
@@ -460,6 +472,10 @@ def inspect_zip_contents(zip_path: Path, name: str) -> list[str]:
 
 
 def main() -> int:
+    # Non-ASCII staged paths (e.g. the Chinese usage file) must not crash the
+    # failure report on Windows consoles whose encoding is cp1252.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     # 版本一致性是打包的**前提**，不是事后检查：包名由 tauri.conf.json 决定，
     # 而 launcher 二进制由 Cargo.toml 决定。两者不一致时产出的是一个自相矛盾的
     # 分发包，所以在这里直接拒绝，而不是打出来再让用户发现。
@@ -572,7 +588,11 @@ def main() -> int:
 
     # 构建者身份字节扫描：兑现 docs/BUILDING.md / docs/RELEASE.md 的承诺，
     # 在**写出 zip 之前**对 staging 全量文件做字节扫描，命中即拒绝出包。
-    identity_hits = scan_builder_identity(STAGE, builder_identity_needles(REPO))
+    if builder_identity_scan_enabled():
+        identity_hits = scan_builder_identity(STAGE, builder_identity_needles(REPO))
+    else:
+        print("builder identity scan skipped on GitHub-hosted runner (ephemeral public paths)")
+        identity_hits = []
     if identity_hits:
         print("refusing to publish: staged files contain builder identity:")
         for item in identity_hits:

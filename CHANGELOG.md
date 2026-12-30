@@ -56,6 +56,13 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
   test-only helpers now `#[cfg(test)]`, an unneeded return, a manual char
   comparison and `%` → `is_multiple_of`). Behaviour is unchanged;
   `cargo clippy --all-targets -- -D warnings` and `cargo test --lib` pass.
+* **Release packaging works on GitHub-hosted runners again.** The builder
+  identity scan flagged the hosted runner's own public values: the workspace
+  name equals the product name (present in LICENSE, README and the launcher)
+  and third-party `.pyd` files embed the `runneradmin` home path. The scan now
+  skips only when `RUNNER_ENVIRONMENT=github-hosted`; local and self-hosted
+  builds still fail closed. Non-ASCII failure text no longer crashes a cp1252
+  console while reporting a hit.
 
 ### Documentation
 

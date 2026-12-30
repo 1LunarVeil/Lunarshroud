@@ -43,6 +43,9 @@ uses this whitelist and re-reads the finished zip, because a copy-step promise i
   reproducible; the packaged backend must not be older than the backend source it is meant to ship.
 - `tools/package_portable.py` scans every staged file for builder identity (user home path,
   workspace path and workspace name) in bytes before writing the zip and refuses to publish on a hit.
+  The scan is skipped on GitHub-hosted runners, whose home paths and workspace name are ephemeral
+  public values (and whose repository name equals the product name); local and self-hosted builds
+  still fail closed.
 
 ## Known limits
 

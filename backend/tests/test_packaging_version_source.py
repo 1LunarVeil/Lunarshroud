@@ -351,6 +351,33 @@ def test_builder_identity_scan_blocks_injected_home_path(tmp_path):
     assert "return 8" in source[gate_idx : gate_idx + 400]
 
 
+def test_github_hosted_runner_skips_builder_identity_scan(monkeypatch):
+    """Hosted-runner paths are public; scanning them only rejects real releases.
+
+    Regression: the v2.3.1 release CI failed because the workspace name equals
+    the product name (LICENSE/README/launcher) and pydantic-core/watchfiles
+    embed the runneradmin home. Local and self-hosted builders stay fail-closed.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("packager_id_ci", PACKAGER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
+    assert module.builder_identity_scan_enabled() is True
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "self-hosted")
+    assert module.builder_identity_scan_enabled() is True
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    assert module.builder_identity_scan_enabled() is False
+
+    source = PACKAGER.read_text(encoding="utf-8")
+    assert "if builder_identity_scan_enabled():" in source
+    gate_idx = source.index("if identity_hits:")
+    assert "return 8" in source[gate_idx : gate_idx + 500]
+    assert 'sys.stdout.reconfigure(errors="backslashreplace")' in source
+
+
 def test_workflows_run_ui_lint_smoke_and_real_packaging_contracts():
     ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     release = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
