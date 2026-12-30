@@ -57,6 +57,13 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
   comparison and `%` → `is_multiple_of`). Behaviour is unchanged;
   `cargo clippy --all-targets -- -D warnings` and `cargo test --lib` pass.
 
+### Documentation
+
+* **Both READMEs are now product introductions.** They lead with positioning,
+  grouped capabilities, quick start, security and privacy, a documentation map
+  and known limits; release history and decision logs stay in CHANGELOG and the
+  detailed guides.
+
 ### Fixed — third-party audit round: context fit, gateway tools, defaults, lifecycle, backup and gates
 
 * **Over-window prompts are cut safely.** The fitter now protects the newest user
