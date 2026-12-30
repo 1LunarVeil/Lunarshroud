@@ -75,20 +75,58 @@ def read_text(path: Path) -> str:
         return ""
 
 
+def tail_lines(path: Path, limit: int = 30) -> list[str]:
+    return read_text(path).splitlines()[-limit:]
+
+
+def collect_logs(profile: Path | None, package_root: Path | None) -> dict[str, list[str]]:
+    """Collect launcher/backend logs from both the profile and package root."""
+    launcher_parts: list[str] = []
+    child_parts: list[str] = []
+    if profile is not None:
+        for log_path in profile.rglob("launcher.log"):
+            launcher_parts.append(read_text(log_path))
+        for log_path in profile.rglob("backend-child.log"):
+            child_parts.append(read_text(log_path))
+    if package_root is not None:
+        for log_path in (package_root / "logs" / "launcher.log", package_root / "launcher.log"):
+            if log_path.is_file():
+                launcher_parts.append(read_text(log_path))
+        child_path = package_root / "backend" / "backend-child.log"
+        if child_path.is_file():
+            child_parts.append(read_text(child_path))
+    launcher_text = "\n".join(part for part in launcher_parts if part)
+    child_text = "\n".join(part for part in child_parts if part)
+    return {
+        "launcher_boot": tail_lines(package_root / "launcher-boot.log") if package_root else [],
+        "launcher": launcher_text.splitlines()[-30:],
+        "backend_child": child_text.splitlines()[-30:],
+        "backend": tail_lines(package_root / "data" / "logs" / "backend.log") if package_root else [],
+    }
+
+
 def wait_for_backend_ready(
     proc: subprocess.Popen[bytes],
     profile: Path,
+    package_root: Path,
     timeout: float,
 ) -> tuple[int, int, Path, str]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(f"launcher exited early with code {proc.returncode}")
-        for log_path in profile.rglob("launcher.log"):
+        candidates = list(profile.rglob("launcher.log"))
+        fallback = package_root / "logs" / "launcher.log"
+        if fallback.is_file():
+            candidates.append(fallback)
+        for log_path in candidates:
             text = read_text(log_path)
             match = re.search(r"backend ready pid=(\d+) port=(\d+)", text)
             if match:
                 return int(match.group(1)), int(match.group(2)), log_path, text
+            for line in reversed(text.splitlines()):
+                if "error: backend start failed:" in line or "error: backend not ready within" in line:
+                    raise RuntimeError(f"launcher reported startup error: {line}")
         time.sleep(0.2)
     raise RuntimeError(f"launcher.log did not report backend ready within {timeout}s")
 
@@ -193,6 +231,8 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
     backend_pid: int | None = None
     port: int | None = None
     close_method = ""
+    package_root: Path | None = None
+    profile: Path | None = None
     try:
         summary["zip"] = {
             "path": str(zip_path),
@@ -233,9 +273,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         )
         started = time.monotonic()
         proc = subprocess.Popen([str(launcher)], cwd=str(package_root), env=env)
-        backend_pid, port, launcher_log, launcher_log_text = wait_for_backend_ready(
-            proc, profile, args.timeout
-        )
+        backend_pid, port, _, _ = wait_for_backend_ready(proc, profile, package_root, args.timeout)
         summary["startup"] = {
             "launcher_pid": proc.pid,
             "backend_pid": backend_pid,
@@ -271,14 +309,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             if "visible_after=true" in boot_text:
                 break
             time.sleep(0.2)
-        summary["logs"] = {
-            "launcher_boot": boot_text.splitlines()[-20:],
-            "launcher": launcher_log_text.splitlines()[-20:],
-            "backend_child": read_text(package_root / "backend" / "backend-child.log")
-            .splitlines()[-20:],
-            "backend": read_text(package_root / "data" / "logs" / "backend.log")
-            .splitlines()[-20:],
-        }
+        summary["logs"] = collect_logs(profile, package_root)
         if "setup: main window created" not in boot_text or "visible_after=true" not in boot_text:
             raise RuntimeError("launcher-boot.log does not prove a visible main window")
         data_dir = package_root / "data"
@@ -327,6 +358,10 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         return summary
     except Exception as error:  # noqa: BLE001 - summary must include the failure
         summary["errors"].append(f"{type(error).__name__}: {error}")
+        if package_root is not None:
+            # Startup failures used to report only "did not become ready"; the
+            # launcher/backend logs are what actually say why (CI diagnostics).
+            summary["logs"] = collect_logs(profile, package_root)
         summary["close"] = {"method": close_method or "none"}
         return summary
     finally:
@@ -366,7 +401,7 @@ def main() -> int:
         "--output",
         help="directory for summary/logs (default: a temporary directory that is removed)",
     )
-    parser.add_argument("--timeout", type=float, default=60.0)
+    parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--close-timeout", type=float, default=20.0)
     args = parser.parse_args()
     summary = run_smoke(args)

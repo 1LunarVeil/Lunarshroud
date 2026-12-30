@@ -63,6 +63,12 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
   skips only when `RUNNER_ENVIRONMENT=github-hosted`; local and self-hosted
   builds still fail closed. Non-ASCII failure text no longer crashes a cp1252
   console while reporting a hit.
+* **Slow cold starts no longer break the portable smoke.** The launcher now
+  waits 90s (was 30s) for a fresh backend to become ready, and writes startup
+  failures/timeouts to `launcher.log` before showing the error dialog.
+  `verify_portable_smoke.py` waits up to 120s and includes the launcher and
+  backend logs in its failure summary (and reports a launcher startup error as
+  soon as it appears). The rebuilt portable zip passes the smoke test locally.
 
 ### Documentation
 

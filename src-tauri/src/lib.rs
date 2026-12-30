@@ -27,7 +27,11 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-const BACKEND_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+// Cold-start readiness: a fresh Windows host (CI runner or first run after an
+// extraction) may spend a while on antivirus scanning the onedir runtime. The
+// old 30s ceiling turned that into a blocking error dialog; 90s still bounds a
+// genuinely broken backend while giving slow hosts room to finish starting.
+const BACKEND_READINESS_TIMEOUT: Duration = Duration::from_secs(90);
 /// 就绪响应的读取上限。正常响应只有几百字节；上限只用于挡住占端口的本地
 /// 进程用超大响应体拖垮外壳。
 const MAX_READINESS_BODY_BYTES: u64 = 8 * 1024;
@@ -518,6 +522,7 @@ pub fn run() {
     let (mut child, _backend_dir) = match start_backend(&session_id, &session_token) {
         Ok(result) => result,
         Err(e) => {
+            append_launcher_log(&format!("error: backend start failed: {e}"));
             // 启动失败时弹窗提示
             let msg = format!(
                 "后端启动失败：{}\n\n请确保 backend.exe 或 Python 环境可用。",
@@ -565,6 +570,10 @@ pub fn run() {
                 port
             ),
         };
+        append_launcher_log(&format!(
+            "error: backend not ready within {}s (exit={exit_status:?})",
+            BACKEND_READINESS_TIMEOUT.as_secs()
+        ));
         show_error_box("LunarShroud 启动错误", &msg);
         std::process::exit(1);
     }

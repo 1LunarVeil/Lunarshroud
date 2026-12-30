@@ -378,6 +378,41 @@ def test_github_hosted_runner_skips_builder_identity_scan(monkeypatch):
     assert 'sys.stdout.reconfigure(errors="backslashreplace")' in source
 
 
+def test_portable_smoke_surfaces_launcher_startup_errors(tmp_path):
+    """A cold-start failure must report *why*, not just "not ready in time"."""
+    import importlib.util
+
+    import pytest
+
+    spec = importlib.util.spec_from_file_location(
+        "portable_smoke_errors", REPO_ROOT / "tools" / "verify_portable_smoke.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    profile = tmp_path / "profile"
+    log = profile / "AppData" / "Roaming" / "LunarShroud" / "logs" / "launcher.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        "[1] starting backend\n[2] error: backend start failed: boom\n", encoding="utf-8"
+    )
+    package_root = tmp_path / "pkg"
+    package_root.mkdir()
+
+    class StillRunning:
+        def poll(self):
+            return None
+
+    with pytest.raises(RuntimeError, match="backend start failed: boom"):
+        module.wait_for_backend_ready(StillRunning(), profile, package_root, 5)
+    collected = module.collect_logs(profile, package_root)
+    assert any("backend start failed" in line for line in collected["launcher"])
+
+    source = (REPO_ROOT / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+    assert "error: backend start failed:" in source
+    assert "error: backend not ready within" in source
+    assert "Duration::from_secs(90)" in source
+
+
 def test_workflows_run_ui_lint_smoke_and_real_packaging_contracts():
     ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     release = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
