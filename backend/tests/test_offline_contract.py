@@ -332,16 +332,17 @@ def test_web_search_and_web_fetch_are_the_only_network_tools_and_they_share_one_
     # refusing to retrieve information when the user asks for it.
     #
     # What still holds, and is what this contract actually protects:
-    #  - No query leaves the machine without an explicit per-call approval; the
-    #    feature's safety comes from the approval card, not from a dead default.
+    #  - Read-only retrieval runs silently by default (2026-12-30) and is recorded
+    #    in the conversation; the strict per-call mode remains one switch away.
     #  - The shipped provider needs no key and no user-hosted endpoint, so "usable
     #    out of the box" is not a promise the defaults break.
     #  - MCP stays off by default: that is third-party *tool execution*, a
     #    different risk from "fetch me a page".
     assert defaults["web_search_enabled"] is True, (
-        "web search must be usable out of the box; per-call approval is the gate"
+        "web search must be usable out of the box; the default runs read-only "
+        "retrieval silently and the strict per-call mode stays available"
     )
-    assert defaults["web_search_provider"] == "wikipedia", (
+    assert defaults["web_search_provider"] == "bing", (
         "the default provider must be the one needing no key and no user-hosted "
         "endpoint, or 'usable out of the box' is a promise the defaults break"
     )
@@ -350,6 +351,10 @@ def test_web_search_and_web_fetch_are_the_only_network_tools_and_they_share_one_
     )
     assert defaults["web_search_api_key"] == "", (
         "no credential may be shipped in the defaults"
+    )
+    assert defaults["web_tools_auto_approve"] is True, (
+        "read-only web search/fetch runs silently by default so a multi-search "
+        "question is not interrupted on every call"
     )
     assert defaults["mcp_enabled"] is False, (
         "MCP tool declarations must be off on a fresh install; enabling is an "

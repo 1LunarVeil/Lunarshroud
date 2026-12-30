@@ -1,24 +1,42 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { BookOpen, Cpu, Sliders, Sparkles, Wrench } from 'lucide-react';
-import { chatsApi, knowledgeApi, skillsApi } from '@/lib/api';
-import { pickPath } from '@/lib/api/client';
-import type { Conversation, Instance } from '@/lib/api/types';
+import { BookOpen, Cpu, Sliders, Sparkles, Star } from 'lucide-react';
+import { chatPresetsApi, chatsApi, knowledgeApi } from '@/lib/api';
+import type { Conversation, Instance, ModelEntry, Preset } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { Field, Input } from '@/components/ui/Input';
-import { resolveChatSettings, type ResolvedChatSettings, type ThinkingMode } from '@/features/chat/settings';
+import {
+  CHAT_PARAM_DEFAULTS,
+  resolveChatSettings,
+  type ResolvedChatSettings,
+} from '@/features/chat/settings';
 import { KnowledgeMultiSelect } from '@/features/chat/KnowledgeMultiSelect';
-import { useUiStore } from '@/lib/stores/ui';
+import { libraryModelKey, sameModelPath } from '@/features/chat/agentRunTarget';
+import {
+  applyPresetToDraftParams,
+  formatPresetIssues,
+  presetMatchesDraft,
+  presetParamsFromDraft,
+  validatePresetParams,
+  PRESET_PARAM_FIELDS,
+  PRESET_THINKING_OPTIONS,
+} from '@/features/chat/presetParams';
+import { ParamNumberRow } from '@/features/chat/ParamNumberRow';
+import { CHAT_PRESETS_QUERY_KEY, PresetManager } from '@/features/chat/PresetManager';
 
 /**
- * The chat inspector: how **this conversation** generates, and what it may use.
+ * The chat inspector: how **this conversation** generates.
  *
- * 1.0 had this panel; 2.0 lost it while keeping every part of the mechanism —
- * the store's `inspectorOpen`/`inspectorWidth`, the CSS tokens, and all the i18n
- * copy. Restoring the panel is therefore wiring, not new design.
+ * 2.3.1 removed the old two-view split. The "Integrations" half (tool root,
+ * skills, web-search switch) duplicated controls that now live in the composer
+ * pills — the one place tools are chosen — and the next major release replaces
+ * the tool/integration model wholesale. Keeping a second, half-wired control
+ * surface in the inspector promised a "configuration" that the product no
+ * longer had. The only capability left here is the per-conversation "use
+ * memory" switch, which has no composer pill.
  *
  * Two rules are load-bearing:
  *
@@ -34,84 +52,205 @@ export function ChatInspector({
   conversation,
   instances,
   activeInstanceId,
-  toolRoot,
   onClose,
   onSaved,
   width = 0,
-  webSearchAvailable = false,
+  libraryModels = [],
+  onLoadOtherModel,
+  modelSwitchBlocked = false,
 }: {
   conversation: Conversation | null;
   instances: Instance[];
   activeInstanceId: string | null;
-  toolRoot: string | null;
   onClose: () => void;
   /** Pixels; 0 means "use the CSS default". */
   width?: number;
   onSaved: (settings: ResolvedChatSettings) => void;
   /**
-   * 联网搜索可用性由**后端**判定（`/api/system/config` 的
-   * `web_search_available`，来自 `core.web_fetch.gate_reason()`）。
-   * 不传时为 false：不可用的控件不渲染，与 composer 图标同一份真相。
+   * Chat models that are not running, offered for an on-demand binding. The
+   * parent owns the scan so this panel and the conversation's model switcher
+   * list the same library.
    */
-  webSearchAvailable?: boolean;
+  libraryModels?: ModelEntry[];
+  /** Opens the parameter page, where a stopped model is launched. */
+  onLoadOtherModel?: () => void;
+  /** A live run is using the current binding; a switch waits for the next turn. */
+  modelSwitchBlocked?: boolean;
 }) {
   const resolved = useMemo(() => resolveChatSettings(conversation), [conversation]);
   const [draft, setDraft] = useState(() => ({ ...resolved }));
   const [saving, setSaving] = useState(false);
-  /*
-    Which half of the inspector is showing. Persisted in the UI store, so the
-    choice survives a reload — that is what makes it a preference rather than a
-    transient tab. The store value had no reader before this.
-  */
-  const view_ = useUiStore((state) => state.chatRightView);
-  const setChatRightView = useUiStore((state) => state.setChatRightView);
+  const [managerOpen, setManagerOpen] = useState(false);
+  const queryClient = useQueryClient();
+  /**
+   * Fields the user has edited in the current draft.
+   *
+   * A conversation refresh with the **same id** (a pill write, a knowledge
+   * binding, a model PATCH) must not wipe unsaved edits, but fields the user has
+   * not touched still need to follow the server (the memory checkbox, for
+   * example). Only a different conversation (or a successful save) re-seeds the
+   * whole draft; otherwise untouched fields merge from `resolved`.
+   */
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
+  const draftConversationIdRef = useRef<string | null>(null);
+  const touch = (field: string) => {
+    dirtyFieldsRef.current.add(field);
+  };
 
-  // Re-seed when the conversation changes; keeping the old draft would apply one
-  // conversation's prompt to another.
+  // Full re-seed when the conversation changes — keeping the old draft would
+  // apply one conversation's prompt to another. Same conversation: merge only the
+  // fields the user has not edited, so an unrelated server refresh cannot drop a
+  // half-typed system prompt (audit D4-4 / P2-22).
   useEffect(() => {
-    setDraft({ ...resolved });
-  }, [resolved]);
+    const id = conversation?.id ?? null;
+    if (draftConversationIdRef.current !== id) {
+      draftConversationIdRef.current = id;
+      dirtyFieldsRef.current.clear();
+      setDraft({ ...resolved });
+      return;
+    }
+    if (!conversation) return;
+    setDraft((current) => {
+      const dirty = dirtyFieldsRef.current;
+      const params: Record<string, unknown> = { ...resolved.params };
+      for (const field of dirty) {
+        if (!field.startsWith('params.')) continue;
+        const key = field.slice('params.'.length);
+        if (key in current.params) params[key] = current.params[key];
+        else delete params[key];
+      }
+      return {
+        ...current,
+        instanceId: dirty.has('instanceId') ? current.instanceId : resolved.instanceId,
+        model: dirty.has('model') ? current.model : resolved.model,
+        modelKey: dirty.has('modelKey') ? current.modelKey : resolved.modelKey,
+        projectId: resolved.projectId,
+        knowledgeBaseIds: dirty.has('knowledgeBaseIds')
+          ? current.knowledgeBaseIds
+          : resolved.knowledgeBaseIds,
+        systemPrompt: dirty.has('systemPrompt') ? current.systemPrompt : resolved.systemPrompt,
+        thinking: dirty.has('thinking') ? current.thinking : resolved.thinking,
+        params,
+      };
+    });
+  }, [conversation, resolved]);
 
   const knowledge = useQuery({ queryKey: ['knowledge'], queryFn: knowledgeApi.list, staleTime: 30_000 });
   const bases = knowledge.data?.bases ?? [];
-  const skillsQuery = useQuery({ queryKey: ['skills'], queryFn: () => skillsApi.list(), staleTime: 30_000 });
-  const skills = skillsQuery.data?.skills ?? [];
-  const patchParams = (changes: Record<string, unknown>) =>
+  const presetsQuery = useQuery({
+    queryKey: CHAT_PRESETS_QUERY_KEY,
+    queryFn: chatPresetsApi.list,
+    staleTime: 30_000,
+  });
+  const presets = useMemo(() => presetsQuery.data?.presets ?? [], [presetsQuery.data]);
+  const defaultPresetId = presetsQuery.data?.default_preset_id ?? null;
+
+  const patchParams = (changes: Record<string, unknown>) => {
+    for (const key of Object.keys(changes)) touch(`params.${key}`);
     setDraft((current) => ({ ...current, params: { ...current.params, ...changes } }));
+  };
+
+  const draftPresetParams = useMemo(
+    () => presetParamsFromDraft(draft.params, draft.thinking),
+    [draft.params, draft.thinking],
+  );
+  const draftIssues = useMemo(() => validatePresetParams(draftPresetParams), [draftPresetParams]);
+  const matchedPresetId = useMemo(
+    () => presets.find((preset) => presetMatchesDraft(preset, draft))?.id ?? '',
+    [presets, draft],
+  );
+
+  const applyPresetToDraft = (preset: Preset) => {
+    touch('systemPrompt');
+    touch('thinking');
+    for (const field of PRESET_PARAM_FIELDS) touch(`params.${field.key}`);
+    touch('params.seed');
+    setDraft((current) => ({
+      ...current,
+      systemPrompt: preset.system,
+      thinking: preset.params.thinking,
+      params: applyPresetToDraftParams(current.params, preset),
+    }));
+  };
+
+  const choosePreset = (id: string) => {
+    const preset = presets.find((item) => item.id === id);
+    if (!preset) return;
+    applyPresetToDraft(preset);
+    toast.success(translate('chat.presetAppliedDraft'));
+  };
+
+  const draftInstance = draft.instanceId
+    ? instances.find((instance) => instance.id === draft.instanceId)
+    : undefined;
+  const libraryMatch = draft.model
+    ? libraryModels.find((entry) => sameModelPath(entry.path, draft.model))
+    : undefined;
+  const draftModelSelectValue = draft.instanceId
+    ? draft.instanceId
+    : draft.model
+      ? `model:${draft.model}`
+      : (activeInstanceId ?? '');
+  const draftModelSource = !draft.model
+    ? draftInstance
+      ? translate('chat.modelSourceRunning', {
+          name: draftInstance.name || draftInstance.model_path,
+        })
+      : translate('chat.modelSourceUnbound')
+    : draftInstance?.status === 'running'
+      ? translate('chat.modelSourceRunning', {
+          name: draftInstance.name || draftInstance.model_path,
+        })
+      : draftInstance?.status === 'starting'
+        ? translate('chat.modelSourceStarting', {
+            name: draftInstance.name || draftInstance.model_path,
+          })
+        : translate('chat.modelSourceOnDemand');
+
+  const persistConversation = async (): Promise<ResolvedChatSettings> => {
+    if (!conversation) throw new Error('no conversation');
+    const params: Record<string, unknown> = { ...draft.params, thinking: draft.thinking };
+    if (draft.systemPrompt.trim()) params.system = draft.systemPrompt;
+    else delete params.system;
+
+    // The instance picker and the model binding move together. A selected
+    // running instance always supplies its own path/key (never a stale binding
+    // left from a previous pick); choosing "no instance" keeps the
+    // conversation's bound model so residency can still load it on demand.
+    const selectedInstance = draft.instanceId
+      ? instances.find((instance) => instance.id === draft.instanceId)
+      : undefined;
+    const model = selectedInstance ? selectedInstance.model_path || null : draft.model;
+    const modelKey = selectedInstance ? selectedInstance.model_key ?? null : draft.modelKey;
+    const next: ResolvedChatSettings = { ...draft, model, modelKey };
+
+    await chatsApi.update(conversation.id, {
+      instance_id: draft.instanceId,
+      model,
+      model_key: modelKey,
+      /*
+        The array is the only binding field on the wire. The backend mirrors
+        `knowledge_base_id = ids[0]` itself (both columns are written from one
+        body), so sending the scalar as well would be a second opinion about the
+        primary — the one thing the server cannot arbitrate. `setKnowledgeBases`
+        in ChatPage follows the same rule.
+      */
+      knowledge_base_ids: draft.knowledgeBaseIds,
+      params,
+    });
+    return next;
+  };
 
   const save = async () => {
     if (!conversation) return;
+    if (draftIssues.length) {
+      toast.error(formatPresetIssues(draftIssues));
+      return;
+    }
     setSaving(true);
     try {
-      const params: Record<string, unknown> = { ...draft.params, thinking: draft.thinking };
-      if (draft.systemPrompt.trim()) params.system = draft.systemPrompt;
-      else delete params.system;
-
-      // The instance picker and the model binding move together. A selected
-      // running instance always supplies its own path/key (never a stale binding
-      // left from a previous pick); choosing "no instance" keeps the
-      // conversation's bound model so residency can still load it on demand.
-      const selectedInstance = draft.instanceId
-        ? instances.find((instance) => instance.id === draft.instanceId)
-        : undefined;
-      const model = selectedInstance ? selectedInstance.model_path || null : draft.model;
-      const modelKey = selectedInstance ? selectedInstance.model_key ?? null : draft.modelKey;
-      const next: ResolvedChatSettings = { ...draft, model, modelKey };
-
-      await chatsApi.update(conversation.id, {
-        instance_id: draft.instanceId,
-        model,
-        model_key: modelKey,
-        /*
-          The array is the only binding field on the wire. The backend mirrors
-          `knowledge_base_id = ids[0]` itself (both columns are written from one
-          body), so sending the scalar as well would be a second opinion about the
-          primary — the one thing the server cannot arbitrate. `setKnowledgeBases`
-          in ChatPage follows the same rule.
-        */
-        knowledge_base_ids: draft.knowledgeBaseIds,
-        params,
-      });
+      const next = await persistConversation();
+      dirtyFieldsRef.current.clear();
       onSaved(next);
       toast.success(translate('chat.settingsSaved'));
     } catch (error) {
@@ -121,15 +260,37 @@ export function ChatInspector({
     }
   };
 
-  const chooseRoot = async () => {
+  /**
+   * Save this conversation, then make the same system prompt + generation
+   * params the defaults for every **new** conversation.
+   *
+   * The two writes are sequential on purpose: if the conversation PATCH fails we
+   * must not silently change what future chats inherit, and if the defaults PUT
+   * fails the user still sees that the conversation itself was saved. Existing
+   * conversations keep their own params — only new ones read these defaults.
+   */
+  const saveAsDefault = async () => {
     if (!conversation) return;
-    const picked = await pickPath('dir', { current: toolRoot ?? undefined });
-    if (!picked) return;
+    if (draftIssues.length) {
+      toast.error(formatPresetIssues(draftIssues));
+      return;
+    }
+    setSaving(true);
     try {
-      await chatsApi.update(conversation.id, { tool_root: picked });
-      onSaved({ ...draft });
+      const next = await persistConversation();
+      dirtyFieldsRef.current.clear();
+      onSaved(next);
+      const state = await chatPresetsApi.saveDefaults({
+        system: draft.systemPrompt,
+        params: presetParamsFromDraft(draft.params, draft.thinking),
+      });
+      queryClient.setQueryData(CHAT_PRESETS_QUERY_KEY, state);
+      void queryClient.invalidateQueries({ queryKey: CHAT_PRESETS_QUERY_KEY });
+      toast.success(translate('chat.presetSavedAsDefault'));
     } catch (error) {
       toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -156,132 +317,182 @@ export function ChatInspector({
         </Button>
       </header>
 
-      {/*
-        The two-view split is 1.0's: *Configuration* is what shapes the reply
-        (instance, knowledge base, system prompt, sampling); *Integrations* is
-        what the model may reach (tool root, agent mode, skills, memory, web
-        search). `chatRightView` and its whole i18n vocabulary
-        (`chat.inspectorViews` / `chat.viewConfig` / `chat.viewIntegrations`)
-        already existed in the store and both dictionaries — nothing read them, so
-        the persisted preference did nothing.
-      */}
-      {conversation ? (
-        <div
-          role="tablist"
-          aria-label={translate('chat.inspectorViews')}
-          data-testid="inspector-view-tabs"
-          className="flex gap-1 border-b border-[var(--border)] px-3 py-1.5"
-        >
-          {(
-            [
-              ['config', 'chat.viewConfig'],
-              ['integrations', 'chat.viewIntegrations'],
-            ] as const
-          ).map(([view, labelKey]) => (
-            <button
-              key={view}
-              type="button"
-              role="tab"
-              aria-selected={view === view_}
-              data-testid={`inspector-view-${view}`}
-              onClick={() => setChatRightView(view)}
-              className={cn(
-                'h-7 flex-1 rounded-[var(--radius-sm)] px-2 text-[length:var(--text-2xs)]',
-                view_ === view
-                  ? 'bg-[var(--selected)] font-medium text-[var(--text)]'
-                  : 'text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text)]',
-              )}
-            >
-              {translate(labelKey)}
-            </button>
-          ))}
-        </div>
-      ) : null}
-
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
         {!conversation ? (
           <p className="text-[length:var(--text-xs)] text-[var(--text-tertiary)]">
             {translate('chat.inspectorHint')}
           </p>
-        ) : view_ === 'integrations' ? (
-          <IntegrationsView
-            draft={draft}
-            patchParams={patchParams}
-            toolRoot={toolRoot}
-            chooseRoot={chooseRoot}
-            skills={skills}
-            webSearchAvailable={webSearchAvailable}
-          />
         ) : (
           <div className="flex flex-col gap-4" data-testid="inspector-config-view">
-            <Field label={<IconLabel icon={<Cpu size={12} />} text={translate('chat.contextSection')} />}>
-              <select
-                aria-label={translate('chat.contextSection')}
-                value={draft.instanceId ?? (draft.model ? '' : activeInstanceId) ?? ''}
-                onChange={(event) => {
-                  const instanceId = event.target.value || null;
-                  if (!instanceId) {
-                    // Keep the conversation's existing binding; only detach the
-                    // instance selection.
-                    setDraft({
-                      ...draft,
-                      instanceId: null,
-                      model: resolved.model,
-                      modelKey: resolved.modelKey,
-                    });
-                    return;
-                  }
-                  const selected = instances.find((instance) => instance.id === instanceId);
-                  setDraft({
-                    ...draft,
-                    instanceId,
-                    model: selected ? selected.model_path || null : draft.model,
-                    modelKey: selected ? selected.model_key ?? null : draft.modelKey,
-                  });
-                }}
-                className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-xs)]"
-              >
-                <option value="">{translate('chat.noInstance')}</option>
-                {instances.map((instance) => (
-                  <option key={instance.id} value={instance.id}>
-                    {instance.name || instance.model_path}
-                  </option>
-                ))}
-              </select>
-            </Field>
-
-            <div
-              data-testid="inspector-model-binding"
-              className="rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-sunken)] px-2.5 py-2"
-            >
+            <section className="flex flex-col gap-1.5" aria-labelledby="inspector-section-preset">
+              <SectionTitle id="inspector-section-preset" icon={<Star size={12} />}>
+                {translate('inspector.sectionPreset')}
+              </SectionTitle>
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label={translate('chat.presetLabel')}
+                  data-testid="inspector-preset-select"
+                  value={matchedPresetId}
+                  onChange={(event) => choosePreset(event.target.value)}
+                  className="h-[var(--control-h)] min-w-0 flex-1 rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-xs)]"
+                >
+                  <option value="">{translate('chat.presetNone')}</option>
+                  {presets.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.name}
+                      {preset.id === defaultPresetId
+                        ? ` · ${translate('chat.presetDefaultBadge')}`
+                        : ''}
+                    </option>
+                  ))}
+                </select>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="inspector-preset-manage"
+                  onClick={() => setManagerOpen(true)}
+                >
+                  {translate('chat.presetManage')}
+                </Button>
+              </div>
               <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                {translate('chat.modelBindingLabel')}
+                {translate('chat.presetDraftHint')}
               </p>
-              <p
-                data-testid="inspector-model-binding-value"
-                title={draft.model ?? undefined}
-                className="mt-0.5 break-all font-mono text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
+            </section>
+
+            <section className="flex flex-col gap-2" aria-labelledby="inspector-section-model">
+              <SectionTitle id="inspector-section-model" icon={<Cpu size={12} />}>
+                {translate('inspector.sectionModel')}
+              </SectionTitle>
+              <Field label={translate('chat.contextSection')}>
+                <select
+                  aria-label={translate('chat.contextSection')}
+                  data-testid="inspector-model-select"
+                  value={draftModelSelectValue}
+                  disabled={modelSwitchBlocked}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    touch('instanceId');
+                    touch('model');
+                    touch('modelKey');
+                    if (value.startsWith('model:')) {
+                      const path = value.slice('model:'.length);
+                      const entry = libraryModels.find((model) => sameModelPath(model.path, path));
+                      setDraft((current) => ({
+                        ...current,
+                        instanceId: null,
+                        model: entry?.path ?? path,
+                        modelKey: libraryModelKey(
+                          entry?.path ?? path,
+                          entry?.manifest?.model_key,
+                        ),
+                      }));
+                      return;
+                    }
+                    const instanceId = value || null;
+                    if (!instanceId) {
+                      // Keep the conversation's existing binding; only detach the
+                      // instance selection.
+                      setDraft((current) => ({
+                        ...current,
+                        instanceId: null,
+                        model: resolved.model,
+                        modelKey: resolved.modelKey,
+                      }));
+                      return;
+                    }
+                    const selected = instances.find((instance) => instance.id === instanceId);
+                    setDraft((current) => ({
+                      ...current,
+                      instanceId,
+                      model: selected ? selected.model_path || null : current.model,
+                      modelKey: selected ? selected.model_key ?? null : current.modelKey,
+                    }));
+                  }}
+                  className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-xs)]"
+                >
+                  <option value="">{translate('chat.noInstance')}</option>
+                  {instances.map((instance) => (
+                    <option key={instance.id} value={instance.id}>
+                      {instance.name || instance.model_path}
+                    </option>
+                  ))}
+                  {libraryModels.length || (draft.model && !draft.instanceId) ? (
+                    <optgroup label={translate('chat.modelGroupLibrary')}>
+                      {draft.model && !draft.instanceId && !libraryMatch ? (
+                        <option value={`model:${draft.model}`}>
+                          {`${draft.model.split(/[\\/]/).pop() || draft.model} · ${translate('chat.modelLibrarySuffix')}`}
+                        </option>
+                      ) : null}
+                      {libraryModels.map((entry) => (
+                        <option key={entry.path} value={`model:${entry.path}`}>
+                          {`${entry.filename} · ${translate('chat.modelLibrarySuffix')}`}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                </select>
+              </Field>
+
+              <div
+                data-testid="inspector-model-binding"
+                className="rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-sunken)] px-2.5 py-2"
               >
-                {draft.model || translate('chat.modelBindingNone')}
-              </p>
-              {draft.modelKey ? (
-                <p className="mt-0.5 break-all text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-                  {translate('chat.modelBindingKey', { key: draft.modelKey })}
+                <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                  {translate('chat.modelBindingLabel')}
                 </p>
-              ) : null}
-              {draft.model && !instances.some((instance) => instance.id === draft.instanceId) ? (
                 <p
-                  data-testid="inspector-model-binding-residency"
+                  data-testid="inspector-model-binding-value"
+                  title={draft.model ?? undefined}
+                  className="mt-0.5 break-all font-mono text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
+                >
+                  {draft.model || translate('chat.modelBindingNone')}
+                </p>
+                {draft.modelKey ? (
+                  <p className="mt-0.5 break-all text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                    {translate('chat.modelBindingKey', { key: draft.modelKey })}
+                  </p>
+                ) : null}
+                <p
+                  data-testid="inspector-model-binding-source"
                   className="mt-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
                 >
-                  {translate('chat.modelBindingResidencyHint')}
+                  {draftModelSource}
                 </p>
-              ) : null}
-            </div>
+                {modelSwitchBlocked ? (
+                  <p
+                    data-testid="inspector-model-switch-blocked"
+                    className="mt-1 text-[length:var(--text-2xs)] text-[var(--warning)]"
+                  >
+                    {translate('chat.modelSwitchBlocked')}
+                  </p>
+                ) : null}
+                {draft.model && !instances.some((instance) => instance.id === draft.instanceId) ? (
+                  <p
+                    data-testid="inspector-model-binding-residency"
+                    className="mt-1 text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+                  >
+                    {translate('chat.modelBindingResidencyHint')}
+                  </p>
+                ) : null}
+                {onLoadOtherModel ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="mt-1 px-0"
+                    data-testid="inspector-load-other-model"
+                    onClick={onLoadOtherModel}
+                  >
+                    {translate('chat.loadOtherModel')}
+                  </Button>
+                ) : null}
+              </div>
+            </section>
 
-            {/* 多引擎通道 2026-12-07 移除：会话的模型来源只有正在运行的实例。 */}
-
-            <Field label={<IconLabel icon={<BookOpen size={12} />} text={translate('nav.knowledge')} />}>
+            <section className="flex flex-col gap-2" aria-labelledby="inspector-section-knowledge">
+              <SectionTitle id="inspector-section-knowledge" icon={<BookOpen size={12} />}>
+                {translate('inspector.sectionKnowledge')}
+              </SectionTitle>
               {/*
                 The SAME component the composer pill renders. The old control was a
                 `<select>`, which could only ever express one base — the column's
@@ -294,42 +505,49 @@ export function ChatInspector({
                 <KnowledgeMultiSelect
                   bases={bases}
                   value={draft.knowledgeBaseIds}
-                  onChange={(ids) => setDraft((current) => ({ ...current, knowledgeBaseIds: ids }))}
+                  onChange={(ids) => {
+                    touch('knowledgeBaseIds');
+                    setDraft((current) => ({ ...current, knowledgeBaseIds: ids }));
+                  }}
                   testIdPrefix="inspector-knowledge"
                   className="max-h-[min(18rem,40vh)]"
                 />
               </div>
-            </Field>
+            </section>
 
-            <Field
-              label={translate('chat.systemPrompt')}
-              hint={translate('chat.systemPromptHelp')}
-            >
+            <section className="flex flex-col gap-2" aria-labelledby="inspector-section-prompt">
+              <SectionTitle id="inspector-section-prompt">{translate('inspector.sectionPrompt')}</SectionTitle>
               <textarea
                 aria-label={translate('chat.systemPrompt')}
+                data-testid="inspector-system-prompt"
                 value={draft.systemPrompt}
-                onChange={(event) => setDraft({ ...draft, systemPrompt: event.target.value })}
+                onChange={(event) => {
+                  touch('systemPrompt');
+                  setDraft((current) => ({ ...current, systemPrompt: event.target.value }));
+                }}
                 rows={5}
                 className="w-full resize-y rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 py-1.5 text-[length:var(--text-xs)] leading-[var(--leading-relaxed)]"
               />
-            </Field>
+              <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                {translate('chat.systemPromptHelp')}
+              </p>
+            </section>
 
-            <Field label={translate('chat.thinkingMode')} hint={translate('chat.thinkingHelp')}>
+            <section className="flex flex-col gap-2" aria-labelledby="inspector-section-thinking">
+              <SectionTitle id="inspector-section-thinking">{translate('inspector.sectionThinking')}</SectionTitle>
               <div className="flex flex-col gap-1">
-                {(
-                  [
-                    ['off', 'chat.thinkingOff'],
-                    ['on', 'chat.thinkingOn'],
-                    ['auto', 'chat.thinkingAuto'],
-                  ] as Array<[ThinkingMode, string]>
-                ).map(([value, key]) => {
+                {PRESET_THINKING_OPTIONS.map(([value, key]) => {
                   const active = draft.thinking === value;
                   return (
                     <button
                       key={value}
                       type="button"
+                      data-testid={`inspector-thinking-${value}`}
                       aria-pressed={active}
-                      onClick={() => setDraft({ ...draft, thinking: value })}
+                      onClick={() => {
+                        touch('thinking');
+                        setDraft((current) => ({ ...current, thinking: value }));
+                      }}
                       className={cn(
                         'min-h-[var(--control-h-sm)] rounded-[var(--radius-sm)] border px-2 text-start text-[length:var(--text-2xs)]',
                         active
@@ -342,230 +560,168 @@ export function ChatInspector({
                   );
                 })}
               </div>
-            </Field>
+              <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                {translate('chat.thinkingHelp')}
+              </p>
+            </section>
 
-            <fieldset className="flex flex-col gap-2">
-              <legend className="mb-1 text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]">
-                {translate('chat.sampling')}
-              </legend>
-              <NumberRow
-                id="inspector-temperature"
-                label={translate('chat.temperature')}
-                step={0.05}
-                value={Number(draft.params.temperature ?? 0.8)}
-                onChange={(value) => patchParams({ temperature: value })}
-              />
-              <NumberRow
-                id="inspector-top-p"
-                label="top_p"
-                step={0.05}
-                value={Number(draft.params.top_p ?? 0.95)}
-                onChange={(value) => patchParams({ top_p: value })}
-              />
-              <NumberRow
-                id="inspector-max-tokens"
-                label={translate('chat.maxTokens')}
-                step={128}
-                value={Number(draft.params.max_tokens ?? 2048)}
-                onChange={(value) => patchParams({ max_tokens: value })}
-              />
-              <NumberRow
-                id="inspector-top-k"
-                label="top_k"
-                step={1}
-                value={Number(draft.params.top_k ?? 40)}
-                onChange={(value) => patchParams({ top_k: value })}
-              />
-              <NumberRow
-                id="inspector-repeat-penalty"
-                label={translate('chat.repeatPenalty')}
-                step={0.05}
-                value={Number(draft.params.repeat_penalty ?? 1.1)}
-                onChange={(value) => patchParams({ repeat_penalty: value })}
-              />
-            </fieldset>
+            <section className="flex flex-col gap-2" aria-labelledby="inspector-section-sampling">
+              <SectionTitle id="inspector-section-sampling">{translate('inspector.sectionSampling')}</SectionTitle>
+              <fieldset className="flex flex-col gap-2">
+                <legend className="sr-only">{translate('chat.sampling')}</legend>
+                {PRESET_PARAM_FIELDS.map((field) => {
+                  const value = Number(draft.params[field.key] ?? CHAT_PARAM_DEFAULTS[field.key]);
+                  return (
+                    <ParamNumberRow
+                      key={field.key}
+                      field={field}
+                      label={translate(field.labelKey)}
+                      value={value}
+                      testId={`inspector-${field.key.replace(/_/g, '-')}`}
+                      describedBy={draftIssues.length ? 'inspector-params-error' : undefined}
+                      onChange={(next) => patchParams({ [field.key]: next })}
+                    />
+                  );
+                })}
+                <Field label={translate('chat.presetSeedLabel')} htmlFor="inspector-seed">
+                  <Input
+                    id="inspector-seed"
+                    data-testid="inspector-seed"
+                    value={
+                      typeof draft.params.seed === 'number' ||
+                      typeof draft.params.seed === 'string'
+                        ? String(draft.params.seed)
+                        : ''
+                    }
+                    inputMode="numeric"
+                    placeholder={translate('chat.presetSeedPlaceholder')}
+                    aria-describedby={draftIssues.length ? 'inspector-params-error' : undefined}
+                    onChange={(event) => {
+                      const raw = event.target.value;
+                      const trimmed = raw.trim();
+                      touch('params.seed');
+                      setDraft((current) => {
+                        const params = { ...current.params };
+                        if (!trimmed) delete params.seed;
+                        else if (/^[+-]?\d+$/.test(trimmed)) params.seed = Number(trimmed);
+                        // Keep invalid text as-is so validation flags it instead of
+                        // silently dropping the user's input.
+                        else params.seed = raw;
+                        return { ...current, params };
+                      });
+                    }}
+                  />
+                </Field>
+                <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                  {translate('chat.presetSeedHelp')}
+                </p>
+                {draftIssues.length ? (
+                  <p
+                    id="inspector-params-error"
+                    role="alert"
+                    data-testid="inspector-params-error"
+                    className="text-[length:var(--text-2xs)] text-[var(--danger)]"
+                  >
+                    {formatPresetIssues(draftIssues)}
+                  </p>
+                ) : null}
+              </fieldset>
+            </section>
+
+            <section className="flex flex-col gap-2" aria-labelledby="inspector-section-capabilities">
+              <SectionTitle id="inspector-section-capabilities" icon={<Sparkles size={12} />}>
+                {translate('inspector.sectionCapabilities')}
+              </SectionTitle>
+              {/*
+                Memory is per conversation, like agent mode: turning it on for a project
+                chat must not silently inject notes into every other conversation. The
+                editor lives in Settings → 聊天; this is the switch that decides whether
+                *this* conversation reads it. It is the one capability with no composer
+                pill, which is why it stays here after the Integrations view was removed.
+              */}
+              <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] p-2">
+                <input
+                  type="checkbox"
+                  data-testid="inspector-memory"
+                  checked={Boolean(draft.params.memory)}
+                  onChange={(event) => patchParams({ memory: event.target.checked })}
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span className="flex-1">
+                  <span className="block text-[length:var(--text-xs)] font-medium">
+                    {translate('chat.useMemory')}
+                  </span>
+                  <span className="block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                    {translate('chat.useMemoryHelp')}
+                  </span>
+                </span>
+              </label>
+              <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                {translate('inspector.capabilitiesHint')}
+              </p>
+            </section>
           </div>
         )}
       </div>
 
       {conversation ? (
-        <footer className="border-t border-[var(--border)] p-3">
-          <Button variant="primary" className="w-full" loading={saving} onClick={() => void save()}>
-            {translate('chat.settings')}
-          </Button>
+        <footer className="flex flex-col gap-2 border-t border-[var(--border)] p-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="primary"
+              className="min-w-[8rem] flex-1"
+              loading={saving}
+              onClick={() => void save()}
+              data-testid="inspector-save"
+            >
+              {translate('chat.settings')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={saving}
+              onClick={() => void saveAsDefault()}
+              data-testid="inspector-save-default"
+              title={translate('inspector.saveAsDefaultHint')}
+            >
+              {translate('inspector.saveAsDefault')}
+            </Button>
+          </div>
         </footer>
       ) : null}
+
+      <PresetManager
+        open={managerOpen}
+        onClose={() => setManagerOpen(false)}
+        onApply={(preset) => {
+          applyPresetToDraft(preset);
+          toast.success(translate('chat.presetAppliedDraft'));
+        }}
+      />
     </aside>
   );
 }
 
-function IconLabel({ icon, text }: { icon: React.ReactNode; text: string }) {
-  return (
-    <span className="flex items-center gap-1.5">
-      <span aria-hidden="true" className="text-[var(--text-tertiary)]">
-        {icon}
-      </span>
-      {text}
-    </span>
-  );
-}
-
-function NumberRow({
+function SectionTitle({
   id,
-  label,
-  value,
-  step,
-  onChange,
+  icon,
+  children,
 }: {
   id: string;
-  label: string;
-  value: number;
-  step: number;
-  onChange: (value: number) => void;
+  icon?: React.ReactNode;
+  children: React.ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-2">
-      <label htmlFor={id} className="flex-1 text-[length:var(--text-2xs)] text-[var(--text-secondary)]">
-        {label}
-      </label>
-      <input
-        id={id}
-        type="number"
-        step={step}
-        value={Number.isFinite(value) ? value : 0}
-        onChange={(event) => onChange(Number(event.target.value))}
-        className="h-[var(--control-h-sm)] w-20 rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-1.5 text-end text-[length:var(--text-2xs)] tnum"
-      />
-    </div>
-  );
-}
-
-
-/**
- * The integrations half of the inspector.
- *
- * Everything here answers "what may this conversation reach", as opposed to the
- * configuration half which answers "how does it generate". 1.0 made the same
- * split and the copy for it was carried over wholesale
- * (`chat.agentStatus` / `chat.kbServices` / `chat.apiGateway` / …), but 2.0
- * rendered both halves in one column, so the tab control was the only missing
- * piece.
- *
- * The controls are unchanged — only grouped. That matters: moving them must not
- * change what a save writes, and every one of these writes through the same
- * `patchParams` the previous single-column layout used.
- */
-function IntegrationsView({
-  draft,
-  patchParams,
-  toolRoot,
-  chooseRoot,
-  skills,
-  webSearchAvailable,
-}: {
-  draft: ResolvedChatSettings & { params: Record<string, unknown> };
-  patchParams: (patch: Record<string, unknown>) => void;
-  toolRoot: string | null;
-  chooseRoot: () => Promise<void> | void;
-  skills: Array<{ id: string; name: string; enabled: boolean }>;
-  webSearchAvailable: boolean;
-}) {
-  return (
-    <div className="flex flex-col gap-4" data-testid="inspector-integrations-view">
-      <Field label={<IconLabel icon={<Wrench size={12} />} text={translate('chat.toolRoot')} />}>
-        <div className="flex gap-1.5">
-          <Input readOnly value={toolRoot ?? ''} placeholder={translate('chat.toolNoRoot')} />
-          <Button variant="secondary" size="sm" onClick={() => void chooseRoot()}>
-            {translate('settings.browse')}
-          </Button>
-        </div>
-      </Field>
-
-      {/*
-        **The Agent-mode checkbox is gone** (2026-11-30).
-
-        It was cosmetic for two releases. The declaration path stopped reading that
-        conversation param when the project model landed ("having a working folder IS
-        the Agent capability"), so checking it changed nothing — while its label
-        promised it "allows write_file / edit_file / run_command". A control that
-        promises a behaviour the code does not implement is worse than no control:
-        the user concludes the write tools are broken, not that the switch is dead.
-        Write and command tools are still gated — by the authorized folder plus a
-        per-call approval — which is where the boundary actually lives.
-      */}
-
-      {/*
-        Skills: a pinned choice wins over an `@mention`. Listing only enabled ones
-        is deliberate — a disabled skill must not be selectable, and the server
-        refuses to resolve one even if a stale id arrives.
-      */}
-      {skills.length ? (
-        <Field label={<IconLabel icon={<Sparkles size={12} />} text={translate('chat.skillLabel')} />}>
-          <select
-            aria-label={translate('chat.skillLabel')}
-            value={String(draft.params.skill_id ?? '')}
-            onChange={(event) => patchParams({ skill_id: event.target.value || null })}
-            className="h-[var(--control-h)] w-full rounded-[var(--radius-md)] border border-[var(--border-control)] bg-[var(--surface)] px-2 text-[length:var(--text-xs)]"
-          >
-            <option value="">{translate('chat.skillNone')}</option>
-            {skills
-              .filter((skill) => skill.enabled)
-              .map((skill) => (
-                <option key={skill.id} value={skill.id}>
-                  {skill.name}
-                </option>
-              ))}
-          </select>
-        </Field>
-      ) : null}
-
-      {/*
-        Memory is per conversation, like agent mode: turning it on for a project
-        chat must not silently inject notes into every other conversation. The
-        editor lives in Settings → 聊天; this is the switch that decides whether
-        *this* conversation reads it.
-      */}
-      <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] p-2">
-        <input
-          type="checkbox"
-          checked={Boolean(draft.params.memory)}
-          onChange={(event) => patchParams({ memory: event.target.checked })}
-          className="mt-0.5 accent-[var(--accent)]"
-        />
-        <span className="flex-1">
-          <span className="block text-[length:var(--text-xs)] font-medium">
-            {translate('chat.useMemory')}
-          </span>
-          <span className="block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-            {translate('chat.useMemoryHelp')}
-          </span>
+    <h3
+      id={id}
+      className="flex items-center gap-1.5 text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]"
+    >
+      {icon ? (
+        <span aria-hidden="true" className="text-[var(--text-tertiary)]">
+          {icon}
         </span>
-      </label>
-
-      {/*
-        Web search: shown only when the backend reports it available
-        (`/api/system/config` 的 `web_search_available`，判定来自
-        `web_fetch.gate_reason()`），因为一个按不动的开关比没有开关更糟。
-        确认对话框说明查询会离开本机 —— 这是本应用唯一一处会这样做的操作。
-      */}
-      {webSearchAvailable ? (
-        <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] p-2">
-          <input
-            type="checkbox"
-            checked={Boolean(draft.params.web_search)}
-            onChange={(event) => patchParams({ web_search: event.target.checked })}
-            className="mt-0.5 accent-[var(--accent)]"
-          />
-          <span className="flex-1">
-            <span className="block text-[length:var(--text-xs)] font-medium">
-              {translate('chat.webSearch')}
-            </span>
-            <span className="block text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
-              {translate('chat.webSearchHelp')}
-            </span>
-          </span>
-        </label>
       ) : null}
-    </div>
+      {children}
+    </h3>
   );
 }

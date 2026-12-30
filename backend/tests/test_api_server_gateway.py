@@ -870,19 +870,17 @@ def test_embeddings_needs_an_embedding_instance(monkeypatch, tmp_path):
 
 
 def test_embeddings_forwards_to_the_embedding_instance(monkeypatch, tmp_path):
-    from core import llama_services
-
     _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
     embedding = FakeInstance(inst_id="emb", model="D:/m/emb.gguf")
     embedding.params["embeddings"] = True
     _patch_pm(monkeypatch, [embedding])
     seen: dict = {}
 
-    def fake_forward(base_url, body, *, timeout):  # noqa: ARG001
-        seen.update(base_url=base_url, body=body)
+    async def fake_forward(instance, body):
+        seen.update(instance=instance, body=body)
         return {"data": [{"index": 0, "embedding": [0.1]}], "model": "emb"}
 
-    monkeypatch.setattr(llama_services, "forward_embeddings", fake_forward)
+    monkeypatch.setattr(gateway, "_forward_embeddings", fake_forward)
 
     response = _client().post(
         "/v1/embeddings",
@@ -891,6 +889,7 @@ def test_embeddings_forwards_to_the_embedding_instance(monkeypatch, tmp_path):
     )
 
     assert response.status_code == 200, response.text
+    assert seen["instance"].id == "emb"
     assert seen["body"]["input"] == "hello"
     assert response.json()["data"][0]["embedding"] == [0.1]
 
@@ -913,6 +912,7 @@ def test_each_protocol_family_has_a_token_count_route(monkeypatch, tmp_path, pat
 
     async def fake_tokenize(base, text, *, inst=None):  # noqa: ARG001
         seen["text"] = text
+        seen["inst"] = inst
         return 7
 
     monkeypatch.setattr(chat_proxy, "tokenize_text", fake_tokenize)
@@ -923,6 +923,8 @@ def test_each_protocol_family_has_a_token_count_route(monkeypatch, tmp_path, pat
 
     assert response.status_code == 200, response.text
     assert seen["text"] == "hello"
+    assert seen["inst"] is not None
+    assert seen["inst"].model_path == "D:/m/demo.gguf"
     payload = response.json()
     assert payload["input_tokens"] == payload["tokens"] == 7
 
@@ -941,3 +943,772 @@ def test_a_token_count_with_no_text_is_a_400(monkeypatch, tmp_path):
     assert "no text" in response.json()["detail"]
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-29 audit: tool chains on the extra protocols, fit rejection and
+# residency-lease release on every exit path.
+# ---------------------------------------------------------------------------
+
+
+def _track_residency(monkeypatch):
+    from core import model_residency
+
+    calls = {"begin": 0, "end": 0}
+    monkeypatch.setattr(
+        model_residency,
+        "begin_use",
+        lambda instance_id: calls.__setitem__("begin", calls["begin"] + 1),
+    )
+    monkeypatch.setattr(
+        model_residency,
+        "end_use",
+        lambda instance_id: calls.__setitem__("end", calls["end"] + 1),
+    )
+    return calls
+
+
+def _parse_frames(text: str) -> list[dict]:
+    frames = []
+    for block in text.split("\n\n"):
+        event_name = None
+        payload = ""
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                payload += line[5:].strip()
+        if payload:
+            frames.append({"event": event_name, "data": json.loads(payload)})
+    return frames
+
+
+def test_responses_route_accepts_flat_tools_and_forwards_function_history(monkeypatch, tmp_path):
+    """The real `_normalize_chat_payload` must accept what Responses clients send."""
+    import main
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    seen: dict = {}
+
+    async def fake_fit(inst, payload):  # noqa: ARG001
+        return 0
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        seen["payload"] = payload
+        return _FakeClient(), _aggregate_upstream(content="done")
+
+    monkeypatch.setattr(main, "_fit_chat_payload_to_context", fake_fit)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+    tools = [
+        {
+            "type": "function",
+            "name": "get_weather",
+            "description": "weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }
+    ]
+    response = _client().post(
+        "/v1/responses",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={
+            "model": "demo.gguf",
+            "input": [
+                {"type": "message", "role": "user", "content": "weather?"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": '{"city":"Beijing"}',
+                },
+                {"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
+            ],
+            "tools": tools,
+            "tool_choice": {"type": "function", "name": "get_weather"},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    payload = seen["payload"]
+    assert payload["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }
+    ]
+    assert payload["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "get_weather"},
+    }
+    messages = payload["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant", "tool"]
+    assistant = messages[1]
+    assert assistant["tool_calls"][0]["id"] == "call_1"
+    assert assistant["tool_calls"][0]["function"]["name"] == "get_weather"
+    assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {"city": "Beijing"}
+    assert messages[2] == {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+    assert response.json()["output_text"] == "done"
+
+
+def test_responses_route_shapes_non_streaming_tool_calls_as_function_call_items(monkeypatch, tmp_path):
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_chat_pipeline(
+        monkeypatch,
+        _aggregate_upstream(
+            content="",
+            finish="tool_calls",
+            tool_calls=[
+                {
+                    "index": 0,
+                    "id": "call_abc123",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city":"Paris"}',
+                    },
+                }
+            ],
+        ),
+    )
+
+    response = _client().post(
+        "/v1/responses",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={
+            "model": "demo.gguf",
+            "input": "weather in Paris?",
+            "tools": [{"type": "function", "name": "get_weather", "parameters": {}}],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    shaped = response.json()
+    assert [item["type"] for item in shaped["output"]] == ["function_call"]
+    item = shaped["output"][0]
+    assert item["call_id"] == "call_abc123"
+    assert item["name"] == "get_weather"
+    assert item["arguments"] == '{"city":"Paris"}'
+    assert shaped["output_text"] == ""
+
+
+def test_anthropic_route_forwards_tool_history_and_tool_use_reply(monkeypatch, tmp_path):
+    import main
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    seen: dict = {}
+
+    async def fake_fit(inst, payload):  # noqa: ARG001
+        return 0
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        seen["payload"] = payload
+        return _FakeClient(), _aggregate_upstream(content="done")
+
+    monkeypatch.setattr(main, "_fit_chat_payload_to_context", fake_fit)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+    response = _client().post(
+        "/v1/messages",
+        headers={"x-api-key": TEST_KEY},
+        json={
+            "model": "demo.gguf",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "checking"},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "get_weather",
+                            "input": {"city": "Beijing"},
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": "sunny",
+                        }
+                    ],
+                },
+            ],
+            "tools": [
+                {
+                    "name": "get_weather",
+                    "description": "weather",
+                    "input_schema": {"type": "object", "properties": {}},
+                }
+            ],
+            "tool_choice": {"type": "tool", "name": "get_weather"},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    payload = seen["payload"]
+    messages = payload["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant", "tool"]
+    assistant = messages[1]
+    assert assistant["content"] == "checking"
+    call = assistant["tool_calls"][0]
+    assert call["id"] == "toolu_1"
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Beijing"}
+    assert messages[2] == {
+        "role": "tool",
+        "tool_call_id": "toolu_1",
+        "content": "sunny",
+    }
+    assert payload["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "weather",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    assert payload["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "get_weather"},
+    }
+
+
+def test_anthropic_route_shapes_non_streaming_tool_calls_as_tool_use_blocks(monkeypatch, tmp_path):
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_chat_pipeline(
+        monkeypatch,
+        _aggregate_upstream(
+            content="",
+            finish="tool_calls",
+            tool_calls=[
+                {
+                    "index": 0,
+                    "id": "call_abc123",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+                }
+            ],
+        ),
+    )
+
+    response = _client().post(
+        "/v1/messages",
+        headers={"x-api-key": TEST_KEY},
+        json={
+            "model": "demo.gguf",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "weather in Paris?"}],
+            "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    shaped = response.json()
+    assert shaped["stop_reason"] == "tool_use"
+    assert shaped["content"][0]["type"] == "tool_use"
+    assert shaped["content"][0]["name"] == "get_weather"
+    assert shaped["content"][0]["input"] == {"city": "Paris"}
+
+
+class _TrackingClient:
+    def __init__(self):
+        self.closed = False
+
+    async def aclose(self):
+        self.closed = True
+
+
+class _TrackingUpstream:
+    def __init__(self, lines=None, error=None):
+        self.status_code = 200
+        self.lines = lines or []
+        self.error = error
+        self.closed = False
+
+    async def aiter_lines(self):
+        for line in self.lines:
+            yield line
+        if self.error is not None:
+            raise self.error
+
+    async def aiter_bytes(self):
+        for line in self.lines:
+            yield (line + "\n").encode("utf-8")
+        if self.error is not None:
+            raise self.error
+
+    async def aclose(self):
+        self.closed = True
+
+
+def test_responses_stream_emits_tool_events_and_releases_the_lease(monkeypatch, tmp_path):
+    import main
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    calls = _track_residency(monkeypatch)
+    upstream = _TrackingUpstream(lines=_sse_lines(_TOOL_CALL_EVENTS))
+    client_obj = _TrackingClient()
+
+    async def fake_fit(inst, payload):  # noqa: ARG001
+        return 0
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        return client_obj, upstream
+
+    monkeypatch.setattr(main, "_fit_chat_payload_to_context", fake_fit)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+
+    response = _client().post(
+        "/v1/responses",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={"model": "demo.gguf", "input": "weather in Paris?", "stream": True},
+    )
+
+    assert response.status_code == 200, response.text
+    frames = _parse_frames(response.text)
+    names = [frame["event"] for frame in frames]
+    assert "response.function_call_arguments.delta" in names
+    assert "response.function_call_arguments.done" in names
+    assert names[-1] == "response.completed"
+    final = frames[-1]["data"]["response"]
+    assert [item["type"] for item in final["output"]] == ["function_call"]
+    assert final["output"][0]["call_id"] == "call_abc123"
+    assert calls == {"begin": 1, "end": 1}
+    assert upstream.closed is True
+    assert client_obj.closed is True
+
+
+def test_anthropic_stream_emits_tool_use_events_and_releases_the_lease(monkeypatch, tmp_path):
+    import main
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    calls = _track_residency(monkeypatch)
+    upstream = _TrackingUpstream(lines=_sse_lines(_TOOL_CALL_EVENTS))
+    client_obj = _TrackingClient()
+
+    async def fake_fit(inst, payload):  # noqa: ARG001
+        return 0
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        return client_obj, upstream
+
+    monkeypatch.setattr(main, "_fit_chat_payload_to_context", fake_fit)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+
+    response = _client().post(
+        "/v1/messages",
+        headers={"x-api-key": TEST_KEY},
+        json={
+            "model": "demo.gguf",
+            "max_tokens": 64,
+            "stream": True,
+            "messages": [{"role": "user", "content": "weather in Paris?"}],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    frames = _parse_frames(response.text)
+    starts = [frame for frame in frames if frame["event"] == "content_block_start"]
+    assert len(starts) == 1
+    block = starts[0]["data"]["content_block"]
+    assert block == {
+        "type": "tool_use",
+        "id": "call_abc123",
+        "name": "get_weather",
+        "input": {},
+    }
+    deltas = [frame for frame in frames if frame["event"] == "content_block_delta"]
+    assert [delta["data"]["delta"] for delta in deltas] == [
+        {"type": "input_json_delta", "partial_json": '{"city":"Paris"}'}
+    ]
+    delta_msg = [frame for frame in frames if frame["event"] == "message_delta"]
+    assert delta_msg[-1]["data"]["delta"]["stop_reason"] == "tool_use"
+    assert calls == {"begin": 1, "end": 1}
+    assert upstream.closed is True
+    assert client_obj.closed is True
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (
+            "/v1/chat/completions",
+            {"model": "demo.gguf", "messages": [{"role": "user", "content": "hello"}]},
+        ),
+        ("/v1/responses", {"model": "demo.gguf", "input": "hello"}),
+        (
+            "/v1/messages",
+            {
+                "model": "demo.gguf",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        ),
+    ],
+)
+def test_unfittable_prompt_is_rejected_before_upstream_on_every_generation_route(
+    monkeypatch, tmp_path, path, body
+):
+    import main
+    from fastapi import HTTPException
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    called = {"open": 0}
+
+    async def fake_fit(inst, payload):  # noqa: ARG001
+        raise HTTPException(
+            400,
+            "this prompt alone needs about 5000 tokens but the context window is 2048",
+        )
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        called["open"] += 1
+        raise AssertionError("the upstream must not receive an over-window payload")
+
+    monkeypatch.setattr(main, "_fit_chat_payload_to_context", fake_fit)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+
+    response = _client().post(
+        path,
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json=body,
+    )
+
+    assert response.status_code == 400, response.text
+    assert "context window" in response.json()["detail"]
+    assert called["open"] == 0
+
+
+def test_gateway_ignores_only_an_expected_precheck_transport_error(monkeypatch, tmp_path):
+    """Real fit wraps a tokenizer ConnectError as 502; best-effort must continue.
+
+    `chat_proxy.fit_payload_to_context.count_text` translates the /tokenize
+    transport failure into `HTTPException(502, "could not measure…")`. The gateway
+    must recognize that pre-check failure (not just a raw `httpx` error) and still
+    forward the request, while leaving deterministic 400s rejected.
+    """
+    import httpx
+    import main
+    from core import chat_proxy
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    instance = FakeInstance(model="D:/m/demo.gguf")
+    instance.params["ctx_size"] = 4096
+    _patch_pm(monkeypatch, [instance])
+    seen = {"open": 0}
+
+    async def tokenizer_unreachable(client, base, inst, text):  # noqa: ARG001
+        raise httpx.ConnectError("tokenizer endpoint is unreachable")
+
+    async def context_from_params(client, base, inst, *, fallback=0):  # noqa: ARG001
+        return fallback
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        seen["open"] += 1
+        return _FakeClient(), _aggregate_upstream(content="ok")
+
+    monkeypatch.setattr(chat_proxy, "count_chat_tokens", tokenizer_unreachable)
+    monkeypatch.setattr(chat_proxy, "read_instance_context_size", context_from_params)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+
+    response = _client().post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={"model": "demo.gguf", "messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == "ok"
+    assert seen["open"] == 1
+
+
+def test_gateway_still_rejects_a_real_fit_400_after_token_measurement(monkeypatch, tmp_path):
+    """A deterministic over-window 400 from the real fit path must still be returned."""
+    import main
+    from core import chat_proxy
+
+    _use_config(
+        monkeypatch,
+        tmp_path,
+        api_server_enabled=True,
+        api_server_key=TEST_KEY,
+        context_compress_model="",
+    )
+    instance = FakeInstance(model="D:/m/demo.gguf")
+    instance.params["ctx_size"] = 4096
+    _patch_pm(monkeypatch, [instance])
+    called = {"open": 0}
+
+    async def huge_token_count(client, base, inst, text):  # noqa: ARG001
+        return 1_000_000
+
+    async def context_from_params(client, base, inst, *, fallback=0):  # noqa: ARG001
+        return fallback
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        called["open"] += 1
+        raise AssertionError("the upstream must not receive an over-window payload")
+
+    monkeypatch.setattr(chat_proxy, "count_chat_tokens", huge_token_count)
+    monkeypatch.setattr(chat_proxy, "read_instance_context_size", context_from_params)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+
+    response = _client().post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={
+            "model": "demo.gguf",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "context window" in response.json()["detail"]
+    assert called["open"] == 0
+
+
+def test_gateway_does_not_swallow_an_unrelated_fit_502(monkeypatch, tmp_path):
+    """Only named pre-check measurement failures are best-effort, not every 502."""
+    import main
+    from fastapi import HTTPException
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    called = {"open": 0}
+
+    async def unrelated_fit(inst, payload):  # noqa: ARG001
+        raise HTTPException(502, "llama-server unreachable: connection refused")
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        called["open"] += 1
+        raise AssertionError("an unrelated 502 must propagate before the upstream call")
+
+    monkeypatch.setattr(main, "_fit_chat_payload_to_context", unrelated_fit)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+
+    response = _client().post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json={"model": "demo.gguf", "messages": [{"role": "user", "content": "hello"}]},
+    )
+
+    assert response.status_code == 502, response.text
+    assert "unreachable" in response.json()["detail"]
+    assert called["open"] == 0
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (
+            "/v1/chat/completions",
+            {"model": "demo.gguf", "messages": [{"role": "user", "content": "hello"}]},
+        ),
+        ("/v1/responses", {"model": "demo.gguf", "input": "hello"}),
+        (
+            "/v1/messages",
+            {
+                "model": "demo.gguf",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        ),
+    ],
+)
+def test_upstream_connect_failure_releases_the_residency_lease(monkeypatch, tmp_path, path, body):
+    import main
+    from fastapi import HTTPException
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    calls = _track_residency(monkeypatch)
+
+    async def fake_fit(inst, payload):  # noqa: ARG001
+        return 0
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        raise HTTPException(502, "llama-server unreachable")
+
+    monkeypatch.setattr(main, "_fit_chat_payload_to_context", fake_fit)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+
+    response = _client().post(
+        path,
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json=body,
+    )
+
+    assert response.status_code == 502, response.text
+    assert calls == {"begin": 1, "end": 1}
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (
+            "/v1/chat/completions",
+            {
+                "model": "demo.gguf",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        ),
+        ("/v1/responses", {"model": "demo.gguf", "input": "hello", "stream": True}),
+        (
+            "/v1/messages",
+            {
+                "model": "demo.gguf",
+                "max_tokens": 16,
+                "stream": True,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        ),
+    ],
+)
+def test_streaming_upstream_failure_still_releases_the_lease(monkeypatch, tmp_path, path, body):
+    import main
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    _patch_pm(monkeypatch, [FakeInstance(model="D:/m/demo.gguf")])
+    calls = _track_residency(monkeypatch)
+    upstream = _TrackingUpstream(
+        lines=['data: {"choices":[{"delta":{"content":"hi"}}]}'],
+        error=RuntimeError("upstream dropped the connection"),
+    )
+    client_obj = _TrackingClient()
+
+    async def fake_fit(inst, payload):  # noqa: ARG001
+        return 0
+
+    async def fake_open(inst, payload):  # noqa: ARG001
+        return client_obj, upstream
+
+    monkeypatch.setattr(main, "_fit_chat_payload_to_context", fake_fit)
+    monkeypatch.setattr(main, "_open_chat_upstream", fake_open)
+
+    client = TestClient(gateway.create_gateway_app(), raise_server_exceptions=False)
+    client.post(
+        path,
+        headers={"Authorization": f"Bearer {TEST_KEY}"},
+        json=body,
+    )
+
+    assert calls == {"begin": 1, "end": 1}
+    assert upstream.closed is True
+    assert client_obj.closed is True
+
+
+def test_pick_instance_matches_running_model_across_case_and_slash_style(monkeypatch):
+    """Windows paths are case- and slash-insensitive; residency must not be consulted."""
+    import config
+    from core import model_residency
+
+    instance = FakeInstance(
+        inst_id="real",
+        model="D:/Models/Qwen3.5-4B-Q4_K_M.gguf",
+        port=8081,
+    )
+    _patch_pm(monkeypatch, [instance])
+    merged = {**config.DEFAULT_CONFIG, "resident_max": 0}
+    monkeypatch.setattr(config, "_config", dict(merged), raising=False)
+    monkeypatch.setattr(config, "get_config", lambda *a, **k: dict(merged), raising=False)
+
+    def _unexpected_acquire(hint):
+        raise AssertionError(f"running model should be reused; acquire({hint!r}) was called")
+
+    monkeypatch.setattr(model_residency, "acquire", _unexpected_acquire)
+
+    assert gateway.pick_instance(r"d:\models\qwen3.5-4b-q4_k_m.gguf").id == "real"
+    assert gateway.pick_instance("qwen3.5-4B-q4_k_m.GGUF").id == "real"
+
+
+def test_token_count_and_embeddings_forward_the_instance_api_key(monkeypatch, tmp_path):
+    """Both loopback calls must carry the instance's Bearer key, like chat does."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    _use_config(monkeypatch, tmp_path, api_server_enabled=True, api_server_key=TEST_KEY)
+    instance_key = "i-" + secrets.token_hex(12)
+    seen: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - stdlib handler naming
+            length = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(length)
+            try:
+                parsed = json.loads(raw.decode("utf-8") or "{}")
+            except ValueError:
+                parsed = {}
+            seen.append(
+                {
+                    "path": self.path,
+                    "authorization": self.headers.get("authorization"),
+                    "body": parsed,
+                }
+            )
+            if self.path == "/tokenize":
+                payload = {"tokens": [1, 2, 3]}
+            elif self.path == "/v1/embeddings":
+                payload = {"data": [{"index": 0, "embedding": [0.25]}], "model": "emb"}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002 - stdlib override
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        chat = FakeInstance(inst_id="chat", model="D:/m/demo.gguf", port=port)
+        chat.params["api_key"] = instance_key
+        embedding = FakeInstance(inst_id="emb", model="D:/m/emb.gguf", port=port)
+        embedding.params["embeddings"] = True
+        embedding.params["api_key"] = instance_key
+        _patch_pm(monkeypatch, [chat, embedding])
+
+        client = _client()
+        tokens_response = client.post(
+            "/v1/chat/completions/input_tokens",
+            headers={"Authorization": f"Bearer {TEST_KEY}"},
+            json={"model": "demo.gguf", "messages": [{"role": "user", "content": "hello"}]},
+        )
+        assert tokens_response.status_code == 200, tokens_response.text
+        assert tokens_response.json()["tokens"] == 3
+
+        embeddings_response = client.post(
+            "/v1/embeddings",
+            headers={"Authorization": f"Bearer {TEST_KEY}"},
+            json={"model": "emb", "input": "hello"},
+        )
+        assert embeddings_response.status_code == 200, embeddings_response.text
+        assert embeddings_response.json()["data"][0]["embedding"] == [0.25]
+
+        assert [entry["path"] for entry in seen] == ["/tokenize", "/v1/embeddings"]
+        assert all(entry["authorization"] == f"Bearer {instance_key}" for entry in seen)
+        assert seen[1]["body"]["input"] == "hello"
+    finally:
+        server.shutdown()
+        server.server_close()

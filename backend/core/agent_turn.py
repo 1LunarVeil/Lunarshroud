@@ -23,7 +23,77 @@ class TurnError(Exception):
     """The model turn could not be completed; the message reaches the user."""
 
 
-def _unavailable_hint(error: BaseException) -> str:
+class InstanceDeadError(TurnError):
+    """The bound llama-server process is gone; retrying cannot succeed."""
+
+
+def _dead_instance_message(instance: Any) -> str:
+    """A readable reason the instance cannot answer, or ``""`` while it is alive.
+
+    Only explicit terminal states (``failed``/``stopped``) or a reaped process
+    handle count as dead. A ``starting`` instance whose /health is not ready yet
+    stays retryable — that is the one transient case retries exist for.
+    """
+    if instance is None:
+        return ""
+    status = getattr(instance, "status", None)
+    status_text = str(getattr(status, "value", status) or "").strip().lower()
+    process = getattr(instance, "process", None)
+    poll = None
+    if process is not None:
+        try:
+            poll = process.poll()
+        except Exception:  # noqa: BLE001 - a weird test double is not a dead process
+            poll = None
+    if status_text not in {"failed", "stopped"} and poll is None:
+        return ""
+    exit_code = getattr(instance, "exit_code", None)
+    if exit_code is None and poll is not None:
+        exit_code = poll
+    code = f"exit={exit_code}" if exit_code is not None else "no exit code"
+    fatal = ""
+    try:
+        from core.process_manager import last_fatal_log_line
+
+        fatal = last_fatal_log_line(instance)
+    except Exception:  # noqa: BLE001 - the instance shape in tests may be minimal
+        fatal = ""
+    lowered = fatal.lower()
+    out_of_memory = any(
+        needle in lowered
+        for needle in (
+            "out of memory",
+            "cuda error",
+            "failed to alloc",
+            "could not allocate",
+            "bad_alloc",
+        )
+    )
+    if out_of_memory:
+        detail = f" ({fatal[:180]})" if fatal else ""
+        return (
+            f"the model process exited ({code}) after running out of GPU memory{detail}. "
+            "Lower the context size (ctx_size) or GPU layers, then start the model again. "
+            "The conversation up to this turn is saved."
+        )
+    if fatal:
+        return (
+            f"the model process exited ({code}): {fatal[:200]}. Start the model again; "
+            "the conversation up to this turn is saved."
+        )
+    error_message = str(getattr(instance, "error_message", "") or "").strip()
+    if error_message:
+        return (
+            f"the model process is unavailable ({code}): {error_message[:240]}. "
+            "Start the model again; the conversation up to this turn is saved."
+        )
+    return (
+        f"the model process is no longer running ({code}). Start the model again; "
+        "the conversation up to this turn is saved."
+    )
+
+
+def _unavailable_hint(error: BaseException, instance: Any = None) -> str:
     """A actionable sentence for "the model service is not answering".
 
     The P5 capability audit (2026-12-06) put it plainly: pi's integration surfaced a
@@ -47,6 +117,9 @@ def _unavailable_hint(error: BaseException) -> str:
     cause: BaseException | None = error
     while cause is not None:
         if isinstance(cause, connection_failures):
+            dead = _dead_instance_message(instance)
+            if dead:
+                return dead
             return (
                 "the model service stopped responding mid-run. Start the instance "
                 "again (or check the engine's process) and retry: the conversation "
@@ -94,6 +167,18 @@ def _is_retryable(error: BaseException) -> bool:
 
     cause: BaseException | None = error
     while cause is not None:
+        if isinstance(cause, InstanceDeadError):
+            return False
+        # Some upstreams report the context-window overflow as text without a
+        # usable HTTP status (or wrapped by another layer). Retrying it can
+        # never shrink the prompt, so fail fast on the llama.cpp error code /
+        # message as well.
+        text = str(cause).lower()
+        if (
+            "exceed_context_size_error" in text
+            or "exceeds the available context size" in text
+        ):
+            return False
         if isinstance(cause, StarletteHTTPException):
             # 4xx is "your request is wrong" — including 404 (no such model) and 400
             # (bad payload). Retrying cannot change either.
@@ -122,11 +207,26 @@ def request_reply_with_retry(
     # asserts nothing new.
     if kwargs.get("client") is not None:
         return request_reply(*args, **kwargs)
+    instance = kwargs.get("instance")
+    if instance is None and len(args) >= 6:
+        instance = args[5]
     for attempt in range(MAX_TURN_ATTEMPTS):
+        dead = _dead_instance_message(instance)
+        if dead:
+            raise InstanceDeadError(dead)
         try:
             return request_reply(*args, **kwargs)
         except Exception as error:  # noqa: BLE001 - classified below
             last = error
+            if isinstance(error, InstanceDeadError):
+                raise
+            # The process may have died while the request was in flight (e.g.
+            # CUDA OOM tears llama-server down mid-turn). Retrying a dead
+            # process only produces "temporarily unavailable" noise; replace
+            # the error with the concrete reason (exit code / OOM log).
+            dead = _dead_instance_message(instance)
+            if dead:
+                raise InstanceDeadError(dead) from error
             if not _is_retryable(error) or attempt == MAX_TURN_ATTEMPTS - 1:
                 raise
             delay = TURN_RETRY_DELAYS[min(attempt, len(TURN_RETRY_DELAYS) - 1)]
@@ -143,6 +243,7 @@ def request_body(
     system_prompt: str = "",
     mcp_server_ids: list[str] | None = None,
     include_packs: bool = False,
+    enabled_tool_packs: list[str] | None = None,
     allowed_tools: list[str] | None = None,
     enabled_tools: list[str] | None = None,
     web_search_enabled: bool = False,
@@ -166,6 +267,7 @@ def request_body(
     tools = agent_declarations.tool_declarations(
         mcp_server_ids=list(mcp_server_ids) if mcp_server_ids else None,
         include_packs=include_packs,
+        enabled_tool_packs=enabled_tool_packs,
         allowed_tools=allowed_tools,
         enabled_tools=enabled_tools,
         web_search_enabled=bool(web_search_enabled),
@@ -192,6 +294,7 @@ def request_reply(
     instance: Any | None = None,
     mcp_server_ids: list[str] | None = None,
     include_packs: bool = False,
+    enabled_tool_packs: list[str] | None = None,
     allowed_tools: list[str] | None = None,
     enabled_tools: list[str] | None = None,
     web_search_enabled: bool = False,
@@ -214,6 +317,7 @@ def request_reply(
         system_prompt,
         mcp_server_ids=mcp_server_ids,
         include_packs=include_packs,
+        enabled_tool_packs=enabled_tool_packs,
         allowed_tools=allowed_tools,
         enabled_tools=enabled_tools,
         web_search_enabled=web_search_enabled,
@@ -244,8 +348,16 @@ def request_reply(
             raise TurnError(hint) from error
         raise TurnError("model request failed: " + str(error)) from error
 
+    from core import chat_collect
+
     calls = reply.get("tool_calls")
-    usage = reply.get("usage")
+    timings = chat_collect.timing_stats(reply.get("timings"))
+    # llama-server's final SSE chunk carries native prefill/decode speed in a
+    # top-level `timings` object. Flatten it into the usage blob so the same
+    # stats path that already persists tokens also persists `prompt_per_second`
+    # and `predicted_per_second`; keep the raw timings for callers that want
+    # the millisecond breakdown.
+    usage = chat_collect.merge_usage_timings(reply.get("usage"), timings)
     return {
         "content": str(reply.get("content") or ""),
         "reasoning": str(reply.get("reasoning") or ""),
@@ -254,7 +366,8 @@ def request_reply(
         # measures it, and `usage_stats.summarize` reads exactly these keys out of
         # `messages.stats_json`. Dropping it here made agent traffic invisible on the
         # usage page while the same tokens counted for chat.
-        "usage": usage if isinstance(usage, dict) else {},
+        "usage": usage,
+        "timings": timings,
         "dropped_turns": (
             int(reply.get("dropped_turns") or 0)
             if isinstance(reply, dict) and isinstance(reply.get("dropped_turns"), (int, float))
@@ -288,14 +401,21 @@ async def _collect_within_context(
     """
     from core import chat_collect, chat_proxy
 
+    dead = _dead_instance_message(instance)
+    if dead:
+        raise InstanceDeadError(dead)
     dropped = 0
     try:
         dropped = await chat_proxy.fit_payload_to_context(instance, validated)
-    except Exception:  # noqa: BLE001 - trimming must never fail a run
-        LOGGER.warning(
-            "agent turn could not fit the payload to the context window; sending as-is",
-            exc_info=True,
-        )
+    except Exception as error:  # noqa: BLE001 - refused, never sent un-fitted
+        detail = getattr(error, "detail", None)
+        reason = str(detail) if detail else str(error)
+        raise TurnError(
+            "the conversation could not be fitted to the model context: " + reason
+        ) from error
+    dead = _dead_instance_message(instance)
+    if dead:
+        raise InstanceDeadError(dead)
     reply = await chat_collect.collect_reply(instance, validated, on_delta=on_delta)
     if isinstance(reply, dict):
         reply = {**reply, "dropped_turns": dropped if isinstance(dropped, int) else 0}

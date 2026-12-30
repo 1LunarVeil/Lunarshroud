@@ -75,9 +75,13 @@ def _nvml_query_gpus() -> list[dict[str, Any]] | None:
                 # NVML_VALUE_NOT_AVAILABLE（2^64-1），裸除法会显示 17 TiB。
                 used_mb = _nvml_memory_mb(mem.used)
                 total_mb = _nvml_memory_mb(mem.total)
+                free_mb = _nvml_memory_mb(getattr(mem, "free", None))
+                if free_mb is None and used_mb is not None and total_mb is not None:
+                    free_mb = max(0, total_mb - used_mb)
             except Exception:
                 used_mb = None
                 total_mb = None
+                free_mb = None
             try:
                 utilization = float(pynvml.nvmlDeviceGetUtilizationRates(handle).gpu)
             except Exception:
@@ -93,6 +97,7 @@ def _nvml_query_gpus() -> list[dict[str, Any]] | None:
                 "name": name,
                 "memory_used_mb": used_mb,
                 "memory_total_mb": total_mb,
+                "memory_free_mb": free_mb,
                 "utilization": utilization,
                 "temperature": temperature,
             })
@@ -295,7 +300,7 @@ class SystemMonitor:
             # 一次性查询所有指标
             cmd = [
                 smi,
-                "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,memory.free",
                 "--format=csv,noheader,nounits",
             ]
             r = subprocess.run(
@@ -326,13 +331,21 @@ class SystemMonitor:
                 index = _parse_int(parts[0])
                 if index is None:
                     continue
+                used_mb = _parse_int(parts[2])
+                total_mb = _parse_int(parts[3])
+                # memory.free is the driver's real allocatable headroom; total-used
+                # overstates it by the WDDM-reserved MB (measured 8063 vs 7812 MiB).
+                free_mb = _parse_int(parts[6]) if len(parts) >= 7 else None
+                if free_mb is None and used_mb is not None and total_mb is not None:
+                    free_mb = max(0, total_mb - used_mb)
                 # 单个指标解析失败（如驱动返回 "[N/A]"）时置 None，
                 # 不再丢弃整块 GPU 的数据
                 gpus.append({
                     "index": index,
                     "name": parts[1],
-                    "memory_used_mb": _parse_int(parts[2]),
-                    "memory_total_mb": _parse_int(parts[3]),
+                    "memory_used_mb": used_mb,
+                    "memory_total_mb": total_mb,
+                    "memory_free_mb": free_mb,
                     "utilization": _parse_float(parts[4]),
                     "temperature": _parse_float(parts[5]),
                 })

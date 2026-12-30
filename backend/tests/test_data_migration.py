@@ -282,6 +282,30 @@ def test_migration_carries_bound_integration_packages(tmp_path):
     assert copied.read_bytes() == manifest.read_bytes()
 
 
+def test_migration_carries_chat_presets_mcp_tools_and_tool_packs(tmp_path):
+    """New user state must follow the data directory, like packages/ does."""
+    data = _make_data_dir(tmp_path)
+    state_files = {
+        "chat-presets.json": '{"schema_version": 1, "presets": [], "defaults": {}}',
+        "mcp_servers.json": '{"schema_version": 1, "servers": []}',
+        "tools-state.json": '{"disabled": ["pack-a"]}',
+    }
+    for name, body in state_files.items():
+        (data / name).write_text(body, encoding="utf-8")
+    pack = data / "tools" / "pack-a" / "tool.json"
+    pack.parent.mkdir(parents=True)
+    pack.write_text('{"id": "pack-a"}', encoding="utf-8")
+    target = tmp_path / "moved"
+
+    data_migration.migrate(data, target, tmp_path / "pointer.txt")
+
+    for name, body in state_files.items():
+        assert (target / name).read_text(encoding="utf-8") == body, name
+    assert (target / "tools" / "pack-a" / "tool.json").read_text(encoding="utf-8") == (
+        '{"id": "pack-a"}'
+    )
+
+
 def test_migration_copies_wal_content(tmp_path):
     """The backup API sees committed rows that still live in the WAL."""
     data = tmp_path / "data"

@@ -529,7 +529,13 @@ export function buildSchedule(form: {
  */
 function describeRunError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  for (const code of ['no_instance', 'instance_missing', 'instance_stopped', 'empty_reply']) {
+  for (const code of [
+    'no_instance',
+    'instance_missing',
+    'instance_stopped',
+    'model_not_running',
+    'empty_reply',
+  ]) {
     if (raw.includes(code)) return translate(`settings.scheduleError_${code}`);
   }
   return localizeBackendError(raw);

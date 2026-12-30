@@ -4,6 +4,7 @@ from __future__ import annotations
 import socket
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from core.diagnostics import _vram_checks as real_vram_checks  # noqa: E402
 from core.diagnostics import diagnose_instance, preflight  # noqa: E402
 from core.process_manager import Instance, InstanceStatus, LogEntry  # noqa: E402
 from gguf_fixtures import kv_bool, kv_str, kv_u32, write_gguf  # noqa: E402
@@ -285,3 +287,44 @@ def test_instance_diagnosis_endpoint(monkeypatch):
     assert ok.status_code == 200
     assert ok.json()["diagnosis"][0]["code"] == "dll_missing"
     assert client.get("/api/instances/nope/diagnosis").status_code == 404
+
+
+def test_vram_checks_forward_offload_and_moe_flags(monkeypatch, tmp_path):
+    """Diagnosis must use the same offload/MoE switches as the launch estimate."""
+    import core.gpu_monitor as gpu_monitor
+    import core.vram_estimate as vram_estimate
+
+    captured: dict = {}
+
+    def fake_estimate(model, **kwargs):
+        captured["model"] = model
+        captured.update(kwargs)
+        return {"probed": True, "gpu_gib": 0.1}
+
+    class FakeMonitor:
+        def snapshot_cached(self, max_age=1.0):
+            return SimpleNamespace(gpus=[{"memory_total_mb": 8151, "memory_used_mb": 0}])
+
+    monkeypatch.setattr(vram_estimate, "estimate_for_model", fake_estimate)
+    monkeypatch.setattr(gpu_monitor, "get_monitor", lambda: FakeMonitor())
+
+    checks: list[dict[str, str]] = []
+    real_vram_checks(
+        {
+            "ctx_size": 8192,
+            "mmproj": "D:/models/mmproj.gguf",
+            "mmproj_offload": False,
+            "kv_offload": False,
+            "cpu_moe": True,
+            "n_cpu_moe": 4,
+        },
+        {"path": str(tmp_path / "m.gguf")},
+        checks,
+    )
+
+    assert captured["model"] == str(tmp_path / "m.gguf")
+    assert captured["mmproj_path"] == "D:/models/mmproj.gguf"
+    assert captured["mmproj_offload"] is False
+    assert captured["kv_offload"] is False
+    assert captured["cpu_moe"] is True
+    assert captured["n_cpu_moe"] == 4

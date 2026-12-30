@@ -23,6 +23,7 @@ from core.param_schema import get_default_params
 
 SCHEMA_VERSION = 1
 MAX_USER_DEFAULTS = 200
+MAX_RUNTIME_ID_LENGTH = 120
 
 # model.yaml / LM Studio config path -> LunarShroud param key.
 # Only paths observed in real LM Studio configs are mapped; speculative/seed
@@ -152,20 +153,51 @@ def manifest_param_defaults(model_path: str | Path) -> tuple[dict[str, Any], lis
     return mapped, unknown, list(info.get("warnings") or [])
 
 
-def load_user_defaults(model_path: str | Path) -> dict[str, Any]:
+def _load_user_defaults_data(model_path: str | Path) -> dict[str, Any]:
     path = _defaults_path(model_path)
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, UnicodeError):
         return {}
-    params = data.get("params") if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def load_user_defaults(model_path: str | Path) -> dict[str, Any]:
+    data = _load_user_defaults_data(model_path)
+    params = data.get("params")
     if not isinstance(params, dict):
         return {}
     known = _known_keys()
     return {k: v for k, v in params.items() if k in known and k not in MANAGED_KEYS}
 
 
-def save_user_defaults(model_path: str | Path, params: dict[str, Any]) -> dict[str, Any]:
+def load_user_runtime_id(model_path: str | Path) -> str:
+    """The runtime profile this model was last launched with, or ``""``.
+
+    A model is not always servable by the default runtime: a ternary-quantised
+    GGUF loads under the fork build and fails instantly under the main build
+    (`invalid ggml type 143`). Remembering the choice beside the per-model
+    parameters keeps "launch now" and on-demand loading on the build the user
+    proved works instead of silently falling back to the global default.
+    """
+    value = _load_user_defaults_data(model_path).get("runtime_id")
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    return value if 0 < len(value) <= MAX_RUNTIME_ID_LENGTH else ""
+
+
+def save_user_defaults(
+    model_path: str | Path,
+    params: dict[str, Any],
+    runtime_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist per-model params and, optionally, the runtime profile to use.
+
+    ``runtime_id=None`` keeps whatever was stored before, so callers that only
+    touch parameters never wipe the remembered runtime. An empty string clears
+    it explicitly.
+    """
     if not isinstance(params, dict):
         raise ValueError("params must be an object")
     if len(params) > MAX_USER_DEFAULTS:
@@ -181,12 +213,22 @@ def save_user_defaults(model_path: str | Path, params: dict[str, Any]) -> dict[s
             cleaned[key] = value
         else:
             raise ValueError(f"unsupported value type for {key}")
+    if runtime_id is None:
+        cleaned_runtime = load_user_runtime_id(model_path)
+    elif isinstance(runtime_id, str):
+        cleaned_runtime = runtime_id.strip()
+        if len(cleaned_runtime) > MAX_RUNTIME_ID_LENGTH:
+            raise ValueError("runtime_id is too long")
+    else:
+        raise ValueError("runtime_id must be a string")
     data = {
         "schema_version": SCHEMA_VERSION,
         "model_key": model_identity(model_path),
         "model_path": str(model_path),
         "params": cleaned,
     }
+    if cleaned_runtime:
+        data["runtime_id"] = cleaned_runtime
     atomic_write_json(_defaults_path(model_path), data)
     return data
 
@@ -216,6 +258,7 @@ def resolve_model_defaults(
     return {
         "model": str(model_path),
         "model_key": model_identity(model_path),
+        "runtime_id": load_user_runtime_id(model_path) or None,
         "params": defaults,
         "sources": sources,
         "unknown_fields": unknown,

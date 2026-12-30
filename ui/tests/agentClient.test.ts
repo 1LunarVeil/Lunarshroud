@@ -299,10 +299,11 @@ describe('followRun over SSE (P4 0C)', () => {
 
   it('calls onTransportError with a readable message when retries are exhausted', async () => {
     vi.useFakeTimers();
+    // Four consecutive failures with **no** events received: the initial attempt
+    // plus three retries, then the transport error. A connection that delivered
+    // events resets this budget (next test).
     const fetchMock = vi.fn().mockImplementation(() =>
-      Promise.resolve(
-        sse([{ seq: 1, at: 1, type: 'assistant_delta', kind: 'content', text: 'partial' }]),
-      ),
+      Promise.resolve(new Response('unavailable', { status: 500 })),
     );
     vi.stubGlobal('fetch', fetchMock);
     const errors: string[] = [];
@@ -317,6 +318,48 @@ describe('followRun over SSE (P4 0C)', () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]).toMatch(/stream/i);
     expect(errors[0]).not.toBe('');
+  });
+
+  it('resets the retry budget after each connection that delivered events', async () => {
+    vi.useFakeTimers();
+    // Six healthy connections drop without an `end` after delivering a delta; the
+    // seventh delivers the end frame. The old lifetime counter gave up on the 4th
+    // connection and never saw the end (audit D9-1).
+    let call = 0;
+    const fetchMock = vi.fn().mockImplementation(() => {
+      call += 1;
+      if (call >= 7) {
+        return Promise.resolve(
+          sse([
+            { seq: call, at: call, type: 'assistant_delta', kind: 'content', text: `d${call}` },
+            { type: 'end', status: 'done' },
+          ]),
+        );
+      }
+      return Promise.resolve(
+        sse([{ seq: call, at: call, type: 'assistant_delta', kind: 'content', text: `d${call}` }]),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const events: AgentEvent[] = [];
+    const errors: string[] = [];
+    const ends: string[] = [];
+    followRun(
+      'run_flaky',
+      {
+        onEvent: (event) => events.push(event),
+        onEnd: (status) => ends.push(status),
+        onTransportError: (message) => errors.push(message),
+      },
+      { baseUrl: 'http://backend.test', token: 'token' },
+    );
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ends).toEqual(['done']);
+    expect(errors).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+    expect(events).toHaveLength(7);
+    expect(events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5, 6, 7]);
   });
 
   it('reports a 4xx response immediately as a transport error without retrying', async () => {

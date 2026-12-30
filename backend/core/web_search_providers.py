@@ -22,7 +22,7 @@ Design rules, each of which is a lesson already paid for elsewhere in this repo:
    exactly the users whose browser works fine. Consequence: `custom`/`searxng`
    endpoints keep `trust_env=False` (they are loopback by default), built-in remote
    providers honour the environment/system proxy. `follow_redirects=False` holds
-   everywhere: a redirect must not move a query somewhere the approval card never
+   everywhere: a redirect must not move a query somewhere the user/settings never
    named.
 4. **Responses are byte- and count-bounded** before parsing.
 5. **The loopback restriction applies to `custom` endpoints**, not to the built-in
@@ -32,6 +32,9 @@ Design rules, each of which is a lesson already paid for elsewhere in this repo:
 
 from __future__ import annotations
 
+import html
+import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,7 +48,13 @@ MAX_SNIPPET_CHARS = 1200
 DEFAULT_TIMEOUT_SECONDS = 12.0
 
 #: Closed set of provider ids. `custom` keeps a user-supplied SearXNG reachable.
-PROVIDERS: tuple[str, ...] = ("wikipedia", "duckduckgo", "searxng", "tavily", "custom")
+PROVIDERS: tuple[str, ...] = ("bing", "wikipedia", "duckduckgo", "searxng", "tavily", "custom")
+
+#: The provider a fresh install uses. Bing's RSS endpoint returned relevant web
+#: results for both Chinese and English queries on a real network probe
+#: (2026-12-30), while Wikipedia answered 403 robot-policy and its encyclopaedic
+#: index has nothing for "latest release" questions.
+DEFAULT_PROVIDER = "bing"
 
 #: Providers that cannot work without a key the user supplies.
 KEY_REQUIRED: frozenset[str] = frozenset({"tavily"})
@@ -67,6 +76,16 @@ class Provider:
 
 
 PROVIDER_INFO: tuple[Provider, ...] = (
+    Provider(
+        "bing",
+        "Bing web search (no key)",
+        "Bing 网页搜索（免密钥）",
+        False,
+        False,
+        "General web results via Bing's RSS endpoint. Good for news, releases "
+        "and current facts; no key required.",
+        "通过 Bing 的 RSS 接口返回通用网页结果。适合新闻、版本发布与实时事实；无需密钥。",
+    ),
     Provider(
         "wikipedia",
         "Wikipedia (no key)",
@@ -124,7 +143,7 @@ _BY_ID = {item.id: item for item in PROVIDER_INFO}
 USER_AGENT = "LunarShroud/2.2 (+https://github.com/1LunarVeil/LunarShroud)"
 
 
-def _remote_client(timeout: float) -> httpx.Client:
+def _remote_client(timeout: float, *, accept: str = "application/json") -> httpx.Client:
     """A client for a **named public service** — honours the system proxy.
 
     See the module docstring, rule 3: search is outbound internet access, so a proxy
@@ -133,7 +152,7 @@ def _remote_client(timeout: float) -> httpx.Client:
     return httpx.Client(
         timeout=timeout,
         follow_redirects=False,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        headers={"User-Agent": USER_AGENT, "Accept": accept},
     )
 
 
@@ -151,7 +170,7 @@ def normalize_provider(value: Any) -> str:
     """Validate a provider id. Unknown ids are refused, never coerced."""
     text = str(value or "").strip().lower()
     if not text:
-        return "wikipedia"
+        return DEFAULT_PROVIDER
     if text not in _BY_ID:
         raise WebSearchError(
             "unknown search provider: " + repr(text) + "; expected one of "
@@ -172,6 +191,22 @@ def _read_json(response: httpx.Response, *, label: str) -> Any:
         return response.json()
     except ValueError as error:
         raise WebSearchError(f"the {label} response was not JSON") from error
+
+
+def _read_xml(response: httpx.Response, *, label: str) -> ET.Element:
+    raw = response.content
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise WebSearchError(f"the {label} response was larger than the byte budget")
+    try:
+        return ET.fromstring(raw)
+    except ET.ParseError as error:
+        raise WebSearchError(f"the {label} response was not valid XML") from error
+
+
+def _plain_text(value: str) -> str:
+    """Strip RSS/HTML markup and collapse whitespace for a safe snippet."""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", value or ""))
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _trim_results(items: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
@@ -221,6 +256,45 @@ def _search_searxng(
     return _trim_results(items, count), base
 
 
+def _search_bing(query: str, *, count: int, timeout: float) -> list[dict[str, Any]]:
+    """Bing's public RSS endpoint — general web results without an API key.
+
+    Measured on a real network (2026-12-30): ``GET /search?q=...&format=rss``
+    answers HTTP 200, UTF-8 RSS, 10 items, with direct result links. This is the
+    default because the previous keyless providers are encyclopaedic or answer
+    robots with 403/202 for ordinary queries.
+    """
+    with _remote_client(
+        timeout,
+        accept="application/rss+xml, application/xml;q=0.9, */*;q=0.8",
+    ) as client:
+        response = client.get(
+            "https://www.bing.com/search",
+            params={"q": query, "format": "rss", "setlang": "zh-Hans"},
+        )
+    if response.status_code != 200:
+        raise WebSearchError(f"Bing returned HTTP {response.status_code}")
+    root = _read_xml(response, label="Bing")
+    channel = root.find("channel")
+    if channel is None:
+        raise WebSearchError("Bing returned an unexpected RSS document")
+    items: list[dict[str, Any]] = []
+    for item in channel.findall("item"):
+        link = (item.findtext("link") or "").strip()
+        title = _plain_text(item.findtext("title") or "")
+        snippet = _plain_text(item.findtext("description") or "")
+        if not link:
+            continue
+        items.append(
+            {
+                "title": title or link,
+                "url": link,
+                "snippet": snippet,
+            }
+        )
+    return _trim_results(items, count)
+
+
 def _search_tavily(
     query: str, api_key: str, *, count: int, timeout: float
 ) -> list[dict[str, Any]]:
@@ -254,11 +328,11 @@ def _search_tavily(
 def _search_wikipedia(query: str, *, count: int, timeout: float) -> list[dict[str, Any]]:
     """Wikipedia's `list=search` API — key-free, documented, and reliably reachable.
 
-    This is the default provider because "usable out of the box" has to survive
-    contact with reality: measured 2026-11-30, DuckDuckGo's HTML endpoint answers
-    `202 Accepted` with an empty body to non-browser clients and its Instant Answer
-    API timed out, while Wikipedia answered `200` with real results on the same
-    machine. A default that only works behind a browser session is not a default.
+    Kept as an optional encyclopaedic provider. It was the default after a
+    2026-11-30 probe (DuckDuckGo's HTML endpoint answered `202` with an empty body),
+    but on 2026-12-30 the zh API answered `403 Please respect our robot policy` and
+    the index had no results for "latest release" queries; Bing RSS is the general
+    web default now.
 
     Queries the Chinese wiki first (the product's primary locale) and falls back to
     English when the Chinese one returns nothing, so an English model name still
@@ -324,14 +398,18 @@ def _search_duckduckgo(query: str, *, count: int, timeout: float) -> list[dict[s
 
     Honest limitation, surfaced in the settings copy: this provider is good for
     "what is X" questions and thin for "latest news". A user who needs general web
-    results points the `searxng` or `tavily` provider at a real engine.
+    results picks `bing`, a `searxng` instance, or `tavily`.
     """
     with _remote_client(timeout) as client:
         response = client.get(
             "https://api.duckduckgo.com/",
             params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
         )
-    if response.status_code != 200:
+    # DuckDuckGo's Instant Answer API currently answers `202` (with
+    # `Content-Type: application/x-javascript`) while still returning the normal
+    # JSON document. Only non-2xx statuses are failures; the body is parsed below
+    # and a challenge/HTML body still fails with "not JSON".
+    if response.status_code not in (200, 202):
         raise WebSearchError(f"DuckDuckGo returned HTTP {response.status_code}")
     payload = _read_json(response, label="DuckDuckGo")
     if not isinstance(payload, dict):
@@ -372,7 +450,7 @@ def _search_duckduckgo(query: str, *, count: int, timeout: float) -> list[dict[s
 def search(
     query: Any,
     *,
-    provider: Any = "duckduckgo",
+    provider: Any = DEFAULT_PROVIDER,
     endpoint: str = "",
     api_key: str = "",
     limit: int = 5,
@@ -397,30 +475,50 @@ def search(
     if isinstance(timeout, (int, float)) and timeout > 0:
         effective_timeout = max(3.0, min(30.0, float(timeout)))
 
-    if selected == "wikipedia":
-        results = _search_wikipedia(text, count=count, timeout=effective_timeout)
-        host = "wikipedia.org"
-    elif selected == "duckduckgo":
-        results = _search_duckduckgo(text, count=count, timeout=effective_timeout)
-        host = "duckduckgo.com"
-    elif selected == "tavily":
-        results = _search_tavily(text, api_key, count=count, timeout=effective_timeout)
-        host = "api.tavily.com"
-    else:
-        results, base = _search_searxng(
-            text,
-            endpoint,
-            count=count,
-            timeout=effective_timeout,
-            # `custom` keeps the loopback default; `searxng` is a named instance the
-            # user pasted, so its host is visible in the settings row that named it.
-            allow_remote=allow_remote or selected == "searxng",
-        )
-        from urllib.parse import urlparse
+    from core import web_search as _search_module
 
-        host = urlparse(base).hostname or ""
+    try:
+        if selected == "bing":
+            results = _search_bing(text, count=count, timeout=effective_timeout)
+            host = "bing.com"
+        elif selected == "wikipedia":
+            results = _search_wikipedia(text, count=count, timeout=effective_timeout)
+            host = "wikipedia.org"
+        elif selected == "duckduckgo":
+            results = _search_duckduckgo(text, count=count, timeout=effective_timeout)
+            host = "duckduckgo.com"
+        elif selected == "tavily":
+            results = _search_tavily(text, api_key, count=count, timeout=effective_timeout)
+            host = "api.tavily.com"
+        else:
+            results, base = _search_searxng(
+                text,
+                endpoint,
+                count=count,
+                timeout=effective_timeout,
+                # `custom` keeps the loopback default; `searxng` is a named instance the
+                # user pasted, so its host is visible in the settings row that named it.
+                allow_remote=allow_remote or selected == "searxng",
+            )
+            from urllib.parse import urlparse
 
-    return {
+            host = urlparse(base).hostname or ""
+    except httpx.HTTPError as error:
+        # A timeout / DNS failure is a failure of the selected provider, not an
+        # internal server error. Callers only map WebSearchError to a readable 400
+        # (and the loop records it as a tool error), so every httpx failure must
+        # arrive as one. The provider label stays visible: we never silently switch
+        # to another provider, because the query destination was the user's choice.
+        info = provider_info(selected)
+        raise WebSearchError(
+            f"the {info.label} search request failed: {error}"
+        ) from error
+    except _search_module.WebSearchError as error:
+        # `validate_endpoint` (custom/searxng) raises the transport module's error
+        # type; normalise it so callers only need one exception class.
+        raise WebSearchError(str(error)) from error
+
+    result = {
         "tool": "web_search",
         "query": text,
         "provider": selected,
@@ -428,3 +526,11 @@ def search(
         "results": results,
         "truncated": len(results) >= count,
     }
+    if not results:
+        # Zero results is not a transport error, but leaving the model with an empty
+        # array made it tell the user "search is broken". Give it a next step.
+        result["hint"] = (
+            f"{provider_info(selected).label} returned no results. Try a shorter or "
+            "more specific query, or call web_fetch on a relevant official URL."
+        )
+    return result

@@ -2,27 +2,44 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Conversation } from '@/lib/api/types';
+import type { Conversation, ModelEntry } from '@/lib/api/types';
 import { resolveChatSettings } from '@/features/chat/settings';
+import { translate } from '@/lib/i18n';
 import {
   boundModelAvailable,
+  buildModelBindingUpdate,
+  instanceMatchesBinding,
+  libraryModelKey,
   sameModelPath,
   selectAgentRunTarget,
+  selectChatRunInstance,
 } from '@/features/chat/agentRunTarget';
 
 const mocks = vi.hoisted(() => ({
   update: vi.fn(async () => ({})),
   knowledgeList: vi.fn(async () => ({ bases: [] })),
   skillsList: vi.fn(async () => ({ skills: [] })),
+  presetsList: vi.fn(async () => ({
+    presets: [],
+    defaults: { system: '', params: {} },
+    default_preset_id: null,
+  })),
   pickPath: vi.fn(async () => null),
+  saveTextAsFile: vi.fn(async () => ({ saved: true })),
+  toast: { success: vi.fn(), error: vi.fn() },
 }));
 
 vi.mock('@/lib/api', () => ({
   chatsApi: { update: mocks.update },
   knowledgeApi: { list: mocks.knowledgeList },
+  chatPresetsApi: { list: mocks.presetsList },
   skillsApi: { list: mocks.skillsList },
 }));
-vi.mock('@/lib/api/client', () => ({ pickPath: mocks.pickPath }));
+vi.mock('@/lib/api/client', () => ({
+  pickPath: mocks.pickPath,
+  saveTextAsFile: mocks.saveTextAsFile,
+}));
+vi.mock('sonner', () => ({ toast: mocks.toast }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -104,6 +121,179 @@ describe('resolveChatSettings reads the explicit model binding', () => {
   });
 });
 
+describe('buildModelBindingUpdate (same-conversation model switch payload)', () => {
+  it('binds a running instance by id together with its model path and key', () => {
+    expect(
+      buildModelBindingUpdate({
+        kind: 'instance',
+        instance: {
+          id: 'inst_mimo',
+          model_path: 'D:/models/mimo.gguf',
+          model_key: 'mimo-key',
+        },
+      }),
+    ).toEqual({
+      instance_id: 'inst_mimo',
+      model: 'D:/models/mimo.gguf',
+      model_key: 'mimo-key',
+    });
+  });
+
+  it('clears instance_id for a stopped/library model so residency owns the next run', () => {
+    expect(
+      buildModelBindingUpdate({
+        kind: 'model',
+        model: 'D:/models/ling.gguf',
+        modelKey: 'ling-key',
+      }),
+    ).toEqual({
+      instance_id: null,
+      model: 'D:/models/ling.gguf',
+      model_key: 'ling-key',
+    });
+    // A GGUF with no manifest has no key; null must overwrite any old key.
+    expect(
+      buildModelBindingUpdate({ kind: 'model', model: 'D:/models/plain.gguf', modelKey: '' }),
+    ).toEqual({ instance_id: null, model: 'D:/models/plain.gguf', model_key: null });
+  });
+});
+
+describe('instanceMatchesBinding', () => {
+  const alpha = {
+    id: 'inst_a',
+    model_path: 'D:/models/alpha.gguf',
+    model_key: 'alpha-key',
+  };
+
+  it('matches by path when keys are compatible and rejects a different variant key', () => {
+    expect(
+      instanceMatchesBinding(alpha, { model: 'd:\\models\\ALPHA.gguf', modelKey: 'alpha-key' }),
+    ).toBe(true);
+    expect(instanceMatchesBinding(alpha, { model: 'D:/models/alpha.gguf', modelKey: null })).toBe(
+      true,
+    );
+    expect(
+      instanceMatchesBinding(alpha, { model: 'D:/models/alpha.gguf', modelKey: 'other-key' }),
+    ).toBe(false);
+    expect(
+      instanceMatchesBinding(alpha, { model: 'D:/models/beta.gguf', modelKey: 'alpha-key' }),
+    ).toBe(false);
+  });
+});
+
+describe('libraryModelKey', () => {
+  it('uses the manifest key and falls back to local:<path> like the backend', () => {
+    expect(libraryModelKey('D:/models/gamma.gguf', 'gamma-key')).toBe('gamma-key');
+    // The canonical local key mirrors the backend's path normalization: forward
+    // slashes become backslashes, the drive letter is lowercased (audit D-08).
+    expect(libraryModelKey('D:/models/plain.gguf', null)).toBe('local:d:\\models\\plain.gguf');
+    expect(libraryModelKey('D:/models/plain.gguf', '')).toBe('local:d:\\models\\plain.gguf');
+    expect(libraryModelKey('d:\\models//plain.gguf\\', null)).toBe('local:d:\\models\\plain.gguf');
+    expect(libraryModelKey('', null)).toBe('');
+  });
+
+  it('treats the same local file as one model despite case and separator differences', () => {
+    const instance = {
+      id: 'inst_plain',
+      model_path: 'D:\\Models\\plain.gguf',
+      model_key: 'local:D:\\Models\\plain.gguf',
+    };
+    expect(
+      instanceMatchesBinding(instance, {
+        model: 'd:/models/plain.gguf',
+        modelKey: 'local:d:\\models\\plain.gguf',
+      }),
+    ).toBe(true);
+    // A manifest key on the instance with a local binding for the same path is the
+    // same file too; two *different* manifest keys still mean different variants.
+    expect(
+      instanceMatchesBinding(
+        { ...instance, model_key: 'gamma-key' },
+        { model: 'D:/models/plain.gguf', modelKey: 'local:d:\\models\\plain.gguf' },
+      ),
+    ).toBe(true);
+    expect(
+      instanceMatchesBinding(
+        { ...instance, model_key: 'variant-a' },
+        { model: 'D:/models/plain.gguf', modelKey: 'variant-b' },
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('selectChatRunInstance (queued/retried turns)', () => {
+  const a = {
+    id: 'inst_a',
+    model_path: 'D:/models/a.gguf',
+    model_key: 'key-a',
+    status: 'running',
+    serves_chat: true,
+  };
+  const b = {
+    id: 'inst_b',
+    model_path: 'D:/models/b.gguf',
+    model_key: 'key-b',
+    status: 'running',
+    serves_chat: true,
+  };
+  const embedding = {
+    id: 'inst_emb',
+    model_path: 'D:/models/a.gguf',
+    model_key: 'key-a',
+    status: 'running',
+    serves_chat: false,
+  };
+
+  it('never picks an unrelated running instance for a legacy (unbound) conversation', () => {
+    expect(selectChatRunInstance([a], { model: null, modelKey: null }, null)).toBeNull();
+  });
+
+  it('picks only an instance matching the conversation binding', () => {
+    expect(
+      selectChatRunInstance(
+        [a],
+        { model: 'D:/models/b.gguf', modelKey: 'key-b' },
+        null,
+      ),
+    ).toBeNull();
+    expect(
+      selectChatRunInstance(
+        [a, b],
+        { model: 'D:/models/b.gguf', modelKey: 'key-b' },
+        null,
+      )?.id,
+    ).toBe('inst_b');
+  });
+
+  it('follows the restart chain and skips non-chat instances', () => {
+    const old = { ...a, id: 'inst_old', status: 'stopped', replaced_by: 'inst_new' };
+    const fresh = { ...a, id: 'inst_new', status: 'running' };
+    expect(
+      selectChatRunInstance(
+        [old, fresh],
+        { model: 'D:/models/a.gguf', modelKey: 'key-a' },
+        'inst_old',
+      )?.id,
+    ).toBe('inst_new');
+    // A legacy instance-only binding (empty model) resolves its own chain tail.
+    expect(
+      selectChatRunInstance([old, fresh], { model: null, modelKey: null }, 'inst_old')?.id,
+    ).toBe('inst_new');
+    // Embedding/rerank rows never serve chat even when the path matches.
+    expect(
+      selectChatRunInstance([embedding], { model: 'D:/models/a.gguf', modelKey: 'key-a' }, null),
+    ).toBeNull();
+    // A stopped tail without a successor is unavailable.
+    expect(
+      selectChatRunInstance(
+        [{ ...a, status: 'stopped' }],
+        { model: 'D:/models/a.gguf', modelKey: 'key-a' },
+        null,
+      ),
+    ).toBeNull();
+  });
+});
+
 describe('ChatInspector keeps instance selection and model binding in sync', () => {
   let container: HTMLDivElement | null = null;
   let root: Root | null = null;
@@ -145,7 +335,15 @@ describe('ChatInspector keeps instance selection and model binding in sync', () 
     ...overrides,
   });
 
-  function render(row: Conversation) {
+  function render(
+    row: Conversation,
+    extra: {
+      libraryModels?: ModelEntry[];
+      onLoadOtherModel?: () => void;
+      modelSwitchBlocked?: boolean;
+      onSaved?: (settings: unknown) => void;
+    } = {},
+  ) {
     act(() => {
       root?.render(
         createElement(
@@ -155,9 +353,11 @@ describe('ChatInspector keeps instance selection and model binding in sync', () 
             conversation: row,
             instances,
             activeInstanceId: null,
-            toolRoot: null,
             onClose: () => {},
-            onSaved: () => {},
+            onSaved: extra.onSaved ?? (() => {}),
+            libraryModels: extra.libraryModels ?? [],
+            onLoadOtherModel: extra.onLoadOtherModel,
+            modelSwitchBlocked: extra.modelSwitchBlocked ?? false,
           }),
         ),
       );
@@ -165,8 +365,10 @@ describe('ChatInspector keeps instance selection and model binding in sync', () 
   }
 
   function select(): HTMLSelectElement {
+    // The inspector also renders a preset selector; target the model select by
+    // its stable test id rather than "the first labelled select".
     return document.querySelector(
-      'select[aria-label]',
+      '[data-testid="inspector-model-select"]',
     ) as HTMLSelectElement;
   }
 
@@ -182,6 +384,18 @@ describe('ChatInspector keeps instance selection and model binding in sync', () 
     });
   }
 
+  function chooseValue(value: string) {
+    const node = select();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLSelectElement.prototype,
+        'value',
+      )?.set;
+      setter?.call(node, value);
+      node.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  }
+
   async function save() {
     const button = Array.from(document.querySelectorAll('button')).find((item) =>
       /对话设置|Chat settings/.test(item.textContent ?? ''),
@@ -193,6 +407,8 @@ describe('ChatInspector keeps instance selection and model binding in sync', () 
 
   beforeEach(() => {
     mocks.update.mockClear();
+    mocks.toast.success.mockClear();
+    mocks.toast.error.mockClear();
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -250,5 +466,96 @@ describe('ChatInspector keeps instance selection and model binding in sync', () 
       model: 'D:/models/bound.gguf',
       model_key: 'bound-key',
     });
+  });
+
+  it('choosing a library model clears the instance and saves model/model_key for residency', async () => {
+    const libraryModels = [
+      {
+        filename: 'gamma.gguf',
+        path: 'D:/models/gamma.gguf',
+        size_bytes: 1,
+        size_human: '1 B',
+        quant: 'Q4_K_M',
+        modified: null,
+        manifest: { found: true, model_key: 'gamma-key' },
+      },
+    ];
+    render(
+      conversation({
+        instance_id: 'inst_a',
+        model: 'D:/models/alpha.gguf',
+        model_key: 'alpha-key',
+      }),
+      { libraryModels },
+    );
+    // Running instance source is shown before the switch.
+    expect(
+      document.querySelector('[data-testid="inspector-model-binding-source"]')?.textContent,
+    ).toMatch(/Alpha|Running instance|运行实例/);
+    chooseValue('model:D:/models/gamma.gguf');
+    expect(
+      document.querySelector('[data-testid="inspector-model-binding-value"]')?.textContent,
+    ).toBe('D:/models/gamma.gguf');
+    expect(
+      document.querySelector('[data-testid="inspector-model-binding-source"]')?.textContent,
+    ).toMatch(/on demand|按需加载/i);
+    await save();
+    const [, body] = mocks.update.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    expect(body).toMatchObject({
+      instance_id: null,
+      model: 'D:/models/gamma.gguf',
+      model_key: 'gamma-key',
+    });
+  });
+
+  it('shows the running-instance source after picking a running instance', () => {
+    render(conversation({ instance_id: 'inst_a', model: 'D:/models/alpha.gguf' }));
+    chooseInstance('inst_b');
+    expect(
+      document.querySelector('[data-testid="inspector-model-binding-source"]')?.textContent,
+    ).toMatch(/Beta|Running instance|运行实例/);
+  });
+
+  it('offers "load another model" and disables switching while a run is active', () => {
+    const onLoadOtherModel = vi.fn();
+    render(conversation({ instance_id: 'inst_a', model: 'D:/models/alpha.gguf' }), {
+      onLoadOtherModel,
+    });
+    const loadButton = document.querySelector(
+      '[data-testid="inspector-load-other-model"]',
+    ) as HTMLButtonElement | null;
+    expect(loadButton).not.toBeNull();
+    act(() => {
+      loadButton?.click();
+    });
+    expect(onLoadOtherModel).toHaveBeenCalledTimes(1);
+    expect((select() as HTMLSelectElement).disabled).toBe(false);
+  });
+
+  it('disables the model select and explains why while a run is active', () => {
+    render(conversation({ instance_id: 'inst_a', model: 'D:/models/alpha.gguf' }), {
+      modelSwitchBlocked: true,
+    });
+    expect((select() as HTMLSelectElement).disabled).toBe(true);
+    expect(
+      document.querySelector('[data-testid="inspector-model-switch-blocked"]'),
+    ).not.toBeNull();
+  });
+
+  it('reports the real backend error and does not call onSaved when the switch fails', async () => {
+    mocks.update.mockRejectedValueOnce(new Error('conversation not found'));
+    const onSaved = vi.fn();
+    render(
+      conversation({
+        instance_id: 'inst_a',
+        model: 'D:/models/alpha.gguf',
+        model_key: 'alpha-key',
+      }),
+      { onSaved },
+    );
+    chooseInstance('inst_b');
+    await save();
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledWith(translate('err.conversationNotFound'));
   });
 });

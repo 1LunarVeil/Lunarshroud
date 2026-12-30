@@ -346,9 +346,39 @@ class _StallAfterChunksServer:
             def log_message(self, *args):
                 pass
 
+            def do_GET(self):
+                # A real llama-server exposes ``/props``; the agent path now reads
+                # the live slot window from it before budgeting the prompt (the
+                # ``--fit`` path may have reduced what the launch params asked for).
+                if self.path.split("?", 1)[0] == "/props":
+                    body = json.dumps(
+                        {"default_generation_settings": {"n_ctx": 32768}}
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_error(404)
+
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
-                self.rfile.read(length)
+                raw_body = self.rfile.read(length)
+                if self.path.split("?", 1)[0] == "/tokenize":
+                    # Same contract as llama-server: count tokens for the agent's
+                    # context fitter instead of falling into the SSE branch below.
+                    request = json.loads(raw_body or b"{}")
+                    text = str(request.get("content") or "")
+                    body = json.dumps(
+                        {"tokens": list(range(max(1, len(text))))}
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 with outer.lock:
                     outer.requests_started += 1
                 try:
@@ -470,7 +500,11 @@ def test_agent_cancel_closes_stalled_stream_keeps_partial_and_frees_slots(
                 events = [e.data.get("text", "") for e in run_a.state.events_after(0) if e.type == "assistant_delta"]
                 return "chunk2" in "".join(events)
 
-            _wait_until(run_a_has_chunk2, timeout=3.0)
+            # The agent path now budgets the prompt against the live /props window
+            # and measures it with /tokenize before streaming; the in-process fake
+            # server adds two local round trips, so allow it a little longer to
+            # reach the third chunk. The cancellation bounds below are unchanged.
+            _wait_until(run_a_has_chunk2, timeout=8.0)
             cancel_t0 = time.monotonic()
             run_a.cancel()
 

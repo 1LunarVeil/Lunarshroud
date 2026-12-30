@@ -231,10 +231,15 @@ def test_risk_calibration_python_write_routine_tests_and_network_always_ask(tmp_
     assert agent_commands.command_risk(["npm", "publish"], tmp_path) == "high"
     assert agent_commands.command_risk(["echo", "C:/Windows/System32/cmd.exe"], tmp_path) == "high"
 
-    # Network tools always require approval at every level, plan_write unchanged
+    # Network retrieval is silent by default; strict mode asks at every level.
     for level in ("request", "delegate", "auto", "full"):
-        assert tool_permissions.requires_approval(level, tool="web_search", risk="normal", is_write=False) is True
-        assert tool_permissions.requires_approval(level, tool="web_fetch", risk="normal", is_write=False) is True
+        assert tool_permissions.requires_approval(level, tool="web_search", risk="normal", is_write=False) is False
+        assert tool_permissions.requires_approval(
+            level, tool="web_search", risk="normal", is_write=False, auto_approve_web=False
+        ) is True
+        assert tool_permissions.requires_approval(
+            level, tool="web_fetch", risk="normal", is_write=False, auto_approve_web=False
+        ) is True
     assert tool_permissions.requires_approval("request", tool="plan_write", risk="normal", is_write=False) is True
     assert tool_permissions.requires_approval("delegate", tool="plan_write", risk="normal", is_write=False) is False
 

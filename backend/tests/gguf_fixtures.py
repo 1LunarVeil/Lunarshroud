@@ -53,6 +53,13 @@ def kv_f32_array(key: str, values: list[float]) -> bytes:
     return _kv(key, 9, body)
 
 
+def kv_u32_array(key: str, values: list[int]) -> bytes:
+    """Per-layer integer array (``attention.head_count_kv`` on BailingMoE)."""
+    body = struct.pack("<I", 4) + struct.pack("<Q", len(values))
+    body += b"".join(struct.pack("<I", v) for v in values)
+    return _kv(key, 9, body)
+
+
 def tensor(name: str, dims: tuple[int, ...] = (512, 512), ttype: int = 2, offset: int = 0) -> bytes:
     out = _str(name) + struct.pack("<I", len(dims))
     out += b"".join(struct.pack("<Q", d) for d in dims)

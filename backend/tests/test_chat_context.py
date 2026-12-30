@@ -70,11 +70,14 @@ def test_fitting_keeps_short_conversations_untouched():
 
 
 def test_zero_budget_never_destroys_anything():
-    """预算未知/为 0 时必须原样返回——宁可让上游报错，也不要凭猜测丢内容。"""
+    """预算为 0 时不丢内容，但仍必须测出真实 token 数交给调用方拒绝。"""
     messages = [{"role": "user", "content": "x" * 10_000}]
-    kept, dropped, _ = run(chat_context.fit_messages_to_context(messages, 0, fake_counter()))
+    kept, dropped, total = run(
+        chat_context.fit_messages_to_context(messages, 0, fake_counter())
+    )
     assert kept == messages
     assert dropped == 0
+    assert total > 0
 
 
 def test_oldest_turns_are_dropped_first_and_the_last_question_survives():

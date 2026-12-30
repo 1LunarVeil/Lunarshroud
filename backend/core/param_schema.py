@@ -301,7 +301,9 @@ PARAM_DEFINITIONS: list[ParamMeta] = [
         option_labels={"on": "on（自动适配）", "off": "off（关闭）"},
         help=(
             "由引擎调整**未显式设置**的参数以放进显存（层数、上下文等）。"
-            "它只改默认值，所以显式填的 -c / -ngl 不会被覆盖。"
+            "它只改默认值，所以显式填的 -c 不会被覆盖；GPU 层数填 99/all 时"
+            "照写 -ngl（全部层进 GPU），启动器会在 fit=on 时按当前空闲显存"
+            "自动下调上下文并保证余量；-1/auto 省略或交给引擎决定层数。"
             "8G 显存的'零调参启动'依赖它；排查可复现问题时建议显式钉住参数。"
         ),
         summary="让引擎按显存自动决定未填的参数。",
@@ -373,12 +375,14 @@ PARAM_DEFINITIONS: list[ParamMeta] = [
         group=ParamGroup.PERFORMANCE, type="text",  # 接受数字或 "auto"/"all"
         default="-1", placeholder="-1(自动) / 99 / all / 具体数字",
         help=(
-            "offload 到 GPU 的层数。默认 -1 = 不写本参数，交给 llama-server 自行适配："
-            "它会先尽量全放 GPU，显存不够时**自动降层**，跑不稳时宁可慢也不崩。"
-            "填 99/all = 强制全部层放 GPU，显存不足时 llama.cpp 会放弃适配"
-            "（日志可见 \"n_gpu_layers already set by user to 99, abort\"），"
-            "常见现象是加载和就绪都正常、**第一次推理直接崩溃**。"
-            "填具体数字 = 精确控制（如 8GB 显存跑 9B Q4 + 32K 上下文约 20~28）。"
+            "offload 到 GPU 的层数，按原值写入 -ngl（99 就是 -ngl 99，all 就是 -ngl all）。"
+            "-1（默认）= 不写本参数，交给 llama-server 决定层数；显式填 auto 则写 -ngl auto。"
+            "填 99 或 all = 所有层进 GPU：fit=on 时启动器会按当前空闲显存核算，"
+            "自动把上下文下调到能放下全部层的最大值（请求的上下文设置不会被改写）；"
+            "连 fit 的最低上下文（fit_ctx）都放不下时，会明确警告并回退为引擎自动适配层数"
+            "（部分层可能落到 CPU，速度会下降）。fit=off 时不自动调整上下文，"
+            "显存不足可能加载正常但第一次推理崩溃。"
+            "填具体数字 = 精确控制该层数，启动器不改上下文（显存不足时可能部分层在 CPU）。"
         ),
         omit_values=["-1"],  # -1 = 交给 llama-server 自己判断，不必写出来
         order=2,

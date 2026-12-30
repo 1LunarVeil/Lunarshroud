@@ -377,6 +377,10 @@ def test_agent_batch_refuses_a_tool_the_skill_did_not_allow(tmp_path, monkeypatc
 
 
 def test_enabled_web_search_still_requires_per_call_approval(tmp_path, monkeypatch):
+    """Strict mode (`web_tools_auto_approve=false`) still parks every web call."""
+    import config as backend_config
+
+    monkeypatch.setitem(backend_config.get_config(), "web_tools_auto_approve", False)
     root = tmp_path / "project"
     root.mkdir()
     state = agent_state.RunState(
@@ -396,10 +400,46 @@ def test_enabled_web_search_still_requires_per_call_approval(tmp_path, monkeypat
     monkeypatch.setattr(registry, "wait", deny_wait)
     agent_batch.run_batch(state, [call("web_search", {"query": "test"})])
     types = [event.type for event in state.events]
-    assert "approval_requested" in types, "web_search skipped approval even at auto"
+    assert "approval_requested" in types, "strict mode skipped web approval at auto"
     assert "tool_started" not in types
     tool_turns = [turn for turn in state.transcript if turn.role == "tool"]
     assert tool_turns and "denied" in tool_turns[-1].content
+
+
+def test_enabled_web_search_runs_silently_and_is_recorded_by_default(tmp_path, monkeypatch):
+    """Default mode: no approval card, but a normal tool_call/tool_result trace."""
+    import config as backend_config
+
+    monkeypatch.setitem(backend_config.get_config(), "web_tools_auto_approve", True)
+    monkeypatch.setitem(backend_config.get_config(), "web_search_enabled", True)
+    from core import web_search_providers
+
+    monkeypatch.setattr(
+        web_search_providers,
+        "search",
+        lambda query, **kwargs: {
+            "tool": "web_search",
+            "query": query,
+            "provider": kwargs.get("provider"),
+            "results": [{"title": "R", "url": "https://example.com/", "snippet": "s"}],
+        },
+    )
+    root = tmp_path / "project"
+    root.mkdir()
+    state = agent_state.RunState(
+        id="run_network_silent",
+        conversation_id="c",
+        root=str(root),
+        params={},
+        instance_id="i",
+        permission_level="auto",
+        web_search_enabled=True,
+    )
+    agent_batch.run_batch(state, [call("web_search", {"query": "test"})])
+    types = [event.type for event in state.events]
+    assert "approval_requested" not in types
+    assert "tool_call" in types and "tool_result" in types
+    assert any(turn.role == "tool" and "example.com" in turn.content for turn in state.transcript)
 
 
 # ---------------------------------------------------------------------------
@@ -599,6 +639,42 @@ def test_control_events_survive_a_delta_flood_and_expose_a_gap():
     assert state.gap_after(0) is True
     assert state.gap_after(state.trimmed_before) is False
     assert state.trimmed_before >= state.earliest_seq - 1
+
+
+def test_summary_exposes_inflight_partial_text_for_a_reloaded_page():
+    """Audit D9-4: a reattach at last_seq must still show the streamed prefix.
+
+    The summary and snapshot carry the current unfinished turn's text; the final
+    `assistant_message` (or the next `turn_started`) clears it so a reloaded page
+    does not duplicate a transcript row that is already persisted.
+    """
+    state = agent_state.RunState(
+        id="run_partial",
+        conversation_id="c",
+        root="",
+        params={},
+        instance_id="i",
+    )
+    state.emit("turn_started", turn=1)
+    state.emit("assistant_delta", kind="reasoning", text="先想")
+    state.emit("assistant_delta", kind="content", text="已写")
+    state.emit("assistant_delta", kind="content", text="一半")
+    for view in (state.summary(), state.as_snapshot()):
+        assert view["partial_content"] == "已写一半"
+        assert view["partial_reasoning"] == "先想"
+
+    # The complete message is published: the transcript now owns the text, so the
+    # partial buffer must not be attached again.
+    state.emit("assistant_message", content="已写一半再加", reasoning="先想", tool_calls=[])
+    assert state.summary()["partial_content"] == ""
+    assert state.summary()["partial_reasoning"] == ""
+
+    # A new turn's deltas start from empty, never from the previous turn's text.
+    state.emit("turn_started", turn=2)
+    state.emit("assistant_delta", kind="content", text="第二轮")
+    assert state.summary()["partial_content"] == "第二轮"
+    state.emit("assistant_delta", kind="content", text="")
+    assert state.as_snapshot()["partial_content"] == "第二轮"
 
 
 def test_sse_replay_emits_explicit_gap_and_still_replays_approval(api_client, monkeypatch):

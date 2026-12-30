@@ -53,6 +53,10 @@ async def api_vram_estimate(
     cache_type_v: str = "f16",
     parallel: int = Query(1, ge=1, le=256),
     mmproj: str | None = None,
+    mmproj_offload: bool = True,
+    kv_offload: bool = True,
+    cpu_moe: bool = False,
+    n_cpu_moe: int = Query(0, ge=0),
 ):
     """按**当前参数值**估算显存占用（GiB），并对照真实显卡容量给出风险等级。
 
@@ -65,6 +69,11 @@ async def api_vram_estimate(
       - `tight` 总量够，但当前可用量不够（有别的进程占着）。
       - `ok` / `unknown`（拿不到显卡数据时前端不显示告警）。
     这些一律是**告警而非阻断**：估算精度只到数量级，硬拦会误伤能跑的配置。
+
+    显式 query 参数优先：`kv_offload=false`（`--no-kv-offload`）、`cpu_moe=true`
+    （`--cpu-moe`）、`n_cpu_moe=N`（`--n-cpu-moe N`）与 `mmproj_offload=false`
+    （`--no-mmproj-offload`）都会从 GPU 估算里扣除对应部分；省略时使用 schema
+    默认值（KV 与视觉编码器卸载到 GPU、MoE 不降级）。
     """
     estimate = await asyncio.to_thread(
         estimate_for_model,
@@ -75,6 +84,10 @@ async def api_vram_estimate(
         cache_type_v=cache_type_v,
         parallel=parallel,
         mmproj_path=mmproj,
+        mmproj_offload=mmproj_offload,
+        kv_offload=kv_offload,
+        cpu_moe=cpu_moe,
+        n_cpu_moe=n_cpu_moe,
     )
     try:
         # snapshot_cached 在缓存过期时会跑 NVML/nvidia-smi；必须离开事件循环，
@@ -212,8 +225,13 @@ async def api_save_model_defaults(body: dict):
         raise HTTPException(400, "model path is required")
     if not isinstance(params, dict):
         raise HTTPException(400, "params must be an object")
+    runtime_id: str | None = None
+    if "runtime_id" in body:
+        runtime_id = body.get("runtime_id")
+        if runtime_id is not None and not isinstance(runtime_id, str):
+            raise HTTPException(400, "runtime_id must be a string")
     try:
-        await asyncio.to_thread(save_user_defaults, model, params)
+        await asyncio.to_thread(save_user_defaults, model, params, runtime_id)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return await asyncio.to_thread(resolve_model_defaults, model)

@@ -45,6 +45,7 @@ async def api_create_scheduled_task(body: dict):
             body.get("schedule"),
             body.get("instance_id"),
             body.get("enabled", True),
+            body.get("model"),
         )
     except schedule_rules.InvalidSchedule as error:
         raise _bad_request(error) from error

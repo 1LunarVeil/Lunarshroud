@@ -183,6 +183,80 @@ def _chunk(text: str, *, heading: str | None = None, page: int = 1) -> dict:
     }
 
 
+def test_services_status_lists_only_kb_instances_and_unload_releases_idle(
+    knowledge_client, monkeypatch
+):
+    """The chat-home unload pill reads status and posts unload; pin both routes.
+
+    ``status`` must expose only the ``[KB] `` managed processes (with their kind,
+    name and port) and never unrelated running chat models. ``unload`` must ask
+    ``release_idle(0.0)`` — the lease-aware path — and return the released count
+    so the UI can tell "unloaded" from "still busy" instead of faking success.
+    """
+    from types import SimpleNamespace
+
+    from core import knowledge_services
+    from core.process_manager import InstanceStatus
+
+    client, main, _, _, _ = knowledge_client
+    instances = [
+        SimpleNamespace(
+            id="kb-embedding",
+            name="[KB] Embedding bge.gguf",
+            status=InstanceStatus.RUNNING,
+            port=9932,
+        ),
+        SimpleNamespace(
+            id="kb-rerank",
+            name="[KB] Rerank bge-reranker.gguf",
+            status=InstanceStatus.RUNNING,
+            port=9933,
+        ),
+        SimpleNamespace(
+            id="chat-1",
+            name="Demo chat",
+            status=InstanceStatus.RUNNING,
+            port=9931,
+        ),
+    ]
+
+    class _ProcessManager:
+        def list_instances(self):
+            return list(instances)
+
+    monkeypatch.setattr(main, "get_process_manager", lambda: _ProcessManager())
+
+    response = client.get("/api/knowledge/services/status")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["count"] == 2
+    assert [
+        (
+            service["instance_id"],
+            service["kind"],
+            service["name"],
+            service["status"],
+            service["port"],
+        )
+        for service in body["services"]
+    ] == [
+        ("kb-embedding", "embedding", "[KB] Embedding bge.gguf", "running", 9932),
+        ("kb-rerank", "rerank", "[KB] Rerank bge-reranker.gguf", "running", 9933),
+    ]
+
+    seen: list[float] = []
+
+    def fake_release_idle(max_idle: float = knowledge_services.IDLE_UNLOAD_SECONDS) -> int:
+        seen.append(max_idle)
+        return 2
+
+    monkeypatch.setattr(knowledge_services, "release_idle", fake_release_idle)
+    unloaded = client.post("/api/knowledge/services/unload")
+    assert unloaded.status_code == 200
+    assert unloaded.json() == {"released": 2}
+    assert seen == [0.0]
+
+
 def test_detail_flags_only_unlabelled_line_start_article_chunks_without_writing(
     knowledge_client, monkeypatch
 ):

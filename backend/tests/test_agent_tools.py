@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -442,6 +443,206 @@ def test_preview_describes_a_web_search_without_a_root():
     empty = agent_preview.describe("web_search", {"query": "   "}, None)
     assert empty["ok"] is False
     assert "query" in empty["reason"]
+
+
+def test_the_declared_network_tools_are_dispatchable_by_the_agent_executor(monkeypatch):
+    """`web_search`/`web_fetch` are declared to the model only when the gate opens.
+
+    The unified chat run dispatches every tool through `agent_tools.run()`. Before
+    the network branches existed there, the model received the declarations and
+    called them, and every call came back `unknown tool: web_fetch/web_search`
+    (`role: tool`, `ok=false`) — the exact failure users saw as "2 network tools
+    failed". Previewing them was never enough; the dispatcher has to have them too.
+    """
+    import config as backend_config
+    from core import web_fetch, web_search_providers
+
+    config = backend_config.get_config()
+    monkeypatch.setitem(config, "web_search_enabled", True)
+    monkeypatch.setitem(config, "web_search_provider", "duckduckgo")
+    monkeypatch.setitem(config, "web_search_endpoint", "")
+    monkeypatch.setitem(config, "web_search_api_key", "")
+    monkeypatch.setitem(config, "web_search_max_results", 4)
+    monkeypatch.setitem(config, "web_search_timeout_seconds", 7)
+
+    seen: list[tuple] = []
+
+    def fake_search(query, **kwargs):
+        seen.append(("search", query, kwargs))
+        return {
+            "tool": "web_search",
+            "query": query,
+            "provider": kwargs.get("provider"),
+            "results": [],
+        }
+
+    def fake_fetch(url, *, timeout=None):
+        seen.append(("fetch", url, timeout))
+        return {"tool": "web_fetch", "url": url, "content": "page text"}
+
+    monkeypatch.setattr(web_search_providers, "search", fake_search)
+    monkeypatch.setattr(web_fetch, "fetch", fake_fetch)
+
+    searched = agent_tools.run("web_search", {"query": "llama.cpp"}, "", "request")
+    assert searched["tool"] == "web_search"
+    assert searched["query"] == "llama.cpp"
+    assert searched["provider"] == "duckduckgo"
+
+    fetched = agent_tools.run("web_fetch", {"url": "https://example.com/"}, "", "request")
+    assert fetched["tool"] == "web_fetch"
+    assert fetched["url"] == "https://example.com/"
+
+    assert seen[0] == (
+        "search",
+        "llama.cpp",
+        {
+            "provider": "duckduckgo",
+            "endpoint": "",
+            "api_key": "",
+            "limit": 4,
+            "timeout": 7,
+        },
+    )
+    assert seen[1] == ("fetch", "https://example.com/", 7)
+
+
+def test_the_network_tools_recheck_the_gate_at_execution_time(monkeypatch):
+    """A stale tool name must not egress after the user turned search off.
+
+    Declarations and the batch policy are advisory; the executor is the last place
+    that sees the current config, so it shares the same gate as the legacy execute
+    route and fails with its readable sentence.
+    """
+    import config as backend_config
+    from core import web_fetch, web_search_providers
+
+    monkeypatch.setitem(backend_config.get_config(), "web_search_enabled", False)
+    called: list[str] = []
+    monkeypatch.setattr(
+        web_search_providers,
+        "search",
+        lambda *a, **k: called.append("search") or {"tool": "web_search"},
+    )
+    monkeypatch.setattr(
+        web_fetch,
+        "fetch",
+        lambda *a, **k: called.append("fetch") or {"tool": "web_fetch"},
+    )
+
+    for tool, arguments in (
+        ("web_search", {"query": "x"}),
+        ("web_fetch", {"url": "https://example.com/"}),
+    ):
+        with pytest.raises(agent_tools.AgentToolError, match="联网搜索已在设置里关闭"):
+            agent_tools.run(tool, arguments, "", "request")
+    assert called == [], "a gated-off network tool still reached the provider"
+
+
+def test_a_web_search_call_parks_in_strict_mode_at_auto_and_runs_after_approval(monkeypatch):
+    """Strict mode's approval path must end in a real provider call.
+
+    `auto` is the loosest confined level, yet with `web_tools_auto_approve=false`
+    the network pair still asks on every call. This pins the whole chain after the
+    dispatcher fix: declaration -> preview -> parked approval -> provider ->
+    ok=true tool result -> final answer.
+    """
+    import config as backend_config
+    from core import web_search_providers
+
+    monkeypatch.setitem(backend_config.get_config(), "web_tools_auto_approve", False)
+    monkeypatch.setitem(backend_config.get_config(), "web_search_enabled", True)
+    calls: list[tuple] = []
+
+    def fake_search(query, **kwargs):
+        calls.append((query, kwargs))
+        return {
+            "tool": "web_search",
+            "query": query,
+            "provider": kwargs.get("provider"),
+            "results": [{"title": "Result", "url": "https://example.com/", "snippet": "text"}],
+        }
+
+    monkeypatch.setattr(web_search_providers, "search", fake_search)
+    model = FakeModel(
+        [
+            reply(calls=[call("web_search", {"query": "llama.cpp"})]),
+            reply(content="found it"),
+        ]
+    )
+    run = agent_registry.start_run(
+        conversation_id="c-network",
+        instance_id="i",
+        root="",
+        transcript=[agent_transcript.user_turn("search")],
+        params={},
+        client=model,
+        permission_level="auto",
+        web_search_enabled=True,
+        enabled_tools=["web_search"],
+    )
+    try:
+        request = wait_for_approval(run)
+        assert request is not None and request.tool == "web_search"
+        assert calls == [], "strict mode egress ran before approval even at auto"
+
+        assert agent_approvals.get_registry().resolve(request.id, "allow_once") is True
+        run_to_completion(run)
+
+        assert run.state.status == "done", run.state.error
+        assert calls and calls[0][0] == "llama.cpp"
+        results = [event for event in run.state.events if event.type == "tool_result"]
+        assert len(results) == 1
+        assert results[0].data["ok"] is True, results[0].data
+        assert "Result" in results[0].data["output"]
+    finally:
+        agent_registry.reset_runs()
+
+
+def test_a_web_search_call_runs_silently_by_default_and_is_traceable(monkeypatch):
+    """Default mode executes without an approval card; the call stays in the run."""
+    import config as backend_config
+    from core import web_search_providers
+
+    monkeypatch.setitem(backend_config.get_config(), "web_tools_auto_approve", True)
+    monkeypatch.setitem(backend_config.get_config(), "web_search_enabled", True)
+    calls: list[str] = []
+
+    def fake_search(query, **kwargs):
+        calls.append(query)
+        return {
+            "tool": "web_search",
+            "query": query,
+            "provider": kwargs.get("provider"),
+            "results": [{"title": "Result", "url": "https://example.com/", "snippet": "text"}],
+        }
+
+    monkeypatch.setattr(web_search_providers, "search", fake_search)
+    model = FakeModel(
+        [
+            reply(calls=[call("web_search", {"query": "llama.cpp"})]),
+            reply(content="found it"),
+        ]
+    )
+    run = agent_registry.start_run(
+        conversation_id="c-network-silent",
+        instance_id="i",
+        root="",
+        transcript=[agent_transcript.user_turn("search")],
+        params={},
+        client=model,
+        permission_level="request",
+        web_search_enabled=True,
+        enabled_tools=["web_search"],
+    )
+    try:
+        run_to_completion(run)
+        assert run.state.status == "done", run.state.error
+        assert calls == ["llama.cpp"]
+        types = [event.type for event in run.state.events]
+        assert "approval_requested" not in types
+        assert "tool_call" in types and "tool_result" in types
+    finally:
+        agent_registry.reset_runs()
 
 
 def test_preview_rejects_an_escaping_path_before_any_approval(project: Path):
@@ -1630,6 +1831,59 @@ def test_a_4xx_hidden_inside_a_turn_error_is_still_not_retried():
     assert agent_turn._is_retryable(agent_turn.TurnError("no cause")) is True
 
 
+def test_context_overflow_and_4xx_are_not_retried_even_as_opaque_text(monkeypatch):
+    """Audit G7: an upstream 400/context overflow must never be retried 3 times.
+
+    ctx-fit preserves the upstream 4xx status on the HTTPException cause, which the
+    existing status check already treats as non-retryable. As a second line of
+    defense, an error whose text names the llama.cpp context-overflow code (even
+    without a status code attached) must also fail fast.
+    """
+    from core import agent_turn
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    def make(error: BaseException) -> agent_turn.TurnError:
+        try:
+            raise agent_turn.TurnError("model request failed") from error
+        except agent_turn.TurnError as wrapped:
+            return wrapped
+
+    assert agent_turn._is_retryable(
+        make(RuntimeError("exceed_context_size_error: prompt exceeds context"))
+    ) is False
+    assert agent_turn._is_retryable(
+        make(RuntimeError("the request exceeds the available context size"))
+    ) is False
+    # The opaque wrapper message itself is inspected too.
+    assert agent_turn._is_retryable(
+        agent_turn.TurnError("llama-server returned 400: exceed_context_size_error")
+    ) is False
+    # 5xx remains retryable.
+    assert agent_turn._is_retryable(make(StarletteHTTPException(502, "bad gateway"))) is True
+
+    # Through the retry driver: a 400 / overflow raises on the first attempt with
+    # no retry event and no sleep.
+    calls: list[int] = []
+    retries: list[int] = []
+
+    def fail(*_args, **_kwargs):
+        calls.append(1)
+        raise make(StarletteHTTPException(400, "exceed_context_size_error"))
+
+    monkeypatch.setattr(agent_turn, "request_reply", fail)
+    monkeypatch.setattr(
+        agent_turn,
+        "time",
+        SimpleNamespace(sleep=lambda _seconds: retries.append(1)),
+    )
+    with pytest.raises(agent_turn.TurnError):
+        agent_turn.request_reply_with_retry(
+            "inst", [], {}, "", on_retry=lambda *_a, **_k: retries.append(1)
+        )
+    assert len(calls) == 1
+    assert retries == []
+
+
 def test_a_live_run_appears_in_the_listing_without_its_event_log():
     """The listing route is what makes a run survivable across a page reload.
 
@@ -1904,6 +2158,14 @@ def test_the_agent_turn_fits_the_payload_to_the_context_window():
         "a failure inside the fitter propagates; a run should not die because the "
         "context estimator hiccuped"
     )
+    # ...but it must surface as a readable TurnError instead of sending an
+    # unfitted (possibly over-window) payload to the model.
+    assert "sending as-is" not in source, (
+        "fit failures must not fall back to sending the payload as-is"
+    )
+    assert "raise TurnError" in region, (
+        "a fit failure has to become a readable TurnError before collect_reply"
+    )
 
 
 def test_streamed_text_is_published_as_it_arrives():
@@ -2115,3 +2377,167 @@ def test_request_reply_forwards_the_usage_it_was_given(monkeypatch):
     )
 
     assert out["usage"] == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+
+
+def test_run_state_summary_and_snapshot_expose_the_message_boundary_only():
+    run_id = "run_resumable_state"
+    for status, boundary in (
+        ("failed", None),
+        ("failed", 7),
+        ("done", 7),
+        ("running", 7),
+    ):
+        state = agent_state.RunState(
+            id=run_id,
+            conversation_id="conv_resume_flag",
+            instance_id="inst",
+            root="",
+            transcript=[],
+            params={},
+            status=status,
+            last_message_id=boundary,
+        )
+        summary = state.summary()
+        snapshot = state.as_snapshot()
+        assert summary["last_message_id"] == boundary
+        assert snapshot["last_message_id"] == boundary
+        # `/resume` also validates the transcript; state alone cannot claim it.
+        assert "resumable" not in summary
+        assert "resumable" not in snapshot
+
+
+def test_tool_pack_run_policy_refuses_without_grant_and_honours_allowlist(monkeypatch):
+    from core import agent_batch, tools_dir
+
+    index = {
+        "tool_somepack": {"id": "somepack", "name": "Some"},
+        "tool_other": {"id": "other", "name": "Other"},
+    }
+    monkeypatch.setattr(tools_dir, "_build_index", lambda: index)
+    state = agent_state.RunState(
+        id="run_pack_policy",
+        conversation_id="conv_pack_policy",
+        instance_id="inst",
+        root="",
+        transcript=[],
+        params={},
+        enabled_tools=None,
+    )
+    # Rootless built-in defaults no longer imply free access to tool-dir packs.
+    assert agent_batch._tool_policy_refusal(state, "tool_somepack")
+    assert agent_batch._tool_policy_refusal(state, "tool_other")
+
+    state.include_tool_packs = True
+    assert agent_batch._tool_policy_refusal(state, "tool_somepack") is None
+
+    state.enabled_tool_packs = ["somepack"]
+    assert agent_batch._tool_policy_refusal(state, "tool_somepack") is None
+    assert agent_batch._tool_policy_refusal(state, "tool_other")
+
+    state.enabled_tool_packs = ["tool_other"]
+    assert agent_batch._tool_policy_refusal(state, "tool_other") is None
+    assert agent_batch._tool_policy_refusal(state, "tool_somepack")
+
+    state.enabled_tool_packs = []
+    assert agent_batch._tool_policy_refusal(state, "tool_somepack")
+    assert agent_batch._tool_policy_refusal(state, "tool_other")
+
+    state.enabled_tool_packs = ["somepack"]
+    assert agent_batch._tool_policy_refusal(state, "tool_unknown")
+
+    # An explicit empty `enabled_tools` selection still forbids every tool.
+    state.enabled_tool_packs = None
+    state.enabled_tools = []
+    assert agent_batch._tool_policy_refusal(state, "tool_somepack")
+
+
+def test_tool_pack_dispatch_requires_run_grant_and_forwards_allowlist(monkeypatch):
+    from core import tools_dir
+
+    calls: list[tuple[Any, ...]] = []
+
+    def fake_execute(name, timeout_seconds=None, *, bound_pack_ids=None):
+        calls.append((name, timeout_seconds, bound_pack_ids))
+        return {"ok": True, "tool": name}
+
+    monkeypatch.setattr(tools_dir, "execute_pack_tool", fake_execute)
+    with pytest.raises(agent_tools.AgentToolError, match="not enabled for this run"):
+        agent_tools.run("tool_somepack", {}, "")
+    assert calls == []
+
+    result = agent_tools.run(
+        "tool_somepack",
+        {},
+        "",
+        include_tool_packs=True,
+        bound_tool_pack_ids=["somepack"],
+    )
+    assert result["ok"] is True
+    assert calls == [("tool_somepack", None, ["somepack"])]
+
+    agent_tools.run(
+        "tool_somepack",
+        {},
+        "",
+        include_tool_packs=True,
+        bound_tool_pack_ids=[],
+    )
+    assert calls[-1] == ("tool_somepack", None, [])
+
+    with pytest.raises(agent_tools.AgentToolError, match="not enabled for this run"):
+        agent_tools.run(
+            "tool_somepack",
+            {},
+            "",
+            include_tool_packs=False,
+            bound_tool_pack_ids=["somepack"],
+        )
+
+
+def test_execute_pack_tool_enforces_bound_pack_ids(monkeypatch):
+    from core import tools_dir
+
+    pack = {"id": "somepack", "name": "Some", "command": "python", "args": [], "env": {}}
+    monkeypatch.setattr(tools_dir, "_build_index", lambda: {"tool_somepack": pack})
+    with pytest.raises(tools_dir.ToolPackError, match="not enabled for this run"):
+        tools_dir.execute_pack_tool("tool_somepack", bound_pack_ids=[])
+    with pytest.raises(tools_dir.ToolPackError, match="not enabled for this run"):
+        tools_dir.execute_pack_tool("tool_somepack", bound_pack_ids=["other"])
+
+
+def test_tool_declarations_filter_packs_to_run_allowlist(monkeypatch):
+    from core import agent_turn, tools_dir
+
+    packs = [
+        {"id": "p1", "name": "Alpha", "description": "first"},
+        {"id": "p2", "name": "Beta", "description": "second"},
+    ]
+    monkeypatch.setattr(tools_dir, "_enabled_packs", lambda: packs)
+
+    selected = agent_declarations.tool_declarations(
+        include_packs=True, enabled_tool_packs=["p1"]
+    )
+    selected_names = {item["function"]["name"] for item in selected}
+    assert "tool_Alpha" in selected_names
+    assert "tool_Beta" not in selected_names
+
+    all_packs = agent_declarations.tool_declarations(include_packs=True)
+    assert {"tool_Alpha", "tool_Beta"} <= {
+        item["function"]["name"] for item in all_packs
+    }
+    none_selected = agent_declarations.tool_declarations(
+        include_packs=True, enabled_tool_packs=[]
+    )
+    assert not any(
+        item["function"]["name"].startswith("tool_") for item in none_selected
+    )
+
+    body = agent_turn.request_body(
+        [agent_transcript.user_turn("hi")],
+        {},
+        include_packs=True,
+        enabled_tool_packs=["p2"],
+    )
+    body_names = {item["function"]["name"] for item in body.get("tools", [])}
+    assert "tool_Beta" in body_names
+    assert "tool_Alpha" not in body_names

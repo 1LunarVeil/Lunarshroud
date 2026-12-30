@@ -8,7 +8,7 @@
  */
 
 import { apiDelete, apiGet, apiGetText, apiPost, ensureBackendSession } from '@/lib/api/client';
-import type { AgentArtifactMetadata, ChatToolCall } from '@/lib/api/types';
+import type { AgentArtifactMetadata, ChatMessage, ChatToolCall } from '@/lib/api/types';
 
 /** Event types the workbench renders. Mirrors `core/agent_state.py::EVENT_TYPES`. */
 export type AgentEventType =
@@ -84,10 +84,15 @@ export interface AgentRunSnapshot {
   tool_calls: number;
   started_at: number;
   last_seq?: number;
+  /** In-flight assistant text streamed before this snapshot; empty between turns. */
+  partial_content?: string;
+  partial_reasoning?: string;
   restarted_from?: string | null;
   model_binding?: string | null;
   model_key?: string | null;
   last_message_id?: number | null;
+  /** Whether `/resume` can actually continue this failed run. */
+  resumable?: boolean;
   pending_approvals?: RunPendingApproval[];
   events: AgentEvent[];
 }
@@ -109,6 +114,9 @@ export interface AgentRunSummary {
   started_at: number;
   /** The sequence number of the newest event, for resuming `followRun`. */
   last_seq: number;
+  /** In-flight assistant text streamed before this summary; empty between turns. */
+  partial_content?: string;
+  partial_reasoning?: string;
   /** First sequence number still retained in memory. */
   earliest_seq: number;
   /** Frames with a sequence below this watermark were dropped and need a gap notice. */
@@ -117,6 +125,8 @@ export interface AgentRunSummary {
   model_binding?: string | null;
   model_key?: string | null;
   last_message_id?: number | null;
+  /** True only for a failed run with a durable transcript boundary and no successor. */
+  resumable?: boolean;
   pending_approvals?: RunPendingApproval[];
   plan: {
     goal: string;
@@ -189,6 +199,18 @@ export type RunMessage =
 
 export interface StartRunInput {
   conversationId: string;
+  /**
+   * A user message to persist **as part of starting this run**.
+   *
+   * The backend validates the whole request first, appends this row, and rolls it
+   * back if the run cannot start — so the page no longer pre-writes a user row that
+   * an orphaned failure would leave behind. Omit it for regenerate/edit/retry where
+   * the trailing user message is already persisted (the backend adopts that row).
+   */
+  userMessage?: {
+    content: string;
+    attachments?: Array<{ name: string; content: string }>;
+  };
   /**
    * The spawned llama-server instance this run talks to.
    *
@@ -343,7 +365,23 @@ export const agentApi = {
     if (input.memoryScope !== undefined) body.memory_scope = input.memoryScope;
     if (input.skillId) body.skill_id = input.skillId;
     if (input.thinking !== undefined) body.thinking = input.thinking;
-    return apiPost<{ run_id: string; status: string }>('/api/agent/runs', body);
+    if (input.userMessage) {
+      const attachments = Array.isArray(input.userMessage.attachments)
+        ? input.userMessage.attachments.filter(
+            (item) => item && typeof item.name === 'string' && typeof item.content === 'string',
+          )
+        : [];
+      body.user_message = {
+        content: input.userMessage.content,
+        ...(attachments.length ? { attachments } : {}),
+      };
+    }
+    return apiPost<{
+      run_id: string;
+      status: string;
+      user_message_id?: number | null;
+      user_message?: ChatMessage | null;
+    }>('/api/agent/runs', body);
   },
 
   snapshot: (runId: string) => apiGet<AgentRunSnapshot>(`/api/agent/runs/${encodeURIComponent(runId)}`),
@@ -514,9 +552,15 @@ function followEventStream(
   const describeError = (error: unknown) =>
     error instanceof Error && error.message ? error.message : 'event stream failed';
 
-  type ReadResult = { outcome: 'retry' | 'stop'; error?: string };
+  type ReadResult = { outcome: 'retry' | 'stop'; error?: string; received?: boolean };
 
   const readStream = async (base: string, token: string): Promise<ReadResult> => {
+    // Events received on THIS connection. A connection that delivered real frames
+    // before dropping is healthy; the retry budget applies to *consecutive*
+    // failures, so delivering an event resets it in the loop below. Without this
+    // a long run that survived four separate network blips lost its stream
+    // forever even though every earlier connection worked.
+    let received = false;
     let response: Response;
     try {
       const path = `${eventsPath}?after=${cursor}`;
@@ -563,7 +607,7 @@ function followEventStream(
       if (done) {
         return finished
           ? { outcome: 'stop' }
-          : { outcome: 'retry', error: 'event stream ended before the run finished' };
+          : { outcome: 'retry', error: 'event stream ended before the run finished', received };
       }
       buffer += decoder.decode(value, { stream: true }).replace(/\r\n?/g, '\n');
       let index = buffer.indexOf('\n\n');
@@ -581,6 +625,7 @@ function followEventStream(
               handlers.onEnd?.(String((event as unknown as { status?: string }).status ?? 'done'));
               return { outcome: 'stop' };
             }
+            received = true;
             // Gap frames are synthetic and carry no `seq`: advancing the cursor to
             // `undefined` would reconnect with `after=undefined`. Only sequenced
             // frames move the cursor, and they do so before dispatch: if the handler
@@ -616,18 +661,24 @@ function followEventStream(
         return;
       }
     }
-    for (let attempt = 0; ; attempt += 1) {
+    // `attempt` counts **consecutive** failed connections. A connection that
+    // delivered at least one valid event resets it; only a run of failures with
+    // no frames at all exhausts the three retries.
+    let attempt = 0;
+    for (;;) {
       const result = await readStream(base, token ?? '');
       if (signal.aborted || finished) return;
       if (result.outcome === 'stop') {
         if (result.error) handlers.onTransportError?.(result.error);
         return;
       }
+      if (result.received) attempt = 0;
       const delay = RETRY_DELAYS_MS[attempt];
       if (delay === undefined) {
         handlers.onTransportError?.(result.error ?? 'event stream disconnected');
         return;
       }
+      attempt += 1;
       await new Promise((resolve) => setTimeout(resolve, delay));
       if (signal.aborted) return;
       handlers.onReconnect?.();

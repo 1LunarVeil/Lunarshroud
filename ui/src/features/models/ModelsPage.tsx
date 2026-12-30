@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useRef } from 'react';
@@ -18,6 +18,11 @@ import { Input } from '@/components/ui/Input';
 import { usePreflightGate } from '@/components/launch/PreflightGate';
 import { withoutLauncherOwnedKeys } from '@/features/params/dependencies';
 import { rememberLaunchedInstance } from '@/features/chat/queries';
+import {
+  instanceWaitFailureMessages,
+  isAbortedInstanceWait,
+  waitForInstanceReady,
+} from '@/lib/instanceWait';
 
 /**
  * Model library.
@@ -42,6 +47,11 @@ export function ModelsPage() {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [downloadOpen, setDownloadOpen] = useState(false);
   const [launchingPath, setLaunchingPath] = useState<string | null>(null);
+  /** Backend `error_message` (+ diagnosis) of a failed load, shown in the detail panel. */
+  const [launchError, setLaunchError] = useState<{ path: string; message: string } | null>(null);
+  /** Cancels a load that is still waiting when the page unmounts. */
+  const launchAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => launchAbortRef.current?.abort(), []);
   const preflight = usePreflightGate({ onOpenGuide: () => navigate('help') });
   /** Off by default in `DEFAULT_CONFIG`; the button only appears when it is on. */
   const downloadEnabled = config.data?.model_download_enabled === true;
@@ -65,7 +75,12 @@ export function ModelsPage() {
    *   screen with no controls.
    */
   const launchNow = async (model: ModelEntry) => {
+    if (launchingPath) return;
+    setLaunchError(null);
     setLaunchingPath(model.path);
+    const abort = new AbortController();
+    launchAbortRef.current?.abort();
+    launchAbortRef.current = abort;
     try {
       let stored: Awaited<ReturnType<typeof modelsApi.defaults>> | null = null;
       try {
@@ -91,12 +106,30 @@ export function ModelsPage() {
         ...withoutLauncherOwnedKeys(stored?.params ?? {}),
         model: model.path,
       };
-      if (!(await preflight.check(body))) {
+      /*
+        A model's remembered runtime travels with its launch: a quant that only one
+        build accepts (e.g. a fork build for a non-standard ggml type) must start on
+        that build again, not fall back to the default preference.
+      */
+      const runtimeId =
+        typeof stored?.runtime_id === 'string' ? stored.runtime_id.trim() : '';
+      if (!(await preflight.check(body, runtimeId || undefined))) {
         useHandoffStore.getState().requestModel(model.path);
         navigate('params');
         return;
       }
-      const instance = await instancesApi.create({ params: body });
+      /*
+        The create response is only `starting`; the model is usable when the backend
+        reports `running` (llama-server answered `/health`). The handoff, navigation
+        and success toast all wait for that — a failed, stopped or timed-out load
+        stays in the library with its real error and diagnosis.
+      */
+      const created = await instancesApi.create({
+        params: body,
+        ...(runtimeId ? { runtime_id: runtimeId } : {}),
+      });
+      const instance = await waitForInstanceReady(created.id, { signal: abort.signal });
+      if (abort.signal.aborted) return;
       /*
         Same handoff as the parameter editor: the chat page's instance list may still
         be a pre-launch cache, so it needs the launch response itself and a cache
@@ -112,8 +145,13 @@ export function ModelsPage() {
         }),
       );
     } catch (error) {
-      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+      // A cancelled wait (page unmounted) is not a failure.
+      if (isAbortedInstanceWait(error) || abort.signal.aborted) return;
+      const { summary, detail } = instanceWaitFailureMessages(error);
+      setLaunchError({ path: model.path, message: detail });
+      toast.error(summary);
     } finally {
+      if (launchAbortRef.current === abort) launchAbortRef.current = null;
       setLaunchingPath(null);
     }
   };
@@ -342,6 +380,8 @@ export function ModelsPage() {
               */
               onLaunch={() => void launchNow(selected)}
               launching={launchingPath === selected.path}
+              launchBusy={launchingPath !== null}
+              launchError={launchError?.path === selected.path ? launchError.message : null}
             />
           ) : (
             <EmptyState compact title={translate('models.selectHint')} />
@@ -395,12 +435,18 @@ function ModelDetail({
   onConfigure,
   onLaunch,
   launching = false,
+  launchBusy = false,
+  launchError = null,
 }: {
   model: ModelEntry;
   onConfigure: () => void;
   onLaunch: () => void;
-  /** A launch is in flight (preflight + POST) for this model. */
+  /** This model is loading: preflight + spawn + waiting for `running`. */
   launching?: boolean;
+  /** Another model's load is in flight; this row's button must not start a second one. */
+  launchBusy?: boolean;
+  /** Backend failure (error_message + diagnosis evidence) for this model's last load. */
+  launchError?: string | null;
 }) {
   const caps = model.capabilities ?? {};
   /*
@@ -485,6 +531,7 @@ function ModelDetail({
             variant="secondary"
             data-testid="models-launch-now"
             loading={launching}
+            disabled={launchBusy && !launching}
             onClick={onLaunch}
           >
             {translate('models.launchNow')}
@@ -497,6 +544,28 @@ function ModelDetail({
           </p>
         )}
       </div>
+
+      {launching ? (
+        <p
+          data-testid="models-launch-status"
+          role="status"
+          aria-live="polite"
+          className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+        >
+          {translate('dash.launching')}
+        </p>
+      ) : null}
+
+      {launchError ? (
+        <div
+          data-testid="models-launch-error"
+          role="alert"
+          className="break-anywhere rounded-[var(--radius-sm)] bg-[var(--danger-subtle)] px-2 py-1 text-[length:var(--text-2xs)] text-[var(--danger)]"
+        >
+          <span className="font-medium">{translate('dash.launchFailed')}: </span>
+          {launchError}
+        </div>
+      ) : null}
 
       {/*
         The manifest editor was the missing entrance: seven routes and a full test

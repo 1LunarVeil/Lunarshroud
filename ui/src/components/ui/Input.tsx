@@ -207,6 +207,7 @@ export function PathInput({
   inputSize = 'md',
   className,
   browseLabel,
+  testId,
 }: {
   kind: 'file' | 'dir';
   value: string;
@@ -220,10 +221,13 @@ export function PathInput({
   inputSize?: 'sm' | 'md' | 'lg';
   className?: string;
   browseLabel?: string;
+  /** Stable handle for tests; forwarded to the inner `<input>`. */
+  testId?: string;
 }) {
   return (
     <Input
       id={id}
+      data-testid={testId}
       value={value}
       onChange={(event) => onValueChange(event.target.value)}
       placeholder={placeholder}

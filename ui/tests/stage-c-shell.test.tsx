@@ -78,6 +78,13 @@ vi.mock('@/lib/api', () => ({
     clear: vi.fn(),
   },
   projectsApi: { list: mocks.projectsList },
+  chatPresetsApi: {
+    list: vi.fn(async () => ({
+      presets: [],
+      defaults: { system: '', params: {} },
+      default_preset_id: null,
+    })),
+  },
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -244,8 +251,25 @@ describe('Stage C3: conversation sidebar list', () => {
 
   it('offers rename/delete on empty projects and keeps export menu out of row clipping', async () => {
     await renderList(settleReal);
+    // Project management is collapsed behind one overflow trigger on the row:
+    // open it before asserting that folder/rename/delete entries exist. Entries
+    // keep their original test ids and are portalled to <body> like every menu.
+    const projectMenu = document.querySelector(
+      '[data-testid="project-menu-proj_empty"]',
+    ) as HTMLButtonElement;
+    expect(projectMenu).not.toBeNull();
+    await act(async () => {
+      projectMenu.click();
+    });
     expect(document.querySelector('[data-testid="project-rename-proj_empty"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="project-delete-proj_empty"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="project-folder-proj_empty"]')).not.toBeNull();
+    expect(document.querySelector('[role="menu"][aria-label="' + translate('chat.projectActions') + '"]')?.parentElement).toBe(document.body);
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.querySelector('[data-testid="project-rename-proj_empty"]')).toBeNull();
+
     expect(document.querySelector('[data-testid="conversation-conv_a"]')).not.toBeNull();
 
     // One shared hover toolbar per row (no overlapping absolute islands).
@@ -275,7 +299,7 @@ describe('Stage C3: conversation sidebar list', () => {
       await act(async () => {
         vi.advanceTimersByTime(2500);
       });
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['chats', 'list'] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['chats'] });
     } finally {
       vi.useRealTimers();
     }

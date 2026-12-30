@@ -178,7 +178,7 @@ export function AssistantTurnView({
   const elapsedMs = maxNumber(assistantRows, 'elapsed_ms');
   const reasoningDuration =
     typeof reasoningMs === 'number' && reasoningMs > 0
-      ? `${(reasoningMs / 1000).toFixed(1)}s`
+      ? (reasoningMs / 1000).toFixed(1)
       : null;
   const reasoningTail = reasoning.trim().split('\n').filter(Boolean).pop() ?? '';
   const reasoningPreview = reasoningTail.length > 40 ? `${reasoningTail.slice(0, 39)}…` : reasoningTail;
@@ -198,6 +198,8 @@ export function AssistantTurnView({
   if (elapsedMs !== null) aggregatedStats.elapsed_ms = elapsedMs;
   const speed = maxNumber(assistantRows, 'predicted_per_second');
   if (speed !== null) aggregatedStats.predicted_per_second = speed;
+  const promptSpeed = maxNumber(assistantRows, 'prompt_per_second');
+  if (promptSpeed !== null) aggregatedStats.prompt_per_second = promptSpeed;
 
   const errorText = assistantRows.reduce<string | null>((last, row) => {
     const value = row.stats?.error;
@@ -243,7 +245,7 @@ export function AssistantTurnView({
               data-testid="turn-reasoning-toggle"
               aria-expanded={reasoningOpen}
               onClick={() => setReasoningOpen((open) => !open)}
-              className="flex w-full items-center gap-1.5 rounded-[var(--radius-sm)] px-1 py-0.5 text-start text-[length:var(--text-xs)] text-[var(--text-secondary)] hover:bg-[var(--hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]"
+              className="flex w-full items-center gap-1.5 rounded-[var(--radius-sm)] px-1 py-0.5 text-start text-[length:var(--text-xs)] text-[var(--text-tertiary)] hover:bg-[var(--hover)] hover:text-[var(--text-secondary)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]"
             >
               <ChevronRight
                 size={12}
@@ -251,21 +253,26 @@ export function AssistantTurnView({
                 className={cn('shrink-0 transition-transform duration-100', reasoningOpen && 'rotate-90')}
               />
               <Sparkles size={11} aria-hidden="true" className="shrink-0 text-[var(--text-tertiary)]" />
-              <span className="shrink-0">{translate('chat.turnReasoning')}</span>
-              {reasoningDuration ? (
-                <span className="shrink-0 tnum text-[var(--text-tertiary)]">{reasoningDuration}</span>
-              ) : null}
-              <span className="shrink-0 tnum text-[var(--text-tertiary)]">
-                {translate('chat.turnReasoningChars', { count: reasoning.length })}
-              </span>
+              {streaming ? (
+                <span className="shrink-0 shimmer-text">{translate('chat.thinkingLive')}</span>
+              ) : reasoningDuration ? (
+                <span className="shrink-0 tnum">
+                  {translate('chat.reasoningDone', { seconds: reasoningDuration })}
+                </span>
+              ) : (
+                <span className="shrink-0">{translate('chat.turnReasoning')}</span>
+              )}
               {!reasoningOpen && streaming && reasoningPreview ? (
-                <span className="min-w-0 truncate text-[length:var(--text-2xs)] text-[var(--text-quaternary)]">
+                <span className="min-w-0 truncate text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
                   {reasoningPreview}
                 </span>
               ) : null}
             </button>
             {reasoningOpen ? (
-              <div className="trace mt-1 max-h-[240px] overflow-y-auto rounded-[var(--radius-sm)] border border-[var(--tool-run-border)] bg-[var(--tool-run-bg)] px-2.5 py-2">
+              <div
+                className="trace mt-1 max-h-[240px] overflow-y-auto pe-2"
+                data-testid="turn-reasoning-body"
+              >
                 <MessageBoundary fallbackText={reasoning}>
                   <Markdown text={reasoning} className="markdown" />
                 </MessageBoundary>

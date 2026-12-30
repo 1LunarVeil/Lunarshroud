@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Info } from 'lucide-react';
 import { backupsApi, chatsApi, systemApi } from '@/lib/api';
-import { pickPath } from '@/lib/api/client';
+import { pickPath, saveTextAsFile } from '@/lib/api/client';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { formatBytes, formatTime } from '@/lib/utils';
 import { Badge, EmptyState, LoadingState, SectionHeader } from '@/components/ui/Feedback';
@@ -25,8 +25,8 @@ export function DataTab() {
   const [transferNote, setTransferNote] = useState<string | null>(null);
 
   /*
-    Whole-library transfer. Export is a browser download (the bundle never has to
-    live in page memory as a server response), and import is idempotent on the
+    Whole-library transfer. Export goes through the in-app Save As dialog (or
+    the browser download fallback in source-run mode), and import is idempotent on the
     backend: it fingerprints content and skips anything already present, so
     importing the same file twice reports `created: 0` instead of duplicating
     every conversation. That is why there is no "merge or replace?" prompt — the
@@ -34,15 +34,19 @@ export function DataTab() {
   */
   const exportAll = useMutation({
     mutationFn: () => chatsApi.exportAll(),
-    onSuccess: (bundle) => {
-      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `lunarshroud-chats-${Date.now()}.json`;
-      anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setTransferNote(translate('settings.chatExportDone', { count: bundle.conversation_count }));
+    onSuccess: async (bundle) => {
+      try {
+        const result = await saveTextAsFile(
+          `lunarshroud-chats-${Date.now()}.json`,
+          JSON.stringify(bundle, null, 2),
+          { filters: [{ name: 'JSON', extensions: ['json'] }], mimeType: 'application/json' },
+        );
+        // Cancelling the Save dialog leaves the note untouched, not "exported".
+        if (!result.saved) return;
+        setTransferNote(translate('settings.chatExportDone', { count: bundle.conversation_count }));
+      } catch (error) {
+        toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+      }
     },
     onError: (error) =>
       toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
@@ -87,8 +91,10 @@ export function DataTab() {
 
   const restore = useMutation({
     mutationFn: (name: string) => backupsApi.restore(name),
-    onSuccess: () =>
-      toast.success(translate('settings.dataRestoreQueued')),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['backups'] });
+      toast.success(translate('settings.dataRestoreQueued'));
+    },
     onError: (error) =>
       toast.error(localizeBackendError(error instanceof Error ? error.message : error)),
   });
@@ -241,7 +247,7 @@ export function DataTab() {
         {backups.data?.pending ? (
           <div className="flex flex-wrap items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--warning-subtle)] px-2.5 py-1.5">
             <span className="flex-1 text-[length:var(--text-2xs)] text-[var(--warning)]">
-              {translate('settings.dataRestorePending', { name: backups.data.pending })}
+              {translate('settings.dataRestorePending', { name: backups.data.pending.name })}
             </span>
             <Button
               variant="dangerGhost"
@@ -251,6 +257,64 @@ export function DataTab() {
             >
               {translate('settings.dataCancelRestore')}
             </Button>
+          </div>
+        ) : null}
+        {backups.data?.last_restore?.status === 'failed' ? (
+          <div
+            role="alert"
+            data-testid="data-restore-failed"
+            className="flex flex-col gap-2 rounded-[var(--radius-md)] bg-[var(--danger-subtle)] px-3 py-2 text-[length:var(--text-xs)] text-[var(--danger)]"
+          >
+            <p className="font-medium">{translate('settings.dataRestoreFailedTitle')}</p>
+            <p className="break-words">
+              {translate('settings.dataRestoreFailedBody', {
+                name: backups.data.last_restore.name,
+                error: backups.data.last_restore.error ?? '',
+              })}
+            </p>
+            <p>
+              {backups.data.last_restore.rolled_back === false
+                ? translate('settings.dataRestoreRollbackFailed')
+                : translate('settings.dataRestoreRolledBack')}
+            </p>
+            {backups.data.last_restore.rollback_error ? (
+              <p className="break-words">
+                {translate('settings.dataRestoreRollbackError', {
+                  error: backups.data.last_restore.rollback_error,
+                })}
+              </p>
+            ) : null}
+            {backups.data.last_restore.pre_restore_path ||
+            backups.data.last_restore.rollback_snapshot ? (
+              <div className="flex flex-col gap-0.5">
+                <p className="font-medium">{translate('settings.dataRestoreSnapshotHelp')}</p>
+                {backups.data.last_restore.pre_restore_path ? (
+                  <p className="break-anywhere font-mono text-[length:var(--text-2xs)]">
+                    {translate('settings.dataRestoreSnapshotPre', {
+                      path: backups.data.last_restore.pre_restore_path,
+                    })}
+                  </p>
+                ) : null}
+                {backups.data.last_restore.rollback_snapshot ? (
+                  <p className="break-anywhere font-mono text-[length:var(--text-2xs)]">
+                    {translate('settings.dataRestoreSnapshotRollback', {
+                      path: backups.data.last_restore.rollback_snapshot,
+                    })}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+            <div>
+              <Button
+                variant="dangerGhost"
+                size="sm"
+                loading={restore.isPending}
+                data-testid="data-restore-retry"
+                onClick={() => restore.mutate(backups.data!.last_restore!.name)}
+              >
+                {translate('settings.dataRetryRestore')}
+              </Button>
+            </div>
           </div>
         ) : null}
         {inspect.data ? (

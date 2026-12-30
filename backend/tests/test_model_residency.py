@@ -7,12 +7,15 @@ second model request evicts the model they were chatting with.
 """
 from __future__ import annotations
 
+import threading
+import time
 from types import SimpleNamespace
 
 import config
 import pytest
 from core import model_residency
 from core.process_manager import InstanceStatus
+from gguf_fixtures import kv_str, kv_u32, tensor, write_gguf
 
 
 @pytest.fixture(autouse=True)
@@ -218,6 +221,41 @@ def test_resident_max_zero_disables_on_demand_loading(monkeypatch, manager):
     assert manager.started == []
 
 
+def test_hot_handle_is_reused_when_resident_max_is_zero(monkeypatch, manager):
+    """Lowering resident_max to 0 disables new loads, not already-loaded models."""
+    path = "D:/models/a.gguf"
+    running = _instance(model=path)
+    manager.instances = {running.id: running}
+    monkeypatch.setattr(model_residency, "resolve_model_path", lambda hint: path)
+    _settings(monkeypatch, resident_max=0)
+    key = model_residency._norm(path)
+    with model_residency._LOCK:
+        model_residency._HANDLES[key] = model_residency.ResidencyHandle(
+            instance_id=running.id, model_path=path, owned=True, name="a"
+        )
+
+    handle = model_residency.acquire("a.gguf")
+
+    assert handle.instance_id == running.id
+    assert manager.started == []
+
+
+def test_running_instance_is_reused_when_resident_max_is_zero(monkeypatch, manager):
+    """A manually started model already serving this path stays reusable."""
+    path = "D:/models/a.gguf"
+    running = _instance(model=path)
+    manager.instances = {running.id: running}
+    monkeypatch.setattr(model_residency, "resolve_model_path", lambda hint: path)
+    _settings(monkeypatch, resident_max=0)
+
+    handle = model_residency.acquire("a.gguf")
+
+    assert handle.instance_id == running.id
+    assert handle.owned is False
+    assert manager.started == []
+    assert model_residency._HANDLES[model_residency._norm(path)].instance_id == running.id
+
+
 def test_too_little_vram_is_refused_rather_than_started(monkeypatch, manager):
     """The estimate is a ±10% figure, so it must not *silently* block; it must refuse
     with a readable reason before anything is spawned (an OOM later is a dead chat)."""
@@ -274,3 +312,355 @@ def test_a_dead_resident_is_loaded_again(monkeypatch, manager):
 
     assert second.instance_id != first.instance_id
     assert len(manager.started) == 2
+
+
+# ========== VRAM precheck respects fit and the real memory.free ==========
+
+
+@pytest.fixture
+def fit_manager(monkeypatch):
+    """Like `manager`, but leaves `_estimate_gib` and the free-memory reader real."""
+    instance = _Manager()
+    from core import process_manager
+
+    monkeypatch.setattr(process_manager, "get_process_manager", lambda: instance)
+    monkeypatch.setattr(model_residency, "_runtime_for_load", lambda: (None, None, "C:/llama/llama-server.exe"))
+    monkeypatch.setattr(model_residency, "_wait_for_ready", lambda inst, timeout: None)
+    return instance
+
+
+def _fit_model(tmp_path):
+    """A tiny valid GGUF whose metadata gives a ~4.63 GiB all-layer estimate at 262144."""
+    return write_gguf(
+        tmp_path / "fit.gguf",
+        kvs=[
+            kv_str("general.architecture", "qwen35"),
+            kv_u32("qwen35.context_length", 262144),
+            kv_u32("qwen35.block_count", 8),
+            kv_u32("qwen35.embedding_length", 512),
+            kv_u32("qwen35.attention.head_count", 8),
+            kv_u32("qwen35.attention.head_count_kv", 8),
+            kv_u32("qwen35.attention.key_length", 64),
+            kv_u32("qwen35.attention.value_length", 64),
+        ],
+        tensors=[tensor("blk.0.attn_q.weight")],
+    )
+
+
+def _fit_params(model, **overrides):
+    params = {
+        "model": str(model),
+        "n_gpu_layers": "99",
+        "fit": "on",
+        "fit_target": "1024",
+        "fit_ctx": "4096",
+        "ctx_size": 262144,
+        "cache_type_k": "f16",
+        "cache_type_v": "f16",
+        "parallel": 1,
+        "mmproj_offload": True,
+    }
+    params.update(overrides)
+    return params
+
+
+def _devices_with_free(free_mib: int):
+    return lambda: [{"memory_total_mb": 8151, "memory_used_mb": 0, "memory_free_mb": free_mib}]
+
+
+@pytest.mark.parametrize("layers", ["99", "-1"])
+def test_fit_on_all_layers_and_auto_layers_are_not_refused_using_pre_fit_estimate(
+    monkeypatch, fit_manager, tmp_path, layers
+):
+    """99 and -1 are both fitted by gpu_fit/the engine; the precheck must not
+    refuse them with the un-fitted 100%-layer estimate or the huge stored ctx."""
+    model = _fit_model(tmp_path)
+    params = _fit_params(model, n_gpu_layers=layers)
+    monkeypatch.setattr(model_residency, "_launch_params", lambda path, p=params: dict(p))
+    monkeypatch.setattr(model_residency, "resolve_model_path", lambda hint, m=model: str(m))
+    monkeypatch.setattr(model_residency, "_gpu_devices", _devices_with_free(1900))
+
+    handle = model_residency.acquire("fit.gguf")
+
+    assert handle.owned is True
+    started = fit_manager.started[-1]["params"]
+    # The stored params are passed through untouched; start_instance does the
+    # authoritative fit and attaches its warnings to the instance.
+    assert started["ctx_size"] == 262144
+    assert started["n_gpu_layers"] == layers
+
+
+def test_fit_on_refuses_only_when_even_the_minimum_context_cannot_hold_all_layers(
+    monkeypatch, fit_manager, tmp_path
+):
+    model = _fit_model(tmp_path)
+    params = _fit_params(model)
+    monkeypatch.setattr(model_residency, "_launch_params", lambda path: dict(params))
+    monkeypatch.setattr(model_residency, "resolve_model_path", lambda hint: str(model))
+    monkeypatch.setattr(model_residency, "_gpu_devices", _devices_with_free(1330))
+
+    with pytest.raises(model_residency.ResidencyError) as excinfo:
+        model_residency.acquire("fit.gguf")
+
+    message = str(excinfo.value)
+    assert "not enough GPU memory" in message
+    assert "ctx=4096" in message
+    assert fit_manager.started == []
+
+
+def test_fit_off_still_refuses_an_unfitted_all_layer_request(monkeypatch, fit_manager, tmp_path):
+    model = _fit_model(tmp_path)
+    params = _fit_params(model, fit="off")
+    monkeypatch.setattr(model_residency, "_launch_params", lambda path: dict(params))
+    monkeypatch.setattr(model_residency, "resolve_model_path", lambda hint: str(model))
+    monkeypatch.setattr(model_residency, "_gpu_devices", _devices_with_free(1900))
+
+    with pytest.raises(model_residency.ResidencyError, match="not enough GPU memory"):
+        model_residency.acquire("fit.gguf")
+    assert fit_manager.started == []
+
+
+def test_estimate_gib_forwards_offload_and_moe_switches(monkeypatch):
+    import core.vram_estimate as vram_estimate
+
+    captured: dict = {}
+
+    def fake_estimate(model, **kwargs):
+        captured.update(kwargs)
+        return {"probed": True, "gpu_gib": 1.0}
+
+    monkeypatch.setattr(vram_estimate, "estimate_for_model", fake_estimate)
+    estimate = model_residency._estimate_gib(
+        {
+            "model": "D:/models/m.gguf",
+            "ctx_size": 8192,
+            "n_gpu_layers": "99",
+            "kv_offload": False,
+            "cpu_moe": True,
+            "n_cpu_moe": 5,
+            "mmproj": "D:/models/mmproj.gguf",
+            "mmproj_offload": False,
+        }
+    )
+
+    assert estimate == 1.0
+    assert captured["kv_offload"] is False
+    assert captured["cpu_moe"] is True
+    assert captured["n_cpu_moe"] == 5
+    assert captured["mmproj_path"] == "D:/models/mmproj.gguf"
+    assert captured["mmproj_offload"] is False
+
+
+def test_free_vram_prefers_driver_memory_free(monkeypatch):
+    # Measured on the 8 GB RTX 5060: total-used said 8063 MiB while memory.free was 7812.
+    monkeypatch.setattr(
+        model_residency,
+        "_gpu_devices",
+        lambda: [
+            {
+                "memory_total_mb": 8151,
+                "memory_used_mb": 88,
+                "memory_free_mb": 7812,
+            }
+        ],
+    )
+    assert model_residency._free_vram_gib() == pytest.approx(7812 / 1024.0)
+
+    monkeypatch.setattr(
+        model_residency,
+        "_gpu_devices",
+        lambda: [{"memory_total_mb": 8151, "memory_used_mb": 88}],
+    )
+    assert model_residency._free_vram_gib() == pytest.approx((8151 - 88) / 1024.0)
+    monkeypatch.setattr(model_residency, "_gpu_devices", lambda: None)
+    assert model_residency._free_vram_gib() is None
+
+
+# ========== Lock scope: slow cold loads must not block hot/running models ==========
+
+
+@pytest.fixture
+def threaded_manager(monkeypatch):
+    instance = _Manager()
+    from core import process_manager
+
+    monkeypatch.setattr(process_manager, "get_process_manager", lambda: instance)
+    monkeypatch.setattr(model_residency, "_runtime_for_load", lambda: (None, None, "C:/llama/llama-server.exe"))
+    monkeypatch.setattr(
+        model_residency,
+        "_runtime_for_model",
+        lambda model_path=None: (None, None, "C:/llama/llama-server.exe"),
+    )
+    monkeypatch.setattr(model_residency, "_gpu_devices", lambda: None)
+    return instance
+
+
+def _slow_load_hooks(monkeypatch, manager, hot_instance_id: str | None = None):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_wait(inst, timeout):
+        if hot_instance_id is not None and inst.id == hot_instance_id:
+            return
+        entered.set()
+        assert release.wait(timeout=5), "slow-load test release event was never set"
+        inst.status = InstanceStatus.RUNNING
+
+    monkeypatch.setattr(model_residency, "_wait_for_ready", slow_wait)
+    monkeypatch.setattr(model_residency, "_launch_params", lambda path: {"model": path, "ctx_size": 4096})
+    monkeypatch.setattr(
+        model_residency,
+        "resolve_model_path",
+        lambda hint: {
+            "hot.gguf": "D:/models/hot.gguf",
+            "manual.gguf": "D:/models/manual.gguf",
+            "slow.gguf": "D:/models/slow.gguf",
+        }[hint],
+    )
+    return entered, release
+
+
+def _start_slow_loader(entered, results):
+    def load():
+        try:
+            results["slow"] = model_residency.acquire("slow.gguf")
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion
+            results["error"] = exc
+
+    thread = threading.Thread(target=load, daemon=True)
+    thread.start()
+    assert entered.wait(timeout=2), "slow load never entered its wait"
+    return thread
+
+
+def test_hot_model_hit_is_not_blocked_by_an_unrelated_slow_load(
+    monkeypatch, threaded_manager
+):
+    """A cached warm resident must return immediately while another model loads."""
+    hot_path = "D:/models/hot.gguf"
+    hot_inst = _instance(instance_id="hot-1", model=hot_path, name="hot")
+    threaded_manager.instances[hot_inst.id] = hot_inst
+    hot_key = model_residency._norm(hot_path)
+    with model_residency._LOCK:
+        model_residency._HANDLES[hot_key] = model_residency.ResidencyHandle(
+            instance_id=hot_inst.id, model_path=hot_path, owned=False, name="hot"
+        )
+    entered, release = _slow_load_hooks(monkeypatch, threaded_manager, hot_inst.id)
+    results: dict = {}
+    slow_thread = _start_slow_loader(entered, results)
+    try:
+        started_at = time.monotonic()
+        handle = model_residency.acquire("hot.gguf")
+        elapsed = time.monotonic() - started_at
+        assert handle.instance_id == hot_inst.id
+        assert elapsed < 1.0, f"hot model hit waited {elapsed:.2f}s for an unrelated load"
+        assert slow_thread.is_alive()
+    finally:
+        release.set()
+        slow_thread.join(timeout=5)
+    assert not slow_thread.is_alive()
+    assert "error" not in results
+    assert len(threaded_manager.started) == 1
+
+
+def test_running_instance_resolution_is_not_blocked_by_an_unrelated_slow_load(
+    monkeypatch, threaded_manager
+):
+    """A manually started model is resolved from the process list without the load lock."""
+    manual_path = "D:/models/manual.gguf"
+    manual = _instance(instance_id="manual-1", model=manual_path, name="manual")
+    threaded_manager.instances[manual.id] = manual
+    entered, release = _slow_load_hooks(monkeypatch, threaded_manager, manual.id)
+    results: dict = {}
+    slow_thread = _start_slow_loader(entered, results)
+    try:
+        started_at = time.monotonic()
+        handle = model_residency.acquire("manual.gguf")
+        elapsed = time.monotonic() - started_at
+        assert handle.instance_id == manual.id
+        assert handle.owned is False
+        assert elapsed < 1.0, f"manual instance lookup waited {elapsed:.2f}s for a cold load"
+        assert slow_thread.is_alive()
+    finally:
+        release.set()
+        slow_thread.join(timeout=5)
+    assert not slow_thread.is_alive()
+    assert "error" not in results
+
+
+def test_concurrent_requests_for_the_same_model_spawn_only_once(
+    monkeypatch, threaded_manager
+):
+    """Shrinking the hot path must not turn one cold model into two processes."""
+    entered, release = _slow_load_hooks(monkeypatch, threaded_manager)
+    results: list = []
+    errors: list = []
+
+    def load():
+        try:
+            results.append(model_residency.acquire("slow.gguf"))
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=load, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    assert entered.wait(timeout=2)
+    time.sleep(0.1)
+    assert len(threaded_manager.started) == 1
+    release.set()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert not errors
+    assert len(threaded_manager.started) == 1
+    assert len(results) == 2
+    assert results[0].instance_id == results[1].instance_id
+
+
+# ========== Readiness wait follows the configured startup_timeout ==========
+
+
+def test_start_readiness_wait_uses_configured_startup_timeout(monkeypatch, threaded_manager):
+    _settings(monkeypatch, startup_timeout=2)
+    captured: dict = {}
+
+    def fake_wait(inst, timeout):
+        captured["timeout"] = timeout
+        inst.status = InstanceStatus.RUNNING
+
+    monkeypatch.setattr(model_residency, "_wait_for_ready", fake_wait)
+    monkeypatch.setattr(model_residency, "_launch_params", lambda path: {"model": path, "ctx_size": 4096})
+    monkeypatch.setattr(model_residency, "resolve_model_path", lambda hint: "D:/models/a.gguf")
+
+    model_residency.acquire("a.gguf")
+
+    assert captured["timeout"] == 2.0
+
+
+def test_startup_timeout_falls_back_to_config_default(monkeypatch):
+    _settings(monkeypatch)
+    assert model_residency._startup_timeout_seconds() == float(config.DEFAULT_CONFIG["startup_timeout"])
+
+
+def test_readiness_wait_times_out_at_configured_startup_timeout(monkeypatch, threaded_manager):
+    """The wait ends after the configured timeout, not after the old hard-coded 300s."""
+    _settings(monkeypatch, startup_timeout=1)
+    monkeypatch.setattr(model_residency, "resolve_model_path", lambda hint: "D:/models/slow.gguf")
+    monkeypatch.setattr(model_residency, "_launch_params", lambda path: {"model": path, "ctx_size": 4096})
+    original_start = threaded_manager.start_instance
+
+    def start_starting(params, **kwargs):
+        inst = original_start(params, **kwargs)
+        inst.status = InstanceStatus.STARTING
+        return inst
+
+    monkeypatch.setattr(threaded_manager, "start_instance", start_starting)
+    started_at = time.monotonic()
+    with pytest.raises(model_residency.ResidencyError, match="within 1 seconds"):
+        model_residency.acquire("slow.gguf")
+    elapsed = time.monotonic() - started_at
+
+    assert elapsed < 3.0, f"readiness wait took {elapsed:.2f}s for startup_timeout=1"
+    assert len(threaded_manager.started) == 1
+    assert len(threaded_manager.stopped) == 1

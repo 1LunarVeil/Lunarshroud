@@ -333,6 +333,7 @@ test('remembered settings come back, and a launch lands in the conversation', as
   expect(seeded.ok(), await seeded.text()).toBe(true);
 
   let launchBody: Record<string, unknown> | null = null;
+  let detailPolls = 0;
   await page.route('**/api/instances', async (route) => {
     if (route.request().method() !== 'POST') {
       await route.continue();
@@ -349,6 +350,34 @@ test('remembered settings come back, and a launch lands in the conversation', as
         status: 'starting',
         serves_chat: true,
         model_path: modelPath,
+      }),
+    });
+  });
+  /*
+    The create response is `starting`; the editor now polls the instance until the
+    backend reports `running` (llama-server answered `/health`). Answer two polls
+    with `starting` and the third with `running`, so the test can observe that the
+    editor stays open (no success toast, no navigation) while the model loads.
+  */
+  await page.route('**/api/instances/inst_e2e_remember', async (route) => {
+    if (route.request().method() !== 'GET') {
+      await route.continue();
+      return;
+    }
+    detailPolls += 1;
+    const ready = detailPolls >= 3;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: 'inst_e2e_remember',
+        name: 'remember-e2e',
+        port: 18081,
+        status: ready ? 'running' : 'starting',
+        serves_chat: true,
+        model_path: modelPath,
+        host: '127.0.0.1',
+        error_message: null,
       }),
     });
   });
@@ -377,11 +406,18 @@ test('remembered settings come back, and a launch lands in the conversation', as
   expect(params.model).toBe(modelPath);
   expect(Number(params.ctx_size)).toBe(4096);
 
+  // While the instance is still `starting`, the editor shows progress and the
+  // success toast (with the real port) must not appear yet.
+  await expect(page.getByTestId('params-launch-status')).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(/18081/)).toHaveCount(0);
+
   // The editor closed on its own, leaving a live composer.
   await expect(page.getByTestId('params-dialog')).toHaveCount(0, { timeout: 15_000 });
   await expect(page.getByTestId('composer')).toBeVisible({ timeout: 15_000 });
   // …and the toast names the port the instance actually got.
   await expect(page.getByText(/18081/)).toBeVisible({ timeout: 10_000 });
+  // Success is only reported after the backend reported `running`.
+  expect(detailPolls).toBeGreaterThanOrEqual(3);
 
   await page.request.delete(`/api/models/defaults?model=${encodeURIComponent(modelPath)}`);
   expect(evidence.consoleErrors, JSON.stringify(evidence.consoleErrors, null, 2)).toEqual([]);

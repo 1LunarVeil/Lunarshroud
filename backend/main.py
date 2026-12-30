@@ -20,6 +20,7 @@ from api import agent_artifacts as agent_artifacts_api
 from api import api_server_admin as api_server_admin_api
 from api import backups as backups_api
 from api import chat as chat_api
+from api import chat_presets as chat_preset_api
 from api import chats as chats_api
 from api import computer_use as computer_use_api
 from api import developer as developer_api
@@ -473,6 +474,7 @@ app.include_router(skills_api.router)
 app.include_router(tools_api.router)
 app.include_router(scheduled_api.router)
 app.include_router(chats_api.router)
+app.include_router(chat_preset_api.router)
 app.include_router(runtimes_api.router)
 # Integration packages: a whole llama.cpp build output directory, detected and
 # bound as one unit (see docs/LLAMA_CPP_INTEGRATION.md).

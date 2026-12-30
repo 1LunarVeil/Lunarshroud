@@ -22,6 +22,10 @@ async def api_list_backups():
     return {
         "backups": await asyncio.to_thread(user_backup.list_backups),
         "pending": await asyncio.to_thread(user_backup.pending_restore),
+        # Recovery failures are not allowed to disappear into the log: the last
+        # outcome (status/error/rolled_back/pre_restore paths) stays readable
+        # so the UI can show it and the user can retry or restore manually.
+        "last_restore": await asyncio.to_thread(user_backup.last_restore_result),
     }
 
 

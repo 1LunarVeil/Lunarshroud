@@ -78,6 +78,8 @@ _SAMPLES = {
     "project_id": "proj_sample",
     # Skills: ids are opaque `skill_<hex>` strings generated on creation.
     "skill_id": "skill_sample",
+    # Chat presets: ids are `preset_<hex20>` strings generated on creation.
+    "preset_id": "preset_sample",
     # Scheduled tasks: ids are opaque `task_<hex>` strings generated on creation.
     "task_id": "task_sample",
     # Tools surfaces: MCP server ids are `mcp_<hex>`, tool-dir pack ids are the

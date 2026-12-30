@@ -86,8 +86,15 @@ def fit_verdict(gpu_gib: float, devices: list[dict[str, Any]]) -> dict[str, Any]
     if not totals or not gpu_gib:
         return {"level": "unknown", "gpu_total_gib": None, "gpu_free_gib": None}
     total_gib = sum(totals) / 1024.0          # 多卡时 llama.cpp 会分摊，按合计算
-    used = [d.get("memory_used_mb") for d in devices if d.get("memory_used_mb") is not None]
-    free_gib = total_gib - (sum(used) / 1024.0) if used else total_gib
+    # Prefer the driver's real `memory.free` (nvidia-smi / NVML). `total - used`
+    # overstates headroom by the WDDM-reserved MB (measured: 8063 vs 7812 MiB on
+    # the 8 GB RTX 5060 here); devices without the field keep the old fallback.
+    free_values = [d.get("memory_free_mb") for d in devices if d.get("memory_free_mb") is not None]
+    if free_values:
+        free_gib = sum(free_values) / 1024.0
+    else:
+        used = [d.get("memory_used_mb") for d in devices if d.get("memory_used_mb") is not None]
+        free_gib = total_gib - (sum(used) / 1024.0) if used else total_gib
     if gpu_gib > total_gib:
         level = "over"
     elif gpu_gib > free_gib:
@@ -140,6 +147,27 @@ def _scalar_head_count(value: Any) -> float | None:
     return number if number > 0 else None
 
 
+def _positive_head_counts(value: Any) -> list[float]:
+    """Per-layer KV head counts, keeping only layers that actually hold KV.
+
+    ``[0, 0, 0, 1, 0, ...]`` means only the non-zero layers allocate a KV cache
+    (Ling 3.0: 6 of 24 blocks). The count of non-zero entries is the KV layer
+    count; the mean of the non-zero entries is the effective head count.
+    """
+    if isinstance(value, (list, tuple)):
+        numbers: list[float] = []
+        for item in value:
+            try:
+                number = float(item)
+            except (TypeError, ValueError):
+                continue
+            if number > 0:
+                numbers.append(number)
+        return numbers
+    scalar = _scalar_head_count(value)
+    return [scalar] if scalar is not None else []
+
+
 def moe_weight_fraction(
     *,
     expert_count: Any = None,
@@ -166,12 +194,14 @@ def moe_weight_fraction(
         always resident.
       - `is_moe`: whether any expert metadata was present.
 
-    The residency model behind the fraction: llama.cpp keeps **all** expert
-    weights resident when `-ngl` covers the layer (they are not demand-paged), but
-    the *working set* is `used/total`. The estimator reports the working set,
-    because that is what competes with the KV cache at inference time — and it is
-    what the UI is asked ("will this run?"). The docstring says so rather than
-    letting the reader assume it models page faults.
+    **Residency vs. working set.** When every layer is offloaded (`-ngl 99` and
+    ``--n-cpu-moe 0``), llama.cpp keeps **all** expert weights resident on the
+    GPU; the CUDA model buffer equals the whole file minus the CPU-mapped token
+    embedding (measured: Ling 4464.7 MiB). The active fraction is only the
+    per-token *working set* — useful to explain CPU/offload behaviour, not to
+    size GPU weights. `estimate_vram` therefore charges the full model weights
+    (minus the token embedding) to the GPU and keeps these fields for the UI's
+    explanation of MoE sparsity.
     """
     def _num(value: Any) -> float:
         try:
@@ -281,6 +311,12 @@ def estimate_vram(
     kv_lora_rank: Any = None,
     key_length_mla: Any = None,
     value_length_mla: Any = None,
+    mmproj_offload: bool = True,
+    token_embedding_bytes: int = 0,
+    cpu_moe: bool = False,
+    n_cpu_moe: int = 0,
+    expert_weight_bytes: int = 0,
+    expert_layer_bytes: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """返回显存估算（单位 GiB）。所有输入都来自 GGUF 元数据与当前参数值。
 
@@ -295,11 +331,23 @@ def estimate_vram(
 
     ``None`` / 0 表示数不出来（没扫张量），此时回落到 ``block_count``
     **并标注** ``kv_layers_source = "block-count"``，让界面能说明这是保守上界。
+
+    ``cpu_moe`` / ``n_cpu_moe`` mirror llama.cpp's ``--cpu-moe`` and
+    ``--n-cpu-moe N``: all expert tensors, or the expert tensors of the first N
+    layers, stay in host RAM instead of occupying VRAM. ``expert_weight_bytes``
+    and the optional per-layer map come from the tensor table in the GGUF probe
+    (the same spans the engine offloads); only ``ffn_*exps`` tensors count.
     """
     ratio = resolve_gpu_ratio(n_gpu_layers, block_count)
     slots = max(1, int(parallel or 1))
 
-    weights_gib = (max(0, int(model_bytes)) + max(0, int(extra_weights_bytes))) / GIB
+    model_bytes = max(0, int(model_bytes))
+    extra_bytes = max(0, int(extra_weights_bytes))
+    # The token embedding stays in llama.cpp's CPU_Mapped buffer even when every
+    # layer is on the GPU. Subtracting it (from tensor offsets, so custom fork
+    # quants work too) matches the measured CUDA model buffers to within ~10 MiB.
+    token_bytes = min(max(0, int(token_embedding_bytes or 0)), model_bytes)
+    weights_gib = (model_bytes + extra_bytes) / GIB
 
     # ---- MoE weight accounting ----
     # A sparse model's file holds every expert; one token reads a few. Multiplying
@@ -321,7 +369,47 @@ def estimate_vram(
     else:
         active_share = 1.0
     active_weights_gib = weights_gib * active_share
-    gpu_weights_gib = active_weights_gib * ratio
+    # GPU residency uses the full offloaded weights, NOT the MoE active fraction:
+    # all expert weights stay resident when their layer is offloaded.
+    # ---- MoE expert CPU offload ----
+    # --cpu-moe keeps every expert tensor on the CPU; --n-cpu-moe N keeps the
+    # expert tensors of layers 0..N-1 there. The probe measures those tensors from
+    # the tensor table, so the GPU weights follow the same structure llama.cpp
+    # actually offloads (a 4.49 GiB Ling file loses ~3.8 GiB from VRAM).
+    expert_bytes = max(0, int(expert_weight_bytes or 0))
+    cpu_expert_bytes = 0
+    if moe["is_moe"] and expert_bytes > 0 and (cpu_moe or n_cpu_moe):
+        if cpu_moe:
+            cpu_expert_bytes = expert_bytes
+        else:
+            try:
+                limit = max(0, int(n_cpu_moe or 0))
+            except (TypeError, ValueError):
+                limit = 0
+            if limit > 0:
+                layer_map = expert_layer_bytes or {}
+                if layer_map:
+                    cpu_expert_bytes = sum(
+                        max(0, int(size or 0))
+                        for layer, size in layer_map.items()
+                        if int(layer) < limit
+                    )
+                else:
+                    # No per-layer map (e.g. an older cache): assume the MoE blocks
+                    # carry equal expert weight and the first N layers include the
+                    # dense leading blocks that have none.
+                    moe_blocks = max(1, int(moe.get("moe_blocks") or 0))
+                    dense_blocks = max(0, int(moe.get("dense_blocks") or 0))
+                    first_moe = max(0, min(moe_blocks, limit - dense_blocks))
+                    cpu_expert_bytes = int(expert_bytes * first_moe / moe_blocks)
+        cpu_expert_bytes = min(cpu_expert_bytes, expert_bytes)
+    gpu_weights_gib = (
+        (max(0, model_bytes - token_bytes - cpu_expert_bytes) / GIB) * ratio
+    )
+    if mmproj_offload and ratio > 0:
+        # --mmproj-offload is independent of -ngl; without it the projector stays
+        # on the CPU (Bonsai: 629 MB not counted on GPU).
+        gpu_weights_gib += extra_bytes / GIB
 
     # ---- KV cache ----
     # **MLA first.** DeepSeek-style latent attention (and BailingMoE copy of it)
@@ -332,23 +420,30 @@ def estimate_vram(
     # the per-head formula said **35 GiB** of KV for a 4.5 GiB model.
     mla_rank = _scalar_head_count(kv_lora_rank)
     mla_rope = _scalar_head_count(key_length_mla)
-    kv_heads = 0
+    kv_heads = 0.0
     k_dim = v_dim = None
     head_dim = None
     kv_kind = "head"
+    kv_head_counts = _positive_head_counts(head_count_kv)
     if mla_rank or mla_rope:
-        # One latent of (rank + rope) floats per token, TOTAL — not per head.
-        latent = (mla_rank or 0.0) + (mla_rope or 0.0)
+        # MLA stores ONE latent K per token (K-only; V is reconstructed from it,
+        # so llama.cpp allocates 0 bytes of V). Its width is `attention.key_length`
+        # when declared (Ling 3.0: 576 = 512 latent + 64 rope; measured KV =
+        # 131072 × 6 layers × 576 × 2 bytes = 864 MiB), otherwise latent+rope.
+        kv_kind = "mla-latent"
+        kv_heads = 1.0
+        latent = float(key_length) if key_length else (mla_rank or 0.0) + (mla_rope or 0.0)
         if latent > 0:
-            k_dim = v_dim = latent
-            kv_heads = 1
-            kv_kind = "mla-latent"
+            k_dim = latent
+            v_dim = 0.0
+        else:
+            kv_heads = 0.0
     if kv_kind == "head":
         # GQA 模型只有少量 KV 头；没有 KV 头信息时退回 head_count（会偏大，属保守估计）。
-        # `_scalar_head_count` collapses a per-layer array to its mean — some
-        # architectures (BailingMoE) store one value per layer, and multiplying by
-        # the raw list produced a meaningless KV term.
-        kv_heads = _scalar_head_count(head_count_kv) or _scalar_head_count(head_count) or 0
+        if kv_head_counts:
+            kv_heads = sum(kv_head_counts) / len(kv_head_counts)
+        else:
+            kv_heads = _scalar_head_count(head_count) or 0.0
         if key_length and value_length:
             k_dim, v_dim = key_length, value_length
         elif head_count and embedding_length:
@@ -362,7 +457,13 @@ def estimate_vram(
     # 未赋值的局部变量让整个估算接口 500。
     kv_layers = None
     kv_layers_source = "unavailable"
-    if isinstance(attn_layer_count, int) and attn_layer_count > 0:
+    if isinstance(head_count_kv, (list, tuple)) and kv_head_counts:
+        # A per-layer array says exactly which layers allocate KV (zeros = none).
+        # Prefer it over the tensor-name scan, which counts attention layers that
+        # may use linear/recurrent attention without a KV cache (Ling: 24 vs 6).
+        kv_layers = len(kv_head_counts)
+        kv_layers_source = "head-count-kv-array"
+    elif isinstance(attn_layer_count, int) and attn_layer_count > 0:
         kv_layers = attn_layer_count
         kv_layers_source = "attention-tensors"
     elif block_count:
@@ -374,9 +475,14 @@ def estimate_vram(
     kv_gib = 0.0
     if kv_layers and ctx_size and kv_heads and k_dim:
         k_bytes = kv_layers * ctx_size * kv_heads * k_dim * _bytes_per_element(cache_type_k)
-        v_bytes = kv_layers * ctx_size * kv_heads * v_dim * _bytes_per_element(cache_type_v)
+        v_bytes = (
+            kv_layers * ctx_size * kv_heads * (v_dim or 0.0) * _bytes_per_element(cache_type_v)
+        )
         kv_gib = (k_bytes + v_bytes) * slots / GIB
-        kv_source = "declared" if (head_count_kv and key_length and value_length) else "derived"
+        declared = bool(kv_head_counts or mla_rank or mla_rope) and bool(
+            key_length or value_length or mla_rank or mla_rope
+        )
+        kv_source = "declared" if declared else "derived"
     else:
         kv_source = "unavailable"
 
@@ -386,18 +492,23 @@ def estimate_vram(
     compute_gib = compute_overhead_gib(ctx_size, block_count) if ratio > 0 else 0.0
 
     gpu_total = gpu_weights_gib + gpu_kv_gib + compute_gib
-    # CPU side is the untouched remainder of the *active* weights (MoE experts that
-    # stayed on the host), not of the whole file.
-    cpu_total = active_weights_gib - gpu_weights_gib
+    # CPU side is the weights that stayed on the host (non-offloaded layers,
+    # CPU-mapped token embedding and, when disabled, mmproj). MoE active fraction
+    # is intentionally not used here either: one file, two residency sides.
+    cpu_total = max(0.0, weights_gib - gpu_weights_gib)
 
     return {
         "weights_gib": round(weights_gib, 2),
+        "gpu_weights_gib": round(gpu_weights_gib, 2),
+        "cpu_weights_gib": round(cpu_total, 2),
         "kv_cache_gib": round(kv_gib, 2),
         "compute_gib": round(compute_gib, 2),
         "gpu_gib": round(gpu_total, 2),
         "cpu_gib": round(cpu_total, 2),
         "total_gib": round(gpu_total + cpu_total, 2),
         "gpu_ratio": round(ratio, 3),
+        "mmproj_offload": bool(mmproj_offload),
+        "token_embedding_gib": round(token_bytes / GIB, 3),
         "slots": slots,
         "kv_heads": kv_heads or None,
         "head_dim": round(k_dim, 1) if k_dim else None,
@@ -431,10 +542,18 @@ def estimate_for_model(
     cache_type_v: Any = "f16",
     parallel: int = 1,
     mmproj_path: str | Path | None = None,
+    mmproj_offload: bool = True,
+    kv_offload: bool = True,
+    cpu_moe: bool = False,
+    n_cpu_moe: int = 0,
 ) -> dict[str, Any]:
     """按当前参数值估算某个模型的显存占用（供接口调用）。
 
-    mmproj 也算进权重 —— 它确实要占显存，漏掉它会让"带视觉的模型"估得偏小。
+    mmproj counts as weights: on the GPU when ``mmproj_offload`` is true (the
+    llama.cpp default), otherwise on the CPU (``--no-mmproj-offload``).
+    ``kv_offload=False`` (``--no-kv-offload``) leaves the KV cache on the host, so
+    it no longer counts against the GPU. ``cpu_moe`` / ``n_cpu_moe`` keep expert
+    tensors in host RAM (``--cpu-moe`` / ``--n-cpu-moe N``).
     """
     path = Path(model_path)
     # scan_tensors=True 是为了拿到 attn_layer_count（KV 层数）。代价是几十毫秒，
@@ -472,6 +591,8 @@ def estimate_for_model(
         value_length=info["value_length"],
         embedding_length=info["embedding_length"],
         extra_weights_bytes=extra_bytes,
+        mmproj_offload=mmproj_offload,
+        token_embedding_bytes=int(info.get("token_embedding_bytes") or 0),
         attn_layer_count=info.get("attn_layer_count"),
         expert_count=info.get("expert_count"),
         expert_used_count=info.get("expert_used_count"),
@@ -480,6 +601,11 @@ def estimate_for_model(
         kv_lora_rank=info.get("kv_lora_rank"),
         key_length_mla=info.get("key_length_mla"),
         value_length_mla=info.get("value_length_mla"),
+        kv_offload=kv_offload,
+        cpu_moe=cpu_moe,
+        n_cpu_moe=n_cpu_moe,
+        expert_weight_bytes=int(info.get("expert_weight_bytes") or 0),
+        expert_layer_bytes=info.get("expert_layer_bytes") or None,
     )
     estimate.update({
         "probed": True,
@@ -487,6 +613,8 @@ def estimate_for_model(
         "model": str(path),
         "model_bytes": model_bytes,
         "mmproj_bytes": extra_bytes,
+        "mmproj_offload": bool(mmproj_offload),
+        "token_embedding_bytes": int(info.get("token_embedding_bytes") or 0),
         "ctx_size": int(ctx_size or 0),
         "cache_type_k": str(cache_type_k),
         "cache_type_v": str(cache_type_v),

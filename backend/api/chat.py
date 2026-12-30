@@ -21,11 +21,46 @@ import base64
 import json
 from typing import Any
 
-from core import developer_log, knowledge_retrieval
+from core import chat_proxy, developer_log, knowledge_retrieval
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 router = APIRouter()
+
+
+def _hold_resident(inst: Any):
+    """Keep an on-demand-loaded instance alive for the whole streamed request.
+
+    The chat route may resolve an instance that ``model_residency`` loaded on
+    demand (or one it manages).  Without a ``begin_use`` hold the idle reaper /
+    LRU eviction can stop the process mid-stream, which users see as a 404 or a
+    truncated answer.  The returned release is idempotent and safe on every
+    exit path (validation error, fit failure, upstream error, client disconnect).
+    """
+    instance_id = getattr(inst, "id", None)
+    if not isinstance(instance_id, str) or not instance_id:
+        return lambda: None
+    try:
+        from core import model_residency
+
+        model_residency.touch(instance_id)
+        model_residency.begin_use(instance_id)
+    except Exception:  # noqa: BLE001 - bookkeeping must never fail a chat request
+        return lambda: None
+    done = False
+
+    def release() -> None:
+        nonlocal done
+        if done:
+            return
+        done = True
+        try:
+            model_residency.end_use(instance_id)
+        except Exception:  # noqa: BLE001 - never mask the response path
+            pass
+
+    return release
 
 
 def _knowledge_sources_header(sources: list[dict[str, Any]]) -> str:
@@ -643,58 +678,18 @@ async def api_execute_chat_tool(body: dict):
         body_mcp if isinstance(body_mcp, list) else None,
     )
 
-    if tool == "web_search":
-        # Search is the one tool whose availability depends on runtime config, not
-        # on the dispatch table. It is refused here as well as at declaration time:
-        # a model can echo a tool name it saw in an earlier turn, and "the config
-        # changed since" must not become an unapproved outbound request.
-        from config import get_config
-        from core import web_fetch
+    if tool in ("web_search", "web_fetch"):
+        # Runtime-config gate (shared by both tools) + provider dispatch live in
+        # `core.web_tools.execute`; the agent loop calls the same executor. The
+        # gate is re-checked per call: a model can echo a name from an earlier turn
+        # and "the config changed since" must not become an outbound request.
+        from core import web_tools
 
-        cfg = get_config()
-        gate = web_fetch.gate_reason(cfg)
-        if gate:
-            # 与 web_fetch 共用同一句可读原因（两把锁一把钥匙）。
-            raise HTTPException(400, gate)
         try:
-            from core import web_search_providers
-
-            found = await asyncio.to_thread(
-                web_search_providers.search,
-                (arguments or {}).get("query"),
-                # The **provider the user selected**, not one hard-wired endpoint:
-                # the feature ships with a catalogue (DuckDuckGo needs no key), which
-                # is what makes it usable out of the box.
-                provider=cfg.get("web_search_provider") or "wikipedia",
-                endpoint=str(cfg.get("web_search_endpoint") or ""),
-                api_key=str(cfg.get("web_search_api_key") or ""),
-                limit=int(cfg.get("web_search_max_results") or 5),
-                timeout=cfg.get("web_search_timeout_seconds"),
-            )
-            return _tool_execution_envelope(found)
-        except web_search_providers.WebSearchError as error:
+            result = await asyncio.to_thread(web_tools.execute, tool, arguments or {})
+        except web_tools.WebToolError as error:
             raise HTTPException(400, str(error)) from error
-
-    if tool == "web_fetch":
-        # 与 web_search 同一门禁（config enabled + endpoint）。"会话勾选"那一重
-        # 在声明路径上由前端镜像把关；这里做的是 stale-name 拒绝：模型可以复读
-        # 早前轮次见过的工具名，配置关着时这个名字绝不能变成一次出站请求。
-        from config import get_config
-        from core import web_fetch
-
-        cfg = get_config()
-        gate = web_fetch.gate_reason(cfg)
-        if gate:
-            raise HTTPException(400, gate)
-        try:
-            fetched = await asyncio.to_thread(
-                web_fetch.fetch,
-                (arguments or {}).get("url"),
-                timeout=cfg.get("web_search_timeout_seconds"),
-            )
-            return _tool_execution_envelope(fetched)
-        except web_fetch.WebFetchError as error:
-            raise HTTPException(400, str(error)) from error
+        return _tool_execution_envelope(result)
 
     if tool.startswith("mcp__"):
         # MCP 工具：四道门禁 + 执行时复检。
@@ -812,6 +807,17 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
         raise HTTPException(404, f"instance not found: {instance_id}")
     if inst.status != main.InstanceStatus.RUNNING:
         raise HTTPException(409, "instance is not running")
+    release_hold = _hold_resident(inst)
+    try:
+        return await _proxy_instance_chat(inst, instance_id, body, release_hold)
+    except BaseException:
+        release_hold()
+        raise
+
+
+async def _proxy_instance_chat(inst: Any, instance_id: str, body: dict, release_hold: Any):
+    import main
+
     # Developer mode keeps a bounded, redacted copy of the request the page sent.
     # Capture the raw incoming body here; knowledge/memory/skill injections below
     # mutate `payload`, not `body`.
@@ -896,9 +902,7 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
         await upstream.aclose()
         await client.aclose()
         detail = raw.decode("utf-8", "replace")[:500]
-        raise HTTPException(
-            502, f"llama-server returned HTTP {upstream.status_code}: {detail}"
-        )
+        raise chat_proxy.upstream_error(upstream.status_code, detail)
 
     # 首个 token 的等待上限。在读第一块之前设界，超时仍能返回可读的 504；
     # 若已在流中途，则由客户端自己的取消/断开处理。
@@ -921,6 +925,7 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
         finally:
             await upstream.aclose()
             await client.aclose()
+            release_hold()
 
     headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     headers.update(knowledge_headers)
@@ -937,4 +942,5 @@ async def api_instance_chat_completions(instance_id: str, body: dict):
         relay(),
         media_type="text/event-stream",
         headers=headers,
+        background=BackgroundTask(release_hold),
     )

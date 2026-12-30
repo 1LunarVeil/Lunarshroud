@@ -2,167 +2,308 @@ import { expect, test } from '@playwright/test';
 import { boot, collectEvidence } from './helpers';
 
 /**
- * The sidebar must survive a real amount of history.
+ * The sidebar must survive a real amount of history **and** project rows.
  *
- * `#sidebar-list-slot` was `shrink-0`, so the conversation list could grow the column
- * without bound. The reported symptom (20 conversations → slot 723px, nav 16px, footer
- * under the status bar) **could not be reproduced at 24 conversations in an 860px
- * window** — the list still fit. So this test asserts the property that actually
- * matters and that the fix guarantees, rather than a number I could not observe:
+ * 2026-12-29 live acceptance #4: with many conversations the list could not be
+ * scrolled at all. Root cause: `#sidebar-list-slot` was a plain block with
+ * `overflow-hidden`, so ChatSidebarList's `flex-1` root grew to fit its content
+ * and the inner `overflow-y-auto` region never got a bounded height (JS DOM tests
+ * cannot observe that layout — only a real browser can).
  *
- * - the footer button is inside the viewport and is the topmost element at its centre
- *   (`elementFromPoint`), and
- * - the conversation list is confined to a share of the sidebar instead of dictating
- *   the column height.
+ * The 2026-12-29 sidebar-polish follow-up then replaced the two independent
+ * scrollers (projects capped at 38% + conversations sharing the rest) with **one**
+ * unified list: the page-owned list root is still `flex h-full min-h-0 flex-col`,
+ * the slot still passes a bounded height down as a flex column, and the single
+ * `sidebar-scroll` region is the only element that overflows.
  *
- * The second assertion is what distinguishes `basis-3/5` from `shrink-0`: with the old
- * class the slot's height tracks its content; with the fix it is capped by the column.
- * Measured 2026-11-26: nav scroll area 147px, slot capped, footer at bottom 441 of 860.
+ * This spec asserts the properties that actually matter:
+ * - exactly one scroll region inside the sidebar list, and it overflows;
+ *   the project/conversation sections inside it are semantic groups, not scrollers;
+ * - that region scrolls with a real mouse wheel and with the keyboard;
+ * - the last conversation and the project rows can be reached, and the project "+"
+ *   still works on the row;
+ * - sticky "Projects"/"Conversations" headings stick to the top of the region
+ *   while their rows are in view, without covering the fixed search box/footer;
+ * - creating a chat with a project's "+" persists `project_id` and the inherited
+ *   `tool_root`, nests the row under the project (auto-expanded and highlighted)
+ *   and never puts it in the plain conversation section;
+ * - the scrollbar thumb colour is a non-transparent token in light, dark and
+ *   high-contrast palettes.
  */
-test('the sidebar footer stays clickable with many conversations', async ({ page }) => {
+test('one sidebar scroll region scrolls by wheel and keyboard and project "+" creates a rooted chat', async ({
+  page,
+}) => {
   const evidence = collectEvidence(page);
-  await boot(page, evidence);
+  const stamp = Date.now();
 
-  /*
-    Seed enough conversations to overflow the sidebar.
-
-    **Clear first.** The dev backend is shared by every spec, and previous runs had
-    accumulated all 500 conversations the store allows — so the seed itself started
-    answering `400 conversation limit reached` and the failure surfaced as "seeding
-    failed", not as anything about the layout. A test that seeds must own the state
-    it seeds into.
-
-    40 rather than 24: the nav lost four rows (group headings removed,
-    knowledge/tools moved to Settings), so the list share grew and 24 no longer
-    overflowed it.
-  */
+  // Own the state this test measures (§6.9): the dev backend is shared.
   const cleared = await page.request.post('/api/chats/clear');
   expect(cleared.ok(), await cleared.text()).toBe(true);
-  const status = await page.evaluate(async () => {
-    for (let index = 0; index < 40; index += 1) {
-      const response = await fetch('/api/chats', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: `seed-${index}` }),
+
+  const createdProjectIds: string[] = [];
+  for (let index = 0; index < 15; index += 1) {
+    const response = await page.request.post('/api/projects', {
+      data: { name: `overflow-proj-${stamp}-${index}`, working_folder: process.cwd() },
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+    createdProjectIds.push(((await response.json()) as { id: string }).id);
+  }
+
+  let extraChatId = '';
+  try {
+    for (let index = 0; index < 80; index += 1) {
+      const response = await page.request.post('/api/chats', {
+        data: { title: `overflow-seed-${index}` },
       });
-      if (response.status >= 400) return `${index}: HTTP ${response.status}`;
+      expect(response.ok(), await response.text()).toBe(true);
     }
-    return 'ok';
-  });
-  expect(status, 'seeding conversations failed').toBe('ok');
 
-  await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('[data-testid="nav-chat"]', { timeout: 20_000 });
-  // The conversation list lives behind a portal that the Chat page fills in.
-  await page.waitForSelector('#sidebar-list-slot [data-testid^="conversation-"]', {
-    timeout: 20_000,
-  });
-  /*
-    Wait until the *whole* seed has painted. Waiting for the first row only was a
-    race: under a loaded suite the geometry below ran while one row existed, so
-    `slotContent` was 104px and the test accused the layout of not overflowing.
-    Poll the property under test instead of sampling it once.
-  */
-  await expect
-    .poll(
-      () =>
+    await boot(page, evidence);
+    const convList = page.getByTestId('conversation-list');
+    const projList = page.getByTestId('project-list');
+    const scroller = page.getByTestId('sidebar-scroll');
+    await expect(scroller).toBeVisible({ timeout: 20_000 });
+    await expect(convList).toBeVisible({ timeout: 20_000 });
+    await expect(projList).toBeVisible({ timeout: 20_000 });
+
+    // Wait until every seeded conversation painted (80 rows); a sample would race.
+    await expect(convList.locator('[data-testid^="conversation-chat_"]')).toHaveCount(80, {
+      timeout: 20_000,
+    });
+    await expect(projList.locator('[data-testid^="project-group-"]').first()).toBeVisible();
+
+    const geometry = await page.evaluate(() => {
+      const slot = document.getElementById('sidebar-list-slot')!;
+      const listRoot = document.querySelector('[data-testid="chat-sidebar-list"]')!;
+      const scroll = document.querySelector('[data-testid="sidebar-scroll"]') as HTMLElement;
+      const conv = document.querySelector('[data-testid="conversation-list"]') as HTMLElement;
+      const proj = document.querySelector('[data-testid="project-list"]') as HTMLElement;
+      const settings = document.querySelector('[data-testid="nav-settings"]')!.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        settings.left + settings.width / 2,
+        settings.top + settings.height / 2,
+      );
+      const search = document.querySelector('[data-testid="conversation-search"]')!;
+      const searchBox = search.getBoundingClientRect();
+      const stickyTop = (testId: string) => {
+        const sticky = document.querySelector(`[data-testid="${testId}"]`) as HTMLElement | null;
+        return sticky ? Math.round(sticky.getBoundingClientRect().top) : null;
+      };
+      const isScrollContainer = (node: HTMLElement) =>
+        ['auto', 'scroll'].includes(getComputedStyle(node).overflowY);
+      // Every descendant that currently overflows and can scroll on its own.
+      const overflowing = Array.from(listRoot.querySelectorAll('*')).filter((node) => {
+        const el = node as HTMLElement;
+        return isScrollContainer(el) && el.scrollHeight > el.clientHeight + 1;
+      });
+      return {
+        viewport: window.innerHeight,
+        slotHeight: Math.round(slot.getBoundingClientRect().height),
+        scrollClientHeight: scroll.clientHeight,
+        scrollScrollHeight: scroll.scrollHeight,
+        scrollScrollTop: scroll.scrollTop,
+        scrollTop: Math.round(scroll.getBoundingClientRect().top),
+        overflowCount: overflowing.length,
+        overflowIds: overflowing.map(
+          (node) => (node as HTMLElement).dataset.testid ?? (node as HTMLElement).tagName,
+        ),
+        projectOverflow: getComputedStyle(proj).overflowY,
+        conversationOverflow: getComputedStyle(conv).overflowY,
+        projectHasOwnMaxHeight: proj.style.maxHeight !== '',
+        stickyProjectTop: stickyTop('projects-header'),
+        stickyConversationTop: stickyTop('conversations-header'),
+        settingsBottom: Math.round(settings.bottom),
+        hitIsSettings: Boolean(hit && document.querySelector('[data-testid="nav-settings"]')!.contains(hit)),
+        searchVisible: searchBox.top >= 0 && searchBox.bottom <= window.innerHeight,
+        searchInsideScroll: scroll.contains(search),
+        searchInsideConv: conv.contains(search),
+        searchInsideProj: proj.contains(search),
+        sectionsInsideScroll: scroll.contains(conv) && scroll.contains(proj),
+        slotIsFlexColumn: getComputedStyle(slot).display === 'flex',
+        slotGrew: Math.round(slot.getBoundingClientRect().height) > 200,
+      };
+    });
+    expect(geometry.slotIsFlexColumn, '#sidebar-list-slot must be a flex column').toBe(true);
+    expect(geometry.slotGrew, 'the page list must take the remaining sidebar height').toBe(true);
+    expect(geometry.scrollScrollHeight).toBeGreaterThan(geometry.scrollClientHeight);
+    // **One** scrollbar: no nested/project/conversation scroller can overflow.
+    expect(geometry.overflowIds, 'only the unified sidebar-scroll may overflow').toEqual([
+      'sidebar-scroll',
+    ]);
+    expect(geometry.overflowCount).toBe(1);
+    expect(geometry.projectOverflow).toBe('visible');
+    expect(geometry.conversationOverflow).toBe('visible');
+    expect(geometry.projectHasOwnMaxHeight).toBe(false);
+    expect(geometry.sectionsInsideScroll).toBe(true);
+    expect(geometry.stickyProjectTop).toBe(geometry.scrollTop);
+    expect(geometry.settingsBottom).toBeLessThanOrEqual(geometry.viewport + 1);
+    expect(geometry.hitIsSettings, 'something covers the footer settings button').toBe(true);
+    expect(geometry.searchVisible).toBe(true);
+    expect(geometry.searchInsideScroll).toBe(false);
+    expect(geometry.searchInsideConv).toBe(false);
+    expect(geometry.searchInsideProj).toBe(false);
+
+    // --- Real mouse-wheel scroll on the unified region ----------------------
+    const scrollBox = (await scroller.boundingBox())!;
+    await page.mouse.move(scrollBox.x + scrollBox.width / 2, scrollBox.y + scrollBox.height / 2);
+    await page.mouse.wheel(0, 600);
+    await expect
+      .poll(() => scroller.evaluate((node) => node.scrollTop), { timeout: 5000 })
+      .toBeGreaterThan(0);
+
+    // --- Keyboard scroll: focusable region + arrow key moves it -------------
+    await scroller.focus();
+    const beforeKeys = await scroller.evaluate((node) => node.scrollTop);
+    await page.keyboard.press('ArrowDown');
+    await expect
+      .poll(() => scroller.evaluate((node) => node.scrollTop), { timeout: 5000 })
+      .toBeGreaterThan(beforeKeys);
+
+    // While the project section is still in view its heading sticks to the top
+    // of the one scroller (and the search box above is untouched).
+    await scroller.evaluate((node) => {
+      node.scrollTop = 220;
+    });
+    await expect
+      .poll(() =>
         page.evaluate(() => {
-          const slot = document.getElementById('sidebar-list-slot');
-          if (!slot) return 0;
-          const inner = slot.querySelector('.overflow-y-auto') as HTMLElement | null;
-          const content = inner ? inner.scrollHeight : slot.scrollHeight;
-          return content - slot.getBoundingClientRect().height;
+          const scroll = document.querySelector('[data-testid="sidebar-scroll"]') as HTMLElement;
+          const sticky = document.querySelector('[data-testid="projects-header"]') as HTMLElement | null;
+          const box = scroll.getBoundingClientRect();
+          return sticky
+            ? Math.abs(sticky.getBoundingClientRect().top - box.top) <= 1
+            : false;
         }),
-      { timeout: 20_000 },
-    )
-    .toBeGreaterThan(0);
+      )
+      .toBe(true);
 
-  // Read real geometry, not text: the footer must be inside the viewport and the
-  // point at its centre must actually belong to it.
-  //
-  // The nav area is the **scroll container** the rows live in, not one row. An
-  // earlier version measured `nav-chat`'s own height (30px, correct for a single row)
-  // and reported "the nav area was squeezed away" while the area was fine — the
-  // assertion was pointed at the wrong element.
-  const geometry = await page.evaluate(() => {
-    const settings = document.querySelector('[data-testid="nav-settings"]');
-    const row = document.querySelector('[data-testid="nav-chat"]');
-    const slot = document.getElementById('sidebar-list-slot');
-    if (!settings || !row || !slot) return null;
-    /*
-      Walk up to the **scroll container** by capability, not by a fixed depth.
-      `button → li → ul → div(group) → scroller` is four levels, so the old
-      three-level walk measured a single group (51px) and reported the nav as
-      squeezed. A layout that gains or loses a wrapper must not silently retarget
-      this measurement.
-    */
-    /*
-      Walk up to the nav's scroll container by its own attributes, not by
-      "whichever ancestor currently overflows". The overflow-based walk returned
-      `null` as soon as the container happened to fit (measured: -1 px), which the
-      assertion then reported as "the nav was squeezed away" — a wrong diagnosis
-      produced by the measurement, not by the layout.
-    */
-    let scroller: HTMLElement | null = row as HTMLElement | null;
-    while (scroller && scroller !== document.body) {
-      const cls = scroller.className;
-      if (typeof cls === 'string' && cls.includes('overflow-y-auto')) break;
-      scroller = scroller.parentElement;
+    // Reach the oldest row (bottom) and click it. The conversation heading now
+    // sticks at the top; the last row must be fully visible above the footer.
+    await scroller.evaluate((node) => {
+      node.scrollTop = node.scrollHeight;
+    });
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const scroll = document.querySelector('[data-testid="sidebar-scroll"]') as HTMLElement;
+          const sticky = document.querySelector('[data-testid="conversations-header"]') as HTMLElement | null;
+          const box = scroll.getBoundingClientRect();
+          return sticky
+            ? Math.abs(sticky.getBoundingClientRect().top - box.top) <= 1
+            : false;
+        }),
+      )
+      .toBe(true);
+    const convRows = convList.locator('[data-testid^="conversation-chat_"]');
+    const lastConv = convRows.last();
+    await expect(lastConv).toBeVisible();
+    const lastBox = (await lastConv.boundingBox())!;
+    expect(lastBox.y + lastBox.height).toBeLessThanOrEqual(scrollBox.y + scrollBox.height + 1);
+    await lastConv.click();
+    await expect(lastConv).toHaveAttribute('aria-current', 'true');
+    // The search box and footer are still on screen after opening that chat.
+    await expect(page.getByTestId('conversation-search')).toBeVisible();
+    await expect(page.getByTestId('nav-settings')).toBeVisible();
+
+    // --- Project rows are reachable in the same list and "+" still works -----
+    const lastProjectId = createdProjectIds[0]!;
+    const lastProjectRow = page.getByTestId(`project-row-${lastProjectId}`);
+    await lastProjectRow.scrollIntoViewIfNeeded();
+    await expect(lastProjectRow).toBeVisible();
+    const projectRowBox = (await lastProjectRow.boundingBox())!;
+    const scrollBoxNow = (await scroller.boundingBox())!;
+    expect(projectRowBox.y + projectRowBox.height).toBeLessThanOrEqual(
+      scrollBoxNow.y + scrollBoxNow.height + 1,
+    );
+
+    // Creating through the project "+" (revealed by hovering the row) must nest
+    // the new chat and persist the root.
+    const project = (await (
+      await page.request.get(`/api/projects/${lastProjectId}`)
+    ).json()) as { id: string; name: string; working_folder: string };
+    const newChatButton = page.getByTestId(`project-row-new-chat-${lastProjectId}`);
+    await lastProjectRow.hover();
+    await newChatButton.click();
+
+    const group = page.getByTestId(`project-group-${lastProjectId}`);
+    const projectChats = group.locator('[data-testid^="conversation-chat_"]');
+    await expect(projectChats).toHaveCount(1, { timeout: 15_000 });
+    const newRow = projectChats.first();
+    await expect(newRow).toHaveAttribute('aria-current', 'true');
+    await expect(newRow).toHaveClass(/bg-\[var\(--selected\)\]/);
+    await expect(
+      convList.locator(`[data-testid="${await newRow.getAttribute('data-testid')}"]`),
+    ).toHaveCount(0);
+
+    extraChatId = (await newRow.getAttribute('data-testid'))!.replace('conversation-', '');
+    const stored = (await (
+      await page.request.get(`/api/chats/${extraChatId}`)
+    ).json()) as { project_id: string | null; tool_root: string | null };
+    expect(stored.project_id).toBe(lastProjectId);
+    expect(stored.tool_root).toBe(project.working_folder);
+
+    // The transcript header names the project + working folder.
+    const banner = page.getByTestId('chat-workspace-banner');
+    await expect(banner).toHaveAttribute('data-context', 'project');
+    await expect(banner).toHaveAttribute('data-project-id', lastProjectId);
+    await expect(banner).toContainText(project.name);
+    await expect(banner).toContainText(project.working_folder);
+
+    // --- Scrollbar visibility in every palette ----------------------------
+    const scrollbarProbe = () =>
+      page.evaluate(() => {
+        const node = document.querySelector('[data-testid="sidebar-scroll"]') as HTMLElement;
+        const style = getComputedStyle(node);
+        const root = getComputedStyle(document.documentElement);
+        return {
+          width: style.scrollbarWidth,
+          color: style.scrollbarColor,
+          control: root.getPropertyValue('--border-control').trim(),
+        };
+      });
+    const thumbIsVisible = (color: string) =>
+      color.split(/\s+(?=rgb|transparent)/)[0] !== 'transparent' &&
+      !color.startsWith('rgba(0, 0, 0, 0)') &&
+      color.trim() !== '';
+
+    const originalTheme = await page.evaluate(() => ({
+      dark: document.documentElement.classList.contains('theme-dark'),
+      contrast: document.documentElement.getAttribute('data-contrast'),
+    }));
+    // Pin each palette explicitly: the backend's saved theme decides the initial one.
+    await page.evaluate(() => {
+      document.documentElement.classList.remove('theme-dark');
+      document.documentElement.removeAttribute('data-contrast');
+    });
+    const light = await scrollbarProbe();
+    expect(light.width).toBe('thin');
+    expect(thumbIsVisible(light.color), `light scrollbar color=${light.color}`).toBe(true);
+
+    await page.evaluate(() => {
+      document.documentElement.classList.add('theme-dark');
+    });
+    const dark = await scrollbarProbe();
+    expect(thumbIsVisible(dark.color), `dark scrollbar color=${dark.color}`).toBe(true);
+    expect(dark.control).not.toBe(light.control);
+
+    await page.evaluate(() => {
+      document.documentElement.setAttribute('data-contrast', 'high');
+    });
+    const high = await scrollbarProbe();
+    expect(thumbIsVisible(high.color), `high-contrast scrollbar color=${high.color}`).toBe(true);
+    expect(high.control).not.toBe(dark.control);
+
+    await page.evaluate((theme) => {
+      document.documentElement.classList.toggle('theme-dark', theme.dark);
+      if (theme.contrast) document.documentElement.setAttribute('data-contrast', theme.contrast);
+      else document.documentElement.removeAttribute('data-contrast');
+    }, originalTheme);
+  } finally {
+    // Leave no seeded rows or projects for the next spec (§6.9).
+    if (extraChatId) await page.request.delete(`/api/chats/${extraChatId}`);
+    await page.request.post('/api/chats/clear');
+    for (const id of createdProjectIds) {
+      await page.request.delete(`/api/projects/${id}`);
     }
-    if (scroller === document.body) scroller = null;
-    const settingsBox = settings.getBoundingClientRect();
-    const centre = {
-      x: settingsBox.left + settingsBox.width / 2,
-      y: settingsBox.top + settingsBox.height / 2,
-    };
-    const hit = document.elementFromPoint(centre.x, centre.y);
-    return {
-      viewport: window.innerHeight,
-      settingsBottom: Math.round(settingsBox.bottom),
-      settingsHeight: Math.round(settingsBox.height),
-      navAreaHeight: scroller
-        ? Math.round(scroller.getBoundingClientRect().height)
-        : -1,
-      /*
-        Measure the element that actually scrolls inside the slot.
-
-        `#sidebar-list-slot` is an `overflow-hidden` *share* of the column; the
-        conversation list it portals into has its own `overflow-y-auto` box. Asking
-        the slot for `scrollHeight` compared a clipping box against itself
-        (measured 417 == 417) and the test concluded "the seed did not overflow",
-        while the inner list was scrolling correctly.
-      */
-      slotHeight: Math.round(slot.getBoundingClientRect().height),
-      slotContent: (() => {
-        const inner = slot.querySelector('.overflow-y-auto') as HTMLElement | null;
-        return inner ? inner.scrollHeight : slot.scrollHeight;
-      })(),
-      hitIsSettings: Boolean(hit && settings.contains(hit)),
-      hitTag: hit ? `${hit.tagName}.${String(hit.className).slice(0, 60)}` : 'null',
-    };
-  });
-
-  expect(geometry, 'the sidebar did not render').not.toBeNull();
-  expect(geometry!.settingsHeight, 'the footer button collapsed').toBeGreaterThan(20);
-  expect(
-    geometry!.settingsBottom,
-    'the footer sits below the viewport, so it cannot be clicked',
-  ).toBeLessThanOrEqual(geometry!.viewport + 1);
-  expect(
-    geometry!.hitIsSettings,
-    `something else covers the footer button (hit ${geometry!.hitTag})`,
-  ).toBe(true);
-  // The slot has more content than it shows — i.e. it scrolls inside a share of the
-  // column instead of growing the column. With `shrink-0` these two are equal and the
-  // whole sidebar stretches, which is what pushed the footer off-screen at scale.
-  expect(
-    geometry!.slotContent,
-    'the seeded conversations did not overflow the list, so this test proves nothing',
-  ).toBeGreaterThan(geometry!.slotHeight);
-  expect(
-    geometry!.navAreaHeight,
-    'the nav area was squeezed below a few rows',
-  ).toBeGreaterThan(90);
-
-  await expect(page.getByTestId('nav-settings')).toBeVisible();
+  }
 });

@@ -56,6 +56,135 @@ def test_max_output_tokens_becomes_max_tokens():
     assert "max_output_tokens" not in chat
 
 
+def test_responses_flat_function_tools_are_wrapped_for_chat():
+    """OpenAI's Responses schema declares function tools flat; chat nests them.
+
+    Passing the flat declaration through made `chat_proxy._normalize_tools` reject
+    every real Responses client with `tool.function must be an object`.
+    """
+    parameters = {"type": "object", "properties": {"city": {"type": "string"}}}
+    chat = proto.responses_to_chat(
+        {
+            "input": "weather?",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "description": "weather",
+                    "parameters": parameters,
+                },
+                {"type": "function", "name": "ping"},
+            ],
+        }
+    )
+
+    assert chat["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "weather",
+                "parameters": parameters,
+            },
+        },
+        {"type": "function", "function": {"name": "ping"}},
+    ]
+
+
+def test_responses_flat_tool_choice_is_wrapped_for_chat():
+    chat = proto.responses_to_chat(
+        {"input": "weather?", "tool_choice": {"type": "function", "name": "get_weather"}}
+    )
+
+    assert chat["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "get_weather"},
+    }
+
+
+def test_responses_function_call_history_becomes_chat_tool_messages():
+    """`function_call` / `function_call_output` items must survive multi-turn use.
+
+    Flattening the input into one user string threw both away, so the model never
+    saw the call it made or the result it got and kept calling the tool in a loop.
+    """
+    chat = proto.responses_to_chat(
+        {
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "weather?"}],
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": '{"city":"Beijing"}',
+                },
+                {"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "thanks"}],
+                },
+            ]
+        }
+    )
+
+    assert chat["messages"] == [
+        {"role": "user", "content": "weather?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city":"Beijing"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        {"role": "user", "content": "thanks"},
+    ]
+
+
+def test_responses_parallel_function_calls_share_one_assistant_turn():
+    chat = proto.responses_to_chat(
+        {
+            "input": [
+                {"type": "message", "role": "user", "content": "weather and time?"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_2",
+                    "name": "get_time",
+                    "arguments": "{}",
+                },
+                {"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
+                {"type": "function_call_output", "call_id": "call_2", "output": "noon"},
+            ]
+        }
+    )
+
+    assert [message["role"] for message in chat["messages"]] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+    ]
+    calls = chat["messages"][1]["tool_calls"]
+    assert [call["id"] for call in calls] == ["call_1", "call_2"]
+    assert [call["function"]["name"] for call in calls] == ["get_weather", "get_time"]
+
+
 def test_extra_params_are_merged_as_documented():
     """Upstream: llama.cpp options with no Responses field go through `extra_params`."""
     chat = proto.responses_to_chat({"input": "hi", "extra_params": {"seed": 42, "min_p": 0.05}})
@@ -109,6 +238,66 @@ def test_a_chat_reply_is_reshaped_as_a_response_object():
     assert shaped["usage"] == {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}
 
 
+def test_responses_reply_includes_function_call_items():
+    shaped = proto.chat_to_responses(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"city":"Paris"}',
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        },
+        model="m",
+    )
+
+    assert [item["type"] for item in shaped["output"]] == ["function_call"]
+    item = shaped["output"][0]
+    assert item["id"].startswith("fc_")
+    assert item["call_id"] == "call_1"
+    assert item["name"] == "get_weather"
+    assert item["arguments"] == '{"city":"Paris"}'
+    assert item["status"] == "completed"
+    assert shaped["output_text"] == ""
+
+
+def test_responses_reply_keeps_text_and_function_call_items():
+    shaped = proto.chat_to_responses(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "checking",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "function": {"name": "get_weather", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        },
+        model="m",
+    )
+
+    assert [item["type"] for item in shaped["output"]] == ["message", "function_call"]
+    assert shaped["output_text"] == "checking"
+
+
 # ========== Anthropic → chat ==========
 
 
@@ -155,6 +344,91 @@ def test_anthropic_tools_are_wrapped_for_chat():
             },
         }
     ]
+
+
+def test_anthropic_tool_use_and_tool_result_become_chat_tool_messages():
+    """Tool history is real content, not text to be stripped.
+
+    `tool_use` and `tool_result` blocks were filtered out by `_anthropic_text`,
+    forwarding empty assistant/user messages and disconnecting the tool loop.
+    """
+    chat = proto.anthropic_to_chat(
+        {
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "checking"},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "get_weather",
+                            "input": {"city": "Beijing"},
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [
+                                {"type": "text", "text": "sunny"},
+                                {"type": "text", "text": "25C"},
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+
+    assert [message["role"] for message in chat["messages"]] == [
+        "user",
+        "assistant",
+        "tool",
+    ]
+    assistant = chat["messages"][1]
+    assert assistant["content"] == "checking"
+    call = assistant["tool_calls"][0]
+    assert call["id"] == "toolu_1"
+    assert call["type"] == "function"
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Beijing"}
+    assert chat["messages"][2] == {
+        "role": "tool",
+        "tool_call_id": "toolu_1",
+        "content": "sunny\n25C",
+    }
+
+
+def test_anthropic_string_tool_result_is_kept_verbatim():
+    chat = proto.anthropic_to_chat(
+        {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "f", "input": {}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}
+                    ],
+                },
+            ]
+        }
+    )
+
+    assert chat["messages"][1] == {
+        "role": "tool",
+        "tool_call_id": "toolu_1",
+        "content": "ok",
+    }
 
 
 @pytest.mark.parametrize(
@@ -384,6 +658,129 @@ def test_responses_stream_sends_reasoning_as_text_deltas():
     assert frames[-1]["data"]["response"]["output_text"] == "PONG"
 
 
+def test_responses_stream_emits_function_call_events_with_output_indices():
+    import asyncio
+
+    chunks = [
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": ""},
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"arguments": '{"city":'}}
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"arguments": '"Paris"}'}}
+                        ]
+                    }
+                }
+            ]
+        },
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    holder: dict = {}
+
+    frames = asyncio.run(
+        _collect(proto.chat_stream_to_responses(_lines(*chunks), model="m", usage_holder=holder))
+    )
+
+    names = [frame["event"] for frame in frames]
+    assert "response.output_text.delta" not in names
+    added = [frame for frame in frames if frame["event"] == "response.output_item.added"]
+    assert len(added) == 1
+    assert added[0]["data"]["output_index"] == 0
+    item = added[0]["data"]["item"]
+    assert item["type"] == "function_call"
+    assert item["call_id"] == "call_1"
+    assert item["name"] == "get_weather"
+    assert item["status"] == "in_progress"
+
+    deltas = [frame for frame in frames if frame["event"] == "response.function_call_arguments.delta"]
+    assert [frame["data"]["output_index"] for frame in deltas] == [0, 0]
+    assert "".join(frame["data"]["delta"] for frame in deltas) == '{"city":"Paris"}'
+
+    arg_done = [frame for frame in frames if frame["event"] == "response.function_call_arguments.done"]
+    assert len(arg_done) == 1
+    assert arg_done[0]["data"]["output_index"] == 0
+    assert arg_done[0]["data"]["arguments"] == '{"city":"Paris"}'
+
+    item_done = [frame for frame in frames if frame["event"] == "response.output_item.done"]
+    assert len(item_done) == 1
+    assert item_done[0]["data"]["item"]["type"] == "function_call"
+    assert item_done[0]["data"]["item"]["arguments"] == '{"city":"Paris"}'
+
+    assert frames[-1]["event"] == "response.completed"
+    final = frames[-1]["data"]["response"]
+    assert [output["type"] for output in final["output"]] == ["function_call"]
+    assert final["output"][0]["call_id"] == "call_1"
+
+
+def test_responses_stream_text_precedes_function_call_and_advances_output_index():
+    import asyncio
+
+    chunks = [
+        {"choices": [{"delta": {"content": "checking"}}]},
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": "{}"},
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    holder: dict = {}
+
+    frames = asyncio.run(
+        _collect(proto.chat_stream_to_responses(_lines(*chunks), model="m", usage_holder=holder))
+    )
+
+    added = [frame for frame in frames if frame["event"] == "response.output_item.added"]
+    assert [(frame["data"]["output_index"], frame["data"]["item"]["type"]) for frame in added] == [
+        (0, "message"),
+        (1, "function_call"),
+    ]
+    assert [frame["data"]["output_index"] for frame in frames if frame["event"] == "response.output_text.delta"] == [0]
+    assert [frame["data"]["output_index"] for frame in frames if frame["event"] == "response.function_call_arguments.delta"] == [1]
+    assert frames[-1]["event"] == "response.completed"
+    final = frames[-1]["data"]["response"]
+    assert [output["type"] for output in final["output"]] == ["message", "function_call"]
+    assert final["output_text"] == "checking"
+
+
 def test_responses_stream_reports_a_truncated_answer_as_incomplete():
     """`finish_reason: length` must not look like success on the streaming path.
 
@@ -450,6 +847,114 @@ def test_anthropic_stream_reports_usage_sent_after_finish():
     assert frames[-2]["event"] == "message_delta"
     assert frames[-2]["data"]["delta"]["stop_reason"] == "end_turn"
     assert frames[-2]["data"]["usage"] == {"input_tokens": 7, "output_tokens": 3}
+
+
+def test_anthropic_stream_emits_tool_use_block_for_tool_calls():
+    import asyncio
+
+    chunks = [
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": ""},
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"arguments": '{"city":"Paris"}'}}
+                        ]
+                    }
+                }
+            ]
+        },
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    holder: dict = {}
+
+    frames = asyncio.run(
+        _collect(proto.chat_stream_to_anthropic(_lines(*chunks), model="m", usage_holder=holder))
+    )
+
+    names = [frame["event"] for frame in frames]
+    assert names == [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    start = frames[1]["data"]
+    assert start["index"] == 0
+    assert start["content_block"] == {
+        "type": "tool_use",
+        "id": "call_1",
+        "name": "get_weather",
+        "input": {},
+    }
+    assert frames[2]["data"]["index"] == 0
+    assert frames[2]["data"]["delta"] == {
+        "type": "input_json_delta",
+        "partial_json": '{"city":"Paris"}',
+    }
+    assert frames[3]["data"] == {"type": "content_block_stop", "index": 0}
+    assert frames[4]["data"]["delta"]["stop_reason"] == "tool_use"
+
+
+def test_anthropic_stream_text_and_tool_use_get_distinct_block_indices():
+    import asyncio
+
+    chunks = [
+        {"choices": [{"delta": {"content": "checking"}}]},
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": "{}"},
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    holder: dict = {}
+
+    frames = asyncio.run(
+        _collect(proto.chat_stream_to_anthropic(_lines(*chunks), model="m", usage_holder=holder))
+    )
+
+    starts = [frame["data"] for frame in frames if frame["event"] == "content_block_start"]
+    assert [(start["index"], start["content_block"]["type"]) for start in starts] == [
+        (0, "text"),
+        (1, "tool_use"),
+    ]
+    stops = [frame["data"]["index"] for frame in frames if frame["event"] == "content_block_stop"]
+    assert stops == [0, 1]
+    deltas = [frame["data"] for frame in frames if frame["event"] == "content_block_delta"]
+    assert deltas[0] == {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "checking"}}
+    assert deltas[1]["index"] == 1
+    assert deltas[1]["delta"] == {"type": "input_json_delta", "partial_json": "{}"}
+    assert frames[-2]["data"]["delta"]["stop_reason"] == "tool_use"
 
 
 def test_anthropic_stream_is_well_formed_when_upstream_is_empty():

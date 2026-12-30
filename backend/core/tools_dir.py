@@ -415,11 +415,21 @@ def pack_tool_declarations(
 # ---------------------------------------------------------------------------
 
 
-def execute_pack_tool(wire_name: Any, timeout_seconds: Any = None) -> dict[str, Any]:
+def execute_pack_tool(
+    wire_name: Any,
+    timeout_seconds: Any = None,
+    *,
+    bound_pack_ids: list[str] | None = None,
+) -> dict[str, Any]:
     """运行一个已启用包的固定命令。返回结构与 ``agent_commands.run_command`` 对齐。
 
     执行边界逐条复检（docstring 第 3 条）：包仍然启用、命令此刻仍可解析、
     环境走允许清单。任何一条不过都是可读错误。
+
+    ``bound_pack_ids`` 是本次运行被授权的包集合（id 或 wire 名）。``None`` 表示
+    调用方已经做过绑定校验（例如直接使用工具目录的调用者）；显式列表则要求包
+    必须在列表内。声明表过滤只是"模型看到的列表"，模型可能被诱导说出一个本 run
+    没有授权的包名，所以派发点必须再次核对（与 MCP 的 ``bound_server_ids`` 同理）。
     """
     name = str(wire_name or "").strip()
     if not is_pack_tool(name):
@@ -428,6 +438,12 @@ def execute_pack_tool(wire_name: Any, timeout_seconds: Any = None) -> dict[str, 
     pack = index.get(name)
     if pack is None:
         raise ToolPackError("unknown tool pack: " + name)
+    if bound_pack_ids is not None:
+        allowed = {str(item) for item in bound_pack_ids}
+        if name not in allowed and str(pack.get("id")) not in allowed:
+            raise ToolPackError(
+                f"tool {name!r} is not enabled for this run"
+            )
     # 执行时重解析（扫描缓存没有"现在 PATH 长什么样"的时效性）。
     try:
         program = _resolve_command(pack["command"])

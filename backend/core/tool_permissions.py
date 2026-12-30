@@ -9,7 +9,8 @@ The tiers
 ---------
 
 ``request``      Every write and every command asks. The default, and the only
-                 level that existed before 2026-11-27.
+                 level that existed before 2026-11-27. Read-only tools and the
+                 network retrieval pair never ask by default (see below).
 ``delegate``     The launcher approves routine calls on the user's behalf and asks
                  only when the call looks risky (``preview.risk == "high"``). This
                  is what "approve for me" means in the reference workbenches.
@@ -57,20 +58,20 @@ DEFAULT_LEVEL = "request"
 #: than a coin flip.
 DELEGATE_PROMPT_RISK = frozenset({"high"})
 
-#: Tools whose every invocation asks, **at every level** — not a dial setting.
+#: Tools whose every invocation asks **when per-call approval is enabled**.
 #:
-#: These are the product's outbound network channel (AGENTS §2.48). A standing
-#: grant for them makes "where did my query go" unexplainable: the user approved
-#: one search, and from then on the model can send arbitrary text to a third party
-#: without another word. Every reference workbench treats network egress as its own
-#: consent dimension for this reason.
+#: These are the product's outbound network channel (AGENTS §2.48). Since
+#: 2026-12-30 the product default is to run read-only retrieval silently: web
+#: search/fetch cannot modify the conversation, the machine or a file, every call
+#: is still recorded in the transcript, and `web_fetch` still rejects SSRF /
+#: link-local targets. Requiring a human click for each query made ordinary
+#: fact-checking unusable (users reported repeated searches being blocked).
 #:
-#: The frontend already enforced this (`ui/src/features/chat/permissions.ts`:
-#: "The network pair always asks, at every level"), but this module — which is where
-#: the server-side loop gated calls — had no such concept at all. That asymmetry was
-#: invisible while the loop had no UI caller; moving the chat page onto it would have
-#: silently **loosened** egress approval at `auto`/`full`, which is exactly the kind
-#: of regression that looks like a refactor.
+#: The strict contract remains available: `web_tools_auto_approve=false` restores
+#: "ask every call at every level" for the pair. Session/conversation standing
+#: grants are still refused in that strict mode, so one approval cannot turn into
+#: a blanket egress permission. MCP tools keep their own `disabled_auto_approve`
+#: forced-ask list and are not affected by this flag.
 NETWORK_TOOLS = frozenset({"web_search", "web_fetch"})
 
 #: Tools that do not mutate anything but must stop for the user at `request`.
@@ -126,7 +127,14 @@ def at_least(level: str, minimum: str) -> bool:
     return LEVELS.index(normalize(level)) >= LEVELS.index(normalize(minimum))
 
 
-def requires_approval(level: str, *, tool: str, risk: str, is_write: bool) -> bool:
+def requires_approval(
+    level: str,
+    *,
+    tool: str,
+    risk: str,
+    is_write: bool,
+    auto_approve_web: bool = True,
+) -> bool:
     """Whether one call must stop and ask the user.
 
     ``tool`` and ``is_write`` are taken rather than derived so the caller keeps the
@@ -138,10 +146,12 @@ def requires_approval(level: str, *, tool: str, risk: str, is_write: bool) -> bo
     fully validated and emitted as events, so the transcript shows every file
     touched.
 
-    **The network pair is the one exception to every level**, including `auto` and
-    `full` — see `NETWORK_TOOLS`. It is checked first, before `is_write`, because
-    `web_search`/`web_fetch` are not write tools and would otherwise fall through
-    to the `not is_write → False` branch.
+    **The network pair defaults to silent execution** — see `NETWORK_TOOLS`. It is
+    checked first, before `is_write`, because `web_search`/`web_fetch` are not write
+    tools and would otherwise fall through to the read branch. With
+    ``auto_approve_web=False`` (the `web_tools_auto_approve` setting) both ask at
+    every level, including `auto` and `full`; session/conversation standing grants
+    are refused in that mode by `agent_batch._needs_consent`.
 
     **Contract tools stop at `request` only** — see `CONTRACT_TOOLS`. A plan touches
     nothing, so it is not a write tool, but at `request` the user has asked to see
@@ -150,7 +160,7 @@ def requires_approval(level: str, *, tool: str, risk: str, is_write: bool) -> bo
     """
     level = normalize(level)
     if tool in NETWORK_TOOLS:
-        return True
+        return not auto_approve_web
     if tool in CONTRACT_TOOLS:
         return level == "request"
     if not is_write:

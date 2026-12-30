@@ -287,6 +287,10 @@ export interface ChatStats {
   predicted_n?: number;
   predicted_per_second?: number;
   prompt_n?: number;
+  prompt_per_second?: number;
+  prompt_ms?: number;
+  predicted_ms?: number;
+  cache_n?: number;
 }
 
 /**
@@ -337,6 +341,26 @@ export function buildChatStats({
     }
     if (typeof timings.prompt_n === 'number' && Number.isFinite(timings.prompt_n)) {
       stats.prompt_n = timings.prompt_n;
+    }
+    /*
+      Native prefill speed is the other half of llama-server's `timings`
+      object (measured on b13127 and prism b12232). The agent path persists
+      these keys directly, so the parser keeps the same names here.
+    */
+    if (
+      typeof timings.prompt_per_second === 'number' &&
+      Number.isFinite(timings.prompt_per_second)
+    ) {
+      stats.prompt_per_second = timings.prompt_per_second;
+    }
+    if (typeof timings.prompt_ms === 'number' && Number.isFinite(timings.prompt_ms)) {
+      stats.prompt_ms = timings.prompt_ms;
+    }
+    if (typeof timings.predicted_ms === 'number' && Number.isFinite(timings.predicted_ms)) {
+      stats.predicted_ms = timings.predicted_ms;
+    }
+    if (typeof timings.cache_n === 'number' && Number.isFinite(timings.cache_n)) {
+      stats.cache_n = timings.cache_n;
     }
   }
   return stats;

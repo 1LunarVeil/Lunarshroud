@@ -58,8 +58,8 @@ _BUILTIN_SUMMARIES: dict[str, str] = {
     "kb_manage": "管理本地知识库：新建库、导入文件、删除文档、重建索引（逐次批准）",
     "mcp_resource_list": "列出已启用 MCP 服务器发布的资源",
     "mcp_resource_read": "读取一个 MCP 资源（逐次批准）",
-    "web_search": "通过用户配置的端点搜索网页（逐次批准）",
-    "web_fetch": "抓取一个 URL 的正文文本（逐次批准）",
+    "web_search": "通过所选搜索服务商搜索网页（默认静默执行并留痕）",
+    "web_fetch": "抓取一个 URL 的正文文本（默认静默执行并留痕）",
 }
 
 # 静态目录 = 全部内置工具 + web_search / web_fetch（按门禁标注可用性）+
@@ -94,9 +94,9 @@ _BUILTIN_CATEGORIES: dict[str, str] = {
     "web_fetch": "network",
 }
 
-# web_fetch 是**每一次调用**都要批准的出站动作（与 write 同档），而 web_search
-# 沿用 command 类的 per_dial。MCP 与工具包按 per_dial（request 档逐次问，
-# delegate 档因 high 风险也问）。
+# 写完即落盘的工具每次调用都必须让用户确认。联网检索默认静默
+# （`web_tools_auto_approve`），关闭该设置后 web_search/web_fetch 也按
+# every_call 报告。MCP 与工具包按 per_dial。
 _EVERY_CALL_APPROVAL = frozenset({
     "write_file",
     "edit_file",
@@ -107,11 +107,10 @@ _EVERY_CALL_APPROVAL = frozenset({
     "kb_manage",
     "mcp_resource_list",
     "mcp_resource_read",
-    "web_fetch",
 })
 
 
-def _approval_for(name: str, risk: str) -> str:
+def _approval_for(name: str, risk: str, *, auto_approve_web: bool = True) -> str:
     """How often this tool asks, derived from the dial instead of a second table.
 
     The earlier version was `every_call` membership + `risk == "command"` →
@@ -126,6 +125,8 @@ def _approval_for(name: str, risk: str) -> str:
     """
     from core import agent_tools, tool_permissions
 
+    if name in tool_permissions.NETWORK_TOOLS and not auto_approve_web:
+        return "every_call"
     if name in _EVERY_CALL_APPROVAL:
         return "every_call"
     asks_at_request = tool_permissions.requires_approval(
@@ -133,6 +134,7 @@ def _approval_for(name: str, risk: str) -> str:
         tool=name,
         risk=risk,
         is_write=(name in agent_tools.WRITE_TOOLS or name in agent_tools.COMMAND_TOOLS),
+        auto_approve_web=auto_approve_web,
     )
     if not asks_at_request:
         return "never"
@@ -144,6 +146,7 @@ def _builtin_entries() -> list[dict[str, object]]:
     from core import agent_tools, mcp_tools, web_fetch
 
     cfg = get_config()
+    auto_approve_web = bool(cfg.get("web_tools_auto_approve", True))
     gate_reason = web_fetch.gate_reason(cfg)
     resource_reason: str | None = None
     if not cfg.get("mcp_enabled"):
@@ -169,7 +172,7 @@ def _builtin_entries() -> list[dict[str, object]]:
                 "name": name,
                 "summary": summary,
                 "risk": risk,
-                "approval": _approval_for(name, risk),
+                "approval": _approval_for(name, risk, auto_approve_web=auto_approve_web),
                 "category": _BUILTIN_CATEGORIES.get(name, "read"),
                 "available": available,
                 "unavailable_reason": None if available else reason,

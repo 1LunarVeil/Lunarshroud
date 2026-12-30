@@ -109,7 +109,8 @@ def test_catalog_returns_builtins_mcp_and_dir_sections(api_client):
     assert builtins["plan_write"]["risk"] == "normal"
     assert builtins["sub_agent"]["approval"] == "per_dial"
     assert builtins["sub_agent"]["risk"] == "high"
-    assert builtins["web_fetch"]["approval"] == "every_call"
+    assert builtins["web_fetch"]["approval"] == "never"
+    assert builtins["web_search"]["approval"] == "never"
     assert builtins["web_fetch"]["risk"] == "command"
     # 知识库工具默认可用（无根工具）；kb_manage 是逐次批准的写工具。
     for name in ("kb_list", "kb_search", "kb_read", "kb_manage"):
@@ -159,6 +160,26 @@ def test_catalog_marks_web_fetch_available_once_the_gate_opens(api_client, monke
         for item in api_client.get("/api/tools/catalog").json()["builtins"]
     }
     assert builtins["web_fetch"]["unavailable_reason"] == "联网搜索已在设置里关闭"
+
+
+def test_catalog_reports_strict_web_approval_when_the_switch_is_off(api_client, monkeypatch):
+    """Turning off silent retrieval must be visible in the catalogue, not just code."""
+    import config as backend_config
+
+    monkeypatch.setitem(backend_config.get_config(), "web_tools_auto_approve", False)
+    builtins = {
+        item["name"]: item
+        for item in api_client.get("/api/tools/catalog").json()["builtins"]
+    }
+    for name in ("web_search", "web_fetch"):
+        assert builtins[name]["approval"] == "every_call", name
+    monkeypatch.setitem(backend_config.get_config(), "web_tools_auto_approve", True)
+    builtins = {
+        item["name"]: item
+        for item in api_client.get("/api/tools/catalog").json()["builtins"]
+    }
+    for name in ("web_search", "web_fetch"):
+        assert builtins[name]["approval"] == "never", name
 
 
 # ---------------------------------------------------------------------------

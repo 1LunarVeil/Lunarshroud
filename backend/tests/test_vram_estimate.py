@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -474,9 +477,14 @@ def test_mla_attention_stores_one_latent_per_token_not_heads_times_dim():
     )
     assert mla["kv_kind"] == "mla-latent"
     assert mla["kv_heads"] == 1
-    assert mla["head_dim"] == 704.0  # 512 + 192
-    # The per-head reading of the same model was ~35 GiB; the latent one is ~4.4.
-    assert mla["kv_cache_gib"] < 6.0
+    # llama.cpp verbose on Ling 3.0-tiny: `n_embd_head_k_all = 576` (key_length
+    # = 512 latent + 64 rope) and KV is K-only (V = 0). The old 704 estimate
+    # (kv_lora_rank + key_length_mla) did not match the measured allocation.
+    assert mla["head_dim"] == 576.0
+    # The per-head reading of the same model was ~35 GiB; the latent one is far
+    # smaller. With 24 KV layers here it is ~1.8 GiB; Ling's real
+    # head_count_kv array marks only 6 KV layers -> 864 MiB.
+    assert mla["kv_cache_gib"] < 2.5
 
     per_head = estimate_vram(
         model_bytes=int(4.49 * GIB),
@@ -519,3 +527,203 @@ def test_a_per_layer_head_count_array_does_not_break_the_kv_estimate():
     # multiplied by the list itself, which either raised or produced nonsense.
     assert array["kv_cache_gib"] == scalar["kv_cache_gib"]
     assert array["kv_heads"] == 4.0
+
+def test_per_layer_head_count_kv_counts_only_non_zero_layers_and_k_only_mla():
+    """Measured Ling 3.0-tiny: 131072 cells, 6 layers, K(f16) 864 MiB, V 0."""
+    ling = estimate_vram(
+        model_bytes=int(4.49 * GIB),
+        token_embedding_bytes=int(129.52 * 1024 * 1024),
+        block_count=24,
+        attn_layer_count=24,
+        ctx_size=131072,
+        cache_type_k="f16",
+        cache_type_v="f16",
+        head_count=16,
+        head_count_kv=[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+        key_length=576,
+        value_length=128,
+        kv_lora_rank=512,
+        key_length_mla=192,
+    )
+    assert ling["kv_kind"] == "mla-latent"
+    assert ling["kv_layers"] == 6
+    assert ling["kv_layers_source"] == "head-count-kv-array"
+    assert ling["head_dim"] == 576.0
+    assert abs(ling["kv_cache_gib"] - 864 / 1024) < 0.02
+    # GPU weights are the full offloaded file minus the CPU-mapped token embedding,
+    # not the MoE active fraction (CUDA0 model buffer measured 4464.7 MiB).
+    assert abs(ling["gpu_weights_gib"] - (4.49 - 129.52 / 1024)) < 0.02
+
+
+def test_mmproj_is_only_charged_to_gpu_when_offloaded():
+    common = dict(
+        model_bytes=int(5.58 * GIB),
+        block_count=64,
+        attn_layer_count=16,
+        ctx_size=32768,
+        cache_type_k="q8_0",
+        cache_type_v="q8_0",
+        head_count=24,
+        head_count_kv=4,
+        key_length=256,
+        value_length=256,
+        extra_weights_bytes=int(0.59 * GIB),
+    )
+    on_gpu = estimate_vram(**common, mmproj_offload=True)
+    on_cpu = estimate_vram(**common, mmproj_offload=False)
+    assert abs((on_gpu["gpu_weights_gib"] - on_cpu["gpu_weights_gib"]) - 0.59) < 0.02
+    # --no-mmproj-offload: the projector lives in CPU RAM and is not VRAM usage.
+    assert on_cpu["gpu_gib"] < on_gpu["gpu_gib"]
+
+
+def test_kv_offload_false_keeps_kv_cache_off_the_gpu_budget():
+    """``--no-kv-offload`` keeps the same KV cache size, but on the host."""
+    on_gpu = estimate_vram(**BASE)
+    off_gpu = estimate_vram(**BASE, kv_offload=False)
+
+    assert off_gpu["kv_cache_gib"] == pytest.approx(on_gpu["kv_cache_gib"], rel=0.01)
+    # The KV cache stays allocated (same size) but no longer counts against the GPU.
+    assert off_gpu["gpu_gib"] == pytest.approx(on_gpu["gpu_gib"] - on_gpu["kv_cache_gib"], abs=0.02)
+    assert off_gpu["gpu_gib"] < on_gpu["gpu_gib"]
+
+
+def test_cpu_moe_and_n_cpu_moe_exclude_expert_weights_from_gpu():
+    """``--cpu-moe`` / ``--n-cpu-moe`` are VRAM fallbacks, not no-ops for the estimate."""
+    per_layer = (3.6 * GIB) // 23
+    common = dict(
+        model_bytes=int(4.49 * GIB),
+        block_count=24,
+        attn_layer_count=6,
+        ctx_size=8192,
+        cache_type_k="f16",
+        cache_type_v="f16",
+        head_count=16,
+        head_count_kv=[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+        key_length=576,
+        value_length=128,
+        kv_lora_rank=512,
+        key_length_mla=192,
+        expert_count=128,
+        expert_used_count=8,
+        expert_shared_count=1,
+        leading_dense_block_count=1,
+        expert_weight_bytes=per_layer * 23,
+        expert_layer_bytes={layer: per_layer for layer in range(1, 24)},
+    )
+
+    all_gpu = estimate_vram(**common)
+    first_four_cpu = estimate_vram(**common, n_cpu_moe=4)
+    all_cpu = estimate_vram(**common, cpu_moe=True)
+
+    # n_cpu_moe=4 keeps the expert weights of layers 0..3 on CPU. Layer 0 is dense,
+    # so exactly the MoE experts of layers 1, 2 and 3 leave the GPU.
+    assert all_gpu["gpu_weights_gib"] - first_four_cpu["gpu_weights_gib"] == pytest.approx(
+        3 * per_layer / GIB, abs=0.03
+    )
+    assert all_gpu["gpu_weights_gib"] - all_cpu["gpu_weights_gib"] == pytest.approx(
+        23 * per_layer / GIB, abs=0.03
+    )
+    assert all_gpu["gpu_weights_gib"] > first_four_cpu["gpu_weights_gib"] > all_cpu["gpu_weights_gib"]
+    assert all_cpu["gpu_gib"] < all_gpu["gpu_gib"]
+
+    # Dense models have no expert tensors; the switches must not change anything.
+    dense = dict(
+        model_bytes=4 * GIB,
+        block_count=32,
+        ctx_size=8192,
+        head_count_kv=4,
+        key_length=256,
+        value_length=256,
+    )
+    assert estimate_vram(**dense, cpu_moe=True)["gpu_weights_gib"] == estimate_vram(**dense)["gpu_weights_gib"]
+
+
+def test_estimate_for_model_forwards_kv_offload_and_moe_switches(tmp_path, monkeypatch):
+    """The model-level entry point must accept and use all four switches."""
+    import core.vram_estimate as vram_estimate
+
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"x")
+    fake_info = {
+        "block_count": 8,
+        "context_length": 131072,
+        "embedding_length": 512,
+        "head_count": 8,
+        "head_count_kv": [8] * 8,
+        "key_length": 64,
+        "value_length": 64,
+        "expert_count": 128,
+        "expert_used_count": 8,
+        "expert_shared_count": 1,
+        "leading_dense_block_count": 0,
+        "attn_layer_count": 0,
+        "expert_weight_bytes": 2 * GIB,
+        "expert_layer_bytes": {layer: (2 * GIB) // 8 for layer in range(8)},
+        "token_embedding_bytes": 0,
+    }
+    monkeypatch.setattr(vram_estimate, "probe_gguf_cached", lambda *a, **k: fake_info)
+    monkeypatch.setattr(vram_estimate.os.path, "getsize", lambda path: 4 * GIB)
+
+    default = vram_estimate.estimate_for_model(model, ctx_size=8192, n_gpu_layers="99")
+    kv_on_cpu = vram_estimate.estimate_for_model(
+        model, ctx_size=8192, n_gpu_layers="99", kv_offload=False
+    )
+    all_moe_cpu = vram_estimate.estimate_for_model(
+        model, ctx_size=8192, n_gpu_layers="99", cpu_moe=True
+    )
+    some_moe_cpu = vram_estimate.estimate_for_model(
+        model, ctx_size=8192, n_gpu_layers="99", n_cpu_moe=4
+    )
+
+    assert kv_on_cpu["gpu_gib"] < default["gpu_gib"]
+    assert default["gpu_weights_gib"] - all_moe_cpu["gpu_weights_gib"] == pytest.approx(2.0, abs=0.03)
+    assert default["gpu_weights_gib"] > some_moe_cpu["gpu_weights_gib"] > all_moe_cpu["gpu_weights_gib"]
+
+
+def test_vram_estimate_route_accepts_explicit_offload_and_moe_query_params(monkeypatch):
+    """Explicit query values win; omitted ones use the documented defaults."""
+    from api import models as models_api
+
+    captured: dict = {}
+
+    def fake_estimate(model, **kwargs):
+        captured.update(kwargs)
+        captured["model"] = model
+        return {"probed": True, "gpu_gib": 1.0, "error": None}
+
+    monkeypatch.setattr(models_api, "estimate_for_model", fake_estimate)
+
+    class FakeMonitor:
+        def snapshot_cached(self, *args, **kwargs):
+            return SimpleNamespace(gpus=[{"memory_total_mb": 8151, "memory_used_mb": 0}])
+
+    monkeypatch.setattr(models_api, "_gpu_monitor", lambda: FakeMonitor())
+
+    app = FastAPI()
+    app.include_router(models_api.router)
+    client = TestClient(app)
+
+    response = client.get(
+        "/api/models/vram-estimate",
+        params={
+            "model": "D:/m.gguf",
+            "ctx_size": "8192",
+            "kv_offload": "false",
+            "cpu_moe": "true",
+            "n_cpu_moe": "4",
+            "mmproj_offload": "false",
+        },
+    )
+    assert response.status_code == 200
+    assert captured["kv_offload"] is False
+    assert captured["cpu_moe"] is True
+    assert captured["n_cpu_moe"] == 4
+    assert captured["mmproj_offload"] is False
+
+    captured.clear()
+    response = client.get("/api/models/vram-estimate", params={"model": "D:/m.gguf"})
+    assert response.status_code == 200
+    assert captured["kv_offload"] is True
+    assert captured["cpu_moe"] is False
+    assert captured["n_cpu_moe"] == 0
+    assert captured["mmproj_offload"] is True

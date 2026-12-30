@@ -57,6 +57,11 @@ def default_chat_enabled_tools(
     `kb_list`/`kb_search`/`kb_read` (never `kb_manage`); network egress adds
     `web_search`/`web_fetch` only when enabled. Thinking/plan/memory/sub-agent
     tools are never defaulted.
+
+    **Legacy helper.** Chat runs no longer use this minimal set: an absent /
+    ``null`` ``params.enabled_tools`` now means unrestricted (``None`` in
+    `tool_declarations`), with the declaration layer applying the folder/network/
+    sub-agent gates. Kept for explicit callers and its matrix tests.
     """
     names: list[str] = list(CORE_DEFAULT_ROOT_TOOLS) if has_root else []
     kb_ids = [
@@ -645,6 +650,7 @@ def tool_declarations(
     enabled_tools: list[str] | None = None,
     mcp_server_ids: list[str] | None = None,
     include_packs: bool = False,
+    enabled_tool_packs: list[str] | None = None,
     sub_agent_allowed: bool = True,
     has_root: bool = True,
 ) -> list[dict[str, Any]]:
@@ -670,7 +676,9 @@ def tool_declarations(
     driven — they are never part of the static catalogue the UI mirrors.
 
     `include_packs` merges the enabled tool-directory packs (`tool_<name>`
-    dynamic names, same "not in the static mirror" rule).
+    dynamic names, same "not in the static mirror" rule). `enabled_tool_packs`
+    narrows that merge to the run's bound pack ids/wire names (`None` = every
+    globally enabled pack, `[]` = none); dispatch re-checks the same binding.
 
     `has_root=False` drops every `ROOT_REQUIRED_BUILTIN_TOOLS` entry plus
     `sub_agent` unconditionally — even an explicit `enabled_tools` selection
@@ -716,7 +724,9 @@ def tool_declarations(
     if include_packs:
         from core import tools_dir
 
-        declarations.extend(tools_dir.pack_tool_declarations())
+        declarations.extend(
+            tools_dir.pack_tool_declarations(enabled_tool_packs)
+        )
     if enabled_tools is not None:
         permitted = {str(name) for name in enabled_tools}
         declarations = [

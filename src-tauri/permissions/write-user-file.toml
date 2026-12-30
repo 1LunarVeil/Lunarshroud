@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "write-user-file"
+description = "Allow the main window to write a user-confirmed file into a chosen folder (with the app export folder as fallback) and to resolve that export folder"
+commands.allow = ["write_user_file", "export_directory"]

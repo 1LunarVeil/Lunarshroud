@@ -29,47 +29,91 @@ def test_a_built_runtime_is_not_older_than_the_source_it_ships():
     and every unit test still passed, because both directories are a valid onedir
     runtime.
 
-    The check compares `backend.exe`'s mtime against the newest source file under
-    `backend/`: a runtime that predates its own source cannot contain it.
+    The check prefers the content digest PyInstaller writes in `.source-sha256`
+    next to `backend.exe`, so a comment-only timestamp change is not stale while
+    any real source edit after the build is. Older runtimes without a stamp fall
+    back to comparing `backend.exe`'s mtime against the newest source file.
 
     Skipped when nothing has been built: a clean checkout has no runtime to judge,
     and failing there would block development instead of catching a defect.
     """
-    import os
-
     runtime = REPO_ROOT / "backend" / "dist" / "backend" / "backend.exe"
     if not runtime.is_file():
         import pytest
 
         pytest.skip("no built runtime in this tree")
+    import importlib.util
 
-    runtime_mtime = runtime.stat().st_mtime
-
-    newest: tuple[float, str] | None = None
-    for root, dirs, files in os.walk(REPO_ROOT / "backend"):
-        dirs[:] = [
-            item
-            for item in dirs
-            if item not in {"dist", "build", "__pycache__", "tests", "_internal"}
-        ]
-        for name in files:
-            if not name.endswith(".py"):
-                continue
-            path = Path(root) / name
-            try:
-                mtime = path.stat().st_mtime
-            except OSError:
-                continue
-            if newest is None or mtime > newest[0]:
-                newest = (mtime, str(path.relative_to(REPO_ROOT)))
-
-    assert newest is not None, "no backend source files were found"
-    assert runtime_mtime >= newest[0], (
-        f"backend/dist/backend/backend.exe is older than {newest[1]}; the packaged "
-        "runtime predates its own source. Rebuild with "
-        "`cd backend && python -m PyInstaller --noconfirm --clean backend.spec` "
-        "(PyInstaller writes to the *current* directory's dist/)."
+    spec = importlib.util.spec_from_file_location(
+        "packager_contracts", REPO_ROOT / "tools" / "package_portable.py"
     )
+    assert spec and spec.loader
+    packager = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packager)
+    problem = packager.backend_freshness_problem(runtime)
+    assert problem is None, problem
+
+
+def test_built_launcher_embeds_the_current_ui_dist_and_source_digest():
+    """The shipped launcher must contain the assets of the current `ui/dist`.
+
+    Checking only mtimes let a comment-only touch look stale and never looked
+    at what the launcher actually embeds. `launcher_freshness_problem` compares
+    the content digest stamped by `vite build` and requires every asset
+    referenced by `dist/index.html` to be present inside the launcher binary.
+    """
+    launcher = REPO_ROOT / "LunarShroud.exe"
+    if not launcher.is_file():
+        import pytest
+
+        pytest.skip("no deployed launcher in this tree")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "packager_launcher_contracts", REPO_ROOT / "tools" / "package_portable.py"
+    )
+    assert spec and spec.loader
+    packager = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packager)
+    problem = packager.launcher_freshness_problem(launcher)
+    assert problem is None, problem
+
+
+def test_deployed_pair_and_portable_zip_match_the_built_artifacts():
+    """The root pair and the portable zip must be the same bytes as the builds."""
+    import hashlib
+    import zipfile
+
+    built_backend = REPO_ROOT / "backend" / "dist" / "backend" / "backend.exe"
+    deployed_backend = REPO_ROOT / "backend" / "backend.exe"
+    deployed_launcher = REPO_ROOT / "LunarShroud.exe"
+    if not (built_backend.is_file() and deployed_backend.is_file() and deployed_launcher.is_file()):
+        import pytest
+
+        pytest.skip("nothing has been built/deployed in this tree")
+
+    def digest(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    assert digest(deployed_backend.read_bytes()) == digest(built_backend.read_bytes()), (
+        "root backend/backend.exe differs from backend/dist/backend/backend.exe; "
+        "redeploy the onedir pair before packaging"
+    )
+    zips = sorted((REPO_ROOT / "release").glob("LunarShroud-*-portable-x64.zip"))
+    if not zips:
+        import pytest
+
+        pytest.skip("no portable zip in this tree")
+    archive = zips[-1]
+    with zipfile.ZipFile(archive) as handle:
+        names = handle.namelist()
+        prefix = names[0].split("/", 1)[0]
+        assert digest(handle.read(f"{prefix}/LunarShroud.exe")) == digest(
+            deployed_launcher.read_bytes()
+        ), f"{archive.name} carries a launcher different from the repo-root one"
+        assert digest(handle.read(f"{prefix}/backend/backend.exe")) == digest(
+            deployed_backend.read_bytes()
+        ), f"{archive.name} carries a backend different from the repo-root one"
 
 
 def test_every_backend_subpackage_has_an_init_file():

@@ -23,8 +23,9 @@ import { SEARCH_PROVIDERS } from '@/features/settings/tabs/SystemTab';
  * of the box. The user's correction: 数据保存在本地，不意味着不能从外界获取信息.
  *
  * So the block offers the same list Cherry Studio / Unsloth Studio offer:
- * DuckDuckGo (no key), a SearXNG you run, Tavily (API key), or any compatible JSON
- * endpoint. The endpoint/key rows appear **only for the providers that need them** —
+ * Bing web search (no key), Wikipedia, DuckDuckGo, a SearXNG you run, Tavily
+ * (API key), or any compatible JSON endpoint. The endpoint/key rows appear **only
+ * for the providers that need them** —
  * a form that always shows four fields makes every choice look equally demanding.
  *
  * The copy still states plainly which host a query goes to, because "my search went
@@ -50,7 +51,7 @@ export function WebSearchTab() {
   // A null body would make the "every section renders" sweep see an empty pane;
   // a loading line keeps the tab honest while the config query is in flight.
   if (config.isPending || !draft) return <LoadingState label={translate('settings.loading')} />;
-  const provider = String(draft.web_search_provider ?? 'wikipedia');
+  const provider = String(draft.web_search_provider ?? 'bing');
   const info =
     SEARCH_PROVIDERS.find((item) => item.id === provider) ?? SEARCH_PROVIDERS[0];
 
@@ -65,6 +66,12 @@ export function WebSearchTab() {
         onCheckedChange={(next) => patch({ web_search_enabled: next })}
         label={translate('settings.webSearchEnable')}
         description={translate('settings.webSearchEnableHelp')}
+      />
+      <Switch
+        checked={Boolean(draft.web_tools_auto_approve)}
+        onCheckedChange={(next) => patch({ web_tools_auto_approve: next })}
+        label={translate('settings.webToolsAutoApprove')}
+        description={translate('settings.webToolsAutoApproveHelp')}
       />
       <Field
         label={translate('settings.webSearchProvider')}

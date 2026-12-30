@@ -61,7 +61,21 @@ _KNOWLEDGE_BASE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_REASONING_CHARS = 200_000
 MAX_MESSAGES_PER_CONVERSATION = 500
 MAX_CONVERSATIONS = 500
-MAX_PARAMS_BYTES = 16 * 1024
+# 会话 params_json 的 UTF-8 JSON 字节预算。预设允许 system 到 20,000 字符，
+# 必须让每一条合法预设都能被新会话继承、也能应用到已有会话：
+#  * 20,000 个最坏转义字符（控制字符在 JSON 中是 `\uXXXX`，6 字节/字符）=
+#    120,000 字节；
+#  * 三张白名单（enabled_tools / enabled_mcp_servers 各 50×64 字符，
+#    enabled_tool_packs 50×128 字符）同样按 6 字节/字符最坏转义约 76,800 字节；
+#  * 其余数值键与 skill_id 不足 1 KiB。
+# 合计约 198 KB，因此 256 KiB 覆盖**所有合法字段组合**的最坏序列化结果，
+# 既不会挡住合法预设，也仍然是硬上界（单会话 ≤256 KiB，500 会话 ≤128 MiB）。
+# 调小它会让 chat_presets 允许保存的 system 无法应用；调大它必须同步重算这份推导。
+MAX_PARAMS_BYTES = 256 * 1024
+MAX_SYSTEM_CHARS = 20_000
+# 跨语言 JSON 整数必须留在 IEEE-754 安全范围内，否则 UI 导出再导入会把
+# 2**63-1 变成 2**63 并被后端拒绝。llama.cpp 的 seed 在安全范围内完全够用。
+MAX_SEED = 2**53 - 1
 MAX_STATS_BYTES = 16 * 1024
 MAX_AGENT_PLAN_BYTES = 64 * 1024
 MAX_AGENT_RUN_CONFIG_BYTES = 256 * 1024
@@ -107,6 +121,11 @@ PARAM_KEYS = {
     "max_tokens",
     "top_p",
     "top_k",
+    # Min-P sampling. It reaches the model through the chat proxy's allow-list
+    # (core/chat_proxy.py); persisting it without that second gate would be the
+    # "saved but never sent" failure. The generic finite-number branch below is
+    # its validation.
+    "min_p",
     "repeat_penalty",
     "seed",
     # 单次对话的"要不要先思考"。取值 'on' | 'off' | 'auto'。
@@ -155,6 +174,51 @@ PARAM_KEYS = {
 # 200 —— 50 项装得下一次对话真正会勾选的规模，同时把 params_json 的体积钉住）。
 MAX_ENABLED_TOOL_NAME_CHARS = 64
 MAX_ENABLED_TOOL_ENTRIES = 50
+
+# Generation-parameter rules shared with ``core.chat_presets``.  One table means
+# a value a preset accepts is always a value a conversation accepts, and the
+# error text is identical at both boundaries.  Ranges mirror
+# ``ui/src/features/chat/presetParams.ts`` (contract test).
+_INTEGER_GENERATION_KEYS = frozenset({"top_k", "max_tokens", "seed"})
+GENERATION_PARAM_RANGES: dict[str, tuple[int | float, int | float]] = {
+    "temperature": (0.0, 5.0),
+    "top_p": (0.0, 1.0),
+    "top_k": (0, 1000),
+    "min_p": (0.0, 1.0),
+    "repeat_penalty": (0.1, 5.0),
+    "max_tokens": (1, 1_048_576),
+    # -1 is llama.cpp's "random" sentinel; the upper bound is the JS-safe maximum.
+    "seed": (-1, MAX_SEED),
+}
+
+
+def validate_generation_param(key: str, value: Any) -> Any:
+    """Validate one generation parameter; shared by presets and conversations."""
+    if key == "thinking":
+        if not isinstance(value, str) or value not in {"on", "off", "auto"}:
+            raise ValueError("thinking must be 'on', 'off' or 'auto'")
+        return value
+    if key not in GENERATION_PARAM_RANGES:
+        raise ValueError(f"unknown parameter: {key!r}")
+    low, high = GENERATION_PARAM_RANGES[key]
+    if key in _INTEGER_GENERATION_KEYS:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{key} must be an integer")
+        if value < low or value > high:
+            raise ValueError(f"{key} must be between {low} and {high}")
+        return value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{key} must be a number")
+    try:
+        numeric = float(value)
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"{key} must be finite") from None
+    if not math.isfinite(numeric):
+        raise ValueError(f"{key} must be finite")
+    if numeric < low or numeric > high:
+        raise ValueError(f"{key} must be between {low} and {high}")
+    return numeric
+
 
 _LOCK = threading.RLock()
 _initialized_paths: set[str] = set()
@@ -524,9 +588,28 @@ def _json_text(value: Any, limit: int, label: str) -> str:
         )
     except (TypeError, ValueError) as error:
         raise ValueError(f"{label} must be JSON-serializable") from error
-    if len(text.encode("utf-8")) > limit:
-        raise ValueError(f"{label} is too large")
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        # A lone surrogate from a hand-crafted JSON string is a bad request,
+        # never a 500 from the encoding step.
+        raise ValueError(f"{label} must be valid UTF-8 text") from error
+    if len(encoded) > limit:
+        raise ValueError(f"{label} is too large (max {limit} bytes)")
     return text
+
+
+def validate_params_payload(system: str | None, params: dict[str, Any]) -> None:
+    """Check a preset/default payload with the exact budget conversations use.
+
+    ``system`` is injected into a new conversation's params only when it has
+    visible content (``api/chats.py`` does the same), so a whitespace-only
+    prompt cannot use a different budget here than on inherit/apply.
+    """
+    payload = dict(params) if isinstance(params, dict) else {}
+    if isinstance(system, str) and system.strip():
+        payload["system"] = system
+    _json_text(payload, MAX_PARAMS_BYTES, "params")
 
 
 def _normalize_params(params: Any) -> dict[str, Any]:
@@ -543,15 +626,17 @@ def _normalize_params(params: Any) -> dict[str, Any]:
                 continue
             if not isinstance(value, str):
                 raise ValueError("system must be a string")
-            clean[key] = value[:20_000]
+            if len(value) > MAX_SYSTEM_CHARS:
+                raise ValueError(
+                    f"system must be at most {MAX_SYSTEM_CHARS} characters"
+                )
+            clean[key] = value
         elif key == "thinking":
             # 只接受三个哨兵值。放任任意字符串会让前端拿到它不认识的值、
             # 静默回落到默认，用户以为设置生效了其实没有。
             if value is None or value == "":
                 continue
-            if not isinstance(value, str) or value not in {"on", "off", "auto"}:
-                raise ValueError("thinking must be 'on', 'off' or 'auto'")
-            clean[key] = value
+            clean[key] = validate_generation_param(key, value)
         elif key in {"web_search", "memory", "include_tool_packs"}:
             # 必须是真布尔。`"false"` 在 Python 里为真，一个手改的
             # `"web_search": "false"` 就会静默打开出站搜索 —— 这些键的语义恰好是
@@ -604,23 +689,13 @@ def _normalize_params(params: Any) -> dict[str, Any]:
             # "知识库设置无效"（用户根本没有知识库）。一条假的必错路径，
             # 加上一句假的错误文案，把真正的原因藏了两层。
             continue
-        elif isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{key} must be a number")
         else:
-            # 判据是"能不能作为有限浮点数使用"：
-            #  * `math.isfinite(10**400)` 抛 OverflowError（int 太大转不成
-            #    float），而路由只捕获 ValueError → 一个合法 JSON 整数就会
-            #    变成 500。这里把它归为"不是有限数"，异常面回到 ValueError；
-            #  * `math.isfinite("1")` 抛 TypeError，同样收口。
-            # 巨大整数**不能**放行：它一旦进入请求构造就会在下游转 float 时
-            # 抛 OverflowError，那正是这次要消灭的 500。
-            try:
-                finite = math.isfinite(float(value))
-            except (OverflowError, TypeError, ValueError):
-                finite = False
-            if not finite:
-                raise ValueError(f"{key} must be finite")
-            clean[key] = value
+            # 采样参数走与预设同一个校验器（范围 / 整数 / 有限数）。旧实现只查
+            # "有限数字"，max_tokens:-5、temperature:99、top_p:-3 会 200 落库
+            # 并原样转发上游；库里一旦有这种脏值，检查器的 draftIssues 会锁死
+            # 所有保存（P3 审计 D4-10）。巨大整数（10**400）在 float() 处抛
+            # OverflowError，校验器统一翻成 ValueError → 400 而不是 500。
+            clean[key] = validate_generation_param(key, value)
     _json_text(clean, MAX_PARAMS_BYTES, "params")
     return clean
 

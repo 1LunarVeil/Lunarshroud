@@ -258,6 +258,8 @@ describe('Once scheduled-task run_at contract', () => {
       schedule: typed,
       anchored_at: null,
       instance_id: null,
+      model: null,
+      model_key: null,
       enabled: true,
       next_run_at: future,
       created_at: 1,

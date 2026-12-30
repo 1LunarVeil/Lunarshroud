@@ -1,11 +1,13 @@
 """Fake llama-server for E2E tests.
 
-Parses ``--port`` from argv and serves 200 on every GET so the launcher's
-health probe can reach the RUNNING state. Run via the wrapper generated in
-test_e2e_smoke.py.
+Parses ``--port`` from argv and answers GET with the JSON shape real
+llama-server uses (`/health` → `{"status":"ok"}`) so the launcher's strict
+health probe (JSON + live child + port owner) can reach the RUNNING state.
+Run via the wrapper generated in test_e2e_smoke.py.
 """
 from __future__ import annotations
 
+import json
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -20,9 +22,13 @@ def main() -> None:
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - http.server API
-            body = b"ok"
+            if self.path.split("?", 1)[0] == "/props":
+                payload = {"default_generation_settings": {"n_ctx": 4096}}
+            else:
+                payload = {"status": "ok"}
+            body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

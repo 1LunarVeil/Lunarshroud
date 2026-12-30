@@ -6,7 +6,7 @@ me the text". The gate is deliberately **shared** with search, and that decision
 is load-bearing:
 
 1. **One gate, not two.** The tool is declared only when ``web_search_enabled`` is
-   true **and** a search endpoint is configured. The reasoning: a user who enabled
+   true **and** the selected provider is usable (required key/endpoint present). The reasoning: a user who enabled
    search has already opted into "the model's text leaves the machine" and has
    already seen the network-egress warning; a *separate* fetch toggle would let
    "search on, fetch off" users believe fetch is disabled while any search result
@@ -15,12 +15,14 @@ is load-bearing:
 2. **The fetched URL may be any http(s) host — loopback-only would be useless.**
    Unlike the search *endpoint* (user-configured, loopback by default), the URL
    here comes from the model mid-conversation and the whole point is to read
-   public pages. The compensating control is per-call approval: the approval card
-   shows the **full URL**, so the human sees exactly where the request goes before
-   it goes.
+   public pages. The structural controls are URL validation (including the
+   link-local/cloud-metadata refusal) and no redirects; read-only calls run
+   silently by default and stay in the transcript. Setting
+   `web_tools_auto_approve=false` adds per-call approval, with the **full URL** on
+   the card so the human sees exactly where the request goes.
 3. **No redirect follows, and the system proxy IS honoured.** ``follow_redirects=False``
    on every request (AGENTS §2.48): a redirect would move the request to a host the
-   approval card never showed. Proxy use is the opposite of the loopback rule in
+   user never chose. Proxy use is the opposite of the loopback rule in
    §2.10 and was got wrong once (2026-11-30): a fetch is outbound internet access,
    so forcing ``trust_env=False`` made it fail on every machine that can only reach
    the internet through a system proxy, while the user's browser worked fine.
@@ -63,10 +65,97 @@ _TAG_SCRIPT_RE = re.compile(r"<(script|style|head|noscript)\b[^>]*>.*?</\1>", re
 _TAG_RE = re.compile(r"<[^>]+>")
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 _WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
+_CHARSET_PARAM_RE = re.compile(r"charset\s*=\s*[\"']?\s*([A-Za-z0-9._-]+)", re.I)
+_META_CHARSET_RE = re.compile(
+    rb"<meta\b[^>]*?\bcharset\s*=\s*[\"']?\s*([A-Za-z0-9._-]+)", re.I
+)
+_GB_CHARSET_ALIASES = frozenset({
+    "gb2312",
+    "gbk",
+    "gb18030",
+    "x-gbk",
+    "gb_2312",
+    "gb_2312-80",
+    "csgb2312",
+})
 
 
 class WebFetchError(RuntimeError):
     """A readable reason the fetch could not run."""
+
+
+def _normalize_charset(name: str | None) -> str | None:
+    """Map a declared charset to a Python codec, collapsing the GB family.
+
+    GB18030 is a strict superset of GBK and GB2312, so decoding declared
+    `gb2312`/`gbk` with it avoids spurious failures on characters the page
+    actually contains.
+    """
+    if not isinstance(name, str):
+        return None
+    label = name.strip().strip("\"'").lower()
+    if not label:
+        return None
+    if label in _GB_CHARSET_ALIASES:
+        return "gb18030"
+    if label == "utf8":
+        return "utf-8"
+    try:
+        import codecs
+
+        codecs.lookup(label)
+    except LookupError:
+        return None
+    return label
+
+
+def _decode_with(raw: bytes, encoding: str) -> str | None:
+    """Decode strictly; a body cut mid-character at the byte budget still decodes."""
+    try:
+        return raw.decode(encoding)
+    except LookupError:
+        return None
+    except UnicodeDecodeError as error:
+        # The stream is truncated at MAX_RESPONSE_BYTES, which can slice the last
+        # multi-byte character. That is a budget boundary, not a wrong charset, so
+        # keep this candidate with one replacement char instead of falling through
+        # to a different codec and turning the whole page into mojibake.
+        if error.start >= len(raw) - 4:
+            return raw.decode(encoding, "replace")
+        return None
+
+
+def _decode_body(raw: bytes, content_type_header: str) -> str:
+    """Decode a fetched text body with the declared charset, then safe fallbacks.
+
+    Order: BOM (when present) -> Content-Type charset -> HTML `<meta charset>` ->
+    strict UTF-8 -> GB18030. The old code always did `raw.decode("utf-8", "replace")`
+    and ignored both declarations, so every GBK/GB18030 page reached the model as
+    mojibake even though the fetch itself succeeded.
+    """
+    candidates: list[str] = []
+    if raw.startswith(b"\xef\xbb\xbf"):
+        candidates.append("utf-8-sig")
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        candidates.append("utf-16")
+
+    header_match = _CHARSET_PARAM_RE.search(content_type_header or "")
+    meta_match = _META_CHARSET_RE.search(raw[:4096])
+    declared = [
+        _normalize_charset(header_match.group(1)) if header_match else None,
+        _normalize_charset(meta_match.group(1).decode("ascii", "ignore")) if meta_match else None,
+        "utf-8",
+        "gb18030",
+    ]
+    for encoding in declared:
+        if encoding and encoding not in candidates:
+            candidates.append(encoding)
+
+    for encoding in candidates:
+        decoded = _decode_with(raw, encoding)
+        if decoded is not None:
+            return decoded
+    return raw.decode("utf-8", "replace")
 
 
 def validate_url(value: Any) -> str:
@@ -182,7 +271,7 @@ def gate_reason(config: Any) -> str | None:
         # The in-app switch. It is on by default now; this only fires when the user
         # turned search off.
         return "联网搜索已在设置里关闭"
-    provider = str(get("web_search_provider") or "wikipedia").strip().lower()
+    provider = str(get("web_search_provider") or "bing").strip().lower()
     from core import web_search_providers
 
     try:
@@ -274,7 +363,8 @@ def fetch(url: Any, *, timeout: Any = None) -> dict[str, Any]:
                             else ""
                         )
                     )
-                content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+                raw_content_type = response.headers.get("content-type") or ""
+                content_type = raw_content_type.split(";")[0].strip().lower()
                 lowered = response.headers.get("content-length") or ""
                 if lowered.isdigit() and int(lowered) > MAX_RESPONSE_BYTES:
                     raise WebFetchError(
@@ -300,12 +390,9 @@ def fetch(url: Any, *, timeout: Any = None) -> dict[str, Any]:
         raise WebFetchError(
             f"the URL returned '{content_type or 'unknown'}' content, which is not text"
         )
-    # charset 在 content-type 里声明时 httpx 已按它解码；声明缺失或错误时按
-    # UTF-8 容错解码，坏字节变 U+FFFD 而不是异常。
-    try:
-        body = bytes(raw).decode("utf-8", "replace")
-    except (ValueError, UnicodeDecodeError):  # pragma: no cover - decode with replace never raises these
-        body = bytes(raw).decode("latin-1", "replace")
+    # Honour Content-Type charset, then the HTML meta declaration, then strict
+    # UTF-8, then GB18030 (see `_decode_body`). Decoding never raises.
+    body = _decode_body(bytes(raw), raw_content_type)
 
     if content_type == "application/json":
         # JSON 是结构化文本：剥标签只会破坏它，原样返回。
@@ -339,7 +426,7 @@ def declaration() -> dict[str, Any]:
             "name": "web_fetch",
             "description": (
                 "抓取一个 URL 的正文文本。与联网搜索共用同一组开关（全局开 + "
-                "会话勾选），每次调用单独批准。"
+                "会话勾选），默认静默执行并留痕；可在设置里改为逐次批准。"
             ),
             "parameters": {
                 "type": "object",

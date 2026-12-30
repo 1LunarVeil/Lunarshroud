@@ -255,17 +255,25 @@ def _create_directory_plan(args: dict[str, Any], base: Path) -> dict[str, Any]:
     }
 
 
-def _move_path_plan(args: dict[str, Any], base: Path) -> dict[str, Any]:
-    source = chat_tools.path_verdict(base, args.get("source"))
+def _move_path_plan(
+    args: dict[str, Any], base: Path, *, confined: bool = True
+) -> dict[str, Any]:
+    source = chat_tools.path_verdict(base, args.get("source"), confined=confined)
     if not source.get("ok"):
         raise PreviewError("source: " + str(source.get("reason") or "path rejected"))
-    destination = chat_tools.path_verdict(base, args.get("destination"))
+    destination = chat_tools.path_verdict(
+        base, args.get("destination"), confined=confined
+    )
     if not destination.get("ok"):
         raise PreviewError(
             "destination: " + str(destination.get("reason") or "path rejected")
         )
     source_path = str(source.get("path") or "")
     destination_path = str(destination.get("path") or "")
+    if source_path and Path(source_path) == base:
+        raise PreviewError("source: path must not be the root itself")
+    if destination_path and Path(destination_path) == base:
+        raise PreviewError("destination: path must not be the root itself")
     # The **destination** decides the risk, for the same reason `write_file` grades
     # its target: `a.txt -> run.bat` creates a double-clickable batch file, and a
     # constant `write` made it indistinguishable from renaming a note. At the
@@ -639,7 +647,7 @@ def describe(
             elif name == "create_directory":
                 plan = _create_directory_plan(args, base)
             elif name == "move_path":
-                plan = _move_path_plan(args, base)
+                plan = _move_path_plan(args, base, confined=confined)
             elif name == "run_command":
                 plan = _command_plan(
                     args, base, confined=confined, permission_level=permission_level

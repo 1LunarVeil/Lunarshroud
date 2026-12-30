@@ -65,11 +65,8 @@ NVIDIA 用户还需要 CUDA 运行库：安装 NVIDIA 官网的 CUDA Toolkit 运
 分配起点默认是 **9931**，与 llama.cpp 自己改过的新默认一致（8080 是开发环境里最
 常见的工具端口，抢先占用会打断周围的工作环境）。
 
-设置 → **语音**：要用「朗读」或侧栏的「语音」页时填两个文件——TTS 主干模型与配套的
-mmproj（**mmproj 必填**，只填主干时服务能启动但每次合成都失败）。语言、语速与预设
-音色也在这一页；克隆型模型（如 Qwen3-TTS）没有预设音色，音色留空即可，到侧栏
-「语音」页上传一段参考音频来克隆音色。语音还需要一个能托管它的构建（在「系统与
-引擎」里登记或绑定集成包），否则状态会明确提示缺少构建。
+`2.3.1` **不提供语音功能**：设置里没有语音页，也没有语音合成、朗读或实时语音对话的
+入口。如果某个 llama.cpp 集成包自带语音能力，它只会被标为「已识别、未接入」。
 
 ### 5. 第一次启动
 
@@ -137,8 +134,10 @@ mmproj（**mmproj 必填**，只填主干时服务能启动但每次合成都失
 - **便携版**：解压目录旁边的 `data\`（由包内的 `portable.txt` 决定）。如果包内
   没有该标记，冻结运行时会回退到 `%APPDATA%\LunarShroud\`。
 - **源码运行**：仓库下的 `data\`。
-- 数据目录内含 `config.json`、`history.db`、`chats.db`、`knowledge.db`、
-  `model-defaults\`、`logs\`。
+- 数据目录内有 `config.json`、`chat-presets.json`（聊天预设与新对话默认值）、
+  `mcp_servers.json`、`tools-state.json`、`runtime-preferences.json`、
+  `history.db`、`chats.db`、`knowledge.db`、`model-defaults\`、`tools\`、`logs\`；
+  `exports\`、`backups\`、`agent-cache\` 等目录按需创建。
   - `logs\backend.log`（后端/实例生命周期）
   - `logs\instances\*.log`（按实例落盘的日志，可关闭）
 - 外壳监管日志 `launcher.log`：优先 `%APPDATA%\LunarShroud\logs\launcher.log`，
@@ -149,10 +148,40 @@ mmproj（**mmproj 必填**，只填主干时服务能启动但每次合成都失
 
 ### 备份与恢复用户数据
 
-`config.json`、`history.db`、`chats.db`（聊天、附件、提示词）、`knowledge.db` 和
-`model-defaults\` 都在上面所说的数据目录里。可以在 **设置 → 数据备份** 创建、
-验证和恢复本机备份（恢复在下次启动应用）；也可以关闭启动器后复制整个目录，或
-使用随仓库提供的工具（需要 Windows PowerShell 5.1 或更新版本）：
+数据都在上面所说的数据目录里。可以在 **设置 → 数据备份** 创建、检查、取消待恢复
+和恢复本机备份（恢复在下次启动应用）。应用内备份包含：
+
+- 顶层配置：`config.json`、`chat-presets.json`（聊天预设与新对话默认值）、
+  `mcp_servers.json`、`tools-state.json`、`runtime-preferences.json`；
+- 三个数据库的快照：`history.db`、`chats.db`（聊天与附件）、`knowledge.db`；
+- 用户内容：`model-defaults\`（按模型记住的启动参数）与 `tools\`（本地工具包）；
+- 只有勾选后才会加入的 `logs\`。
+
+`runtimes\`、`packages\`、`manifest-backups\`、`agent-cache\` 等机器本地记录与缓存
+不在备份内；知识库的源文件也不复制进备份（恢复后源文件仍需在原路径可访问）。
+备份保存在数据目录下的 `backups\<名称>\`，是带 `SHA256SUMS.txt` 清单的普通文件；
+它是明文，可能包含配置里的密钥，请按敏感文件保管。
+
+应用内恢复的步骤：
+
+1. 先停止所有正在启动、运行或停止中的模型实例，否则恢复请求会被拒绝。
+2. 在列表里对目标备份点 **恢复**。它不会立刻改文件，而是排队到下次启动应用；
+   排队后可以取消，处于待恢复状态的备份不能删除。
+3. 完全退出并重新启动应用。恢复在打开数据库之前执行：先校验备份名与每个文件的
+   SHA-256，并创建 `pre-restore-<时间戳>` 备份和原始回滚快照，再替换数据；备份里的
+   `logs\` 即使被勾选复制，也不参与恢复。
+4. 恢复失败（磁盘错误、校验不符等）时：如果已经改动过文件，会从原始快照回到按下
+   恢复前的完整状态（包括删掉恢复过程中新增的文件）并逐文件校验；如果失败发生在改动
+   任何文件之前（例如校验不符），数据保持原样。`rolled_back` 在尝试回滚时只有校验
+   通过才为真。失败标记与结果保留在 `restore-pending.failed.json` /
+   `restore-result.json`，`GET /api/backups` 的 `last_restore` 也会返回失败原因、
+   `rolled_back` 与相关路径。原备份仍可用于重试或人工恢复；若回滚本身也失败，结果里
+   会保留 `rollback_snapshot` 路径并记录 `rollback_error`。**设置 → 数据 → 数据备份**
+   会显示“上次恢复失败”的告警（失败原因、是否已回滚、回滚错误与可用的恢复前/回滚
+   快照路径），并提供“重试恢复”按钮。
+
+也可以关闭启动器后复制整个数据目录，或使用随仓库提供的工具（需要 Windows
+PowerShell 5.1 或更新版本）：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\Backup-UserData.ps1
@@ -160,9 +189,50 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\Restore-UserData.p
     -BackupDirectory .\LunarShroud-backup-<时间戳>
 ```
 
-备份目录带 `SHA256SUMS.txt`；恢复前会先校验，校验失败不会覆盖当前数据，并把
-当前目录改名为 `LunarShroud.pre-restore-<时间戳>` 作为回退点。启动器运行时
-工具会拒绝操作（除非显式 `-Force`，不推荐）。
+命令行脚本的范围小于应用内备份：`Backup-UserData.ps1` 只复制 `config.json`、
+`history.db`、`chats.db`（含它们的 WAL/SHM 边车）与 `model-defaults\`，加
+`-IncludeLogs` 才带 `logs\`；不含 `knowledge.db`、聊天预设、MCP 配置、工具包与
+运行时偏好。脚本写 UTF-8 的 `SHA256SUMS.txt` 并在备份后自检。`Restore-UserData.ps1`
+先校验清单（失败不会覆盖当前数据），把当前数据目录改名为
+`LunarShroud.pre-restore-<时间戳>`（默认数据目录；否则为 `<原目录名>.pre-restore-<时间戳>`）
+作为回退点，再复制并复核恢复后的文件。应用运行时脚本会拒绝操作（除非显式
+`-Force`，不推荐）；应用内备份可在运行中通过 SQLite 快照创建。
+
+### 另存为与导出位置
+
+打包版的会话 Markdown/JSON 导出、日志文本/zip、CSV、预设导出、对话与外观备份、
+API 请求日志等，都走应用内的 **另存为** 对话框，不依赖 Windows 系统保存对话框。
+
+- 对话框里填文件名和目录；目录留空时保存到应用导出目录——数据目录下的
+  `exports\`（对话框会显示实际路径），并记住上次使用的目录。
+- 目录必须是已存在的绝对本地路径；网络共享（UNC）路径、相对路径或不存在的目录会
+  直接报错，不会悄悄换地方。
+- 所选目录写入失败（权限、安全软件拦截等）时，文件会改存到应用导出目录，并用警告
+  提示实际保存位置与原始原因。
+- 文件名按 Windows 规则清理（只保留最后一段、去掉非法字符与保留设备名），并限制在
+  **180 个 UTF-16 码元**以内；没有扩展名时按当前导出类型补上。
+- 目标文件已存在时不会直接写入：对话框提示已存在，按钮变为「覆盖并保存」，再次点击
+  才覆盖；改动文件名或目录会取消这次确认。
+- 取消或 Esc 不会写文件；所选目录和导出目录都失败时显示完整错误并保留对话框供重试。
+- 源码浏览器开发态没有 Tauri 外壳时，仍使用浏览器下载回退。
+
+### 迁移数据目录
+
+**设置 → 数据 → 迁移数据目录** 会把以下内容复制到新位置，并在安装目录写入迁移指针：
+
+- 三个数据库：`history.db`、`chats.db`、`knowledge.db`；
+- 顶层配置：`config.json`、`chat-presets.json`、`mcp_servers.json`、
+  `tools-state.json`、`runtime-preferences.json`；
+- 目录：`runtimes\`、`model-defaults\`、`manifest-backups\`、`packages\`、`tools\`
+  （整个工具包目录）。
+
+`logs\`、`backups\`、`exports\`、`agent-cache\` 等日志、备份、导出与缓存不随迁移
+复制，仍留在原目录。原目录本身也保留作回退；有实例运行时会拒绝迁移，重启后新位置
+才生效。
+
+打包版当前的迁移指针是安装目录下的 `backend\data-location.txt`（外壳也会兼容读取
+旧版位于安装目录根的 `data-location.txt`）。重启后，启动器外壳与后端按该指针选择
+数据目录，端口、关闭到托盘与导出目录都跟随新位置。删除指针并重启即可回到原目录。
 
 ## 安全边界（请勿绕过）
 
@@ -175,7 +245,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\Restore-UserData.p
 
 ## 相关文档
 
-- [LLAMA_CPP_INTEGRATION.md](LLAMA_CPP_INTEGRATION.md) — 集成包、缺口报告与语音合成的契约
+- [LLAMA_CPP_INTEGRATION.md](LLAMA_CPP_INTEGRATION.md) — 集成包、缺口报告与语音未接入边界
 - [BUILDING.md](BUILDING.md) — 从源码构建
 - [RELEASE.md](RELEASE.md) — 发布与校验
 - [SECURITY_MODEL.md](SECURITY_MODEL.md) — 威胁模型

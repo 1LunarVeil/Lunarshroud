@@ -149,12 +149,49 @@ def _tool_policy_refusal(state: RunState, tool: str) -> str | None:
         tool in agent_declarations.ROOT_REQUIRED_BUILTIN_TOOLS or tool == "sub_agent"
     ):
         return f"tool '{tool}' requires an authorized folder"
+    if tool.startswith("tool_"):
+        refusal = _tool_pack_refusal(state, tool)
+        if refusal:
+            return refusal
     if tool in {"web_search", "web_fetch"} and not state.web_search_enabled:
         return f"tool {tool!r} is not enabled for this run"
     if state.allowed_tools is not None and tool not in state.allowed_tools:
         return f"tool {tool!r} is not enabled by the active skill"
     if state.enabled_tools is not None and tool not in state.enabled_tools:
         return f"tool {tool!r} is not enabled for this conversation"
+    return None
+
+
+def _tool_pack_refusal(state: RunState, tool: str) -> str | None:
+    """Run-level grant for tool-directory packs (declaration is not a grant).
+
+    With `enabled_tools=None` (the default "all builtins available" policy),
+    pack tools must still be explicitly included by the stored conversation
+    policy. When a pack allow-list is present, only those ids/wire names may
+    execute; an unknown or globally disabled pack is refused here or again at
+    dispatch (`tools_dir.execute_pack_tool`).
+    """
+    if not bool(getattr(state, "include_tool_packs", False)):
+        return f"tool {tool!r} is not enabled for this run"
+    allowed = getattr(state, "enabled_tool_packs", None)
+    if allowed is None:
+        return None
+    try:
+        from core import tools_dir
+
+        index = tools_dir._build_index()  # noqa: SLF001 - same pack index as dispatch
+    except Exception:  # noqa: BLE001 - a broken pack scan fails closed
+        index = {}
+    pack = index.get(tool) if isinstance(index, dict) else None
+    allowed_set = (
+        {str(item) for item in allowed}
+        if isinstance(allowed, (list, tuple, set))
+        else set()
+    )
+    if pack is None or (
+        tool not in allowed_set and str(pack.get("id")) not in allowed_set
+    ):
+        return f"tool {tool!r} is not enabled for this run"
     return None
 
 
@@ -168,15 +205,21 @@ def _needs_consent(
 
     Shared by batch pre-registration and the execution loop so both passes make
     the identical decision. Wraps `tool_permissions.requires_approval` plus the
-    MCP `disabled_auto_approve_tools` (`forced`) override. Network egress
-    (§2.48) and `forced` tools never take the session/conversation shortcut.
+    MCP `disabled_auto_approve_tools` (`forced`) override. Read-only network
+    retrieval runs silently by default (`web_tools_auto_approve`); when the user
+    disables that, the pair asks at every level and never takes the
+    session/conversation shortcut (§2.48). `forced` MCP tools never do either.
     """
     level = tool_permissions.normalize(state.permission_level)
+    from config import get_config
+
+    auto_approve_web = bool(get_config().get("web_tools_auto_approve", True))
     gate = tool_permissions.requires_approval(
         level,
         tool=tool,
         risk=str(preview.get("risk") or ""),
         is_write=needs_approval(tool),
+        auto_approve_web=auto_approve_web,
     )
     forced = False
     if tool.startswith("mcp__"):
@@ -186,7 +229,7 @@ def _needs_consent(
     gate = gate or forced
     if not gate:
         return False
-    if forced or tool in tool_permissions.NETWORK_TOOLS:
+    if forced or (tool in tool_permissions.NETWORK_TOOLS and not auto_approve_web):
         return True
     session_ok = registry.session_allows(
         state.id, tool, preview
@@ -487,6 +530,14 @@ def run_batch(
                         state.root,
                         permission_level=level,
                         bound_mcp_server_ids=list(state.mcp_server_ids),
+                        include_tool_packs=bool(
+                            getattr(state, "include_tool_packs", False)
+                        ),
+                        bound_tool_pack_ids=(
+                            list(getattr(state, "enabled_tool_packs", None))
+                            if getattr(state, "enabled_tool_packs", None) is not None
+                            else None
+                        ),
                         # Stop must kill a running command, not just stop waiting for it.
                         cancel=state.cancel,
                         # A command that outlives the run budget is killed by the

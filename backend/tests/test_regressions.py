@@ -1829,8 +1829,8 @@ def test_bom_prefixed_config_is_read_not_reset(monkeypatch, tmp_path):
     assert not (tmp_path / "config.json.corrupt").exists(), "BOM 配置被误判为损坏"
 
 
-def test_instance_log_files_rotate_and_die_with_the_instance(monkeypatch, tmp_path):
-    """实例日志必须有大小上限且随实例删除清理。"""
+def test_instance_log_files_rotate_and_survive_instance_removal(monkeypatch, tmp_path):
+    """实例日志必须有大小上限；从列表移除实例不再抹掉磁盘上的排障现场。"""
     import core.process_manager as pm
     from core.process_manager import Instance, InstanceStatus, LogEntry
 
@@ -1857,12 +1857,14 @@ def test_instance_log_files_rotate_and_die_with_the_instance(monkeypatch, tmp_pa
     with manager._lock:
         manager._instances[inst.id] = inst
     assert manager.remove_instance(inst.id) is True
-    assert not (log_dir / "logcap.log").exists(), "删除实例后日志文件仍在"
-    assert not (log_dir / "logcap.log.1").exists()
+    # Logs are bounded by rotation + log_retention_days, not by instance-row
+    # removal: removing the row must leave the evidence readable on disk.
+    assert (log_dir / "logcap.log").exists(), "删除实例后日志被误删，排障现场丢失"
+    assert (log_dir / "logcap.log.1").exists()
 
 
-def test_pruning_terminal_instances_cleans_their_log_files(monkeypatch, tmp_path):
-    """终态剪枝掉的历史实例，其落盘日志一并清理。"""
+def test_pruning_terminal_instances_keeps_their_log_files(monkeypatch, tmp_path):
+    """终态剪枝只丢内存记录，磁盘日志保留给 log_retention_days 清理。"""
     import core.process_manager as pm
     from core.process_manager import Instance, InstanceStatus
 
@@ -1884,8 +1886,8 @@ def test_pruning_terminal_instances_cleans_their_log_files(monkeypatch, tmp_path
 
     manager._prune_terminal_instances()
 
-    assert not (log_dir / "prune-0.log").exists()
-    assert not (log_dir / "prune-1.log").exists()
+    assert (log_dir / "prune-0.log").exists()
+    assert (log_dir / "prune-1.log").exists()
     assert (log_dir / "prune-2.log").exists()
     assert (log_dir / "prune-3.log").exists()
 

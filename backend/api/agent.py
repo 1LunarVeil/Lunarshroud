@@ -22,9 +22,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import re
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from core import tool_permissions
@@ -32,6 +34,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
 router = APIRouter()
+LOGGER = logging.getLogger("lunarshroud.agent.api")
 
 # How often the streaming endpoint checks for new events. Short enough that the UI
 # feels live, long enough that an idle run costs almost nothing.
@@ -230,6 +233,10 @@ def _agent_sampling_params(raw: object, thinking: object) -> dict:
         "memory",
         "memory_scope",
         "skill_id",
+        "knowledge_base_ids",
+        "knowledge_base_id",
+        "include_tool_packs",
+        "enabled_tool_packs",
     ):
         params.pop(key, None)
     if thinking in ("on", "off"):
@@ -312,17 +319,18 @@ def _resolved_tool_policy(
     conversation row. A client can ask for different values in ``params`` but
     none of them reaches this function.
 
-    ``root`` is the run's authorized folder (``""`` for a rootless chat run):
-    explicit ``params.enabled_tools`` lists are narrowed of root-required tools
-    and ``sub_agent`` when rootless; otherwise a skill allow-list yields
-    ``enabled_tools=None`` (skill whitelist governs) and an unrestricted chat
-    gets the scenario's minimal default set via `default_chat_enabled_tools`.
-    Tool packs are opt-in only (``params.include_tool_packs is True`` or a
-    non-empty ``params.enabled_tool_packs`` list), never auto-injected because
-    pack files exist on disk.
+    ``root`` is the run's authorized folder (``""`` for a rootless chat run).
+    ``enabled_tools`` follows the product's "builtins are all available by
+    default" promise (AGENTS §4): only an explicit stored list narrows it, and a
+    rootless run still drops root-required tools and ``sub_agent`` from that list.
+    Absent / ``null`` (and the skill-whitelist case) yields ``None`` — every
+    built-in the declaration layer permits for this run's folder/network gates.
+    An explicit empty list still means "no tools". Tool packs are opt-in only
+    from the stored record (``params.include_tool_packs is True`` or a non-empty
+    ``params.enabled_tool_packs`` list), never from the request and never
+    auto-injected because pack files exist on disk.
     """
     from config import get_config
-    from core import agent_declarations
     from core import skills as skills_module
 
     params = conversation.get("params")
@@ -347,20 +355,20 @@ def _resolved_tool_policy(
     elif isinstance(allowed_tools, list):
         enabled_tools = None
     else:
-        enabled_tools = list(
-            agent_declarations.default_chat_enabled_tools(
-                has_root=has_root,
-                knowledge_base_ids=_conversation_knowledge_base_ids(
-                    conversation, params
-                ),
-                web_search_enabled=web_search_enabled,
-            )
-        )
-        if not has_root:
-            enabled_tools = _without_root_required(enabled_tools)
+        enabled_tools = None
     enabled_packs = params.get("enabled_tool_packs")
+    pack_list_present = isinstance(enabled_packs, list)
+    enabled_pack_ids = (
+        [
+            item.strip()
+            for item in enabled_packs
+            if isinstance(item, str) and item.strip()
+        ]
+        if pack_list_present
+        else []
+    )
     include_tool_packs = params.get("include_tool_packs") is True or (
-        isinstance(enabled_packs, list) and bool(enabled_packs)
+        bool(enabled_pack_ids)
     )
     return {
         "allowed_tools": allowed_tools,
@@ -368,6 +376,9 @@ def _resolved_tool_policy(
         "web_search_enabled": web_search_enabled,
         "mcp_server_ids": mcp_server_ids,
         "include_tool_packs": include_tool_packs,
+        # An explicit stored whitelist (including an empty one) always wins;
+        # only its absence lets `include_tool_packs=True` mean all enabled packs.
+        "enabled_tool_packs": enabled_pack_ids if pack_list_present else None,
     }
 
 
@@ -375,15 +386,147 @@ def _clean_model_text(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _same_model_path(left: str, right: str) -> bool:
-    """Compare two model paths without caring about slash style/case on Windows."""
-    def norm(value: str) -> str:
+def _normalize_model_path(value: str) -> str:
+    """Canonical absolute path for comparisons (case/slash/symlink safe)."""
+    text = value.strip()
+    if not text:
+        return ""
+    try:
+        return os.path.normcase(str(Path(text).resolve(strict=False)))
+    except (OSError, ValueError, RuntimeError):
         try:
-            return os.path.normcase(os.path.abspath(os.path.normpath(value)))
+            return os.path.normcase(os.path.abspath(os.path.normpath(text)))
         except (OSError, ValueError):
-            return os.path.normcase(value.replace("/", "\\"))
+            return os.path.normcase(text.replace("/", "\\"))
 
-    return bool(left and right and norm(left) == norm(right))
+
+def _same_model_path(left: object, right: object) -> bool:
+    """Compare two model paths without caring about slash style/case on Windows."""
+    a = _normalize_model_path(left) if isinstance(left, str) else ""
+    b = _normalize_model_path(right) if isinstance(right, str) else ""
+    return bool(a and b and a == b)
+
+
+def _canonical_model_key(value: object) -> tuple[str, str]:
+    text = _clean_model_text(value)
+    if text.startswith("local:"):
+        return "local", _normalize_model_path(text[len("local:"):])
+    return "manifest", text
+
+
+def _model_keys_conflict(left: object, right: object, *, path_matched: bool = False) -> bool:
+    """Whether two non-empty model keys name different models/variants.
+
+    ``local:`` keys are derived from the file path: they are compared by
+    canonical path (drive-letter case, forward/back slashes and trailing
+    separators ignored). Manifest keys (anything without the ``local:`` prefix)
+    are exact identities — two different manifest keys on the same path are two
+    variants and must conflict. A path-derived key carries no variant
+    information: once the paths matched it cannot veto the match; without a
+    matched path it is treated as a conflict.
+    """
+    a = _clean_model_text(left)
+    b = _clean_model_text(right)
+    if not a or not b:
+        return False
+    kind_a, val_a = _canonical_model_key(a)
+    kind_b, val_b = _canonical_model_key(b)
+    if kind_a == "local" and kind_b == "local":
+        return val_a != val_b
+    if kind_a == "local" or kind_b == "local":
+        return not path_matched
+    return a != b
+
+
+def _resolve_instance_chain(manager: Any, instance_id: str) -> list:
+    """Return ``[named generation, ..., current tail]`` following ``replaced_by``.
+
+    Prefers the manager's public ``resolve_instance_chain`` (ProcessManager
+    exposes one). Falls back to walking ``replaced_by`` attributes so fake
+    managers in tests keep working, and is cycle-safe either way.
+    """
+    if not isinstance(instance_id, str) or not instance_id:
+        return []
+    resolver = getattr(manager, "resolve_instance_chain", None)
+    if callable(resolver):
+        try:
+            chain = resolver(instance_id)
+        except Exception:  # noqa: BLE001 - fall back to attribute walking
+            chain = None
+        if isinstance(chain, list):
+            return [item for item in chain if item is not None]
+    chain = []
+    seen: set[str] = set()
+    current_id: str | None = instance_id
+    while current_id and current_id not in seen:
+        seen.add(current_id)
+        current = manager.get_instance(current_id)
+        if current is None:
+            break
+        chain.append(current)
+        nxt = getattr(current, "replaced_by", None)
+        current_id = nxt if isinstance(nxt, str) and nxt else None
+    return chain
+
+
+def _normalize_attachments_for_compare(items: object) -> list[tuple[str, str]]:
+    """Comparable attachment pairs using the store's own name normalization."""
+    if not isinstance(items, list):
+        return []
+    pairs: list[tuple[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_name = item.get("name")
+        raw_content = item.get("content")
+        if not isinstance(raw_name, str) or not isinstance(raw_content, str):
+            continue
+        name = raw_name.replace("\\", "/").split("/")[-1].strip()[:200]
+        pairs.append((name, raw_content))
+    return pairs
+
+
+def _same_persisted_user_message(
+    row: object, content: str, attachments: object
+) -> bool:
+    if not isinstance(row, dict) or row.get("role") != "user":
+        return False
+    stored_content = row.get("content")
+    if (stored_content if isinstance(stored_content, str) else "") != content:
+        return False
+    return _normalize_attachments_for_compare(
+        row.get("attachments")
+    ) == _normalize_attachments_for_compare(attachments)
+
+
+def _parse_user_message(raw: object) -> dict[str, Any] | None:
+    """Validate the optional request-level ``user_message`` before any DB write."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise HTTPException(400, "user_message must be an object")
+    content = raw.get("content")
+    if not isinstance(content, str):
+        raise HTTPException(400, "user_message.content must be a string")
+    attachments = raw.get("attachments")
+    if attachments is not None and not isinstance(attachments, list):
+        raise HTTPException(400, "user_message.attachments must be a list")
+    payload = _user_payload_content(content, attachments)
+    return {"content": content, "attachments": attachments, "payload": payload}
+
+
+async def _rollback_appended_user_message(
+    chat_store: Any, conversation_id: str, message_id: int
+) -> None:
+    try:
+        await asyncio.to_thread(chat_store.delete_message, conversation_id, message_id)
+    except Exception as error:  # noqa: BLE001 - rollback is best effort
+        LOGGER.warning(
+            "could not roll back user message %s in conversation %s after a failed run start: %s",
+            message_id,
+            conversation_id,
+            error,
+        )
 
 
 @router.post("/api/agent/runs")
@@ -422,8 +565,9 @@ async def api_start_agent_run(body: dict):
         )
     except KeyError:
         raise HTTPException(404, "conversation not found") from None
-    except Exception:  # noqa: BLE001 - storage unavailable is a 503, not a 500
-        raise HTTPException(503, "the conversation store is unavailable") from None
+    # Storage errors (sqlite3.Error) deliberately propagate to the global
+    # handler, which returns 503 with `storage_busy` / `storage_readonly` and
+    # CORS headers (AGENTS §6.5). Wrapping them here lost both.
 
     # **A run targets a running local llama-server instance, or an explicitly
     # bound model that residency may acquire.**
@@ -441,6 +585,15 @@ async def api_start_agent_run(body: dict):
     # Empty / omitted / None root is a legal rootless chat run; non-empty roots
     # keep their existing authorized-folder semantics.
     root = root.strip() if isinstance(root, str) else ""
+    # **The conversation row is the authority for its folder.** A project chat
+    # inherits `working_folder` into `tool_root` at creation (AGENTS §2.56); a
+    # client that loses that field on a reload, a stale tab or a fast send used
+    # to start a rootless run while the conversation still said `tool_root = D:\…`.
+    # The model then truthfully reported no filesystem access. Fall back to the
+    # stored root whenever the request omitted / sent an empty one; an explicit
+    # non-empty root still wins.
+    if not root and isinstance(conversation.get("tool_root"), str):
+        root = conversation["tool_root"].strip()
 
     raw_model = body.get("model")
     raw_model_key = body.get("model_key")
@@ -452,7 +605,31 @@ async def api_start_agent_run(body: dict):
     explicit_key = _clean_model_text(raw_model_key)
     conversation_model = _clean_model_text(conversation.get("model"))
     conversation_key = _clean_model_text(conversation.get("model_key"))
-    if explicit_model:
+    conversation_instance_id = _clean_model_text(conversation.get("instance_id"))
+    manager = main.get_process_manager()
+    # **The conversation row is the authority for its model binding.**
+    #
+    # A page that still holds the previous settings (two tabs open, or a send
+    # racing a model switch) must not run an older model in a conversation that
+    # has already been rebound. The request may supply a binding only when the
+    # row has none (legacy chats created before model binding, or a client that
+    # creates a chat and runs it in one step). Otherwise the stored
+    # `model`/`model_key` win, and a named instance is validated against them
+    # below — so the run either targets the latest binding or fails readably.
+    if conversation_model:
+        binding_model = conversation_model
+        if conversation_key:
+            binding_key = conversation_key
+        elif explicit_key and (
+            not explicit_model or _same_model_path(explicit_model, conversation_model)
+        ):
+            # A row written before manifests existed can carry a path without a
+            # key; let a matching request fill the key, never import a key that
+            # belongs to a different model path.
+            binding_key = explicit_key
+        else:
+            binding_key = ""
+    elif explicit_model:
         binding_model = explicit_model
         binding_key = explicit_key or conversation_key
     elif explicit_key and explicit_key != conversation_key:
@@ -460,43 +637,125 @@ async def api_start_agent_run(body: dict):
             400, "a model path is required when binding a different model"
         )
     else:
-        binding_model = conversation_model
+        binding_model = ""
         binding_key = explicit_key or conversation_key
+
+    def _validate_instance_binding(candidate: Any) -> None:
+        """The effective binding must agree with the instance that would run.
+
+        A small local model must not silently answer from a different loaded
+        model than the one the conversation binds, and a stale `instance_id`
+        must not keep the previous model alive after a switch.
+        """
+        if not binding_model:
+            return
+        instance_path = getattr(candidate, "model_path", "") or ""
+        if instance_path and not _same_model_path(binding_model, instance_path):
+            raise HTTPException(
+                409, "the bound model does not match the running instance"
+            )
+        instance_key = _clean_model_text(getattr(candidate, "model_key", None))
+        if binding_key and instance_key and _model_keys_conflict(
+            binding_key, instance_key, path_matched=bool(instance_path)
+        ):
+            raise HTTPException(
+                409, "the bound model does not match the running instance"
+            )
+
+    def _legacy_binding_from_instance(candidate: Any) -> None:
+        """Derive the missing model binding of a legacy row from an instance."""
+        nonlocal binding_model, binding_key
+        candidate_model = _clean_model_text(getattr(candidate, "model_path", ""))
+        if not candidate_model:
+            return
+        binding_model = candidate_model
+        binding_key = _clean_model_text(
+            getattr(candidate, "model_key", None)
+        ) or conversation_key
+
+    def _stored_legacy_instance() -> Any:
+        if not conversation_instance_id:
+            return None
+        chain = _resolve_instance_chain(manager, conversation_instance_id)
+        return chain[-1] if chain else None
 
     instance = None
     if instance_id:
-        instance = main.get_process_manager().get_instance(instance_id)
-        if instance is None:
+        requested_instance = manager.get_instance(instance_id)
+        if requested_instance is None:
             raise HTTPException(404, "instance not found")
+        chain = _resolve_instance_chain(manager, instance_id)
+        if not chain:
+            raise HTTPException(404, "instance not found")
+        requested = chain[0]
+        resolved = chain[-1]
+        requested_model = _clean_model_text(
+            getattr(requested, "model_path", "") or ""
+        )
+        resolved_model = _clean_model_text(getattr(resolved, "model_path", "") or "")
+        if (
+            len(chain) > 1
+            and requested_model
+            and resolved_model
+            and not _same_model_path(requested_model, resolved_model)
+        ):
+            raise HTTPException(
+                409, "the replaced instance does not match the requested model"
+            )
+        instance = resolved
         if instance.status.value != "running":
+            if len(chain) > 1:
+                raise HTTPException(
+                    409,
+                    "the instance is not running (it was replaced by "
+                    + str(getattr(instance, "id", "") or "")
+                    + ", which is not running); start the replacement first",
+                )
             raise HTTPException(409, "the instance is not running")
-        # An explicit model in the body must agree with the named instance: a
-        # small local model must not silently answer from a different loaded
-        # model than the one the user bound.
-        if explicit_model:
-            instance_path = getattr(instance, "model_path", "") or ""
-            if binding_model and instance_path and not _same_model_path(binding_model, instance_path):
-                raise HTTPException(
-                    409, "the bound model does not match the running instance"
-                )
-            instance_key = _clean_model_text(getattr(instance, "model_key", None))
-            if explicit_key and instance_key and explicit_key != instance_key:
-                raise HTTPException(
-                    409, "the bound model does not match the running instance"
-                )
+        if not getattr(instance, "is_serving_model", True):
+            raise HTTPException(409, "the instance is not chat-capable")
+        if not conversation_model and not explicit_model:
+            # Legacy rows carry only an instance id. Prefer the model of the
+            # conversation's stored legacy instance; a blind request instance
+            # from another model must not answer in this conversation.
+            legacy_instance = _stored_legacy_instance()
+            if legacy_instance is not None:
+                _legacy_binding_from_instance(legacy_instance)
+            else:
+                _legacy_binding_from_instance(instance)
+        _validate_instance_binding(instance)
     else:
+        if not conversation_model and not explicit_model:
+            legacy_instance = _stored_legacy_instance()
+            if legacy_instance is not None:
+                _legacy_binding_from_instance(legacy_instance)
         if not binding_model:
             raise HTTPException(
                 400, "instance_id is required unless the conversation binds a model"
             )
-        from config import get_config
+        # Reuse an already-running chat instance for the bound model **before**
+        # the on-demand gate: `resident_max=0` disables loading new models, it
+        # does not refuse a model that is already up.
+        running = _running_instance_for_model(
+            conversation_instance_id, binding_model, binding_key
+        )
+        if running is not None:
+            instance = running
+            _validate_instance_binding(instance)
+        else:
+            from config import get_config
 
-        resident_max = get_config().get("resident_max", 0)
-        if isinstance(resident_max, bool) or not isinstance(resident_max, int) or resident_max <= 0:
-            raise HTTPException(
-                409,
-                "on-demand model loading is off (resident_max is 0); start the model first",
-            )
+            resident_max = get_config().get("resident_max", 0)
+            if (
+                isinstance(resident_max, bool)
+                or not isinstance(resident_max, int)
+                or resident_max <= 0
+            ):
+                raise HTTPException(
+                    409,
+                    "on-demand model loading is off (resident_max is 0); start the model first",
+                )
+    legacy_binding_to_persist = bool(binding_model) and not conversation_model
     from core import developer_log
 
     developer_log.capture_request(
@@ -516,9 +775,11 @@ async def api_start_agent_run(body: dict):
     attachment_payloads: dict[int, str | list[dict[str, Any]]] = {}
     known_calls: set[str] = set()
     answered_calls: set[str] = set()
+    last_raw_message: dict | None = None
     for item in raw_messages:
         if not isinstance(item, dict):
             raise HTTPException(400, "each message must be an object")
+        last_raw_message = item
         role = item.get("role")
         content = item.get("content")
         if role not in ("user", "assistant", "system", "tool"):
@@ -564,6 +825,38 @@ async def api_start_agent_run(body: dict):
             continue
         turns.append(agent_transcript.Turn(role=role, content=content))
 
+    explicit_user = _parse_user_message(body.get("user_message"))
+    if explicit_user is not None:
+        trailing_matches_user = (
+            isinstance(last_raw_message, dict)
+            and last_raw_message.get("role") == "user"
+            and isinstance(last_raw_message.get("content"), str)
+            and last_raw_message.get("content") == explicit_user["content"]
+            and _normalize_attachments_for_compare(last_raw_message.get("attachments"))
+            == _normalize_attachments_for_compare(explicit_user["attachments"])
+        )
+        if not trailing_matches_user:
+            if explicit_user["attachments"]:
+                attachment_payloads[len(turns)] = explicit_user["payload"]
+            turns.append(
+                agent_transcript.Turn(role="user", content=explicit_user["content"])
+            )
+        pending_user: dict[str, Any] | None = {
+            "content": explicit_user["content"],
+            "attachments": explicit_user["attachments"],
+        }
+    elif isinstance(last_raw_message, dict) and last_raw_message.get("role") == "user":
+        pending_user = {
+            "content": (
+                last_raw_message.get("content")
+                if isinstance(last_raw_message.get("content"), str)
+                else ""
+            ),
+            "attachments": last_raw_message.get("attachments"),
+        }
+    else:
+        pending_user = None
+
     policy_params = conversation.get("params")
     policy_params = policy_params if isinstance(policy_params, dict) else {}
 
@@ -596,12 +889,30 @@ async def api_start_agent_run(body: dict):
     if not context_body.get("skill_id") and policy_params.get("skill_id"):
         context_body["skill_id"] = policy_params["skill_id"]
 
-    thinking = body.get("thinking", policy_params.get("thinking", "auto"))
+    raw_thinking = body.get("thinking")
+    if raw_thinking is None:
+        raw_thinking = policy_params.get("thinking", "auto")
+    thinking = raw_thinking
     if thinking not in ("on", "off", "auto"):
         raise HTTPException(400, "thinking must be 'on', 'off' or 'auto'")
-    params = _agent_sampling_params(body.get("params"), thinking)
-    system_prompt = body.get("system_prompt")
-    system_prompt = system_prompt if isinstance(system_prompt, str) else ""
+    raw_params = body.get("params")
+    if raw_params is None or raw_params == {}:
+        # A narrow client that omits params must not silently drop the
+        # conversation's stored sampling settings (temperature, max_tokens, ...).
+        raw_params = policy_params
+    elif not isinstance(raw_params, dict):
+        raise HTTPException(400, "params must be an object")
+    params = _agent_sampling_params(raw_params, thinking)
+    raw_system_prompt = body.get("system_prompt")
+    if raw_system_prompt is None:
+        stored_system = policy_params.get("system")
+        system_prompt = stored_system if isinstance(stored_system, str) else ""
+    elif isinstance(raw_system_prompt, str):
+        # An explicit empty string is respected: it is how a caller clears the
+        # system prompt for one request.
+        system_prompt = raw_system_prompt
+    else:
+        raise HTTPException(400, "system_prompt must be a string")
 
     # **The project-mode injections run before the loop starts** (2026-12-06).
     #
@@ -651,11 +962,94 @@ async def api_start_agent_run(body: dict):
             raise HTTPException(400, "mcp_server_ids must be a list of non-empty strings")
         if len(mcp_server_ids) > 50:
             raise HTTPException(400, "mcp_server_ids must hold at most 50 entries")
-    include_tool_packs = body.get("include_tool_packs", False)
-    if include_tool_packs is None:
-        include_tool_packs = False
-    if not isinstance(include_tool_packs, bool):
+    body_include_packs = body.get("include_tool_packs", False)
+    if body_include_packs is None:
+        body_include_packs = False
+    if not isinstance(body_include_packs, bool):
         raise HTTPException(400, "include_tool_packs must be a boolean")
+
+    from core import chat_store
+
+    if legacy_binding_to_persist and binding_model:
+        # A legacy row with no model binding gets the validated binding written
+        # once, so a later blind request cannot swap the model under it. Re-read
+        # first: a concurrent switch in another tab wins instead of being undone.
+        try:
+            latest = await asyncio.to_thread(
+                chat_store.get_conversation_meta, conversation_id
+            )
+        except KeyError:
+            raise HTTPException(404, "conversation not found") from None
+        current_model = _clean_model_text(
+            latest.get("model") if isinstance(latest, dict) else ""
+        )
+        if current_model:
+            if not _same_model_path(current_model, binding_model):
+                raise HTTPException(
+                    409, "the conversation's model binding changed; try again"
+                )
+        else:
+            update: dict[str, Any] = {
+                "model": binding_model,
+                "model_key": binding_key or None,
+            }
+            resolved_id = getattr(instance, "id", None)
+            if isinstance(resolved_id, str) and resolved_id:
+                update["instance_id"] = resolved_id
+            try:
+                await asyncio.to_thread(
+                    chat_store.update_conversation, conversation_id, update
+                )
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from error
+            except KeyError:
+                raise HTTPException(404, "conversation not found") from None
+
+    # **Single-writer user message.** The browser no longer pre-appends the user
+    # row before starting a run (a failed start used to leave an orphan prompt
+    # that the next send duplicated). Persist it here, after every other
+    # validation has passed, and treat a matching tail row as already persisted
+    # (old clients / retries).
+    user_message_id: int | None = None
+    stored_user_row: dict[str, Any] | None = None
+    appended_user = False
+    if pending_user is not None:
+        existing_messages = conversation.get("messages")
+        existing_messages = (
+            existing_messages if isinstance(existing_messages, list) else []
+        )
+        tail = existing_messages[-1] if existing_messages else None
+        tail_id = tail.get("id") if isinstance(tail, dict) else None
+        if (
+            isinstance(tail_id, int)
+            and not isinstance(tail_id, bool)
+            and _same_persisted_user_message(
+                tail, pending_user["content"], pending_user["attachments"]
+            )
+        ):
+            user_message_id = tail_id
+            stored_user_row = tail
+        else:
+            try:
+                stored_user_row = await asyncio.to_thread(
+                    chat_store.append_message,
+                    conversation_id,
+                    "user",
+                    pending_user["content"],
+                    attachments=pending_user["attachments"],
+                )
+            except KeyError:
+                raise HTTPException(404, "conversation not found") from None
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from error
+            appended_user = True
+            raw_id = (
+                stored_user_row.get("id")
+                if isinstance(stored_user_row, dict)
+                else None
+            )
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                user_message_id = raw_id
 
     try:
         run = agent_registry.start_run(
@@ -672,7 +1066,8 @@ async def api_start_agent_run(body: dict):
             # Request-level binding fields are validated above for API
             # compatibility, but the run's authority is the stored policy.
             mcp_server_ids=policy["mcp_server_ids"],
-            include_tool_packs=policy["include_tool_packs"] or include_tool_packs,
+            include_tool_packs=policy["include_tool_packs"],
+            enabled_tool_packs=policy["enabled_tool_packs"],
             allowed_tools=policy["allowed_tools"],
             enabled_tools=policy["enabled_tools"],
             web_search_enabled=policy["web_search_enabled"],
@@ -681,13 +1076,57 @@ async def api_start_agent_run(body: dict):
             **_start_run_extra_kwargs({"sub_agent_allowed": bool(root)}),
         )
     except tool_permissions.UnknownLevel as error:
+        if appended_user and user_message_id is not None:
+            await _rollback_appended_user_message(
+                chat_store, conversation_id, user_message_id
+            )
         raise HTTPException(400, str(error)) from error
     except agent_registry.AgentBusyError as error:
+        if appended_user and user_message_id is not None:
+            await _rollback_appended_user_message(
+                chat_store, conversation_id, user_message_id
+            )
         raise HTTPException(429, str(error)) from error
     except agent_registry.AgentLoopError as error:
+        if appended_user and user_message_id is not None:
+            await _rollback_appended_user_message(
+                chat_store, conversation_id, user_message_id
+            )
         raise HTTPException(400, str(error)) from error
+    except Exception:
+        if appended_user and user_message_id is not None:
+            await _rollback_appended_user_message(
+                chat_store, conversation_id, user_message_id
+            )
+        raise
 
-    return {"run_id": run.state.id, "status": run.state.status}
+    if user_message_id is not None:
+        state = getattr(run, "state", None)
+        lock = getattr(state, "lock", None)
+        if state is not None and lock is not None and hasattr(state, "last_message_id"):
+            changed = False
+            with lock:
+                if getattr(state, "last_message_id", None) is None:
+                    state.last_message_id = user_message_id
+                    changed = True
+            if changed:
+                persist_record = getattr(state, "persist_run_record", None)
+                if callable(persist_record):
+                    try:
+                        persist_record()
+                    except Exception as error:  # noqa: BLE001 - record stays best effort
+                        LOGGER.warning(
+                            "could not persist initial run boundary for %s: %s",
+                            getattr(state, "id", ""),
+                            error,
+                        )
+
+    return {
+        "run_id": run.state.id,
+        "status": run.state.status,
+        "user_message_id": user_message_id,
+        "user_message": stored_user_row,
+    }
 
 
 @router.get("/api/agent/notifications")
@@ -855,23 +1294,68 @@ def _resume_transcript(record: dict) -> list:
     return turns
 
 
-def _running_instance_for_model(preferred_id: object, model_path: str):
+def _record_is_resumable(record: dict) -> bool:
+    """Whether `/resume` would accept this run's persisted transcript.
+
+    A failed run with an integer boundary is not necessarily resumable: the
+    transcript up to that boundary may have unanswered/truncated tool calls,
+    an unpaired tool result, an unknown role, or no messages at all. Reuse the
+    resume route's own validator so the `resumable` flag cannot promise a
+    button that `/resume` answers with 409. The successor check stays in the
+    routes because it needs another store query.
+    """
+    if not isinstance(record, dict) or record.get("status") != "failed":
+        return False
+    boundary = record.get("last_message_id")
+    if isinstance(boundary, bool) or not isinstance(boundary, int):
+        return False
+    try:
+        _resume_transcript(record)
+    except (HTTPException, KeyError):
+        return False
+    return True
+
+
+def _running_instance_for_model(
+    preferred_id: object, model_path: str, model_key: str = ""
+):
     from core import process_manager
 
     manager = process_manager.get_process_manager()
     preferred = str(preferred_id) if isinstance(preferred_id, str) and preferred_id else ""
-    if preferred:
-        instance = manager.get_instance(preferred)
-        if instance is not None and instance.status.value == "running":
-            if not model_path or _same_model_path(
-                model_path, getattr(instance, "model_path", "") or ""
+
+    def matches(instance: Any) -> bool:
+        # Embedding / rerank / [KB] / [TTS] instances are running llama-server
+        # processes but cannot answer chat completions.
+        if not getattr(instance, "is_serving_model", True):
+            return False
+        instance_path = getattr(instance, "model_path", "") or ""
+        path_matched = False
+        if model_path:
+            if not _same_model_path(model_path, instance_path):
+                return False
+            path_matched = bool(instance_path)
+        if model_key:
+            instance_key = _clean_model_text(getattr(instance, "model_key", None))
+            # A different non-empty key is a different manifest variant of the
+            # same file; resuming into it would answer with another model.
+            if instance_key and _model_keys_conflict(
+                model_key, instance_key, path_matched=path_matched
             ):
+                return False
+        return True
+
+    if preferred:
+        # A conversation / run may still name a generation that `restart`
+        # replaced. Resolve the chain to the current tail before matching.
+        chain = _resolve_instance_chain(manager, preferred)
+        instance = chain[-1] if chain else manager.get_instance(preferred)
+        if instance is not None and instance.status.value == "running":
+            if matches(instance):
                 return instance
     if model_path:
         for instance in manager.list_instances():
-            if instance.status.value == "running" and _same_model_path(
-                model_path, getattr(instance, "model_path", "") or ""
-            ):
+            if instance.status.value == "running" and matches(instance):
                 return instance
     return None
 
@@ -920,21 +1404,38 @@ async def api_resume_agent_run(run_id: str, body: dict | None = None):
         )
     except KeyError as error:
         raise HTTPException(409, "the run's conversation no longer exists") from error
-    except Exception:  # noqa: BLE001 - storage unavailable is a 503
-        raise HTTPException(503, "the conversation store is unavailable") from None
+    # sqlite3.Error propagates to the global handler (storage_busy/readonly + CORS).
+    # A failed run recorded before the folder was known (or by a client that
+    # omitted `root`) must resume into the conversation's authorized folder.
+    if not root and isinstance(conversation.get("tool_root"), str):
+        root = conversation["tool_root"].strip()
     turns = await asyncio.to_thread(_resume_transcript, record)
 
     conversation_model = _clean_model_text(conversation.get("model"))
     conversation_key = _clean_model_text(conversation.get("model_key"))
     old_model = _clean_model_text(config.get("model_binding"))
     old_key = _clean_model_text(config.get("model_key"))
-    model_path = conversation_model or old_model
-    model_key = conversation_key or old_key
+    # The conversation's current binding wins over the failed run's recorded
+    # configuration: the user may have switched models since it failed. Only a
+    # key belonging to the same model path may be inherited from the old run —
+    # carrying the previous model's key onto the new path would make the new run
+    # look like a different model than it is.
+    if conversation_model:
+        model_path = conversation_model
+        if conversation_key:
+            model_key = conversation_key
+        elif old_model and _same_model_path(old_model, conversation_model):
+            model_key = old_key
+        else:
+            model_key = ""
+    else:
+        model_path = old_model
+        model_key = old_key
     preferred_instance = (
         conversation.get("instance_id") or config.get("instance_id")
     )
     instance = await asyncio.to_thread(
-        _running_instance_for_model, preferred_instance, model_path
+        _running_instance_for_model, preferred_instance, model_path, model_key
     )
     if instance is None:
         if not model_path:
@@ -973,8 +1474,8 @@ async def api_resume_agent_run(run_id: str, body: dict | None = None):
             if isinstance(config.get("permission_level"), str)
             else None,
             mcp_server_ids=policy["mcp_server_ids"],
-            include_tool_packs=bool(config.get("include_tool_packs", False))
-            or policy["include_tool_packs"],
+            include_tool_packs=policy["include_tool_packs"],
+            enabled_tool_packs=policy["enabled_tool_packs"],
             allowed_tools=list(allowed) if isinstance(allowed, list) else None,
             enabled_tools=policy["enabled_tools"],
             web_search_enabled=policy["web_search_enabled"],
@@ -1018,7 +1519,13 @@ async def api_list_agent_runs(conversation_id: str | None = None, active_only: b
         runs = [run for run in runs if run.state.conversation_id == conversation_id]
     if active_only:
         runs = [run for run in runs if not run.finished()]
-        return {"runs": [run.state.summary() for run in runs]}
+        summaries = []
+        for run in runs:
+            summary = run.state.summary()
+            # A run in the active list is not terminal, so `/resume` refuses it.
+            summary["resumable"] = False
+            summaries.append(summary)
+        return {"runs": summaries}
 
     summaries = [run.state.summary() for run in runs]
     live_ids = {item["id"] for item in summaries}
@@ -1040,6 +1547,7 @@ async def api_list_agent_runs(conversation_id: str | None = None, active_only: b
                 "restarted_from": record["restarted_from"],
                 "model_binding": (record.get("config") or {}).get("model_binding"),
                 "model_key": (record.get("config") or {}).get("model_key"),
+                "last_message_id": record.get("last_message_id"),
                 "last_seq": 0,
                 "earliest_seq": 1,
                 "trimmed_before": 0,
@@ -1047,6 +1555,22 @@ async def api_list_agent_runs(conversation_id: str | None = None, active_only: b
                 "persisted": True,
             }
         )
+    for summary in summaries:
+        resumable = False
+        if summary.get("status") == "failed":
+            resumable = await asyncio.to_thread(
+                _record_is_resumable,
+                {
+                    "status": summary.get("status"),
+                    "conversation_id": summary.get("conversation_id"),
+                    "last_message_id": summary.get("last_message_id"),
+                },
+            )
+            if resumable and await asyncio.to_thread(
+                chat_store.agent_run_has_successor, str(summary["id"])
+            ):
+                resumable = False
+        summary["resumable"] = resumable
     summaries.sort(key=lambda item: float(item.get("started_at") or 0), reverse=True)
     return {"runs": summaries[:50]}
 
@@ -1058,10 +1582,32 @@ async def api_get_agent_run(run_id: str):
 
     run = agent_registry.get_run(run_id)
     if run is not None:
-        return run.state.as_snapshot()
+        snapshot = run.state.as_snapshot()
+        resumable = False
+        if snapshot.get("status") == "failed":
+            resumable = await asyncio.to_thread(
+                _record_is_resumable,
+                {
+                    "status": snapshot.get("status"),
+                    "conversation_id": snapshot.get("conversation_id"),
+                    "last_message_id": snapshot.get("last_message_id"),
+                },
+            )
+            if resumable and await asyncio.to_thread(
+                chat_store.agent_run_has_successor, run_id
+            ):
+                resumable = False
+        snapshot["resumable"] = resumable
+        return snapshot
     record = await asyncio.to_thread(chat_store.get_agent_run, run_id)
     if record is None:
         raise HTTPException(404, "agent run not found")
+    last_message_id = record.get("last_message_id")
+    resumable = await asyncio.to_thread(_record_is_resumable, record)
+    if resumable and await asyncio.to_thread(
+        chat_store.agent_run_has_successor, run_id
+    ):
+        resumable = False
     # The live event log died with the process. The durable identity, terminal
     # status and latest plan remain readable; there is no fake replay of events.
     return {
@@ -1076,7 +1622,8 @@ async def api_get_agent_run(run_id: str):
         "restarted_from": record["restarted_from"],
         "model_binding": (record.get("config") or {}).get("model_binding"),
         "model_key": (record.get("config") or {}).get("model_key"),
-        "last_message_id": record.get("last_message_id"),
+        "last_message_id": last_message_id,
+        "resumable": resumable,
         "last_seq": 0,
         "earliest_seq": 1,
         "trimmed_before": 0,
@@ -1184,8 +1731,7 @@ async def api_latest_agent_plan(conversation_id: str):
         await asyncio.to_thread(main.chat_store.get_conversation, conversation_id)
     except KeyError:
         raise HTTPException(404, "conversation not found") from None
-    except Exception:  # noqa: BLE001 - storage unavailable is a 503
-        raise HTTPException(503, "the conversation store is unavailable") from None
+    # sqlite3.Error propagates to the global handler (storage_busy/readonly + CORS).
     plan = await asyncio.to_thread(chat_store.latest_agent_plan, conversation_id)
     return {"plan": plan}
 
@@ -1325,8 +1871,10 @@ async def api_agent_tools():
     strictest level — a consumer asking "could this ever need consent?" gets the
     answer for the level where consent is most likely.
     """
+    from config import get_config
     from core import agent_declarations, agent_tools, tool_permissions
 
+    auto_approve_web = bool(get_config().get("web_tools_auto_approve", True))
     declarations = agent_declarations.tool_declarations()
     catalogue = []
     for entry in declarations:
@@ -1340,7 +1888,11 @@ async def api_agent_tools():
                 "parameters": entry["function"]["parameters"],
                 "risk": risk,
                 "requires_approval": tool_permissions.requires_approval(
-                    "request", tool=name, risk=risk, is_write=is_write
+                    "request",
+                    tool=name,
+                    risk=risk,
+                    is_write=is_write,
+                    auto_approve_web=auto_approve_web,
                 ),
             }
         )

@@ -791,10 +791,11 @@ describe('ChatPage lightweight state machine, approvals and isolation (Stage A)'
     await act(async () => {
       await threadProps().onSend([]);
     });
-    // While busy with a server run, queued user message is NOT persisted immediately.
+    // While busy with a server run, the queued user message is NOT persisted
+    // immediately: no second run-start request exists yet.
     expect(
-      mocks.chatsApi.appendMessage.mock.calls.some((c) => (c[1] as { content: string }).content === 'queued while busy'),
-    ).toBe(false);
+      mocks.apiPost.mock.calls.filter((c) => c[0] === '/api/agent/runs'),
+    ).toHaveLength(1);
 
     // Switch to a different conversation BEFORE the first server run finishes.
     await act(async () => {
@@ -808,25 +809,19 @@ describe('ChatPage lightweight state machine, approvals and isolation (Stage A)'
       firstHandlers!.onEnd?.('done');
     });
 
-    await waitFor(() => {
-      expect(
-        mocks.chatsApi.appendMessage.mock.calls.some(
-          (c) =>
-            c[0] === 'conv_light' &&
-            (c[1] as { role: string; content: string }).role === 'user' &&
-            (c[1] as { content: string }).content === 'queued while busy',
-        ),
-      ).toBe(true);
-    });
     await waitFor(() => expect(runSeq).toBe(2));
-    const secondStart = mocks.apiPost.mock.calls.filter((c) => c[0] === '/api/agent/runs')[1]?.[1] as {
+    const starts = mocks.apiPost.mock.calls.filter((c) => c[0] === '/api/agent/runs');
+    const secondStart = starts[1]?.[1] as {
       conversation_id: string;
+      user_message?: { content?: string };
     };
     expect(secondStart.conversation_id).toBe('conv_light');
+    // The queued turn is persisted as part of starting the run, in its OWN chat.
+    expect(secondStart.user_message?.content).toBe('queued while busy');
     // It was NEVER appended to conv_other.
     expect(
-      mocks.chatsApi.appendMessage.mock.calls.some(
-        (c) => c[0] === 'conv_other' && (c[1] as { content: string }).content === 'queued while busy',
+      starts.some(
+        (c) => (c[1] as { conversation_id?: string }).conversation_id === 'conv_other',
       ),
     ).toBe(false);
   });

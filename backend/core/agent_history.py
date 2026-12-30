@@ -25,9 +25,43 @@ from core.chat_store import MAX_STATS_BYTES
 MAX_CALL_ID_CHARS = 128
 MAX_TOOL_NAME_CHARS = 64
 
+#: Small numeric fields that describe the turn's speed/token use. They survive
+#: the tool-call budget fallback below: a long call list must not make the
+#: assistant row lose its native prefill/decode telemetry, and they cost only
+#: a few dozen bytes. llama-server's `timings` keys are flattened here by
+#: `chat_collect.merge_usage_timings`.
+_CARRY_KEYS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "cache_n",
+    "prompt_n",
+    "predicted_n",
+    "prompt_ms",
+    "predicted_ms",
+    "prompt_per_second",
+    "predicted_per_second",
+    "prompt_per_token_ms",
+    "predicted_per_token_ms",
+    "elapsed_ms",
+    "reasoning_ms",
+)
+
 
 def _json_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+
+def _carry_metrics(base: dict[str, Any]) -> dict[str, Any]:
+    """Numeric telemetry worth keeping even when tool calls need the budget."""
+    carried: dict[str, Any] = {}
+    for key in _CARRY_KEYS:
+        value = base.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value == value and value not in (float("inf"), float("-inf")):
+            carried[key] = value
+    return carried
 
 
 def normalize_tool_calls(value: Any, *, limit: int | None = None) -> list[dict[str, Any]]:
@@ -81,8 +115,14 @@ def assistant_turn_stats(
     usage: dict[str, Any] | None,
     tool_calls: Any,
 ) -> dict[str, Any] | None:
-    """Build the stats blob for one assistant row without exceeding its budget."""
+    """Build the stats blob for one assistant row without exceeding its budget.
+
+    Usage includes the flattened native timing fields (`predicted_per_second`,
+    `prompt_per_second`, ...). The tool-call fallbacks below keep a compact
+    numeric copy so a huge argument list never strips the speed telemetry.
+    """
     base = dict(usage) if isinstance(usage, dict) else {}
+    carried = _carry_metrics(base)
     calls = normalize_tool_calls(tool_calls)
     if not calls:
         return base or None
@@ -107,7 +147,7 @@ def assistant_turn_stats(
     # row (and with it the call/result pairing) over.
     for item in compact:
         item["function"]["arguments"] = "{}"
-    stats = {**base, "tool_calls": compact}
+    stats = {**carried, "tool_calls": compact}
     if _json_size(stats) <= MAX_STATS_BYTES:
         return stats
 
@@ -115,13 +155,13 @@ def assistant_turn_stats(
     # `chat_proxy._normalize_tool_calls_for_history` before the model sees it.
     for item in compact:
         item.pop("type", None)
-    stats = {**base, "tool_calls": compact}
+    stats = {**carried, "tool_calls": compact}
     if _json_size(stats) <= MAX_STATS_BYTES:
         return stats
 
-    # Usage is nice-to-have; tool pairing is not. Keep calls alone before ever
-    # considering dropping one.
-    stats = {"tool_calls": compact}
+    # Usage is nice-to-have; tool pairing is not. Keep the compact numeric
+    # telemetry plus calls before ever considering dropping a call.
+    stats = {**carried, "tool_calls": compact}
     if _json_size(stats) <= MAX_STATS_BYTES:
         return stats
 
@@ -130,8 +170,12 @@ def assistant_turn_stats(
     # than silently mistaking the remaining calls for the whole turn.
     kept: list[dict[str, Any]] = []
     for item in compact:
-        candidate = {"tool_calls": [*kept, item], "tool_calls_truncated": True}
+        candidate = {
+            **carried,
+            "tool_calls": [*kept, item],
+            "tool_calls_truncated": True,
+        }
         if _json_size(candidate) > MAX_STATS_BYTES:
             break
         kept.append(item)
-    return {"tool_calls": kept, "tool_calls_truncated": True}
+    return {**carried, "tool_calls": kept, "tool_calls_truncated": True}

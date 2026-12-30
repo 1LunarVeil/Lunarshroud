@@ -224,6 +224,63 @@
     background: transparent;
   }
 
+  /*
+   * Sidebar lists (Projects + Conversations).
+   *
+   * The global thumb is `--border-strong`, which is only ~1.5:1 on the dark panel
+   * and almost invisible there; the sidebar is the one place a scrollbar is the
+   * only affordance that more rows exist, so these scrollers use the interactive
+   * `--border-control` role instead (≥3:1 in light, dark and the high-contrast
+   * palettes, and `ButtonText` under forced-colors). `overscroll-behavior` keeps a
+   * wheel gesture inside one pane from jumping the chat list to the other.
+   */
+  .sidebar-scroll {
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-control) transparent;
+    /* Selected/focused rows scrolled into view must clear the sticky group
+       heading (h2 + padding is ~2rem tall) instead of landing underneath it. */
+    scroll-padding-top: 2.5rem;
+  }
+
+  /*
+   * Group headings inside the single sidebar list.
+   *
+   * "Projects" and "Conversations" are no longer fixed header bands above two
+   * separate scrollers: they are sticky rows inside the one `.sidebar-scroll`
+   * pane, so they travel with the rows they label. The opaque `--panel` fill
+   * (the same token the sidebar paints behind the list) keeps scrolled rows
+   * from showing through the label in light, dark and high-contrast palettes.
+   */
+  .sidebar-sticky {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background-color: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sidebar-scroll::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  .sidebar-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .sidebar-scroll::-webkit-scrollbar-thumb {
+    background: var(--border-control);
+    border: 2px solid transparent;
+    background-clip: content-box;
+    border-radius: var(--radius-pill);
+  }
+
+  .sidebar-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--text-tertiary);
+    background-clip: content-box;
+  }
+
   h1,
   h2,
   h3,
@@ -639,10 +696,31 @@
   }
 
   /* ---------- Trace (reasoning) ---------- */
+  /* Reasoning is a quiet quotation block, not a card. It sits directly on the
+     chat well with a thin inline-start rule and a smaller, muted face; the
+     `.markdown` child would otherwise re-impose assistant-prose size/colour
+     and turn the thinking back into a large, dark block. The colour roles are
+     tokens so light, dark, high-contrast and forced-colors all follow the
+     same rule (no surface background here, unlike tool runs). */
   .trace {
     color: var(--trace-ink);
-    font-size: var(--text-sm);
+    font-family: var(--font-chat);
+    font-size: calc(var(--text-xs) * var(--font-scale-chat, 1));
     line-height: var(--leading-relaxed);
+    border-inline-start: 2px solid var(--border);
+    padding-inline-start: var(--space-3);
+    background: transparent;
+  }
+
+  .trace .markdown {
+    color: inherit;
+    font-size: inherit;
+    line-height: inherit;
+  }
+
+  .trace .markdown :where(h1, h2, h3, h4) {
+    color: inherit;
+    font-size: inherit;
   }
 
   /* ---------- Live thinking shimmer (2026-12-09) ----------

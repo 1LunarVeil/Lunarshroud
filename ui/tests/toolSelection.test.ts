@@ -25,6 +25,15 @@ describe('builtinCheckedState', () => {
     expect([...state.checked]).toEqual(BUILTINS);
   });
 
+  it('an explicit null enabled_tools is the same "no restriction" state as absent', () => {
+    // The backend now maps absent/null to unrestricted (all gated builtins), so
+    // the pill's all-checked state must match that declaration.
+    const state = builtinCheckedState({ enabled_tools: null }, BUILTINS);
+    expect(state.allChecked).toBe(true);
+    expect([...state.checked]).toEqual(BUILTINS);
+    expect(enabledToolsParam({ enabled_tools: null })).toBeNull();
+  });
+
   it('an explicit list checks only its members and unchecks the master row', () => {
     const state = builtinCheckedState({ enabled_tools: ['grep_search'] }, BUILTINS);
     expect(state.allChecked).toBe(false);

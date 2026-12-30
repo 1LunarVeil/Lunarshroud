@@ -2,7 +2,246 @@
 
 Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) structure.
 
-## [2.3.1] - Unreleased
+## [2.3.1] - 2026-12-30
+
+### Fixed — real-device round: search reliability, risk-tiered consent, refresh prefix and path picker
+
+* **Web search returns general web results out of the box.** The default keyless
+  provider is now Bing's RSS endpoint (`bing`), with Wikipedia/DuckDuckGo/SearXNG/
+  Tavily/custom still selectable. The old shipped `wikipedia` default is migrated
+  once (marker 4) so existing configs stop returning empty results for news and
+  release queries; a later explicit choice of Wikipedia is kept. Zero-result
+  searches now include a next-step hint for the model, and the tool description
+  encourages multiple focused searches and `web_fetch` follow-ups. A real 2026-12-30
+  probe returned 5 results for each of five Chinese/English queries through the
+  normal executor.
+* **Risk-tiered tool consent.** Read-only `web_search` / `web_fetch` run silently
+  and are recorded as normal tool events by default (`web_tools_auto_approve`),
+  eliminating approval fatigue on multi-search questions. Writes, commands,
+  sub-agents and MCP keep the four-tier approval model and all path,
+  environment, shell and link-local guards; MCP `disabled_auto_approve_tools` is
+  unchanged. Turning the new Settings switch off restores per-call approval at every
+  tier and refuses session/conversation shortcuts. The tool catalogue, settings
+  copy, provider list and frontend mirror follow the same switch.
+* **Refresh keeps in-flight streamed text.** Run summaries and snapshots carry the
+  current unfinished assistant turn's `partial_content` / `partial_reasoning`; a
+  reloaded page seeds its buffers from them before resuming at `last_seq`, and the
+  final assistant message clears them so a persisted row is never duplicated.
+* **No browser `window.prompt` fallback for paths.** Outside Tauri the path picker
+  returns `null` and leaves the existing inline field editable; the stale fallback
+  and its docstring are gone. The browser `data-location` picker and the packaged
+  native dialog are unchanged.
+
+### Fixed — third-party audit round: context fit, gateway tools, defaults, lifecycle, backup and gates
+
+* **Over-window prompts are cut safely.** The fitter now protects the newest user
+  message and every atomic group after it (only older non-system turns are
+  dropped), counts `tool_calls[].function.arguments`/names/tool ids in token
+  measurement, truncates all oversized tool results in balanced passes (including
+  list-text content, preserving tool-call pairing), rejects non-positive budgets
+  with a readable error, and delays the 500-message / 200k-assistant/tool / 2M
+  total hard caps to the fit/open boundary so trimmable history is not rejected
+  before fitting. Deterministic upstream 4xx responses (including context
+  overflow) are passed through instead of rewritten as 502, and Agent retries no
+  longer retry them; `/tokenize` non-JSON and non-finite token limits become
+  readable errors; explicit `max_tokens` above 80% of the window is clamped while
+  in-window values are untouched.
+* **Local gateway tool protocols.** `/v1/responses` now converts flat function
+  tools, `function_call`/`function_call_output` history and emits tool-call items
+  (non-stream and streamed arguments events); `/v1/messages` forwards
+  `tool_use`/`tool_result` and streams `tool_use` blocks with `input_json_delta`
+  and the matching stop reason. Fit errors return 400 before the upstream call;
+  every held residency lease is released on error/cancel/stream close; token
+  counting and embeddings send the instance API key; running-instance lookup
+  matches paths case/slash-insensitively. A real tokenizer transport failure
+  during the gateway pre-check is best-effort again without swallowing real fit
+  400s or unrelated 502s.
+* **Defaults, presets and conversation writes.** A missing/`null` `enabled_tools`
+  now declares every currently available built-in (20 with an authorized folder,
+  the 8 rootless tools without one); explicit `[]` stays "no tools". Presets and
+  conversation params share one validation table and a 256 KiB JSON budget
+  covering the 20,000-character system limit, so a long prompt preset can
+  actually be applied and set as default; `max_tokens` is an integer 1..1,048,576
+  (the legacy `-1` is rejected), `seed` is -1..2^53-1, description ≤ 2,000;
+  preset defaults `{}` and `params:null` are no-ops and `set_default` writes
+  once. Composer pills merge against the latest conversation params (a newly
+  inherited preset is no longer washed back to factory defaults), concurrent
+  new-chat creation is deduplicated, inspector drafts survive same-chat updates,
+  seed is editable/clearable, and import/export share editor limits. The backend
+  is the single writer of the user message (`user_message` on agent run start,
+  rolled back if start fails); failed runs only offer Resume when a durable
+  transcript boundary exists, otherwise Retry; agent reconnect budget resets
+  after real events; sidebar invalidation covers search keys and removes a
+  deleted active chat; the backup page shows failed restores and can retry.
+* **Instance lifecycle and permissions.** Restarted instances expose
+  `replaced_by`/`chain_root`; run/resume, task runner and frontend follow the
+  chain tail. `effective_ctx_size`/`context_size` report the final argv window.
+  Health probes require a live child, JSON `status:"ok"` and the port owner;
+  orphan launcher children are recorded in `instance-registry.json` and only
+  terminated after PID/create-time/cmdline/model/port all match (unverified
+  entries fail closed, stay visible and block duplicate starts until resolved).
+  On-demand preflight now respects fit and models `--no-kv-offload`,
+  `--cpu-moe`/`--n-cpu-moe` and `mmproj_offload`; hot-model hits and running
+  instances do not wait behind an unrelated slow load; readiness honours
+  `startup_timeout`. Scheduled tasks retain their model identity and hold a
+  residency lease while running; extra-args overrides produce truthful final
+  warnings/previews; `--api-key-file` is supported without leaking the key.
+  Delegated-risk classification now asks before destructive git commands
+  (`-c` config injection, `grep -O`, reset/clean/push --force), package-manager
+  install/version/exec commands and non-loopback curl/wget uploads or file
+  reads via `-w @file`; full-tier `move_path` matches `write_file`; tool-pack
+  execution requires the stored pack policy; SQLite errors keep their code and
+  CORS headers; instance logs survive removal/pruning until retention cleanup.
+* **Backup, migration and Rust shell.** Restore failure rolls back every
+  replaced/deleted domain from a pre-restore byte snapshot (including old
+  `model-defaults` files and new leftovers); `rolled_back` is true only after
+  verification, failures stay readable through `GET /api/backups`
+  (`last_restore`) and the backup page. Backups now include
+  `chat-presets.json`, `mcp_servers.json`, `tools-state.json`,
+  `runtime-preferences.json` and `tools/`; data-directory migration copies the
+  same new state. The in-app Save dialog asks before overwriting an existing
+  file (including export-folder fallback), budgets names by UTF-16 units, reads
+  `data-location.txt` from both `<install>` and `<install>/backend`, restricts
+  in-window navigation to the app port (and the debug dev server) and refuses
+  `.pif`/`.application`/`.appref-ms` in `open_path`.
+* **Packaging and docs gates.** `backend.spec` and the Vite build stamp content
+  digests next to their artifacts; the packager accepts comment-only timestamp
+  changes and requires the launcher to embed every asset in the current
+  `ui/dist`; tests compare the built runtime, deployed pair and portable zip
+  bytes. Simply-mtime staleness is only a fallback for unstamped artifacts.
+  README/GETTING_STARTED/SECURITY_MODEL/AGENT_WORKBENCH/OFFLINE and
+  ARCHITECTURE were corrected for the actual backup/migration lists, tool
+  defaults, inspector, persistence of plans and Save As behaviour.
+* Known remaining P3 limits: reloading a page while a run is streaming can miss
+  the already-emitted prefix until the run finishes (attachment uses the last
+  sequence cursor without a partial buffer); the non-Tauri browser fallback for
+  picking a path still uses `window.prompt`; `/v1/responses` non-function
+  built-in tools (web_search/file_search) are still rejected rather than
+  translated.
+
+### Fixed — in-app Save As, persistent chat defaults/presets and a config-only inspector
+
+* Saving files no longer relies on the Windows Save dialog's own permission
+  pre-flight, which rejected the user profile folder and Desktop in the packaged app even
+  though the account could write there. Conversation/JSON/Markdown exports, log
+  bundles, backups, API logs, CSV and preset exports now use an in-app Save As
+  dialog (filename + folder, remembered between saves) and a new Rust
+  `write_user_file` command that writes directly. A failed chosen folder falls
+  back to the app's writable `exports/` directory and tells the user both the
+  actual path and the original error, with an "open folder" action. The old
+  system-dialog commands were removed.
+* Chat settings now persist across new conversations: the backend stores
+  LM Studio-style presets and global chat defaults in `DATA_DIR/chat-presets.json`
+  (`/api/chat-presets`), with system prompt plus temperature, top_p, top_k,
+  min_p, repeat_penalty, max_tokens and thinking mode. Defaults are temperature
+  0.8 / top_p 0.95 / top_k 40 / min_p 0.05 / repeat_penalty 1.1 / **max_tokens
+  8192** (was 2048) / thinking auto; a new conversation without explicit params
+  inherits the default preset or the saved global defaults, while existing
+  conversations keep their stored values. Presets can be created, edited,
+  duplicated, deleted, imported/exported and set as default; the sidebar offers
+  one-click apply to the current or a new chat, and the inspector can save its
+  draft as the new-chat default.
+* The right inspector is now a single configuration panel. The "Integrations"
+  tab and its tool-root / skill / web-search controls are gone; tool choice
+  stays in the composer pills, and the memory switch remains as a capability
+  checkbox. The sampling section gained min_p and shows all values with
+  validation; min_p is accepted by the chat param allow-list and reaches the
+  model request.
+* Saving a session, default and preset changes were verified in a real browser
+  against a real backend, and the packaged app's Save As is verified with the
+  in-app dialog to the user profile folder, Desktop and `D:\` targets.
+
+### Fixed — explicit GPU offload with VRAM-aware context, model switching and sidebar layout
+
+* An explicit GPU layer setting is no longer swallowed by `--fit`: `99`, `all`,
+  `auto` and concrete numbers are written to `-ngl` again (only `-1`/empty means
+  "let the engine decide"). With `fit=on` and an explicit all-layers request the
+  launcher now sizes the real `-c` from the actual free GPU memory: Ling keeps
+  131072, MiMo's 131076 becomes 62976, Bonsai's 32768 becomes 16896 — all layers
+  stay on the GPU with ~1.2 GiB free and the model keeps running. Saved params
+  are untouched; the effective command and a clear "GPU fit" warning appear in
+  the parameter preview, instance warnings and the launch log. If even
+  `fit_ctx` cannot hold every layer, `-ngl` is dropped back to the engine's
+  automatic layer fit with a readable warning instead of silently running slow.
+* The VRAM estimator was corrected against llama.cpp's own buffers:
+  `attention.head_count_kv` per-layer arrays now drive the KV layer count
+  (Ling 3.0: 6 of 24 layers hold KV), MLA counts one K-only latent, offloaded
+  MoE weights count the whole file minus the CPU-mapped token embedding, and
+  `mmproj` only counts when `mmproj_offload` is on. The estimate now matches
+  measured usage (Ling 5.7 vs 5.76 GiB; MoE/GPU and Bonsai projector no longer
+  misreported) and the driver's real `memory.free` is used for headroom.
+* A conversation can now switch models: a model bar above the transcript (and
+  the inspector) lists running chat instances and models loadable on demand,
+  PATCHes the conversation binding immediately, and updates the page so the next
+  message uses the new model. The stored conversation binding is authoritative
+  for agent runs (an explicit `model` is only a fallback for unbound legacy
+  chats; a named instance must match the binding), resume uses the current
+  binding, and switching never stops the old instance. This fixes conversations
+  that stayed pinned to the model they were created with.
+* The left sidebar was reorganised after native agent clients: one scroll
+  region with sticky section headers, a fixed search/new/import toolbar, project
+  rows with a muted single-line working folder, hover-only `+`/`…` actions
+  (rename/folder/delete moved into the menu) and the same conversation row
+  style inside and outside projects.
+
+### Fixed — load-time VRAM fit, agent context budget, native save, CoT/speed and project workspace
+
+* With `fit=on`, an "all layers" sentinel for `n_gpu_layers` (`99`/`all`/`auto`/`-1`,
+  including old saved per-model defaults) is no longer emitted as an explicit
+  `-ngl`. An explicit `-ngl 99` made llama.cpp skip its memory fitter
+  (`n_gpu_layers already set by user to 99, abort`), so on an 8 GB GPU the
+  Ternary-Bonsai PTQ1_0 model loaded with a 32768-token q8_0 KV cache and then
+  died with `CUDA error: out of memory` on the first web-search turn. Concrete
+  layer counts and `fit=off` are still respected.
+* Agent turns budget the prompt against the instance's live `/props` context
+  window (falling back to the launch parameter only when it is unavailable),
+  include tool declarations in that budget, truncate old tool results instead of
+  sending an oversized payload, and fail with a readable message instead of
+  "sending as-is". When the model process has exited, the run fails fast with the
+  real reason (e.g. lower `ctx_size`/GPU layers after an OOM) instead of retrying
+  "model temporarily unavailable".
+* Conversation exports, log bundles, data/appearance backups and other downloads
+  now open the native Save dialog and let the Rust shell write the file, instead
+  of WebView2's blob download (which was rejected with "you don't have permission
+  to save in this location" in the packaged app). Browser/dev mode keeps its
+  existing download fallback; cancelling no longer shows a success toast.
+* Chain-of-thought is rendered as a quiet, collapsed-by-default trace: one muted
+  header line with elapsed time and a thin left-ruled, smaller-font body when
+  expanded, in light, dark and high-contrast themes — no opaque white card.
+  Assistant turns now persist llama-server's native `timings` (prefill and decode
+  tokens per second, token counts) and show them in the message stats line.
+* The sidebar's conversation and project panes scroll correctly, including with
+  many conversations/projects. Project conversations are nested under an
+  expandable project row (with the working folder shown); the plain "Conversations"
+  list keeps only ungrouped chats. A project-scoped New Chat stays in that project,
+  the chat header shows the active project/workspace (plain chats say so too), and
+  agent runs/resumes fall back to the conversation's stored `tool_root` when the
+  request sends none.
+
+### Fixed — real model loading, chat home readiness and network tools
+
+* A launch now waits for the backend to report the instance `running`
+  (`llama-server` answered `/health`) before showing the success toast, handing the
+  instance over or leaving the editor. A failed, stopped or timed-out load stays in
+  the editor with the backend's error message and diagnosis; the model library and
+  the parameter editor share the same wait.
+* The chat home polls instances that are still `starting` until they settle (and
+  refetches on focus), shows a "loading model" banner instead of the no-instance
+  empty state, and enables the composer as soon as the instance is ready — no click
+  on a feature pill is needed to refresh the page.
+* Per-model remembered settings now also store the `runtime_id` that last launched
+  the model. The parameter editor, the model library's "launch now" and on-demand
+  (residency) loads all prefer that runtime, so a model that only loads on a fork
+  build (e.g. ternary-quantised weights rejected by the main build) keeps working
+  from every entry point.
+* The chat home shows the RAG embedding / rerank / OCR services that retrieval
+  auto-started, with a one-click unload that respects active leases, so their VRAM
+  can be released without opening the knowledge page.
+* The unified agent loop now dispatches `web_search` and `web_fetch` through a
+  shared executor (previously every call failed with `unknown tool`), accepts
+  DuckDuckGo's HTTP 202 Instant Answer response, wraps provider transport errors
+  into readable messages, and decodes fetched pages from the response/meta charset
+  with a GB18030 fallback instead of forcing UTF-8.
 
 ### Removed — all voice features withdrawn from 2.3.1 before release
 

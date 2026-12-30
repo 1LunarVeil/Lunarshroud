@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   clearRunApprovalItems,
   dispatchRunEvent,
+  findRetryableRun,
   findResumableRun,
   removeRunApprovals,
   reconcileSettledRunMessages,
@@ -580,7 +581,17 @@ describe('findResumableRun (P4 Phase 3)', () => {
     status: 'running' | 'done' | 'failed' | 'cancelled',
     started_at: number,
     restarted_from: string | null = null,
-  ) => ({ ...base, id, status, started_at, restarted_from });
+    overrides: Record<string, unknown> = {},
+  ) => ({
+    ...base,
+    id,
+    status,
+    started_at,
+    restarted_from,
+    last_message_id: 42,
+    resumable: status === 'failed',
+    ...overrides,
+  });
 
   it('returns the newest failed run when it has no successor', () => {
     const runs = [summary('run_old', 'failed', 10), summary('run_new', 'failed', 20)];
@@ -608,6 +619,53 @@ describe('findResumableRun (P4 Phase 3)', () => {
         findResumableRun([summary('run_old', 'failed', 10), summary('run_latest', status, 20)]),
       ).toBeNull();
     }
+  });
+
+  it('does not offer Resume for a failed run without a durable transcript', () => {
+    // Audit D-02: last_message_id null made every first-turn failure answer 409.
+    const failed = summary('run_new', 'failed', 20, null, {
+      last_message_id: null,
+      resumable: false,
+    });
+    expect(findResumableRun([failed])).toBeNull();
+    expect(findRetryableRun([failed])?.id).toBe('run_new');
+    // A failed run whose transcript exists is resumable, not retry-only.
+    const resumable = summary('run_ok', 'failed', 20, null, { last_message_id: 7 });
+    expect(findResumableRun([resumable])?.id).toBe('run_ok');
+    expect(findRetryableRun([resumable])).toBeNull();
+    // A successor still retires both offers.
+    expect(
+      findRetryableRun([
+        failed,
+        summary('run_next', 'running', 30, 'run_new'),
+      ]),
+    ).toBeNull();
+  });
+
+  it('falls back to last_message_id when the backend does not send resumable', () => {
+    const withoutBoundary = summary('run_new', 'failed', 20, null, {
+      last_message_id: null,
+      resumable: undefined,
+    });
+    const withBoundary = summary('run_old', 'failed', 10, null, {
+      last_message_id: 3,
+      resumable: undefined,
+    });
+    expect(findResumableRun([withoutBoundary, withBoundary])).toBeNull();
+    expect(findResumableRun([withBoundary])?.id).toBe('run_old');
+  });
+
+  it('trusts resumable=false even when last_message_id is a number (invalid boundary)', () => {
+    // The backend now computes `resumable` with the same transcript validation
+    // as `/resume`: an unanswered/truncated tool call or an empty boundary makes
+    // it false while the last message id stays set. The UI must offer Retry
+    // (a fresh run) instead of a Resume button that would answer 409.
+    const invalidBoundary = summary('run_bad_boundary', 'failed', 20, null, {
+      last_message_id: 42,
+      resumable: false,
+    });
+    expect(findResumableRun([invalidBoundary])).toBeNull();
+    expect(findRetryableRun([invalidBoundary])?.id).toBe('run_bad_boundary');
   });
 });
 

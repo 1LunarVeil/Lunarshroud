@@ -31,6 +31,7 @@ from core.model_manifest import manifest_summary
 from core.param_builder import (
     effective_host_and_key,
     find_forbidden_extra_args,
+    fit_auto_layers,
     split_cli_snippet,
     suppressed_params,
 )
@@ -405,9 +406,14 @@ def _vram_checks(
     if info is None or info.get("is_mmproj"):
         return
     try:
+        from core.gpu_fit import param_bool
         from core.gpu_monitor import get_monitor
         from core.vram_estimate import estimate_for_model, fit_verdict
 
+        try:
+            n_cpu_moe = max(0, int(params.get("n_cpu_moe") or 0))
+        except (TypeError, ValueError):
+            n_cpu_moe = 0
         estimate = estimate_for_model(
             info["path"],
             ctx_size=_as_int(params.get("ctx_size"), 8192),
@@ -416,10 +422,28 @@ def _vram_checks(
             cache_type_v=params.get("cache_type_v", "f16"),
             parallel=_as_int(params.get("parallel"), 1),
             mmproj_path=params.get("mmproj") or None,
+            mmproj_offload=param_bool(params.get("mmproj_offload", True), True),
+            kv_offload=param_bool(params.get("kv_offload", True), True),
+            cpu_moe=param_bool(params.get("cpu_moe", False), False),
+            n_cpu_moe=n_cpu_moe,
         )
         devices = get_monitor().snapshot_cached(max_age=10.0).gpus
         verdict = fit_verdict(estimate.get("gpu_gib"), devices)
     except Exception:  # noqa: BLE001 - 显存检查是附加信息，失败不能挡住诊断
+        return
+    if fit_auto_layers(params) and verdict.get("level") in {"over", "tight"}:
+        # 估算按"全部层上 GPU"算；fit=on 且层数是自动/哨兵时引擎会自行降层。
+        # 这时仍报 warning 会在 strict 下拦掉一个本来能跑的配置，降为 info
+        # 说明估算的前提即可。
+        checks.append(
+            _check(
+                "vram_fit_auto",
+                "info",
+                f"estimated VRAM {estimate.get('gpu_gib')} GiB assumes all layers on GPU "
+                f"({estimate.get('gpu_ratio', 1.0):.0%}); --fit is on and will lower GPU layers "
+                f"automatically to leave headroom on {verdict.get('gpu_total_gib')} GiB",
+            )
+        )
         return
     if verdict.get("level") == "over":
         checks.append(

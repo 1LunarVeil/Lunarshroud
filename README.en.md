@@ -6,9 +6,11 @@ LunarShroud is an **all-in-one AI workbench and local model launcher for
 Windows** (AI 全能工作台兼本地模型启动器), with full agent and AI chatbot
 capabilities: bring your own llama.cpp build and GGUF models. No account, no
 telemetry, and data and inference stay on the machine by default; web search
-ships on and every outbound call is approved individually. Built with Tauri, FastAPI and
+ships on with keyless Bing web search, read-only retrieval runs silently and is
+recorded (per-call approval is a Settings switch). Built with Tauri, FastAPI and
 React 19 + TypeScript. It ships a native streaming Chat with agent tools in the
-conversation (built-in tools, MCP servers and local tool packs; per-call approval),
+conversation (built-in tools, MCP servers and local tool packs; writes and commands
+ask per call while read-only web retrieval runs silently by default),
 a composer that doubles as the per-conversation capability control surface
 (four pills: permission / tools / web search / knowledge base), parameter editing
 (including "remember settings for this model"), multi-instance management, live logs, resource monitoring, launch
@@ -23,7 +25,7 @@ llama.cpp-native speech synthesis/cloning, reply read-aloud and realtime voice w
 started during `2.3.1` development was withdrawn before release (local VRAM pressure
 and deployment/maintenance cost). No speech config keys or hidden endpoints remain.
 
-> Current version: `2.3.1` (`2.2.1` shipped as tag `v2.2.1` on 2026-12-10, superseding `2.1.1`). No installer is provided (the NSIS channel was removed); the artifact is **not code-signed**, so verify the SHA-256 from the release page before running it. See [docs/RELEASE.md](docs/RELEASE.md).
+> Current version: `2.3.1` (tag `v2.3.1`, released 2026-12-30, superseding `2.2.1`). No installer is provided (the NSIS channel was removed); the artifact is **not code-signed**, so verify the SHA-256 from the release page before running it. See [docs/RELEASE.md](docs/RELEASE.md).
 >
 > Positioning: `2.3.1` means **feature-complete and usable daily**, not an
 > unqualified "production-grade stable". The **8-hour soak and the
@@ -52,7 +54,8 @@ and deployment/maintenance cost). No speech config keys or hidden endpoints rema
   estimation, companion-file detection, and an optional `model.yaml` /
   `manifest.json` editor.
 - **Per-model remembered settings:** each model's launch parameters come back next
-  time. (The preset feature was removed on 2026-11-29; launch history remains.)
+  time. (The launch-preset feature was removed on 2026-11-29; chat presets are
+  described below, and launch history remains.)
 - **Native Chat:** local conversations (`chats.db`), SSE streaming,
   stop/regenerate, message editing and branching, context usage, local text
   attachments, conversation search, Markdown export; the WebUI
@@ -77,15 +80,19 @@ and deployment/maintenance cost). No speech config keys or hidden endpoints rema
   CPU/memory/VRAM and data-directory size, **llama.cpp integration package
   detection with gap reporting and binding**, plus llama-server runtime
   registration, probing and device enumeration.
-- **Chat inspector** on the right: instance, knowledge base, system prompt,
-  thinking mode, sampling, tool folder (also authorizable from the composer's tools
-  icon), plus per-conversation web search and memory toggles.
+- **Chat inspector** on the right: presets (system prompt + parameters, saveable
+  as a preset or as the new-conversation default), model and instance, knowledge
+  base, system prompt, thinking mode, sampling (including `min_p` and maximum
+  output tokens), plus the per-conversation memory toggle. The tool folder, tool
+  selection and web-search switch live only in the composer pills; presets are
+  in the sidebar's fixed "Presets" selector and manager.
 - **Per-message statistics:** tokens · tok/s · elapsed under every reply.
-- **Web search, usable out of the box.** A built-in provider catalogue: Wikipedia
-  by default (no key, no endpoint — it searches on a fresh install), plus
-  DuckDuckGo, your own SearXNG, Tavily (API key) and any compatible JSON endpoint.
-  The in-app switch is yours; every call is approved individually and the card
-  shows the query. Remote providers honour the system proxy (a browser that works
+- **Web search, usable out of the box.** A built-in provider catalogue: Bing web
+  search by default (no key, no endpoint — it searches on a fresh install), plus
+  Wikipedia, DuckDuckGo, your own SearXNG, Tavily (API key) and any compatible JSON
+  endpoint. The in-app switch is yours; read-only search and fetch run silently
+  and are recorded in the conversation by default, with a Settings switch to
+  require per-call approval. Remote providers honour the system proxy (a browser that works
   means search works), while a user-supplied loopback endpoint bypasses it.
   `web_fetch` reads one URL's text under the same gate and refuses link-local /
   cloud-metadata addresses.
@@ -95,7 +102,11 @@ and deployment/maintenance cost). No speech config keys or hidden endpoints rema
   inside the authorized folder and is available by default. MCP servers
   (stdio / SSE / streamableHttp) and the local tool
   directory (`DATA_DIR/tools`) are off by default and configured
-  entirely by you; MCP calls always grade as highest-risk and ask every time.
+  entirely by you; MCP calls always grade as highest-risk. `request` and
+  `delegate` ask every time while `auto`/`full` rely on the tier's approval
+  policy, except tools listed in `disabled_auto_approve_tools`, which still ask
+  in every tier. Web search and page fetch run silently by default (read-only,
+  recorded); turn off "Skip per-call approval for web retrieval" to ask every time.
   See [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md).
 - **Recoverable Agent runs and a read-only sub-agent.** A failed run can continue
   from its saved transcript and tool history with a fresh budget while the old
@@ -109,19 +120,35 @@ and deployment/maintenance cost). No speech config keys or hidden endpoints rema
   is never pruned automatically. See
   [docs/AGENT_WORKBENCH.md](docs/AGENT_WORKBENCH.md).
 - **The composer is the control surface.** Four pills above the chat input
-  (permission / tools / web search / knowledge base) manage what
-  this conversation may reach — the same conversation record the inspector
-  writes. The web-search pill is always shown; when unavailable it renders
+  (permission / tools / web search / knowledge base) control what this
+  conversation may reach. Tools, web search and knowledge base are
+  per-conversation parameters stored on the conversation record; the permission
+  pill edits the global default tier (applies to new runs, while a run in
+  progress keeps the tier it started with). The web-search pill is always shown; when unavailable it renders
   `aria-disabled` with the backend's reason and opens the settings on click.
   The tools pill also owns the authorized-folder picker, next to the
   filesystem tools it unlocks. A live status strip reports in-flight tool calls,
   and approval cards offer "always allow this tool for this session" (static
   built-ins only).
-- **Local backup / restore** for config, per-model defaults, history and chats
-  (attachments included): SHA-256 manifest, restore applied on next startup.
+- **Local backup / restore** for config, chat presets and defaults, MCP server
+  config, tool packs and their enable state, per-model defaults, history and
+  chats (attachments included) and the knowledge-base index; SHA-256 manifest,
+  restore applied on next startup, and a failed restore rolls back changed
+  files to the pre-restore state while keeping diagnostics; the settings page
+  shows the last failure and offers a retry.
+- **Packaged exports use the in-app Save as dialog** (an empty folder means
+  `exports` under the data directory; the last folder is remembered; if the
+  chosen folder refuses the write, the file falls back to the export folder and
+  the actual path and reason are shown; an existing file is overwritten only
+  after a second confirmation).
 - **Relocatable data directory:** a portable package keeps data beside the
-  extracted folder, and the move tool copies to another drive (the old folder is
-  kept; deleting the pointer rolls back).
+  extracted folder, and the move tool copies the databases, config, chat
+  presets, MCP config, tool packs and their enable state, model defaults and
+  runtime/integration-package records to another drive (`logs/`, `backups/`,
+  `exports/` and `agent-cache/` are not copied; see
+  [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md); the old folder is kept;
+  deleting the pointer rolls back). After the restart, the port, close-to-tray
+  setting and export folder follow the new data directory.
 - **Tray icon**, optional close-to-tray, explicit quit, and a Ctrl+K command
   palette.
 
@@ -373,7 +400,8 @@ The code makes no cloud inference calls at runtime: no account, no telemetry, no
 automatic upload, and by default it talks only to the loopback backend and
 `llama-server`. Web search (on by default and usable out of the box), `web_fetch`,
 the MCP servers you configure, and the opt-in model downloader
-are the only outbound channels; search and fetch are approved per call.
+are the only outbound channels; read-only search and fetch run silently and are
+recorded by default, with per-call approval available in Settings.
 
 ### Frontend aesthetics
 

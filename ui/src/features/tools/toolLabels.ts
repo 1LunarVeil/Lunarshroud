@@ -246,15 +246,15 @@ export const TOOL_LABELS: Readonly<Record<string, ToolLabelMeta>> = {
   web_search: {
     nameZh: '联网搜索',
     nameEn: 'Web search',
-    descZh: '通过已配置的搜索引擎查找实时网页结果（逐次批准）。',
-    descEn: 'Search the web for live results using the configured provider (approved each time).',
+    descZh: '通过所选服务商查找实时网页结果（默认静默执行并留痕）。',
+    descEn: 'Search the web for live results using the selected provider (runs silently and is recorded by default).',
     group: 'web',
   },
   web_fetch: {
     nameZh: '读取网页',
     nameEn: 'Fetch web page',
-    descZh: '抓取指定 URL 并提取网页正文文本（逐次批准）。',
-    descEn: 'Fetch a URL and extract its main text content (approved each time).',
+    descZh: '抓取指定 URL 并提取网页正文文本（默认静默执行并留痕）。',
+    descEn: 'Fetch a URL and extract its main text content (runs silently and is recorded by default).',
     group: 'web',
   },
 };

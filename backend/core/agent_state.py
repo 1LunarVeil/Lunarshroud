@@ -84,6 +84,11 @@ TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
 # disconnected for a very long time.
 MAX_RUN_EVENTS = 400
 
+#: Upper bound for the in-flight assistant text exposed in a re-attach snapshot.
+#: The final persisted assistant row is capped at `chat_store.MAX_CONTENT_CHARS`;
+#: this only needs to bridge a page refresh until that row arrives.
+MAX_PARTIAL_CHARS = 200_000
+
 #: Control events a reconnecting client must never lose while the run is alive.
 #: They are pinned against eviction until a terminal status is recorded.
 PINNED_RUNNING_EVENTS = frozenset({
@@ -132,13 +137,16 @@ class RunState:
     #: direction, but raising it mid-run and re-gating is only ever a request for
     #: more consent — that is what this field makes possible.
     permission_level: str = "request"
-    #: MCP servers bound to this run (registry ids), and whether tool-directory
-    #: packs are merged into the declaration table. Stored on the run for the same
-    #: reason `permission_level` is: a run keeps the tool set it started with, and
-    #: a settings change mid-run cannot inject a server the user never saw at
-    #: start. Absent/empty means exactly the pre-MCP behaviour (builtins only).
+    #: MCP servers bound to this run (registry ids), whether tool-directory packs
+    #: are merged into the declaration table, and the pack ids/wire names allowed
+    #: for this run (`None` = all enabled packs when `include_tool_packs` is on;
+    #: [] = none). Stored on the run for the same reason `permission_level` is: a
+    #: run keeps the tool set it started with, and a settings change mid-run
+    #: cannot inject a server/pack the user never saw at start. Absent/empty means
+    #: exactly the pre-MCP behaviour (builtins only).
     mcp_server_ids: list[str] = field(default_factory=list)
     include_tool_packs: bool = False
+    enabled_tool_packs: list[str] | None = None
     #: Server-resolved tool policy for this run. `allowed_tools` is the active
     #: skill's allow-list (`None` = unrestricted, `[]` = no tools); `enabled_tools`
     #: is the conversation's selection with the same two-state meaning.
@@ -208,6 +216,14 @@ class RunState:
     cancel: CancelFlag = field(default_factory=CancelFlag)
     events: list[RunEvent] = field(default_factory=list)
     seq: int = 0
+    #: Text streamed in the **current, unfinished** assistant turn. A page that
+    #: reconnects with `after=last_seq` has missed the earlier `assistant_delta`
+    #: frames; without these fields the prefix stays invisible until the final
+    #: `assistant_message` arrives (audit D9-4). Cleared when the turn's message is
+    #: published and when a new turn starts, so a snapshot never duplicates a row
+    #: the reloaded transcript already has.
+    partial_content: str = ""
+    partial_reasoning: str = ""
     #: Highest sequence number evicted from the retained window. A cursor behind
     #: this watermark missed at least one event; the SSE route sends an explicit
     #: `gap` frame instead of silently returning a suffix.
@@ -249,6 +265,23 @@ class RunState:
         the wrong window.
         """
         with self.lock:
+            if event_type == "turn_started":
+                self.partial_content = ""
+                self.partial_reasoning = ""
+            elif event_type == "assistant_delta":
+                kind = str(data.get("kind") or "")
+                text = str(data.get("text") or "")
+                if kind == "reasoning":
+                    self.partial_reasoning = (self.partial_reasoning + text)[
+                        :MAX_PARTIAL_CHARS
+                    ]
+                elif kind == "content":
+                    self.partial_content = (self.partial_content + text)[
+                        :MAX_PARTIAL_CHARS
+                    ]
+            elif event_type == "assistant_message":
+                self.partial_content = ""
+                self.partial_reasoning = ""
             self.seq += 1
             event = RunEvent(type=event_type, data=data, seq=self.seq)
             self.events.append(event)
@@ -494,6 +527,11 @@ class RunState:
                 "web_search_enabled": self.web_search_enabled,
                 "mcp_server_ids": list(self.mcp_server_ids),
                 "include_tool_packs": self.include_tool_packs,
+                "enabled_tool_packs": (
+                    list(self.enabled_tool_packs)
+                    if self.enabled_tool_packs is not None
+                    else None
+                ),
                 "model_binding": model_binding,
                 "model_key": model_key,
                 "instance_id": self.instance_id,
@@ -614,9 +652,12 @@ class RunState:
                 "restarted_from": self.restarted_from,
                 "model_binding": self.model_binding,
                 "model_key": self.model_key,
+                "last_message_id": self.last_message_id,
                 "last_seq": self.seq,
                 "earliest_seq": self.earliest_seq_locked(),
                 "trimmed_before": self.trimmed_before,
+                "partial_content": self.partial_content,
+                "partial_reasoning": self.partial_reasoning,
                 "plan": self.plan_snapshot_locked(),
                 "pending_approvals": pending_list,
                 "persist_errors": list(self.persist_errors),
@@ -643,6 +684,8 @@ class RunState:
                 "last_seq": self.seq,
                 "earliest_seq": self.earliest_seq_locked(),
                 "trimmed_before": self.trimmed_before,
+                "partial_content": self.partial_content,
+                "partial_reasoning": self.partial_reasoning,
                 "plan": self.plan_snapshot_locked(),
                 "events": events,
                 "pending_approvals": pending_list,

@@ -298,6 +298,107 @@ def test_chat_clear_and_validation(chat_client):
     assert client.post("/api/chats/clear").json()["deleted"] == 1
 
 
+def test_chat_params_range_validation_returns_readable_400_without_writing(chat_client):
+    client, _ = chat_client
+    cases = [
+        ({"max_tokens": -5}, "max_tokens must be between"),
+        ({"temperature": 99}, "temperature must be between"),
+        ({"top_p": -3}, "top_p must be between"),
+        ({"top_k": 2.5}, "top_k must be an integer"),
+        ({"min_p": 4.0}, "min_p must be between"),
+        ({"repeat_penalty": 9}, "repeat_penalty must be between"),
+        ({"seed": 2**53}, "seed must be between -1 and 9007199254740991"),
+        ({"thinking": "sometimes"}, "thinking must be"),
+    ]
+    before = client.get("/api/chats").json()["conversations"]
+    for params, fragment in cases:
+        response = client.post(
+            "/api/chats", json={"title": "bad", "params": params}
+        )
+        assert response.status_code == 400, (params, response.text)
+        assert fragment in response.json()["detail"]
+    assert client.get("/api/chats").json()["conversations"] == before
+
+    created = client.post(
+        "/api/chats", json={"title": "ok", "params": {"temperature": 0.5}}
+    ).json()
+    stored = created["params"]
+    for params, fragment in cases:
+        response = client.patch(
+            f"/api/chats/{created['id']}", json={"params": params}
+        )
+        assert response.status_code == 400, (params, response.text)
+        assert fragment in response.json()["detail"]
+        assert client.get(f"/api/chats/{created['id']}").json()["params"] == stored
+
+    imported = client.post(
+        "/api/chats/import",
+        json={
+            "format": "lunarshroud-chat",
+            "version": 1,
+            "conversation": {
+                "title": "imported",
+                "params": {"max_tokens": -5},
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        },
+    )
+    assert imported.status_code == 400
+    assert "max_tokens" in imported.json()["detail"]
+    assert [item["id"] for item in client.get("/api/chats").json()["conversations"]] == [
+        created["id"]
+    ]
+
+
+def test_chat_system_limit_and_params_budget_return_readable_400(chat_client, monkeypatch):
+    client, _ = chat_client
+    from core import chat_store
+
+    created = client.post("/api/chats", json={"title": "sys"}).json()
+    stored = created["params"]
+    too_long = "s" * 20_001
+
+    patch_too_long = client.patch(
+        f"/api/chats/{created['id']}", json={"params": {"system": too_long}}
+    )
+    assert patch_too_long.status_code == 400
+    assert "system must be at most 20000" in patch_too_long.json()["detail"]
+    assert client.get(f"/api/chats/{created['id']}").json()["params"] == stored
+
+    create_too_long = client.post(
+        "/api/chats", json={"title": "long", "params": {"system": too_long}}
+    )
+    assert create_too_long.status_code == 400
+    assert "system must be at most 20000" in create_too_long.json()["detail"]
+    assert [item["id"] for item in client.get("/api/chats").json()["conversations"]] == [
+        created["id"]
+    ]
+
+    cjk = "中" * 20_000
+    accepted = client.patch(
+        f"/api/chats/{created['id']}", json={"params": {"system": cjk}}
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["params"]["system"] == cjk
+
+    monkeypatch.setattr(chat_store, "MAX_PARAMS_BYTES", 1024)
+    over_budget = {"system": "s" * 2000}
+    patch_big = client.patch(
+        f"/api/chats/{created['id']}", json={"params": over_budget}
+    )
+    assert patch_big.status_code == 400
+    assert "params is too large" in patch_big.json()["detail"]
+    assert client.get(f"/api/chats/{created['id']}").json()["params"]["system"] == cjk
+
+    before = client.get("/api/chats").json()["conversations"]
+    create_big = client.post(
+        "/api/chats", json={"title": "big", "params": over_budget}
+    )
+    assert create_big.status_code == 400
+    assert "params is too large" in create_big.json()["detail"]
+    assert client.get("/api/chats").json()["conversations"] == before
+
+
 def test_chat_proxy_streams_and_injects_stream_true(chat_client, monkeypatch):
     client, main = chat_client
     from core.process_manager import InstanceStatus

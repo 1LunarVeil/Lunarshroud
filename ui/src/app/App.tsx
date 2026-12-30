@@ -6,6 +6,7 @@ import { useInstanceFeed } from '@/lib/stores/instances';
 import { systemApi } from '@/lib/api';
 import { translate } from '@/lib/i18n';
 import { AppShell } from '@/app/AppShell';
+import { SaveFileDialogHost } from '@/components/ui/SaveFileDialog';
 import { WALLPAPER_FADE_MASK, wallpaperBackgroundSize, wallpaperPresentation } from '@/lib/utils';
 
 /**
@@ -494,6 +495,7 @@ export function App() {
         </div>
       ) : null}
       <AppShell />
+      <SaveFileDialogHost />
     </CodeAppearanceContext.Provider>
   );
 }

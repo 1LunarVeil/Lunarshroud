@@ -1771,28 +1771,105 @@ def test_the_edit_message_call_matches_the_route_reply():
     )
 
 
+def test_chat_preset_types_match_the_store_routes_and_client(monkeypatch, tmp_path):
+    """The preset UI types must mirror what the store/routes actually send (§2.41).
+
+    A preset save either succeeds with a shape the UI understands or fails; a
+    field-name drift (e.g. `system_prompt` vs `system`, or a params set missing
+    `min_p`) would render blank controls with HTTP 200, exactly the failure mode
+    the chat params allow-list already shipped once.
+    """
+    import config
+    from core import chat_presets
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    preset = chat_presets.create_preset("Contract", params={"temperature": 0.5})
+    seeded = chat_presets.create_preset("Seeded", params={"seed": 7})
+    state = chat_presets.get_state()
+
+    types_source = (UI_SRC / "lib" / "api" / "types.ts").read_text(encoding="utf-8")
+    _same_fields(set(preset), _interface_fields(types_source, "Preset"), "Preset")
+    _same_fields(
+        set(state),
+        _interface_fields(types_source, "ChatPresetState"),
+        "ChatPresetState",
+    )
+    _same_fields(
+        set(state["defaults"]),
+        _interface_fields(types_source, "ChatPresetDefaults"),
+        "ChatPresetDefaults",
+    )
+    _same_fields(
+        set(chat_presets.DEFAULT_CHAT_PARAMS) | {"seed"},
+        _interface_fields(types_source, "PresetParams"),
+        "PresetParams",
+    )
+    assert set(preset["params"]) == set(chat_presets.DEFAULT_CHAT_PARAMS)
+    assert set(seeded["params"]) == set(chat_presets.DEFAULT_CHAT_PARAMS) | {"seed"}
+
+    routes = (REPO_ROOT / "backend" / "api" / "chat_presets.py").read_text(
+        encoding="utf-8"
+    )
+    for decorator in (
+        '@router.get("/api/chat-presets")',
+        '@router.post("/api/chat-presets")',
+        '@router.put("/api/chat-presets/defaults")',
+        '@router.put("/api/chat-presets/default")',
+        '@router.put("/api/chat-presets/{preset_id}")',
+        '@router.delete("/api/chat-presets/{preset_id}")',
+    ):
+        assert decorator in routes, f"{decorator} is missing from api/chat_presets.py"
+
+    client_source = _api_index()
+    block = client_source.split("export const chatPresetsApi = {", 1)[1].split(
+        "\n};", 1
+    )[0]
+    for endpoint in (
+        "'/api/chat-presets'",
+        "'/api/chat-presets/defaults'",
+        "'/api/chat-presets/default'",
+        "`/api/chat-presets/${enc(id)}`",
+    ):
+        assert endpoint in block, f"chatPresetsApi does not call {endpoint}"
+
+
 def test_the_chat_send_path_carries_message_attachments_to_the_model():
     """Stored attachments must reach the model, never stop at the transcript (§2.49).
 
     Unified runs send messages to `/api/agent/runs` and the server builds the
     OpenAI content blocks. Four links must all exist:
 
-    1. `ChatPage` persists `attachments` with the user row via `appendMessage`
-       (no attachment-blocking early return).
+    1. `ChatPage` passes `userMessage` (content + attachments) into
+       `agentApi.start`; the backend persists the user row itself (single
+       writer, no pre-append) and returns the stored row.
     2. `toRunMessages` in `projectRun.ts` maps `message.attachments` onto the
        outbound user `RunMessage` so reload/regenerate/resume keep them too.
-    3. `api/agent.py` converts attachments into delimited text and `image_url`
+    3. `lib/agent/client.ts` forwards the user message as `user_message` with
+       content and attachments in the run request body.
+    4. `api/agent.py` converts attachments into delimited text and `image_url`
        parts via `_user_payload_content` (validated by `chat_proxy._normalize_content`)
        and attaches them to `Turn.content` **after** `_project_context` ran on strings.
-    4. Resume rebuilds user `Turn`s with `_user_payload_content` as well.
+    5. Resume rebuilds user `Turn`s with `_user_payload_content` as well.
     """
     page = (UI_SRC / "features" / "chat" / "ChatPage.tsx").read_text(encoding="utf-8")
     assert "agentRunAttachmentsUnsupported" not in page, (
         "ChatPage still refuses attachments instead of sending them"
     )
-    append_block = page.split("chatsApi.appendMessage(conversationId", 1)[1][:500]
-    assert "attachments" in append_block and "content" in append_block, (
-        "appendMessage call dropped the composer attachments"
+    assert "chatsApi.appendMessage(conversationId" not in page, (
+        "ChatPage still pre-persists the user message; a failed run start leaves "
+        "an orphan user row (the backend must be the single writer)"
+    )
+    assert "storedUserMessage = started.user_message" in page, (
+        "ChatPage must take the stored user row returned by POST /api/agent/runs"
+    )
+    start_block = page.split("const startProjectRun = useCallback(", 1)[1][:4500]
+    assert "agentApi.start({" in start_block
+    assert "userMessage:" in start_block, (
+        "startProjectRun must send the user message through agentApi.start"
+    )
+    run_user_block = page.split("const runUserMessage =", 1)[1][:300]
+    assert "content: text" in run_user_block and "attachments: attached" in run_user_block, (
+        "the composer's user_message must carry both content and attachments"
     )
 
     mapper = (UI_SRC / "features" / "chat" / "projectRun.ts").read_text(encoding="utf-8")
@@ -1801,7 +1878,19 @@ def test_the_chat_send_path_carries_message_attachments_to_the_model():
         "toRunMessages ignores message.attachments; reloaded or sent images never reach the run"
     )
 
+    client = (UI_SRC / "lib" / "agent" / "client.ts").read_text(encoding="utf-8")
+    client_block = client.split("if (input.userMessage)", 1)[1][:600]
+    assert "body.user_message" in client_block, (
+        "agentApi.start must forward userMessage as user_message in the run body"
+    )
+    assert "content:" in client_block and "attachments" in client_block, (
+        "the user_message body dropped its content or attachments"
+    )
+
     route = (REPO_ROOT / "backend" / "api" / "agent.py").read_text(encoding="utf-8")
+    assert "def _parse_user_message(" in route and '"user_message"' in route, (
+        "the run route must accept and validate the single-writer user_message field"
+    )
     assert "def _user_payload_content(" in route and '"image_url"' in route
     assert "chat_proxy._normalize_content" in route, (
         "user attachment blocks must be validated with chat_proxy's budget rules"
@@ -1882,10 +1971,6 @@ INTENTIONALLY_UNWIRED: dict[str, str] = {
         "superseded: the params schema endpoint already reports per-flag support, and "
         "the capability chips read it; this route exists for external tooling"
     ),
-    "instancesApi.detail": (
-        "the dashboard reads the list (which carries the same fields) and the log "
-        "socket carries history; a detail call would refetch 500 log lines per row"
-    ),
     "instancesApi.watchMetrics": (
         "metrics arrive on /api/system/overview polling. WS /ws/system/metrics is "
         "implemented and tested server-side but unused by this UI; wiring it is a "
@@ -1939,6 +2024,11 @@ INTENTIONALLY_UNWIRED: dict[str, str] = {
     # pi and the speech surface no longer appear here at all: pi was removed on
     # 2026-12-08 and voice on 2026-12-07, so neither has a client method left to
     # freeze. A future re-introduction must start from AGENTS §2.38/§4.
+    "chatsApi.appendMessage": (
+        "user messages are persisted by POST /api/agent/runs (user_message) as the "
+        "single writer; the append route stays for external/manual callers and its "
+        "behaviour is pinned by backend tests"
+    ),
 }
 
 
@@ -2052,6 +2142,10 @@ RUNTIME_ONLY_CONFIG: dict[str, str] = {
     "backend:launcher_port": "the page learns it from the URL it was served on",
     "backend:launcher_host": "pinned to loopback by validate_config; rendered read-only",
     "backend:api_server_log_requests": "gateway request-log switch",
+    "backend:web_tools_auto_approve": (
+        "enforced by core/agent_batch._needs_consent and reflected in the tool "
+        "catalogue; the settings page only edits the switch"
+    ),
     "backend:developer_mode": (
         "enforced by api/developer.py (`_require_developer` → 403) — the switch only "
         "decides whether those routes answer, so the backend is the only consumer"
@@ -2468,6 +2562,10 @@ def test_agent_mode_prompt_library_and_tool_folder_bar_are_gone():
     3. **The tool-folder bar.** A full-width strip repeating the same sentence in
        every conversation ("云里雾里"). The folder picker moved into the tools pill,
        next to the tools it enables.
+
+    The inspector's integrations half (including its own tool-root input) was
+    removed on 2026-12-29 as well: tool selection lives only in the composer
+    pills, so the folder authorization exists in exactly one control.
     """
     def read(relative: str) -> str:
         return (UI_SRC / relative).read_text(encoding="utf-8")
@@ -2491,9 +2589,9 @@ def test_agent_mode_prompt_library_and_tool_folder_bar_are_gone():
         "a control still writes the agent_mode conversation param"
     )
     inspector = read("features/chat/ChatInspector.tsx")
-    assert "chat.toolRoot" in inspector, (
-        "the folder authorization input disappeared from the inspector; that is the "
-        "capability the deleted checkbox pretended to be"
+    assert "chat.toolRoot" not in inspector, (
+        "the inspector tool-root input was removed together with the integrations "
+        "view; the capability lives in the composer tools pill"
     )
 
     # 2. prompt library: no client, no dialog, no i18n entry.
@@ -2726,8 +2824,9 @@ def test_a_project_conversation_takes_the_agent_path_and_an_ungrouped_one_does_n
     reaches `agentApi.start` (`/api/agent/runs`), with `root` defaulting to `""`
     when no folder is authorized. The browser must not retain a parallel loop.
 
-    Asserted in both directions, after the user row is persisted:
-    - persist-before-start order is kept (a failed start never eats the question);
+    Asserted in both directions:
+    - the browser hands the user message to the backend as `userMessage` so the
+      server is the single writer (a failed start never leaves an orphan row);
     - no `runsAsAgent` / `streamTurn` / `useChatStream` branch survives.
     """
     project_run = (UI_SRC / "features" / "chat" / "projectRun.ts").read_text(encoding="utf-8")
@@ -2746,9 +2845,15 @@ def test_a_project_conversation_takes_the_agent_path_and_an_ungrouped_one_does_n
     )
     send_at = code_only.index("const send = useCallback(")
     send_block = code_only[send_at:]
-    persist_at = send_block.index("chatsApi.appendMessage(conversationId")
     run_at = send_block.index("startProjectRun(conversationId")
-    assert persist_at < run_at, "the user turn must be persisted before starting the run"
+    assert "userMessage" in send_block, (
+        "send must pass the user message through to startProjectRun"
+    )
+    assert run_at > 0
+    assert "chatsApi.appendMessage(conversationId" not in send_block, (
+        "the user turn is persisted by the backend inside POST /api/agent/runs; "
+        "pre-persisting it here leaves an orphan row when the run cannot start"
+    )
 
 
 def test_the_capabilities_users_asked_for_are_reachable_from_the_sidebar():

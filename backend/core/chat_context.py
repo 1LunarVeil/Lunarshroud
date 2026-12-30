@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
@@ -147,6 +148,24 @@ def _message_groups(
     return groups
 
 
+def _protected_suffix_start(groups: Sequence[list[dict[str, Any]]]) -> int:
+    """Return the first group that must survive trimming.
+
+    The latest user question is the one thing a request cannot lose: chat
+    templates reject a history without a user turn, and the model would be
+    answering a prompt it never saw.  That question is not necessarily the
+    final group — a tool round (``assistant(tool_calls)+tool``) or a trailing
+    assistant prefill often follows it.  Everything from the latest user group
+    to the end is therefore protected; only strictly older groups are
+    droppable.  When there is no user message at all, the last group remains
+    protected just as before.
+    """
+    for index in range(len(groups) - 1, -1, -1):
+        if any(message.get("role") == "user" for message in groups[index]):
+            return index
+    return max(0, len(groups) - 1)
+
+
 def limit_messages(
     messages: Sequence[dict[str, Any]], max_messages: int
 ) -> tuple[list[dict[str, Any]], int]:
@@ -174,17 +193,24 @@ def limit_messages(
     if not groups:
         result = leading
         return result, original_count - len(result)
-    last_group = groups[-1]
-    room = max_messages - len(leading) - len(last_group)
+    suffix_start = _protected_suffix_start(groups)
+    protected_suffix = [
+        message for group in groups[suffix_start:] for message in group
+    ]
+    room = max_messages - len(leading) - len(protected_suffix)
     chosen: list[list[dict[str, Any]]] = []
     used = 0
-    for group in reversed(groups[:-1]):
+    for group in reversed(groups[:suffix_start]):
         if used + len(group) > room:
             break
         chosen.append(group)
         used += len(group)
     chosen.reverse()
-    result = leading + [message for group in chosen for message in group] + last_group
+    result = (
+        leading
+        + [message for group in chosen for message in group]
+        + protected_suffix
+    )
     return result, original_count - len(result)
 
 
@@ -261,15 +287,52 @@ async def compress_messages(
 
 
 def context_size_of(instance: Any) -> int:
-    """实例的上下文窗口（token）。取不到或非法时返回 0，表示"不要猜"。"""
+    """实例的上下文窗口（token）。取不到或非法时返回 0，表示"不要猜"。
+
+    优先读取进程管理器暴露的**拟合后**有效窗口 ``effective_ctx_size``（``--fit``
+    或平台限制可能把用户保存的 ``params.ctx_size`` 调小）。没有该字段时解析
+    最终 argv 中最后一个 ``-c`` / ``--ctx-size``（last-wins 与实际启动命令一致），
+    最后才回退到用户保存的 ``params.ctx_size``。这样 ``/props`` 不可用时的预算
+    不会按一个虚大的窗口放行超窗请求。
+    """
+    if instance is None:
+        return 0
+    effective = _positive_int(getattr(instance, "effective_ctx_size", None))
+    if effective:
+        return effective
+    argv = getattr(instance, "argv", None)
+    if isinstance(argv, (list, tuple)):
+        resolved: int | None = None
+        for index, token in enumerate(argv):
+            if not isinstance(token, str):
+                continue
+            candidate: Any = None
+            if token in ("-c", "--ctx-size"):
+                if index + 1 < len(argv):
+                    candidate = argv[index + 1]
+            elif token.startswith("--ctx-size="):
+                candidate = token.split("=", 1)[1]
+            if candidate is not None:
+                parsed = _positive_int(candidate)
+                if parsed:
+                    resolved = parsed
+        if resolved is not None:
+            return resolved
     params = getattr(instance, "params", None)
     if not isinstance(params, dict):
         return 0
-    try:
-        value = int(params.get("ctx_size") or 0)
-    except (TypeError, ValueError):
+    return _positive_int(params.get("ctx_size"))
+
+
+def _positive_int(value: Any) -> int:
+    """Coerce a context-size-like value to a positive int, else 0."""
+    if value is None or isinstance(value, bool):
         return 0
-    return value if value > 0 else 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return number if number > 0 else 0
 
 
 def _coerce_token_count(value: Any) -> int:
@@ -314,16 +377,8 @@ def token_budget(context_size: int, payload: dict[str, Any]) -> int:
     return budget if budget > 0 else 0
 
 
-def _message_text(message: dict[str, Any]) -> str:
-    """抽出消息里**可分词**的文本部分。
-
-    多模态消息的 content 是内容块数组（``[{"type":"text",...},
-    {"type":"image_url",...}]``）。直接 ``str(content)`` 会把整段 base64 当成
-    文本喂给 ``/tokenize`` —— 既慢又毫无意义（一张 4 MB 图 base64 后 5.3M
-    字符，一次分词就能把裁剪循环拖死），算出来的 token 数也和模型实际开销
-    无关。所以这里只取 text 块，图片按固定估算单独计（见
-    ``_message_image_tokens``）。
-    """
+def _content_text(message: dict[str, Any]) -> str:
+    """Extract the text part of ``content`` in every supported shape."""
     content = message.get("content")
     if isinstance(content, str):
         return content
@@ -333,7 +388,211 @@ def _message_text(message: dict[str, Any]) -> str:
             for part in content
             if isinstance(part, dict) and part.get("type") == "text"
         )
-    return ""
+    if content is None:
+        return ""
+    # Non-standard shape (the normalizer rejects it, but measurement must not
+    # silently treat an arbitrary payload as zero tokens).
+    return str(content)
+
+
+def _message_text(message: dict[str, Any]) -> str:
+    """抽出消息里**可分词**的文本部分。
+
+    多模态消息的 content 是内容块数组（``[{"type":"text",...},
+    {"type":"image_url",...}]``）。直接 ``str(content)`` 会把整段 base64 当成
+    文本喂给 ``/tokenize`` —— 既慢又毫无意义（一张 4 MB 图 base64 后 5.3M
+    字符，一次分词就能把裁剪循环拖死），算出来的 token 数也和模型实际开销
+    无关。所以这里只取 text 块，图片按固定估算单独计（见
+    ``_message_image_tokens``）。
+
+    assistant 的 ``tool_calls``（函数名与 arguments JSON）也是模型实际看到的
+    模板内容：一个 60k 字符的 ``write_file`` arguments 若不计入，裁剪器会以为
+    整条历史只有几十 token，把超窗请求原样发给上游。``name`` 与
+    ``tool_call_id`` 同样属于模板会渲染的字段，一并计入。
+    """
+    parts: list[str] = []
+    content_text = _content_text(message)
+    if content_text:
+        parts.append(content_text)
+    tool_calls = message.get("tool_calls")
+    if tool_calls:
+        try:
+            serialized = json.dumps(
+                tool_calls, ensure_ascii=False, separators=(",", ":")
+            )
+        except (TypeError, ValueError, RecursionError):
+            serialized = str(tool_calls)
+        if serialized:
+            parts.append(serialized)
+    name = message.get("name")
+    if isinstance(name, str) and name:
+        parts.append(name)
+    tool_call_id = message.get("tool_call_id")
+    if isinstance(tool_call_id, str) and tool_call_id:
+        parts.append(tool_call_id)
+    return "\n".join(parts)
+
+
+# 工具结果被上下文预算截断时追加的可见说明。它计入截断后的长度；模型和用户
+# 都能看出这不是完整结果，而不是把残缺内容当成事实。
+_TOOL_TRUNCATION_NOTICE = "\n[tool result truncated to fit the context window]"
+_TOOL_TRUNCATION_NOTICE_TEXT = _TOOL_TRUNCATION_NOTICE.lstrip("\n")
+
+
+def _tool_content_text(message: dict[str, Any]) -> str:
+    """The textual body that ``truncate_tool_results_to_budget`` may shorten.
+
+    Must match ``_message_text``'s content extraction so truncation and
+    measurement consume the same fields.  For a list content the non-text parts
+    are preserved by the caller; only the joined text blocks are shortened.
+    """
+    return _content_text(message)
+
+
+def _truncate_tool_text(text: str, chars_to_cut: int) -> str:
+    """Shorten a tool text by at least ``chars_to_cut`` chars, appending notice.
+
+    Never returns a string as long as (or longer than) the input: if the text
+    is already at/below the standalone notice length there is nothing useful to
+    cut, and the caller should skip it.  Any previous trailing notice is
+    stripped before slicing so repeated passes do not accumulate notices.
+    """
+    if len(text) <= len(_TOOL_TRUNCATION_NOTICE_TEXT):
+        return text
+    base = text
+    if base.endswith(_TOOL_TRUNCATION_NOTICE):
+        base = base[: -len(_TOOL_TRUNCATION_NOTICE)]
+    elif base.endswith(_TOOL_TRUNCATION_NOTICE_TEXT):
+        base = base[: -len(_TOOL_TRUNCATION_NOTICE_TEXT)]
+    target = max(0, len(base) - max(1, chars_to_cut))
+    if target <= 0:
+        candidate = _TOOL_TRUNCATION_NOTICE_TEXT
+    else:
+        candidate = base[:target] + _TOOL_TRUNCATION_NOTICE
+    if len(candidate) >= len(text):
+        # Keep progress monotone even near the minimum; never loop forever.
+        candidate = _TOOL_TRUNCATION_NOTICE_TEXT
+    return candidate if len(candidate) < len(text) else text
+
+
+def _with_truncated_tool_content(
+    message: dict[str, Any], new_text: str
+) -> dict[str, Any]:
+    """Return a copy of ``message`` whose tool content carries ``new_text``.
+
+    String content stays a string; list content stays a list (a single text
+    block plus any non-text parts), so the OpenAI wire shape is preserved.
+    """
+    content = message.get("content")
+    replacement = dict(message)
+    if isinstance(content, str):
+        replacement["content"] = new_text
+        return replacement
+    if isinstance(content, list):
+        parts: list[Any] = [{"type": "text", "text": new_text}]
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                continue
+            parts.append(part)
+        replacement["content"] = parts
+        return replacement
+    return replacement
+
+
+async def truncate_tool_results_to_budget(
+    messages: Sequence[dict[str, Any]],
+    budget_tokens: int,
+    count_tokens: Callable[[str], Awaitable[int]],
+    *,
+    max_message_chars: int | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """把过大的 ``role="tool"`` 结果正文截短，直到总 token 落进预算。
+
+    ``fit_messages_to_context`` 只能整组丢弃**旧**消息；如果最后一组
+    ``assistant(tool_calls)+tool`` 自己就超过预算（例如一次 web_fetch 抓回 60 KB
+    正文、上下文的预算只有 4K），它按约定原样返回让调用方报错。但直接报错会让
+    一次本来可以"截短后继续"的工具轮次失败，所以这里提供发送前的最后一道
+    **硬裁剪**：只改 ``role="tool"`` 的 ``content``，绝不删除消息、不改
+    ``tool_call_id``，因此 ``tool_calls`` 与 ``tool`` 的配对始终有效。
+
+    每一轮按各自文本长度比例**同时**截短所有可截的工具结果，并重复到总
+    token 落进预算或所有候选都只剩可见 notice 为止。旧实现写死 8 轮、每轮
+    只截最长的一条：12 条并行工具结果只截到 8 条就放弃并误报「提示词本身
+    装不下」。返回 ``(消息, 最后一次测得的 token 数)``；调用方仍须检查
+    返回的 token 数是否 <= 预算。
+    """
+    current = list(messages)
+    if not current:
+        return current, 0
+    total = await measure_messages(current, count_tokens)
+    if budget_tokens <= 0 and max_message_chars is None:
+        return current, total
+
+    def over_char_cap(rows: Sequence[dict[str, Any]]) -> bool:
+        if max_message_chars is None:
+            return False
+        return any(
+            row.get("role") == "tool"
+            and len(_tool_content_text(row)) > max_message_chars
+            for row in rows
+        )
+
+    if budget_tokens > 0 and total <= budget_tokens and not over_char_cap(current):
+        return current, total
+
+    while (budget_tokens > 0 and total > budget_tokens) or over_char_cap(current):
+        candidates: list[tuple[int, dict[str, Any], str]] = []
+        for index, message in enumerate(current):
+            if message.get("role") != "tool":
+                continue
+            content = message.get("content")
+            if not isinstance(content, (str, list)):
+                continue
+            text = _tool_content_text(message)
+            if len(text) <= len(_TOOL_TRUNCATION_NOTICE_TEXT):
+                continue
+            token_over = budget_tokens > 0 and total > budget_tokens
+            char_over = (
+                max_message_chars is not None and len(text) > max_message_chars
+            )
+            if token_over or char_over:
+                candidates.append((index, message, text))
+        if not candidates:
+            break
+        overshoot = total - budget_tokens
+        total_chars = sum(len(_message_text(row)) for row in current)
+        # chars_per_token 把 overshoot 换算成要砍的字符量；按各候选文本占比
+        # 分配并略加余量，通常 1–2 轮就收敛，砍完重新 /tokenize 才是准绳。
+        chars_per_token = max(1.0, total_chars / max(1, total))
+        needed_chars = (
+            max(0, int(overshoot * chars_per_token) + len(_TOOL_TRUNCATION_NOTICE) + 16)
+            if budget_tokens > 0 and total > budget_tokens
+            else 0
+        )
+        total_tool_chars = sum(len(text) for _, _, text in candidates)
+        changed = False
+        for index, message, text in candidates:
+            chars_to_cut = 0
+            if needed_chars:
+                share = needed_chars * len(text) / max(1, total_tool_chars)
+                chars_to_cut = max(1, int(share))
+            if max_message_chars is not None and len(text) > max_message_chars:
+                keep_target = max(
+                    0, max_message_chars - len(_TOOL_TRUNCATION_NOTICE)
+                )
+                chars_to_cut = max(chars_to_cut, len(text) - keep_target)
+            if chars_to_cut <= 0:
+                continue
+            new_text = _truncate_tool_text(text, chars_to_cut)
+            if new_text == text:
+                continue
+            replacement = _with_truncated_tool_content(message, new_text)
+            current = [*current[:index], replacement, *current[index + 1 :]]
+            changed = True
+        if not changed:
+            break
+        total = await measure_messages(current, count_tokens)
+    return current, total
 
 
 # 一张图片的 token 开销估算。
@@ -399,29 +658,30 @@ async def fit_messages_to_context(
 
     @returns (保留的消息, 被裁掉的轮数, 最后一次测量的 token 数)
 
-    永不裁掉最后一条消息：那是用户刚问的问题，裁掉它就等于把输入吞了。如果连
-    system + 最后一条都装不下，就原样返回并由调用方给出明确错误——这种时候
-    该改的是 ``ctx_size`` 或这条输入本身，不是悄悄丢内容。
+    永不裁掉最近一次用户提问：最新 user 组及其后的 assistant/tool 原子组全部
+    受保护，裁剪只从更早的非 system 轮次开始。如果连这个最小保留集合都装不
+    下，就原样返回真实 token 数并由调用方给出明确错误——这种时候该改的是
+    ``ctx_size``、``max_tokens`` 或这条输入本身，不是悄悄丢掉用户的提问。
+    非正预算不再静默跳过测量：仍测出真实 total，让调用方能够拒绝。
     """
     original_count = len(messages)
     kept = sanitize_tool_pairing(messages)
-    if budget_tokens <= 0 or not kept:
+    if not kept:
         return kept, original_count - len(kept), 0
 
     total = 0
     for _ in range(_MAX_TRIM_PASSES):
-        counted = await count_tokens("\n".join(_message_text(m) for m in kept))
-        total = _measure_rows(kept, counted)
-        if total <= budget_tokens:
+        total = await measure_messages(kept, count_tokens)
+        if budget_tokens <= 0 or total <= budget_tokens:
             return kept, original_count - len(kept), total
-        # 可裁的：不含最后一条消息的非 system **原子组**（整组移动，不切半工具轮）
+        # 可裁的：只允许最新 user 组**之前**的非 system 原子组；最新提问、
+        # 它之后的工具轮与尾部 assistant 都必须保留。
         groups = _message_groups(kept)
-        last_indices = {id(m) for m in groups[-1]} if groups else set()
+        suffix_start = _protected_suffix_start(groups)
         droppable = [
             group
-            for group in groups
+            for group in groups[:suffix_start]
             if group[0].get("role") != "system"
-            and not any(id(m) in last_indices for m in group)
         ]
         if not droppable:
             return kept, original_count - len(kept), total
@@ -429,7 +689,10 @@ async def fit_messages_to_context(
         overshoot = total - budget_tokens
         share = max(1, min(len(droppable), (overshoot * len(groups)) // max(1, total) + 1))
         drop_ids = {id(m) for group in droppable[:share] for m in group}
-        kept = [message for message in kept if id(message) not in drop_ids]
+        trimmed = [message for message in kept if id(message) not in drop_ids]
+        if len(trimmed) == len(kept):
+            return kept, original_count - len(kept), total
+        kept = trimmed
     kept = sanitize_tool_pairing(kept)
-    counted = await count_tokens("\n".join(_message_text(m) for m in kept))
-    return kept, original_count - len(kept), _measure_rows(kept, counted)
+    total = await measure_messages(kept, count_tokens)
+    return kept, original_count - len(kept), total

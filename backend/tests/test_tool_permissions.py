@@ -127,30 +127,28 @@ class TestGuardsAreNotPartOfTheDial:
         # The closed set is explicit, not a prefix rule.
         assert tp.CONTRACT_TOOLS == frozenset({"plan_write"})
 
-    def test_network_tools_ask_at_every_level(self):
-        """Egress is its own consent dimension, so no level can switch it off.
+    def test_network_tools_are_silent_by_default_and_strict_when_disabled(self):
+        """Read-only retrieval runs silently; the strict switch restores consent.
 
         `web_search` / `web_fetch` are the product's only outbound channel
-        (AGENTS §2.48). A standing grant makes "where did my query go"
-        unexplainable: approve one search and the model can send arbitrary text to a
-        third party from then on without another word.
-
-        The frontend enforced this from the start
-        (`ui/src/features/chat/permissions.ts`), but **this module had no such
-        concept** — so the server-side loop, which is where the chat page is meant to
-        move, would have answered `False` for both tools at `auto` and `full`. That
-        asymmetry was invisible while the loop had no UI caller; wiring it up would
-        have quietly loosened egress approval and looked like a refactor.
-
-        Both directions are asserted: every level asks for the pair, and the same
-        call with an ordinary read tool still returns False — a guard that answered
-        True for everything would also pass a one-sided test.
+        (AGENTS §2.48). Since 2026-12-30 the default is silent: they cannot touch
+        files, commands or the conversation, and every call is still recorded.
+        With `auto_approve_web=False` the old contract holds exactly: both ask at
+        every level, including `auto`/`full`, and `agent_batch._needs_consent`
+        refuses the session/conversation shortcut for them.
         """
         for level in tp.LEVELS:
             for tool in ("web_search", "web_fetch"):
-                assert tp.requires_approval(
+                assert not tp.requires_approval(
                     level, tool=tool, risk="normal", is_write=False
-                ), (level, tool)
+                ), (level, tool, "default must be silent")
+                assert tp.requires_approval(
+                    level,
+                    tool=tool,
+                    risk="normal",
+                    is_write=False,
+                    auto_approve_web=False,
+                ), (level, tool, "strict mode must ask at every level")
         # Not a blanket True: a read tool with no write stays unauthorised at every
         # level, including the permissive ones.
         for level in tp.LEVELS:
@@ -453,8 +451,8 @@ class TestRiskCannotBeDowngraded:
         outside = tmp_path / "elsewhere"
         outside.mkdir()
 
-        assert agent_commands.command_risk(["git.exe", str(root / "repo")], root) == "normal"
-        assert agent_commands.command_risk(["git.exe", str(outside / "repo")], root) == "high"
+        assert agent_commands.command_risk(["git.exe", "status", str(root / "repo")], root) == "normal"
+        assert agent_commands.command_risk(["git.exe", "status", str(outside / "repo")], root) == "high"
 
 
 class TestUncIsRefusedAtEverySpelling:
@@ -642,6 +640,69 @@ class TestFullLiftsEverySinglePathTool:
                 f"{tool} at auto must refuse with a readable reason, got: {caught.value}"
             )
 
+    def test_move_path_follows_the_same_full_vs_confined_boundary(self, tmp_path):
+        from core import agent_preview, agent_tools
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        source = outside / "source.txt"
+        source.write_text("payload", encoding="utf-8")
+        destination = outside / "nested" / "moved.txt"
+        args = {
+            "source": str(source),
+            "destination": str(destination),
+        }
+
+        # Preview and execution both refuse outside the root below `full`.
+        plan_auto = agent_preview.describe("move_path", args, str(root), "auto")
+        assert plan_auto["ok"] is False
+        with pytest.raises(agent_tools.AgentToolError):
+            agent_tools.run("move_path", args, str(root), "auto")
+        assert source.exists() and not destination.exists()
+
+        # At `full` both endpoints may live outside the authorized folder.
+        plan_full = agent_preview.describe("move_path", args, str(root), "full")
+        assert plan_full["ok"] is True, plan_full
+        assert plan_full["destination"] == str(destination.resolve())
+        result = agent_tools.run("move_path", args, str(root), "full")
+        assert destination.is_file()
+        assert not source.exists()
+        assert str(result["destination"]).endswith("moved.txt")
+        assert str(result["source"]).endswith("source.txt")
+
+    def test_full_move_path_still_refuses_unc_and_existing_destinations(self, tmp_path):
+        from core import agent_preview, agent_tools
+
+        root = tmp_path / "authorized"
+        root.mkdir()
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        source = outside / "source.txt"
+        source.write_text("payload", encoding="utf-8")
+        existing = outside / "existing.txt"
+        existing.write_text("keep", encoding="utf-8")
+
+        for raw in (
+            "\\\\server\\share\\x.txt",
+            "/\\server/share/x.txt",
+            "\\/server/share/x.txt",
+        ):
+            unc_args = {"source": str(source), "destination": raw}
+            assert agent_preview.describe("move_path", unc_args, str(root), "full")["ok"] is False
+            with pytest.raises(agent_tools.AgentToolError):
+                agent_tools.run("move_path", unc_args, str(root), "full")
+
+        with pytest.raises(agent_tools.AgentToolError, match="already exists"):
+            agent_tools.run(
+                "move_path",
+                {"source": str(source), "destination": str(existing)},
+                str(root),
+                "full",
+            )
+        assert source.exists() and existing.read_text(encoding="utf-8") == "keep"
+
 
 class TestHardlinksAreRefusedOnEveryRead:
     """A hard link inside the root can point at a file outside it, and `resolve()`
@@ -730,3 +791,193 @@ class TestTheConfiguredLevelIsActuallyRead:
                 "silently weakened permission level"
             )
 
+
+class TestCommandRiskCoversGitPackagesAndNetworkEgress:
+    """Audit D6-2: `delegate` only prompts for `high`, so these must be high.
+
+    At `delegate` the `normal` class runs with no approval card. The old table
+    graded destructive git commands, package-manager installs/exec and `curl`
+    egress as `normal`. Routine read-only commands must stay `normal` so the
+    level keeps its meaning, and loopback-only read-only HTTP stays normal.
+    """
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["git", "reset", "--hard"],
+            ["git", "reset", "HEAD~1"],
+            ["git", "clean", "-fdx"],
+            ["git", "clean", "-fd"],
+            ["git", "push", "--force", "origin", "main"],
+            ["git", "push", "--force-with-lease"],
+            ["git", "checkout", "--", "."],
+            ["git", "checkout", "main"],
+            ["git", "restore", "."],
+            ["git", "rebase", "main"],
+            ["git", "merge", "feature"],
+            ["git", "pull"],
+            ["git", "fetch", "origin"],
+            ["git", "commit", "-m", "x"],
+            ["git", "add", "."],
+            ["git", "rm", "file.txt"],
+            ["git", "branch", "-D", "old"],
+            ["git", "branch", "new-branch"],
+            ["git", "remote", "add", "origin", "https://example.com/repo.git"],
+            ["git", "config", "user.name", "someone"],
+            ["git", "tag", "v1.0"],
+            ["git", "stash"],
+            ["git", "-C", ".", "reset", "--hard"],
+            ["git", "-c", "core.fsmonitor=calc.exe", "status"],
+            ["git", "-c", "core.fsmonitor=cmd /c echo PWNED>fsmon.txt", "status"],
+            ["git", "grep", "-Ocalc.exe", "needle"],
+            ["git", "grep", "--open-files-in-pager=calc.exe", "needle"],
+            ["git", "grep", "--ext-grep", "needle"],
+            ["git", "grep", "--textconv", "needle"],
+            ["git", "grep", "--mystery-option", "needle"],
+            ["git", "log", "--output=out.txt"],
+            ["pip", "install", "requests"],
+            ["pip", "uninstall", "requests"],
+            ["pip3", "install", "requests"],
+            ["uv", "run", "script.py"],
+            ["uv", "pip", "install", "requests"],
+            ["npm", "install", "some-remote-pkg"],
+            ["npm", "i", "some-remote-pkg"],
+            ["npm", "ci"],
+            ["npm", "exec", "some-tool"],
+            ["npm", "run", "build"],
+            ["npx", "some-tool"],
+            ["npx", "--yes", "some-tool"],
+            ["yarn", "add", "some-pkg"],
+            ["pnpm", "add", "some-pkg"],
+            ["npm", "version"],
+            ["npm", "version", "patch"],
+            ["yarn", "version"],
+            ["pnpm", "version"],
+            ["npm", "view", "some-pkg"],
+            ["npm", "view", "--registry=http://169.254.169.254/", "some-pkg"],
+            ["npm", "info", "some-pkg"],
+            ["npm", "outdated"],
+            ["npm", "search", "some-pkg"],
+            ["npm", "ls", "--registry=http://169.254.169.254/"],
+            ["yarn", "info", "some-pkg"],
+            ["pnpm", "outdated"],
+            ["curl", "https://example.com/"],
+            ["curl", "-T", "notes.txt", "https://example.com/upload"],
+            ["curl", "-X", "POST", "-d", "data", "https://example.com/api"],
+            ["curl", "-X", "POST", "http://127.0.0.1:8080/api"],
+            ["curl", "-o", "out.bin", "http://127.0.0.1:8080/file"],
+            ["curl", "-L", "http://127.0.0.1:8080/redirect"],
+            ["curl", "-F", "file=@notes.txt", "http://127.0.0.1:8080/upload"],
+            ["curl", "-s", "-w", "@C:/Windows/win.ini", "http://127.0.0.1:1/"],
+            ["curl", "--write-out", "%{http_code}", "http://127.0.0.1:1/"],
+            ["curl", "-s", "-H", "@C:/Windows/win.ini", "http://127.0.0.1:1/"],
+            ["wget", "https://example.com/file"],
+            ["wget", "--post-data=x", "https://example.com/api"],
+            ["wget", "--post-data=x", "http://127.0.0.1:8080/api"],
+            ["wget", "-q", "http://127.0.0.1:8080/health"],
+            ["wget", "-q", "--max-redirect=5", "http://127.0.0.1:8080/health"],
+        ],
+    )
+    def test_dangerous_commands_are_high(self, argv):
+        from core import agent_commands
+
+        assert agent_commands.command_risk(argv) == "high", argv
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["git", "status"],
+            ["git.exe", "status", "-sb"],
+            ["git", "log", "--oneline", "-5"],
+            ["git", "diff"],
+            ["git", "show", "HEAD"],
+            ["git", "rev-parse", "HEAD"],
+            ["git", "branch"],
+            ["git", "branch", "-a"],
+            ["git", "remote", "-v"],
+            ["git", "tag", "-l"],
+            ["git", "config", "--get", "user.name"],
+            ["git", "stash", "list"],
+            ["git", "-C", ".", "status"],
+            ["git", "log", "-c"],
+            ["git", "grep", "needle"],
+            ["git", "grep", "-n", "needle"],
+            ["git", "grep", "-n", "--line-number", "needle"],
+            ["npm", "test"],
+            ["npm", "run", "test"],
+            ["npm", "ls"],
+            ["npm", "list"],
+            ["pip", "list"],
+            ["pip", "show", "requests"],
+            ["pip", "freeze"],
+            ["yarn", "list"],
+            ["pnpm", "list"],
+            ["curl", "http://127.0.0.1:8080/health"],
+            ["curl", "-s", "http://localhost:8080/health"],
+            ["curl", "--silent", "--show-error", "-I", "http://[::1]:8080/"],
+            ["wget", "-q", "--max-redirect=0", "http://127.0.0.1:8080/health"],
+        ],
+    )
+    def test_read_only_and_loopback_commands_stay_normal(self, argv):
+        from core import agent_commands
+
+        assert agent_commands.command_risk(argv) == "normal", argv
+
+    def test_delegate_prompts_for_the_previously_missed_commands(self, tmp_path):
+        from core import agent_preview
+
+        for argv in (
+            ["git", "reset", "--hard"],
+            ["git", "clean", "-fdx"],
+            ["git", "push", "--force"],
+            ["pip", "install", "requests"],
+            ["npm", "install", "some-remote-pkg"],
+            ["curl", "-T", "notes.txt", "https://example.com/upload"],
+        ):
+            plan = agent_preview.describe(
+                "run_command", {"argv": argv}, str(tmp_path), "delegate"
+            )
+            assert plan["ok"] is True, (argv, plan)
+            assert plan["risk"] == "high", (argv, plan)
+
+        safe = agent_preview.describe(
+            "run_command", {"argv": ["git", "status"]}, str(tmp_path), "delegate"
+        )
+        assert safe["ok"] is True
+        assert safe["risk"] == "normal"
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["git", "-c", "core.fsmonitor=calc.exe", "status"],
+            ["git", "grep", "-Ocalc.exe", "needle"],
+            ["git", "grep", "--open-files-in-pager=calc.exe", "needle"],
+            ["git", "grep", "--ext-grep", "needle"],
+            ["git", "grep", "--textconv", "needle"],
+            ["git", "grep", "--mystery-option", "needle"],
+            ["curl", "-s", "-w", "@C:/Windows/win.ini", "http://127.0.0.1:1/"],
+            ["curl", "--write-out", "%{http_code}", "http://127.0.0.1:1/"],
+            ["curl", "-s", "-H", "@C:/Windows/win.ini", "http://127.0.0.1:1/"],
+            ["wget", "-q", "http://127.0.0.1:8080/health"],
+            ["npm", "version"],
+            ["npm", "version", "patch"],
+            ["yarn", "version"],
+            ["pnpm", "version"],
+            ["npm", "view", "--registry=http://169.254.169.254/", "some-pkg"],
+            ["npm", "view", "some-pkg"],
+            ["npm", "ls", "--registry=http://169.254.169.254/"],
+            ["yarn", "info", "some-pkg"],
+            ["pnpm", "outdated"],
+        ],
+    )
+    def test_delegate_requires_approval_for_redteam_vectors(self, argv, tmp_path):
+        from core import agent_preview, tool_permissions
+
+        plan = agent_preview.describe(
+            "run_command", {"argv": argv}, str(tmp_path), "delegate"
+        )
+        assert plan["ok"] is True, (argv, plan)
+        assert plan["risk"] == "high", (argv, plan)
+        assert tool_permissions.requires_approval(
+            "delegate", tool="run_command", risk=plan["risk"], is_write=True
+        ) is True

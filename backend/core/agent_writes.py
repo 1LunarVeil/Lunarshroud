@@ -301,8 +301,37 @@ def create_directory(root: Any, path: Any) -> dict[str, Any]:
     }
 
 
-def move_path(root: Any, source: Any, destination: Any) -> dict[str, Any]:
-    """移动/重命名授权根内的一个文件或目录；两端都必须留在根内。
+def _resolve_move_target(base: Path, candidate: Any, *, confined: bool) -> Path:
+    """Resolve one move endpoint under the level's confinement rule."""
+    if confined:
+        return _resolve_target(base, candidate)
+    raw = "" if candidate is None else str(candidate).strip()
+    if not raw:
+        raise AgentToolError("path must not be empty")
+    verdict = chat_tools.path_verdict(base, raw, confined=False)
+    if not verdict.get("ok"):
+        reason = str(verdict.get("reason") or "rejected")
+        if reason == "unc-path":
+            raise AgentToolError("UNC paths are not allowed")
+        raise AgentToolError("path " + reason)
+    target = Path(str(verdict["path"]))
+    if target == base:
+        raise AgentToolError("path must name something inside the root, not the root itself")
+    return target
+
+
+def _display_move_path(base: Path, path: Path) -> str:
+    """Relative for in-root targets; absolute for a `full` move outside the root."""
+    try:
+        return str(path.relative_to(base)).replace("\\", "/")
+    except ValueError:
+        return str(path)
+
+
+def move_path(
+    root: Any, source: Any, destination: Any, *, confined: bool = True
+) -> dict[str, Any]:
+    """移动/重命名一个文件或目录。
 
     三条拒绝规则，每条对应一种"看似成功实则出错"的移动：
 
@@ -318,11 +347,15 @@ def move_path(root: Any, source: Any, destination: Any) -> dict[str, Any]:
 
     目标的父目录不存在时随 `mkdir(parents=True)` 建齐（与 write_file 的父目录
     纪律一致：目标已在根内，新建的父层必然也在根内）。
+
+    ``confined=False``（`full` 档）与单路径工具一致：两端都可以在授权根之外，
+    但仍经 ``path_verdict`` 解析真实路径并拒绝 UNC/网络共享；源不能是授权根本身，
+    目标已存在仍拒绝覆盖。
     """
     base = _authorized_root(root)
-    # resolve_inside 拒绝空串与根自身：源为根（"."、"") 在这里就被挡下。
-    source_path = _resolve_target(base, source)
-    destination_path = _resolve_target(base, destination)
+    # resolve_inside（confined）拒绝空串与根自身：源为根（"."、"") 在这里就被挡下。
+    source_path = _resolve_move_target(base, source, confined=confined)
+    destination_path = _resolve_move_target(base, destination, confined=confined)
     if not source_path.exists():
         raise AgentToolError("source does not exist")
     if destination_path.exists():
@@ -338,6 +371,6 @@ def move_path(root: Any, source: Any, destination: Any) -> dict[str, Any]:
         raise AgentToolError("could not move path: " + str(error)) from error
     return {
         "tool": "move_path",
-        "source": _display_path(base, source_path),
-        "destination": _display_path(base, destination_path),
+        "source": _display_move_path(base, source_path),
+        "destination": _display_move_path(base, destination_path),
     }

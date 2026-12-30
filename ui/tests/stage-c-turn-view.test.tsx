@@ -147,7 +147,7 @@ describe('AssistantTurnView', () => {
     expect(container.textContent).toContain('我先读一下');
     expect(container.textContent).toContain('读完了，答案如下');
     expect(container.textContent).toContain('43 tokens');
-    expect(container.textContent).toContain('1.2s');
+    expect(container.textContent).toContain('已深度思考（用时 1.2 秒）');
     expect(container.textContent).toContain('2');
 
     const toggle = container.querySelector('[data-testid="tool-timeline-toggle"]') as HTMLButtonElement;

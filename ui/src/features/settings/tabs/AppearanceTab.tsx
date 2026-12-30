@@ -7,8 +7,9 @@ import { useConfigForm, SaveRow } from '@/features/settings/useConfigForm';
 import { Button } from '@/components/ui/Button';
 import { Field, Input, Switch } from '@/components/ui/Input';
 import { SectionHeader } from '@/components/ui/Feedback';
-import { translate } from '@/lib/i18n';
+import { localizeBackendError, translate } from '@/lib/i18n';
 import { systemApi } from '@/lib/api';
+import { saveTextAsFile } from '@/lib/api/client';
 import { cn } from '@/lib/utils';
 import type { AppConfig } from '@/lib/api/types';
 import { identityFromConfig, AvatarField } from '@/features/settings/persona';
@@ -233,6 +234,22 @@ export function AppearanceTab() {
       patch(accepted as Partial<AppConfig>);
     } catch {
       setProfileError(translate('settings.appearanceBadFile'));
+    }
+  };
+
+  const exportProfile = async () => {
+    // Only the appearance keys, not the whole config: a profile that carried
+    // `llama_server_path` or the gateway key would be a credential export
+    // masquerading as a theme file.
+    setProfileError(null);
+    try {
+      await saveTextAsFile(
+        `lunarshroud-appearance-${Date.now()}.json`,
+        JSON.stringify(pickAppearance(draft ?? {}), null, 2),
+        { filters: [{ name: 'JSON', extensions: ['json'] }], mimeType: 'application/json' },
+      );
+    } catch (error) {
+      setProfileError(localizeBackendError(error instanceof Error ? error.message : error));
     }
   };
 
@@ -809,21 +826,7 @@ export function AppearanceTab() {
           <button
             type="button"
             data-testid="appearance-export"
-            onClick={() => {
-              // Only the appearance keys, not the whole config: a profile that carried
-              // `llama_server_path` or the gateway key would be a credential export
-              // masquerading as a theme file.
-              const profile = pickAppearance(draft);
-              const blob = new Blob([JSON.stringify(profile, null, 2)], {
-                type: 'application/json',
-              });
-              const url = URL.createObjectURL(blob);
-              const anchor = document.createElement('a');
-              anchor.href = url;
-              anchor.download = `lunarshroud-appearance-${Date.now()}.json`;
-              anchor.click();
-              setTimeout(() => URL.revokeObjectURL(url), 1000);
-            }}
+            onClick={() => void exportProfile()}
             className="h-[var(--control-h-sm)] rounded-[var(--radius-sm)] border border-[var(--border-control)] px-3 text-[length:var(--text-xs)] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
           >
             {translate('settings.appearanceExport')}

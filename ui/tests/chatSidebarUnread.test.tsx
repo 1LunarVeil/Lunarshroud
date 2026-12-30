@@ -55,6 +55,13 @@ vi.mock('@/lib/api', () => ({
     import: vi.fn(),
   },
   projectsApi: { list: mocks.projectsList },
+  chatPresetsApi: {
+    list: vi.fn(async () => ({
+      presets: [],
+      defaults: { system: '', params: {} },
+      default_preset_id: null,
+    })),
+  },
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Play } from 'lucide-react';
@@ -30,6 +30,11 @@ import {
 } from '@/features/params/fitPreview';
 import type { FitPreviewRequest } from '@/features/params/fitPreview';
 import { rememberLaunchedInstance } from '@/features/chat/queries';
+import {
+  instanceWaitFailureMessages,
+  isAbortedInstanceWait,
+  waitForInstanceReady,
+} from '@/lib/instanceWait';
 
 /**
  * Parameter editor: the schema-driven launch form.
@@ -97,6 +102,11 @@ export function ParamsPage() {
   const [newRuntimePath, setNewRuntimePath] = useState('');
   const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [launching, setLaunching] = useState(false);
+  /** Backend `error_message` (+ diagnosis) of the last failed load, shown inline. */
+  const [launchError, setLaunchError] = useState<string | null>(null);
+  /** Cancels a load that is still waiting when the editor closes/unmounts. */
+  const launchAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => launchAbortRef.current?.abort(), []);
   const navigate = useUiStore((state) => state.navigate);
   const openSettings = useUiStore((state) => state.openSettings);
   const client = useQueryClient();
@@ -117,7 +127,10 @@ export function ParamsPage() {
     availability_reason?: string | null;
   };
   const runtimes = useQuery({ queryKey: ['runtimes'], queryFn: runtimesApi.list, staleTime: 30_000 });
-  const profiles = (runtimes.data?.runtimes ?? []) as RuntimeProfileView[];
+  const profiles = useMemo(
+    () => (runtimes.data?.runtimes ?? []) as RuntimeProfileView[],
+    [runtimes.data?.runtimes],
+  );
   const runtimePreferences: Record<string, string | null> = runtimes.data?.preferences ?? {};
   const usable = (profile: RuntimeProfileView) =>
     profile.available ?? profile.status === 'ok';
@@ -208,6 +221,12 @@ export function ParamsPage() {
       cache_type_v: String(values.cache_type_v ?? 'f16'),
       parallel: Number(values.parallel ?? 1) || 1,
       mmproj: typeof values.mmproj === 'string' && values.mmproj ? values.mmproj : undefined,
+      // Mirror the launch-time fit inputs into the estimate: the vision encoder
+      // offload, KV-cache placement and MoE CPU switches all move the GPU total.
+      mmproj_offload: typeof values.mmproj_offload === 'boolean' ? values.mmproj_offload : true,
+      kv_offload: typeof values.kv_offload === 'boolean' ? values.kv_offload : true,
+      cpu_moe: typeof values.cpu_moe === 'boolean' ? values.cpu_moe : false,
+      n_cpu_moe: Number(values.n_cpu_moe ?? 0) || 0,
     }),
     [
       contextIsAuto,
@@ -218,6 +237,10 @@ export function ParamsPage() {
       values.cache_type_v,
       values.parallel,
       values.mmproj,
+      values.mmproj_offload,
+      values.kv_offload,
+      values.cpu_moe,
+      values.n_cpu_moe,
     ],
   );
 
@@ -245,6 +268,37 @@ export function ParamsPage() {
     staleTime: 30_000,
     retry: false,
   });
+
+  /**
+   * The runtime a model was last launched with, remembered in its per-model file.
+   *
+   * Some models only load on one build (a quant can be rejected by another build's
+   * llama.cpp), so the model's settings carry the runtime that worked. Apply it as
+   * the initial selection once per model, only while that profile still exists and
+   * is usable, and never over a runtime the user picked by hand for this model.
+   */
+  const [runtimeSeededFor, setRuntimeSeededFor] = useState('');
+  const manualRuntimeRef = useRef('');
+  useEffect(() => {
+    if (!probedPath || runtimeSeededFor === probedPath) return;
+    // Wait for the per-model read to settle (a disabled query stays pending for
+    // non-gguf paths, which is fine: there is nothing to restore there).
+    if (modelDefaults.isPending) return;
+    setRuntimeSeededFor(probedPath);
+    if (manualRuntimeRef.current === probedPath) return;
+    const stored =
+      typeof modelDefaults.data?.runtime_id === 'string'
+        ? modelDefaults.data.runtime_id.trim()
+        : '';
+    if (!stored) {
+      // A model with no remembered runtime uses the configured preference again.
+      setRuntimeId('');
+      return;
+    }
+    const profile = profiles.find((item) => item.id === stored);
+    const profileUsable = profile ? (profile.available ?? profile.status === 'ok') : false;
+    setRuntimeId(profile && profileUsable ? stored : '');
+  }, [probedPath, modelDefaults.isPending, modelDefaults.data, runtimeSeededFor, profiles]);
 
   const [savingDefaults, setSavingDefaults] = useState(false);
 
@@ -505,6 +559,7 @@ export function ParamsPage() {
   };
 
   const launch = async () => {
+    if (launching) return;
     if (!modelPath.trim()) {
       toast.error(translate('params.modelRequired'));
       return;
@@ -517,7 +572,11 @@ export function ParamsPage() {
         return;
       }
     }
+    setLaunchError(null);
     setLaunching(true);
+    const abort = new AbortController();
+    launchAbortRef.current?.abort();
+    launchAbortRef.current = abort;
     try {
       /*
         **The launch body carries only parameters the launcher does not own.**
@@ -536,10 +595,20 @@ export function ParamsPage() {
         model: modelPath.trim(),
       };
       if (!(await preflight.check(body, effectiveRuntime))) return;
-      const instance = await instancesApi.create({
+      /*
+        The create request only spawns the process (`status: "starting"`).
+        Success — the toast, the handoff and leaving the editor — waits until the
+        backend reports the instance `running`, i.e. llama-server answered `/health`.
+        A failed, stopped or timed-out load stays in the editor with the backend's
+        real error and diagnosis instead of announcing a launch that did not happen
+        (AGENTS §2.20/§2.53).
+      */
+      const created = await instancesApi.create({
         params: body,
         runtime_id: effectiveRuntime || undefined,
       });
+      const instance = await waitForInstanceReady(created.id, { signal: abort.signal });
+      if (abort.signal.aborted) return;
       /*
         Remember only what actually launched: a draft that failed the gate is not
         a configuration the user endorsed. Written to the backend's per-model
@@ -555,7 +624,10 @@ export function ParamsPage() {
             have its own copy and forgot one of them (see `LAUNCHER_OWNED_KEYS`).
           */
           const remembered = withoutLauncherOwnedKeys(values);
-          await modelsApi.saveDefaults(modelPath.trim(), remembered);
+          // Remember the runtime with the launch parameters: a model that only
+          // loads on a specific build (fork vs main) must keep that build next
+          // time — both here and in the model library's "load now".
+          await modelsApi.saveDefaults(modelPath.trim(), remembered, effectiveRuntime || undefined);
           await modelDefaults.refetch();
         } catch (error) {
           // A failed memory write must not report the launch as failed: the model
@@ -570,7 +642,7 @@ export function ParamsPage() {
       }
       await client.invalidateQueries({ queryKey: ['chats'] });
       /*
-        **Hand over the launch response itself, then leave the editor.**
+        **Hand over the running instance itself, then leave the editor.**
         Launching used to leave the modal open with a toast in the corner, so the
         user had to close the dialog and switch pages by hand to actually use the
         model that had just started. The handoff carries the whole instance (id,
@@ -588,8 +660,13 @@ export function ParamsPage() {
         }),
       );
     } catch (error) {
-      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+      // A cancelled wait (dialog closed / page unmounted) is not a failure.
+      if (isAbortedInstanceWait(error) || abort.signal.aborted) return;
+      const { summary, detail } = instanceWaitFailureMessages(error);
+      setLaunchError(detail);
+      toast.error(summary);
     } finally {
+      if (launchAbortRef.current === abort) launchAbortRef.current = null;
       setLaunching(false);
     }
   };
@@ -765,6 +842,16 @@ export function ParamsPage() {
                   })}
                 </p>
               ) : null}
+              {command.data?.warnings?.length ? (
+                <p
+                  data-testid="params-gpu-fit-notice"
+                  role="status"
+                  className="mt-[var(--space-1)] text-[length:var(--text-2xs)] text-[var(--warning)]"
+                >
+                  <span className="font-medium">{translate('params.gpuFitNotice')}: </span>
+                  {command.data.warnings.join(' ')}
+                </p>
+              ) : null}
               {estimate?.partial ? (
                 <p className="mt-[var(--space-1)] text-[length:var(--text-2xs)] text-[var(--warning)]">
                   {translate('params.vramPartialKv')}
@@ -773,6 +860,21 @@ export function ParamsPage() {
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto px-[var(--space-4)] pb-[var(--space-3)] pt-[var(--space-3)]">
+              {/*
+                The load failed after the spawn: the model is not usable, so the
+                user stays here with the backend's real error (and diagnosis
+                evidence) instead of landing in a chat bound to a dead instance.
+              */}
+              {launchError ? (
+                <div
+                  data-testid="params-launch-error"
+                  role="alert"
+                  className="mb-[var(--space-2)] rounded-[var(--radius-sm)] bg-[var(--danger-subtle)] px-[var(--space-3)] py-[var(--space-2)] text-[length:var(--text-xs)] text-[var(--danger)]"
+                >
+                  <p className="font-medium">{translate('dash.launchFailed')}</p>
+                  <p className="mt-[var(--space-0-5)] break-anywhere">{launchError}</p>
+                </div>
+              ) : null}
               {/*
                 **Recoverable notices, in the editor itself.** The page used to
                 return a full-screen `ErrorState` when the schema query failed, so a
@@ -908,7 +1010,11 @@ export function ParamsPage() {
                 <Field label={translate('params.runtimeSelect')} orientation="compact">
                   <select
                     value={effectiveRuntime}
-                    onChange={(event) => setRuntimeId(event.target.value)}
+                    onChange={(event) => {
+                      // An explicit choice outranks the model's remembered runtime.
+                      manualRuntimeRef.current = probedPath;
+                      setRuntimeId(event.target.value);
+                    }}
                     data-testid="param-runtime-select"
                     className="h-[var(--control-h-sm)] w-full rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-[var(--space-2)] text-[length:var(--text-xs)] outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
                   >
@@ -1200,10 +1306,25 @@ export function ParamsPage() {
                   />
                 </div>
                 <div className="flex items-center gap-[var(--space-2)]">
+                  {launching ? (
+                    <span
+                      data-testid="params-launch-status"
+                      role="status"
+                      aria-live="polite"
+                      className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]"
+                    >
+                      {translate('dash.launching')}
+                    </span>
+                  ) : null}
                   <Button variant="secondary" onClick={() => navigate('chat')}>
                     {translate('common.cancel')}
                   </Button>
-                  <Button variant="primary" onClick={() => void launch()} loading={launching}>
+                  <Button
+                    variant="primary"
+                    data-testid="params-launch"
+                    onClick={() => void launch()}
+                    loading={launching}
+                  >
                     <Play size={14} aria-hidden="true" />
                     {translate('params.launchNow')}
                   </Button>

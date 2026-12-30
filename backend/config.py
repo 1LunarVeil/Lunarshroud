@@ -593,18 +593,24 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "developer_mode": False,
     # ---------- 可选联网搜索 ----------
     #
-    # **联网搜索默认可用，但默认不出站**（2026-11-30 修订）。
+    # **联网搜索默认可用**（2026-11-30 修订；2026-12-30 起只读检索默认静默并留痕）。
     #
     # 此前的口径是"用户必须先自建 SearXNG 并填端点"，结果是这个功能开箱即死——
     # 用户的批评是对的："数据保存在本地，不意味着不能从外界获取信息"。产品提供
-    # 搜索服务商目录（DuckDuckGo 免密钥 / SearXNG / Tavily / 自定义），`enabled`
-    # 这一层只是"应用内是否启用搜索"的开关，不再是"能否联网"的闸门。
+    # 搜索服务商目录（Bing 通用搜索免密钥 / Wikipedia / DuckDuckGo / SearXNG /
+    # Tavily / 自定义），`enabled` 这一层只是"应用内是否启用搜索"的开关，不再是
+    # "能否联网"的闸门。
     #
     # 真正拦住意外出站的仍然是三重条件：这里的 enabled + 选中服务商可用 +
-    # 会话里勾选联网，且每次调用单独批准（批准条显示查询词）。
+    # 会话里勾选联网。联网检索默认静默执行并留痕，可在设置里改为逐次批准
+    # （`web_tools_auto_approve`）；写入、命令与 MCP 仍走四档审批。
     "web_search_enabled": True,
-    # 服务商：wikipedia（免密钥，开箱可用）/ duckduckgo / searxng / tavily / custom。
-    "web_search_provider": "wikipedia",
+    # 服务商：bing（免密钥，开箱可用的通用网页搜索）/ wikipedia / duckduckgo /
+    # searxng / tavily / custom。
+    "web_search_provider": "bing",
+    # 联网检索（web_search / web_fetch）默认免逐次人工审批：只读、无本地副作用，
+    # 每次调用仍完整记入对话与日志。设为 False 恢复旧行为：每次调用都停下询问。
+    "web_tools_auto_approve": True,
     # `searxng` 与 `custom` 用的基础地址；其余服务商忽略此项。
     "web_search_endpoint": "",
     # Tavily 的 API key。空串 = 未配置，选中该服务商时给出可读拒绝。
@@ -710,7 +716,7 @@ CHAT_AVATAR_MAX_BYTES = 64 * 1024
 # ≤1920×1080 再编码；这里是**拒绝荒谬输入**的边界，不是画质旋钮。
 # 搜索服务商的闭集。与 `core/web_search_providers.PROVIDERS` 必须一致，
 # 由 `test_web_search.py` 双向对账（多一个/少一个都红）。
-WEB_SEARCH_PROVIDERS = ("wikipedia", "duckduckgo", "searxng", "tavily", "custom")
+WEB_SEARCH_PROVIDERS = ("bing", "wikipedia", "duckduckgo", "searxng", "tavily", "custom")
 
 CHAT_BACKGROUND_MAX_BYTES = 8 * 1024 * 1024
 # 壁纸可见度（百分比）与模糊半径的合法区间。
@@ -1392,6 +1398,11 @@ def validate_config(cfg: dict[str, Any], *, repair: bool = False) -> dict[str, A
         "web_search_enabled must be a boolean",
     )
     check(
+        "web_tools_auto_approve",
+        isinstance(candidate.get("web_tools_auto_approve"), bool),
+        "web_tools_auto_approve must be a boolean",
+    )
+    check(
         "web_search_provider",
         _is_one_of(candidate.get("web_search_provider"), set(WEB_SEARCH_PROVIDERS)),
         "web_search_provider must be one of: " + ", ".join(sorted(WEB_SEARCH_PROVIDERS)),
@@ -1699,6 +1710,10 @@ def _apply_one_time_default_updates(cfg: dict[str, Any]) -> dict[str, Any]:
       developer machine; a model server that grabs it breaks the surrounding
       environment. Only the exact shipped pair is migrated, so a range the user
       actually chose is never rewritten.
+    - `4` (2026-12-30) — `web_search_provider: "wikipedia"` → `"bing"`. Wikipedia
+      now answers HTTP 403 robot policy and has no current web coverage, so the
+      shipped default looked like "search returns nothing". Only the exact old
+      default is migrated; once, so a later manual choice of Wikipedia sticks.
     """
     applied = cfg.get("_default_migrations")
     applied_list = [m for m in applied if isinstance(m, int)] if isinstance(applied, list) else []
@@ -1767,8 +1782,18 @@ def _apply_one_time_default_updates(cfg: dict[str, Any]) -> dict[str, Any]:
                 "(8080 is the most common tool port; upstream moved its own default off it)"
             )
 
+    if 4 not in applied_list:
+        # Only the shipped default is rewritten. A user who later chooses Wikipedia
+        # again keeps it, because the marker is written once and never repeated.
+        if str(updated.get("web_search_provider") or "").strip().lower() == "wikipedia":
+            updated["web_search_provider"] = DEFAULT_CONFIG["web_search_provider"]
+            notes.append(
+                "web_search_provider: wikipedia -> bing "
+                "(the old keyless default has no general web results)"
+            )
+
     updated["_default_migrations"] = [
-        *applied_list, *[m for m in (1, 2, 3) if m not in applied_list]
+        *applied_list, *[m for m in (1, 2, 3, 4) if m not in applied_list]
     ]
     if notes:
         LOGGER.info(

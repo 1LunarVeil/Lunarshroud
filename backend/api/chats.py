@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 
-from core import agent_approvals, chat_store
+from core import agent_approvals, chat_presets, chat_store
 from fastapi import APIRouter, HTTPException, Query
 
 router = APIRouter()
@@ -24,13 +24,26 @@ async def api_list_chats(limit: int = Query(200, ge=1, le=500)):
 
 @router.post("/api/chats")
 async def api_create_chat(body: dict):
+    # A new conversation created without an explicit ``params`` inherits the
+    # authoritative defaults (selected default preset, else the saved defaults).
+    # An explicit object — including ``{}`` — wins verbatim: imports, tests and
+    # advanced callers must keep their exact stored shape.
+    params = body.get("params")
+    if params is None:
+        effective = await asyncio.to_thread(
+            chat_presets.effective_new_conversation_payload
+        )
+        params = dict(effective.get("params") or {})
+        system = effective.get("system")
+        if isinstance(system, str) and system.strip():
+            params["system"] = system
     try:
         conversation = await asyncio.to_thread(
             chat_store.create_conversation,
             body.get("title", ""),
             body.get("instance_id"),
             body.get("model"),
-            body.get("params"),
+            params,
             body.get("knowledge_base_id"),
             body.get("model_key"),
             # 多库绑定。与 PATCH 同一个解析器，镜像规则只写一份：显式传列表

@@ -22,7 +22,7 @@ How often you are asked is a setting with four levels (Settings → Security, co
 | Level | When it asks | Stays inside the authorized folder |
 |---|---|---|
 | **Ask every time** (default) | every write and every command | yes |
-| **Approve for me** | only when the call looks risky — an executable target, an interpreter, a destructive command | yes |
+| **Approve for me** | only when the call looks risky — an executable target, an interpreter, a destructive shell or git command, an install/exec step, or a curl/wget request to a non-loopback host | yes |
 | **Run automatically** | never | yes |
 | **Full access** | never | **no** — the model may name any path your account can reach |
 
@@ -30,6 +30,12 @@ The first three differ in *consent*; only the last also changes *scope*. That se
 is deliberate: "stop asking me about the folder I picked" and "I no longer care which
 folder" are different decisions, and the level that grants the first must not silently
 grant the second.
+
+At **Approve for me**, routine writes and test commands inside the authorized folder
+(for example `write_file` to a plain `.txt`, `pytest`, or `npm test`) run without a
+prompt; the risk signal above still covers the cases where silence would be costly.
+`agent_tool_permission` is read when a run starts and stored on that run, so changing
+the setting or the permission pill affects the next run, not one already in progress.
 
 Whatever the level, the approval card shows the resolved path and the full argv before
 you decide. Four things never change: an executable name is resolved to an absolute path
@@ -50,9 +56,11 @@ table) is the authority for what ships in a given build.
 every chat turn: project runs and plain rootless chats all execute on the server
 agent loop (`/api/agent/runs`). The browser keeps no hand-copied schema tables and
 declares no tools itself — `test_the_frontend_and_backend_agree_on_the_tool_catalogue`
-fails if one comes back. Risk and approval below are the catalogue's own values — the
-Tools page and the composer tool list render what `GET /api/tools/catalog` sends,
-never a hard-coded copy:
+fails if one comes back. Risk below is the catalogue's per-tool class, while the
+per-call preview can raise a risky write target or command to `high`; the approval
+column states what the server's consent gate does with that call. The Tools page
+and the composer tool list render what `GET /api/tools/catalog` and the server
+preview send, never a hard-coded copy:
 
 | Tool | Risk | Approval | What it can reach |
 |---|---|---|---|
@@ -62,26 +70,31 @@ never a hard-coded copy:
 | `list_directory` | normal | no prompt | direct children of one subfolder |
 | `get_file_info` | normal | no prompt | size, modification time and type of one path |
 | `sequential_thinking` | normal | no prompt | structured reasoning only — touches nothing |
-| `plan_write` | normal | per the consent dial (asks at **Ask every time**) | records a plan for this run; optional `completed_steps` reports progress; touches nothing on disk |
+| `plan_write` | normal | per dial (asks at **Ask every time**) | records a plan for this run; optional `completed_steps` reports progress; touches nothing on disk |
 | `sub_agent` | high | every call at **Ask every time** and **Approve for me** | one serial, read-only child investigating a self-contained task; returns only its final conclusion; cannot write, run commands, use the network, or spawn another child |
 | `memory_read_notes` | normal | no prompt | reads the persistent memory notes |
 | `kb_list` | normal | no prompt | lists local knowledge bases or one base's indexed documents |
 | `kb_search` | normal | no prompt | keyword/semantic search over existing knowledge-base indexes |
 | `kb_read` | normal | no prompt | reads an indexed document by paged character offsets |
-| `write_file` | write | **every call** | creates or replaces one file inside the folder |
-| `edit_file` | write | **every call** | replaces an exact substring in one file inside the folder |
-| `create_directory` | write | **every call** | creates a directory (with parents) inside the folder |
-| `move_path` | write | **every call** | moves or renames; both ends must stay inside the folder |
-| `memory_add_note` | write | **every call** | appends one note to persistent memory |
-| `memory_remove_note` | write | **every call** | deletes one note by its index |
-| `kb_manage` | write | **every call** | creates/imports/deletes/refreshes a knowledge base (requires the authorized folder) |
-| `run_command` | command | **every call** (at the default level; the consent dial decides) | one program, no shell, inside the folder |
-| `web_search` | command | **every call** (at the default level), and only when the gate passes | the search endpoint you configured |
-| `web_fetch` | command | **every call**, gate-gated | one http(s) URL; the card shows the full URL |
+| `write_file` | write | per dial (asks at **Ask every time**; per-call `high` executable targets also at **Approve for me**) | creates or replaces one file inside the folder |
+| `edit_file` | write | per dial (asks at **Ask every time**; per-call `high` executable targets also at **Approve for me**) | replaces an exact substring in one file inside the folder |
+| `create_directory` | write | per dial (asks at **Ask every time**) | creates a directory (with parents) inside the folder |
+| `move_path` | write | per dial (asks at **Ask every time**; per-call `high` executable destinations also at **Approve for me**) | moves or renames; both ends must stay inside the folder |
+| `memory_add_note` | write | per dial (asks at **Ask every time**) | appends one note to persistent memory |
+| `memory_remove_note` | write | per dial (asks at **Ask every time**) | deletes one note by its index |
+| `kb_manage` | write | per dial (asks at **Ask every time**) | creates/imports/deletes/refreshes a knowledge base (requires the authorized folder) |
+| `run_command` | command | per dial (asks at **Ask every time**; per-call `high` argv also at **Approve for me**) | one program, no shell, inside the folder |
+| `web_search` | command | no prompt by default; **every call at every level** when `web_tools_auto_approve=false`, and only when the gate passes | the search provider you configured |
+| `web_fetch` | command | no prompt by default; **every call at every level** in strict mode, gate-gated | one http(s) URL; the full URL is shown on the strict-mode card |
 
 Reads skip the prompt because the worst outcome of a wrong read is reading a file that
-was already in a folder you chose. They still pass through the same path sandbox and are still
-logged as events, so the transcript shows every file the model opened.
+was already in a folder you chose. They still pass through the same path sandbox and are
+still logged as events, so the transcript shows every file the model opened. The
+read-only network pair follows the same default: `web_search` / `web_fetch` run
+silently and are recorded as `tool_call` / `tool_result` events. The separate
+`web_tools_auto_approve` switch (Settings → Web search, default on) restores
+per-call approval at every level and refuses session/conversation shortcuts when
+turned off; the URL validator and link-local refusal still apply in both modes.
 
 The declarations are not the grant. For a project run the server resolves the
 conversation's `enabled_tools`, MCP binding and web-search switch, plus the active
@@ -89,14 +102,18 @@ skill's allow-list, from stored records rather than from request-supplied policy
 fields. The same lists narrow both the declarations and dispatch, so a stale or
 invented tool name is refused even when the model echoes it. A fixed skill's
 `allowed_tools=[]` and a conversation's `enabled_tools=[]` both mean "no tools".
-When `enabled_tools` is **unset**, the server picks a minimal scenario default
-(`default_chat_enabled_tools`): the seven core file/command tools with an authorized
-folder, plus `kb_list`/`kb_search`/`kb_read` when knowledge bases are bound and
-`web_search`/`web_fetch` when the global and per-conversation search switches are
-both on; without a folder root-required tools and `sub_agent` are excluded. Tool
-packs are **opt-in** (`include_tool_packs` / `enabled_tool_packs`), never injected
-merely because pack files exist on disk. Rootless runs are supported (`root` may be
-`""`) and cannot spawn `sub_agent`.
+When `enabled_tools` is **unset** (absent or `null`), the server offers **every
+currently available built-in tool** that the run's folder and network gates permit —
+not a minimal checklist: with an authorized folder that is the whole built-in set
+minus the network pair unless the global switch and the conversation's switch are
+both on; without a folder, every folder-backed tool (reads, writes and
+`run_command`), `kb_manage` and `sub_agent` are excluded and only the rootless
+tools (plus any gated network/MCP/pack channel) remain. This is the default for a
+new conversation; the user no longer has to tick each built-in tool. An explicit
+stored list narrows the set to those names (still subject to the same gates).
+Tool packs are **opt-in** (`include_tool_packs` / `enabled_tool_packs`), never
+injected merely because pack files exist on disk. Rootless runs are supported
+(`root` may be `""`) and cannot spawn `sub_agent`.
 
 Project runs receive the same server-side context as plain chat: bound knowledge
 bases, persistent memory when enabled, the active skill's instructions, the global
@@ -157,8 +174,7 @@ The guards are the built-ins' guards, re-applied on the new channel:
   leftover from the retired engine registry; MCP reads it today),
   re-checked on **every** call, not only at save time. `trust_env=False` and
   `follow_redirects=False`: a loopback RPC must not detour through a half-dead
-  system proxy or silently follow a redirect to a host the approval card never
-  showed.
+  system proxy or silently follow a redirect to a host the user never chose.
 - **Bounded.** 1 MiB per stdio line, 32 MiB per stdio session, 1 MiB per HTTP
   body, a 200-line stderr tail, and every conversation has a deadline that kills
   the whole child process tree on expiry. Sessions are request-scoped
@@ -173,21 +189,24 @@ with deterministic numeric suffixes for collisions computed across all enabled
 servers, so a name the model saw at declaration time resolves at execution time.
 The tool listing is cached for 60 seconds; Tools → refresh clears it explicitly.
 
-Risk is always **`high`** — third-party behavior is unknowable — so **Approve for
-me** (`delegate`) stops for every MCP call. Two per-server switches complete the
-picture:
+Risk is always **`high`** — third-party behavior is unknowable — so **Ask every
+time** (`request`) and **Approve for me** (`delegate`) stop for every MCP call.
+Two per-server switches complete the picture:
 
 - `disabled_tools` removes a tool from the declarations, and the execute endpoint
   still refuses it with a readable error. Disabling must hold at execution, not
   only in the list the model saw.
-- `disabled_auto_approve_tools` means **never session-approve**: the UI never
-  offers "always allow this session" for such a tool, and the chat execute
-  endpoint is per-call by construction.
+- `disabled_auto_approve_tools` means **never auto-approve**: the UI never offers
+  "always allow this session" for such a tool, no session or conversation grant is
+  remembered, and every call still asks in **all four tiers**, including `auto`
+  and `full`.
 
-One honest boundary: at the `auto` / `full` dial nothing asks — that is the dial's
-definition (see the consent table above), and the workbench loop's session-allow
-short-circuit is the generic `agent_batch` logic. The guarantee MCP adds on top of
-the dial is "always the highest risk class", not "asks at every dial".
+One honest boundary: apart from a tool listed in `disabled_auto_approve_tools`,
+`auto` / `full` do not ask for MCP calls — that is the dial's definition (see the
+consent table above), and the workbench loop's session-allow short-circuit is the
+generic `agent_batch` logic. The guarantee MCP adds on top of the dial is "always
+the highest risk class", not "asks at every dial"; the per-server list is the
+explicit opt-in to per-call approval at every tier.
 
 Rendering the Tools page is cache-only by contract: the catalogue GET never
 spawns a server and never sends a request. Probe and refresh are explicit POST
@@ -222,24 +241,34 @@ into.
 ## The composer: pills, the live strip and session approval
 
 The chat input is the first-class surface for what this conversation may reach.
-Four pills above the composer, each a view of **the conversation's own record**
-(never a parallel store). There is **no Agent-mode pill**: agent mode is no longer a
-separate toggle, and the old page that hosted it was removed.
+Four pills above the composer. Tools, web search and knowledge base are views of
+**the conversation's own record** (never a parallel store); the permission pill
+edits the global default tier. There is **no Agent-mode pill**: agent mode is no
+longer a separate toggle, and the old page that hosted it was removed.
+
+Chat presets — a system prompt plus generation parameters, with `max_tokens`
+defaulting to 8192 — live in the sidebar's fixed Presets row and manager. The
+right-hand inspector edits the conversation's model/instance, knowledge base,
+system prompt, thinking, sampling and per-conversation memory; it does not hold
+the tool folder, tool selection or web-search switch.
 
 - **权限** — the consent dial (see the table above). It is a pill because the level
   must be visible where a tool call is about to happen; changing it writes the global
-  `agent_tool_permission` setting.
+  `agent_tool_permission` setting and applies to new runs, while a run in progress
+  keeps the tier it started with.
 - **工具** — a checklist over the real catalogue for the built-ins, plus one row
   per MCP server. Writes the conversation's `enabled_tools` allow-list (absent =
-  every tool, `[]` = none, a list = exactly those) and the MCP binding, through
-  the same conversation-params path the right-hand inspector uses, so a pill and
-  the inspector cannot disagree about what this conversation may do. A "manage"
-  entry jumps to the Tools page.
+  every available built-in tool the gates permit, `[]` = none, a list = exactly
+  those after the same gates) and the MCP binding through the conversation-params
+  API; the right-hand inspector no longer edits tool selection. A "manage" entry
+  jumps to the Tools page.
 - **联网搜索** — **always rendered**, in every state. It is enabled when the backend
   says search is usable, and `aria-disabled` (not hidden) when it is not, with the
   backend's `web_search_unavailable_reason` as the tooltip; clicking an unavailable
   pill opens the search settings instead of doing nothing. Availability is never
-  inferred from "endpoint is non-empty" on the client.
+  inferred from "endpoint is non-empty" on the client. The global capability ships
+  on, but a new conversation's own switch starts off and must be turned on in this
+  pill before `web_search` / `web_fetch` are offered to the model.
 - **知识库** — binds the knowledge base for this conversation, the same column
   the inspector writes.
 
@@ -259,8 +288,8 @@ tool **plus the resolved scope** — target path, argv and arguments
 routine non-high-risk file writes (`write_file`, `edit_file`, `create_directory`)
 are remembered per `conversation_id`, so ordinary writes to the same scope in
 later runs of that conversation do not ask again. Forced MCP entries
-(`disabled_auto_approve_tools`) and the network pair (`web_search`, `web_fetch`)
-never take a session or conversation shortcut. When a grant cannot be remembered,
+  (`disabled_auto_approve_tools`) never take a session or conversation shortcut; the
+  network pair does not either when strict `web_tools_auto_approve=false` is set. When a grant cannot be remembered,
 the server honestly falls back to `allow_once` (`scope_remembered=false`).
 Tool calls per run stay bounded by the run's tool budget, and four consecutive
 tool failures stop the run with an explicit error.
@@ -375,8 +404,23 @@ is the common case. Reading a directory is meaningless, so `read_file` rejects i
 
 Risk classification in the approval card is coarse on purpose: `rm`, `del`, `format`,
 `powershell`, `cmd`, `reg`, `diskpart` and friends are marked **high-risk**, so they do
-not look identical to `npm test` when you are clicking quickly. It is not an allow-list
-and not a safety guarantee — it is a signal.
+not look identical to `npm test` when you are clicking quickly. At **Approve for me**
+the command classifier also marks:
+
+- **Git:** anything that can mutate refs/worktree or use the network — `reset`,
+  `clean`, `checkout`, `restore`, `switch`, `push`, `pull`, `fetch`, `rebase`, `merge`,
+  `commit`, `add`, `rm`, `mv`, creating a tag, `stash` other than list/show, unknown
+  aliases, and so on. Read-only forms such as `status`, `log`, `diff`, `show`,
+  `rev-parse`, `ls-files`, `blame` and listing `branch` / `remote` / `tag` stay normal.
+- **Package managers:** install/run/execute steps (`pip install`, `npm install`,
+  `npm run`, `npx`, `uv`, and so on) are high; read-only queries such as `pip list` /
+  `show` and `npm ls` / `view` / `outdated` stay normal. `pytest`, `python -m pytest`,
+  `python -m unittest`, `npm test` and `npm run test*` are routine and stay normal.
+- **`curl` / `wget`:** high for any non-loopback host, an upload/body method, output to
+  a file, redirect-following, or an option outside the small read-only allow-list. A
+  plain read-only request to a loopback host stays normal.
+
+It is not an allow-list and not a safety guarantee — it is a signal.
 
 ## Approval semantics
 
@@ -559,12 +603,14 @@ silently stopping.
   model can *reach* without your consent; they do not make an approved `rm -rf` safe.
 - **The model can read anything in the folder you authorize.** Point it at a project
   directory, not at your home directory.
-- **Search is on by default, and every call still leaves the machine only with your
-  approval.** The product is local-first, not "never touches the network": the shipped
-  default is `web_search_enabled=true` with the keyless `wikipedia` provider, so a fresh
-  install can search immediately. `web_search` / `web_fetch` share **one** gate and
-  every call is approved individually — the search card shows the exact query that will
-  leave your machine, the fetch card the full URL. A provider that needs a key
+- **Search is on by default; read-only retrieval runs silently and is recorded.** The
+  product is local-first, not "never touches the network": the shipped default is
+  `web_search_enabled=true` with the keyless `bing` provider, so a fresh install can
+  search immediately. `web_search` / `web_fetch` share **one** gate and default to
+  silent execution (`web_tools_auto_approve=true`), with every call recorded in the
+  conversation. Turn the switch off to restore per-call approval; the strict-mode
+  search card shows the exact query that will leave your machine and the fetch card
+  the full URL. A provider that needs a key
   (`tavily`) or an endpoint (`searxng`, `custom`) reports a readable reason until it is
   configured. If the user turns the global switch off, neither tool is offered to the
   model and a stale tool name from an earlier turn is refused at the execute endpoint.

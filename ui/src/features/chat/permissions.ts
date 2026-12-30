@@ -64,12 +64,12 @@ export function confinesToRoot(level: PermissionLevel): boolean {
  */
 export function requiresApproval(
   level: PermissionLevel,
-  options: { isWrite: boolean; risk: string; tool: string },
+  options: { isWrite: boolean; risk: string; tool: string; autoApproveWeb?: boolean },
 ): boolean {
-  // **The network pair always asks, at every level** (AGENTS §2.48). Search and
-  // fetch are the product's only outbound channel; a standing grant would make
-  // "where did my query go" unexplainable. This is not a dial setting.
-  if (NETWORK_TOOLS.has(options.tool)) return true;
+  // **The read-only network pair runs silently by default** (AGENTS §2.48).
+  // `web_tools_auto_approve=false` restores per-call approval at every level;
+  // the backend refuses to store the flag as anything but a boolean.
+  if (NETWORK_TOOLS.has(options.tool)) return options.autoApproveWeb === false;
   // Checked before `isWrite`: a contract tool is not a write, so the read branch
   // would let it through at `request`.
   if (CONTRACT_TOOLS.has(options.tool)) return level === 'request';

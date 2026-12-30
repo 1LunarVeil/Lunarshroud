@@ -211,8 +211,9 @@ Detection runs the package's own `llama-server.exe --version` locally, and the m
 fit preview runs the package's own `llama-fit-params.exe` locally. The launcher never
 asks a server to download a model — `-hf` / `--hf-repo` is not among its parameters —
 so a build compiled without HTTPS support loses nothing here. Web search is the only
-launcher feature that intentionally makes outbound requests, and each search call
-requires per-call approval (it can be turned off in Settings).
+launcher feature that intentionally makes outbound requests. Read-only search and
+fetch run silently and are recorded by default; per-call approval can be restored in
+Settings (`web_tools_auto_approve=false`).
 
 ## 8. Building a package that can be shared
 

@@ -218,9 +218,149 @@ def test_search_is_usable_out_of_the_box_with_a_keyless_provider():
 
     defaults = backend_config.DEFAULT_CONFIG
     assert defaults["web_search_enabled"] is True
-    assert defaults["web_search_provider"] == "wikipedia"
+    assert defaults["web_search_provider"] == "bing"
+    assert defaults["web_tools_auto_approve"] is True
     assert defaults["web_search_endpoint"] == ""
     assert defaults["web_search_api_key"] == ""
+
+
+def test_the_general_search_default_reaches_an_existing_wikipedia_config_once():
+    """The old shipped default no longer returns useful web results.
+
+    `DEFAULT_CONFIG` alone only reaches new installs: every existing config.json
+    already stores `"web_search_provider": "wikipedia"`. Marker 4 moves only that
+    exact old default to Bing, once — a later deliberate choice of Wikipedia stays.
+    """
+    import config as backend_config
+
+    stale = {
+        **backend_config.DEFAULT_CONFIG,
+        "web_search_provider": "wikipedia",
+        "_default_migrations": [1, 2, 3],
+    }
+    moved = backend_config._apply_one_time_default_updates(stale)
+    assert moved["web_search_provider"] == "bing"
+    assert 4 in moved["_default_migrations"]
+    assert {1, 2, 3}.issubset(moved["_default_migrations"])
+
+    # A later explicit choice must survive the next load.
+    chosen = {**moved, "web_search_provider": "wikipedia"}
+    again = backend_config._apply_one_time_default_updates(chosen)
+    assert again["web_search_provider"] == "wikipedia"
+    assert again["_default_migrations"] == moved["_default_migrations"]
+
+    # A fresh config already carries the new default; marker 4 is recorded anyway.
+    fresh = backend_config._apply_one_time_default_updates(
+        dict(backend_config.DEFAULT_CONFIG)
+    )
+    assert fresh["web_search_provider"] == "bing"
+    assert 4 in fresh["_default_migrations"]
+
+
+def test_bing_rss_parses_titles_links_and_plain_snippets(monkeypatch):
+    """Bing's RSS shape: markup in description must not reach the model raw."""
+    from core import web_search_providers as providers
+
+    rss = (
+        '<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel>'
+        "<title>Bing</title>"
+        "<item><title>Kimi 最新发布</title>"
+        "<link>https://www.kimi.com/</link>"
+        "<description><![CDATA[<b>Kimi</b> &amp; Moonshot 发布新模型]]></description></item>"
+        "<item><title>Second</title><link>https://example.com/a</link>"
+        "<description>plain</description></item>"
+        "<item><title>Bad</title><link>javascript:alert(1)</link>"
+        "<description>dropped</description></item>"
+        "</channel></rss>"
+    ).encode()
+    seen: dict[str, object] = {}
+
+    class _RssResponse:
+        status_code = 200
+        content = rss
+
+    original_init = httpx.Client.__init__
+
+    def fake_init(self, *args, **kwargs):
+        seen.update(kwargs)
+        return original_init(self, *args, **kwargs)
+
+    def fake_get(self, url, params=None, headers=None):
+        seen["url"] = url
+        seen["params"] = params
+        return _RssResponse()
+
+    monkeypatch.setattr(httpx.Client, "__init__", fake_init)
+    monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+    result = providers.search("Kimi 最新模型", provider="bing", limit=2)
+    assert seen["url"] == "https://www.bing.com/search"
+    assert seen["params"] == {"q": "Kimi 最新模型", "format": "rss", "setlang": "zh-Hans"}
+    headers = seen.get("headers") or {}
+    assert "rss" in str(headers.get("Accept", "")).lower()
+    assert result["provider"] == "bing"
+    assert result["results"] == [
+        {
+            "title": "Kimi 最新发布",
+            "url": "https://www.kimi.com/",
+            "snippet": "Kimi & Moonshot 发布新模型",
+        },
+        {"title": "Second", "url": "https://example.com/a", "snippet": "plain"},
+    ]
+
+
+def test_bing_invalid_xml_and_empty_results_are_readable(monkeypatch):
+    from core import web_search_providers as providers
+
+    class _Response:
+        def __init__(self, status_code, content):
+            self.status_code = status_code
+            self.content = content
+
+    monkeypatch.setattr(
+        httpx.Client,
+        "get",
+        lambda self, url, params=None, headers=None: _Response(200, b"<html>not rss"),
+    )
+    with pytest.raises(providers.WebSearchError, match="not valid XML"):
+        providers.search("q", provider="bing")
+
+    monkeypatch.setattr(
+        httpx.Client,
+        "get",
+        lambda self, url, params=None, headers=None: _Response(
+            200, b'<?xml version="1.0"?><rss><channel></channel></rss>'
+        ),
+    )
+    empty = providers.search("q", provider="bing", limit=3)
+    assert empty["results"] == []
+    assert "no results" in empty["hint"]
+    assert empty["provider"] == "bing"
+
+    monkeypatch.setattr(
+        httpx.Client,
+        "get",
+        lambda self, url, params=None, headers=None: _Response(503, b""),
+    )
+    with pytest.raises(providers.WebSearchError, match="HTTP 503"):
+        providers.search("q", provider="bing")
+
+
+def test_an_empty_provider_id_uses_the_default_general_provider(monkeypatch):
+    from core import web_search_providers as providers
+
+    seen_provider: list[str] = []
+
+    def fake_bing(query, *, count, timeout):
+        seen_provider.append("bing")
+        return [{"title": "R", "url": "https://example.com/", "snippet": "s"}]
+
+    monkeypatch.setattr(providers, "_search_bing", fake_bing)
+    result = providers.search("q", provider="")
+    assert seen_provider == ["bing"]
+    assert result["provider"] == "bing"
+    assert result["endpoint_host"] == "bing.com"
+    assert providers.normalize_provider("") == "bing"
 
 
 def test_the_frontend_provider_list_matches_the_backend_closed_set():
@@ -669,3 +809,183 @@ def test_fetch_honours_the_system_proxy_but_never_follows_a_redirect(monkeypatch
         "a public fetch must honour the configured system proxy"
     )
     assert captured.get("follow_redirects") is False
+
+
+# ---------------------------------------------------------------------------
+# Provider result semantics: real service responses and readable failures.
+# ---------------------------------------------------------------------------
+
+
+def test_duckduckgo_accepts_a_202_response_with_a_valid_instant_answer(monkeypatch):
+    """DuckDuckGo's Instant Answer API currently answers `202` with valid JSON.
+
+    Measured 2026-12-28 against api.duckduckgo.com: status 202,
+    `Content-Type: application/x-javascript`, body `{Abstract, RelatedTopics, ...}`.
+    The old 200-only check turned a working answer into
+    "DuckDuckGo returned HTTP 202", so the selected provider could never succeed on
+    this machine. 202 must be parsed, not accepted blindly: a non-JSON body still
+    fails as a readable provider error.
+    """
+    from core import web_search_providers as providers
+
+    payload = {
+        "Heading": "Python",
+        "AbstractText": "Python is a high-level programming language.",
+        "AbstractURL": "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        "RelatedTopics": [
+            {
+                "FirstURL": "https://example.com/ddg-topic",
+                "Text": "A related DuckDuckGo topic",
+            }
+        ],
+    }
+
+    class _AcceptedResponse:
+        status_code = 202
+        content = json.dumps(payload).encode("utf-8")
+        headers = {"content-type": "application/x-javascript"}
+
+        def json(self):
+            return payload
+
+    monkeypatch.setattr(
+        httpx.Client,
+        "get",
+        lambda self, url, params=None, headers=None: _AcceptedResponse(),
+    )
+    result = providers.search("Python programming language", provider="duckduckgo", limit=3)
+    assert result["provider"] == "duckduckgo"
+    assert result["tool"] == "web_search"
+    assert [hit["url"] for hit in result["results"]] == [
+        "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        "https://example.com/ddg-topic",
+    ]
+    assert "high-level programming language" in result["results"][0]["snippet"]
+
+
+def test_a_provider_transport_error_is_a_readable_web_search_error(monkeypatch):
+    """A timeout/connect error must be a WebSearchError, not an httpx exception.
+
+    The execute route only maps WebSearchError to a 400 with the provider's sentence.
+    When the provider's HTTP client raised httpx.ReadTimeout / ConnectTimeout, that
+    exception escaped the API unchanged (500) and the agent loop recorded a raw
+    transport string. The failure has to name the selected provider and say what
+    happened, so a blocked/unreachable provider is distinguishable from a parser
+    bug or a tool that was never loaded.
+    """
+    from core import web_search_providers as providers
+
+    def fail(self, url, params=None, headers=None):
+        raise httpx.ConnectTimeout("timed out")
+
+    monkeypatch.setattr(httpx.Client, "get", fail)
+    with pytest.raises(providers.WebSearchError) as caught:
+        providers.search("python", provider="duckduckgo", timeout=5)
+    message = str(caught.value)
+    assert "DuckDuckGo" in message, message
+    assert "timed out" in message, message
+
+
+def test_provider_validation_errors_use_the_public_error_type():
+    """An invalid custom endpoint must reach callers as `WebSearchError`.
+
+    `_search_searxng` delegates to `web_search.validate_endpoint`, which raises
+    `web_search.WebSearchError` — a different class. The execute route (and
+    `web_tools.execute`) only catch the providers module's error, so the raw
+    exception previously escaped as a 500 instead of a readable 400.
+    """
+    from core import web_search_providers as providers
+
+    with pytest.raises(providers.WebSearchError, match="loopback"):
+        providers.search("q", provider="custom", endpoint="http://192.168.1.20:8080")
+
+
+# ---------------------------------------------------------------------------
+# web_fetch body decoding: GBK/GB18030 pages must not arrive as mojibake.
+# ---------------------------------------------------------------------------
+
+
+class _EncodedPage:
+    """Minimal streaming response for `web_fetch.fetch` encoding tests."""
+
+    status_code = 200
+
+    def __init__(self, headers: dict[str, str], body: bytes):
+        self.headers = headers
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_bytes(self):
+        yield self._body
+
+
+def _fetch_bytes(monkeypatch, headers: dict[str, str], body: bytes) -> dict:
+    from core import web_fetch
+
+    monkeypatch.setattr(
+        httpx.Client,
+        "stream",
+        lambda self, *args, **kwargs: _EncodedPage(headers, body),
+        raising=False,
+    )
+    return web_fetch.fetch("https://example.com/page")
+
+
+def test_fetch_decodes_the_charset_declared_in_the_content_type_header(monkeypatch):
+    """HTTP charset wins: a GBK page declared in the header must read as Chinese."""
+    html = (
+        "<html><head><title>中文标题</title></head>"
+        "<body><h1>你好，世界</h1><p>这是 GBK 编码的正文。</p></body></html>"
+    )
+    fetched = _fetch_bytes(
+        monkeypatch,
+        {"content-type": "text/html; charset=gbk"},
+        html.encode("gbk"),
+    )
+    assert "你好，世界" in fetched["content"], fetched["content"][:200]
+    assert "这是 GBK 编码的正文" in fetched["content"]
+    assert "\ufffd" not in fetched["content"], "GBK bytes were decoded as UTF-8"
+
+
+def test_fetch_decodes_the_charset_declared_in_a_meta_tag(monkeypatch):
+    """No HTTP charset: the HTML `<meta charset>` is the next authority."""
+    html = (
+        '<html><head><meta charset="gbk"><title>页面标题</title></head>'
+        "<body><p>元数据里声明了 GBK 编码。</p></body></html>"
+    )
+    fetched = _fetch_bytes(
+        monkeypatch,
+        {"content-type": "text/html"},
+        html.encode("gbk"),
+    )
+    assert "元数据里声明了 GBK 编码" in fetched["content"], fetched["content"][:200]
+    assert "\ufffd" not in fetched["content"]
+
+
+def test_fetch_falls_back_to_gb18030_when_utf8_and_meta_are_absent(monkeypatch):
+    """A GB18030 page with no declaration at all still decodes after strict UTF-8 fails."""
+    html = "<html><head><title>无声明</title></head><body><p>国标扩展字符：𠀀</p></body></html>"
+    fetched = _fetch_bytes(
+        monkeypatch,
+        {"content-type": "text/html"},
+        html.encode("gb18030"),
+    )
+    assert "国标扩展字符：𠀀" in fetched["content"], fetched["content"][:200]
+    assert "\ufffd" not in fetched["content"]
+
+
+def test_fetch_still_prefers_utf8_when_no_charset_is_declared(monkeypatch):
+    """The fallback must not corrupt already-correct UTF-8 pages."""
+    html = "<html><body><p>UTF-8 正文没有问题。</p></body></html>"
+    fetched = _fetch_bytes(
+        monkeypatch,
+        {"content-type": "text/html"},
+        html.encode("utf-8"),
+    )
+    assert "UTF-8 正文没有问题。" in fetched["content"]
+    assert "\ufffd" not in fetched["content"]

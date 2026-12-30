@@ -112,6 +112,7 @@ def start_run(
     permission_level: str | None = None,
     mcp_server_ids: list[str] | None = None,
     include_tool_packs: bool = False,
+    enabled_tool_packs: list[str] | None = None,
     allowed_tools: list[str] | None = None,
     enabled_tools: list[str] | None = None,
     web_search_enabled: bool = False,
@@ -127,9 +128,10 @@ def start_run(
     caller (the API, and any future internal trigger) passes through the same
     closed set. `None` means "use the configured level", never "be permissive".
 
-    ``mcp_server_ids`` / ``include_tool_packs`` are the run's dynamic tool
-    bindings; both default to "off", so existing callers keep exactly the
-    pre-MCP declaration set.
+    ``mcp_server_ids`` / ``include_tool_packs`` / ``enabled_tool_packs`` are the
+    run's dynamic tool bindings; they default to "off", so existing callers keep
+    exactly the pre-MCP declaration set. ``enabled_tool_packs`` (when not None)
+    narrows packs to those ids/wire names, and is enforced again at dispatch.
 
     ``persist`` mirrors the run's transcript into `chats.db` as it goes. Default
     **off**: a caller that has not checked the conversation exists would otherwise
@@ -167,6 +169,11 @@ def start_run(
             permission_level=level,
             mcp_server_ids=[str(item) for item in (mcp_server_ids or [])],
             include_tool_packs=bool(include_tool_packs),
+            enabled_tool_packs=(
+                [str(item) for item in enabled_tool_packs]
+                if enabled_tool_packs is not None
+                else None
+            ),
             allowed_tools=list(allowed_tools) if allowed_tools is not None else None,
             enabled_tools=list(enabled_tools) if enabled_tools is not None else None,
             web_search_enabled=bool(web_search_enabled),

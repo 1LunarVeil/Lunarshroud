@@ -14,11 +14,15 @@ The launcher sends `--cors-origins localhost` by default on builds that support 
 
 Native chat does not talk to llama-server from the webview. It calls `POST /api/instances/{id}/chat/completions` on the authenticated management API; the backend injects the instance API key (params, or the last `--api-key` in the effective argv) and relays SSE. The key therefore never reaches the page, and the webview does not need a CORS exception.
 
-Conversation text, local text attachments and saved prompts are stored locally in `chats.db` in plaintext under the user's data directory. Attachments are read by the webview from a user-selected file via the File API and are never uploaded to a service; the backend re-validates the name/text (NUL bytes rejected), recomputes the byte size and enforces per-file, per-message and per-conversation character bounds. Editing a message and branching a conversation are local SQLite operations; a branch is an independent copy that keeps the source thread and its attachments. This data is trusted no further than the current Windows user; users should treat exported Markdown and backups as sensitive if they paste secrets into chat or attach secret files.
+Conversation text and local text attachments are stored locally in `chats.db` in plaintext under the user's data directory; chat presets and new-chat defaults live in `chat-presets.json` there as plaintext too. Attachments are read by the webview from a user-selected file via the File API and are never uploaded to a service; the backend re-validates the name/text (NUL bytes rejected), recomputes the byte size and enforces per-file, per-message and per-conversation character bounds. Editing a message and branching a conversation are local SQLite operations; a branch is an independent copy that keeps the source thread and its attachments. This data is trusted no further than the current Windows user; users should treat exported Markdown and backups as sensitive if they paste secrets into chat or attach secret files.
 
 Model manifests are optional files beside a user-selected GGUF. The in-app editor treats its input as untrusted, validates it with the normal bounded parser, writes atomically, and backs up the old file under `DATA_DIR/manifest-backups/`. It requires the model path to be an existing `.gguf` and refuses to create a second manifest format beside an existing one, so it cannot be used as an arbitrary-path file writer.
 
-In-app backups live under `DATA_DIR/backups/` and contain `config.json`, SQLite snapshots of `history.db` / `chats.db` / `knowledge.db`, and the per-model launch settings under `model-defaults/`. They are ordinary local files with no encryption; optional instance logs are included only when the user asks. Restore manifests are treated as untrusted: names are restricted, manifest paths are resolved and rejected if they escape the backup directory, every file hash is verified, and restore is applied only at the next backend start before SQLite opens. A pre-restore backup is created first; a failure leaves a `.failed.json` marker and `restore-result.json` for diagnosis.
+In-app backups live under `DATA_DIR/backups/<name>/` and contain `config.json`, `chat-presets.json` (chat presets and new-chat defaults), `mcp_servers.json`, `tools-state.json`, `runtime-preferences.json`, SQLite snapshots of `history.db` / `chats.db` / `knowledge.db`, the per-model launch settings under `model-defaults/`, and the local tool packs under `tools/`; `logs/` is added only when the user asks. Machine-local runtime/package records (`runtimes/`, `packages/`), `manifest-backups/`, `agent-cache/` and the retired prompt library are not carried. They are ordinary local files with no encryption; `config.json` and `mcp_servers.json` can contain credentials, so backups should be treated as sensitive.
+
+Restore manifests and names are treated as untrusted. Backup names are restricted to `[A-Za-z0-9][A-Za-z0-9._-]{0,80}`; manifest entries must be files under the backup directory, and absolute paths, `..`, escaping paths, symlinks and entries beyond the safety limits of 5000 files / 2 GiB are refused. Every file hash is verified before staging. Only the known top-level user files and the `model-defaults/` and `tools/` domains are eligible to be restored; restoring one of those whole directories replaces it (files absent from the backup are removed), while machine-local records and caches it does not cover are left untouched. Restore uses the ordinary session-authenticated management API, is refused (409) while any llama-server instance is starting, running or stopping, and is staged in `restore-pending.json` to apply only at the next backend start before SQLite opens. A staged restore can be cancelled, and the pending backup cannot be deleted.
+
+Before a restore changes anything, a `pre-restore-*` backup and a raw rollback snapshot are created. Any failure after files start changing restores every touched top-level file and whole `model-defaults/` / `tools/` directory to the pre-restore state, then verifies the result file-by-file; when a rollback is attempted, `rolled_back` is true only when that verification passes. A failure before any mutation (for example a checksum mismatch during inspection) leaves the data untouched and performs no rollback. The failed marker (`restore-pending.failed.json`) and `restore-result.json` are kept, `GET /api/backups` exposes the outcome as `last_restore` (`status`, `error`, `rolled_back`, `pre_restore_path`, plus `rollback_error` and `rollback_snapshot` when a rollback itself fails), and the original backup remains valid for a retry or manual recovery. In that failure case `pending` is empty, and a rollback that cannot be verified keeps its raw snapshot for manual recovery rather than reporting success.
 
 An **integration package** is a directory of llama.cpp build output the user picks as one unit. Detecting it starts the package's own `llama-server.exe` with `--version` in a child process — list argv, no shell, stdin closed, the environment the server itself is launched with minus `LUNARSHROUD_*`, and a timeout that kills the process tree — and never loads a package DLL into the backend. The directory is only read; the manifest is written under `DATA_DIR/packages/`. Binding is not a new trust decision but a later one: it registers that same `llama-server.exe` through the runtime registry, as if the user had picked the file by hand.
 
@@ -49,8 +53,11 @@ later), a `.bat`/`.cmd` image is refused because `CreateProcess` routes those th
 `cmd.exe` and would expand `%VAR%` in the configured arguments, and the child
 environment is the minimal allow-list with `LUNARSHROUD_*` stripped. HTTP transports
 use `trust_env=False` + `follow_redirects=False` and re-check loopback per call. MCP
-calls are graded `high` regardless of the dial, so `request` and `delegate` always
-ask; `auto`/`full` do not, which is the dial's definition rather than a claim that
+calls are graded `high` regardless of the dial, so `request` and `delegate` ask every
+time; `auto`/`full` follow the dial and do not ask, except tools listed in a server's
+`disabled_auto_approve_tools`, which still require per-call approval in every tier and
+cannot be session-approved. That last exception is the user's explicit override; for
+the rest, `auto`/`full` not asking is the dial's definition rather than a claim that
 third-party tools are safe.
 
 **Chat tool approval is a *client-side* gate.** `POST /api/chat/tools/execute`
@@ -63,8 +70,11 @@ server-side guarantee. A server-side one-shot approval token bound to the call w
 close the gap; it is not implemented.
 
 **`web_fetch` allows loopback and private addresses.** The URL comes from the
-**model**, and the only human control is the approval card (which shows the full URL).
-Loopback and private ranges are deliberately allowed because fetching from a local
+**model**. Read-only `web_search` / `web_fetch` run silently by default
+(`web_tools_auto_approve=true`) and are recorded as tool events; `web_fetch`'s
+structural controls are URL normalisation, the link-local/cloud-metadata refusal below
+and no redirects. Setting `web_tools_auto_approve=false` restores a per-call approval
+card showing the full URL. Loopback and private ranges are deliberately allowed because fetching from a local
 documentation server is normal use. Link-local `169.254.0.0/16` (including the
 cloud-metadata address) and known metadata hostnames are refused, after normalising
 trailing dots and unwrapping IPv4-mapped IPv6. Hostnames are **not** resolved by the
@@ -124,12 +134,14 @@ applies; for a real build that is tens of kilobytes. The fit-preview tool is cap
 (256 KiB), the probes are not. Closing that means replacing `communicate()` on a
 path every launch depends on, so it is recorded here rather than changed in passing.
 
-**Integration-package records carry absolute paths.** They follow the data
-directory into a backup, so on another machine a record can point at a directory
-that does not exist; the launcher re-checks the disk every time it lists packages
-and reports such a package as unavailable instead of trying to launch it.
-Runtime-library detection covers only a CUDA build's cuBLAS and OpenMP; the
-libraries other GPU backends need are not checked.
+**Integration-package records carry absolute paths.** They are machine-local:
+they are not carried in the cross-machine backup, but a data-directory migration
+on the same machine copies `packages/` along. If the data directory is copied to
+another machine, a record can point at a directory that does not exist; the
+launcher re-checks the disk every time it lists packages and reports such a
+package as unavailable instead of trying to launch it. Runtime-library detection
+covers only a CUDA build's cuBLAS and OpenMP; the libraries other GPU backends
+need are not checked.
 
 ## Residual risks
 

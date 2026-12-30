@@ -46,8 +46,18 @@ LOGGER = logging.getLogger("lunarshroud.backend.data_migration")
 # along: without it the runtime a package registered survives the move while the
 # package record does not, which silently undoes the binding.
 SQLITE_FILES = ("chats.db", "history.db", "knowledge.db")
-COPY_FILES = ("config.json", "runtime-preferences.json")
-COPY_DIRS = ("runtimes", "model-defaults", "manifest-backups", "packages")
+# User state added after this list was first written (chat presets, MCP server
+# definitions, tool-pack enable state and the tools themselves) must move too:
+# leaving them behind silently resets presets/MCP/tool choices after a migration,
+# the same failure mode `packages/` had.
+COPY_FILES = (
+    "config.json",
+    "chat-presets.json",
+    "mcp_servers.json",
+    "tools-state.json",
+    "runtime-preferences.json",
+)
+COPY_DIRS = ("runtimes", "model-defaults", "manifest-backups", "packages", "tools")
 
 _LOCK = threading.Lock()
 

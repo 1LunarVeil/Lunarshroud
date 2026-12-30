@@ -18,6 +18,7 @@ import type { ToolPreview } from '@/features/chat/useToolPreviews';
 import { Composer, type ComposerHandle, type PendingAttachment } from '@/components/chat/Composer';
 import { ToolActivityStrip } from '@/components/chat/ToolActivityStrip';
 import { useToolActivity } from '@/features/chat/toolActivity';
+import { RagServicesNotice } from '@/features/chat/RagServicesNotice';
 import { EmptyState, LoadingState } from '@/components/ui/Feedback';
 
 interface LiveStreamShape {
@@ -216,9 +217,12 @@ export function ChatThread({
   /** Which message is currently being edited in place, if any. */
   const [editingId, setEditingId] = useState<string | number | null>(null);
 
+  // Prefer the effective window (`--fit` may have shrunk the requested ctx_size):
+  // the context meter must use the denominator the model actually runs with.
+  const contextWindow = instance?.effective_ctx_size ?? instance?.context_size ?? 0;
   const usage = useMemo(
-    () => contextUsage(messages as never, instance?.context_size ?? 0),
-    [messages, instance?.context_size],
+    () => contextUsage(messages as never, contextWindow),
+    [messages, contextWindow],
   );
 
   /**
@@ -752,6 +756,14 @@ export function ChatThread({
             : cn('shrink-0', composerPosition === 'top' && 'order-first'),
         )}
       >
+        {/*
+          Resident RAG services live OUTSIDE the transcript scroller, in the
+          fixed composer dock: the notice must stay reachable regardless of
+          scroll position and across the loading / empty / home branches. It
+          renders nothing when no service is running. It sits above the composer
+          (and above approvals/errors) rather than overlapping the input.
+        */}
+        <RagServicesNotice />
         {runApprovalItems && runApprovalItems.length > 0 && onRunApprovalDecide ? (
           <div className="px-[var(--thread-pad)]">
             <RunApprovalPanel

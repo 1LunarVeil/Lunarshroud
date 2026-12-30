@@ -35,9 +35,11 @@ from core.process_manager import InstanceStatus
 
 LOGGER = logging.getLogger(__name__)
 _REAPER_INTERVAL = 30.0
-# Waiting for a process to report ready. Large models on CPU routinely take minutes;
-# knowledge services allow the same kind of wait, and a load here is no different.
-START_TIMEOUT_SECONDS = 300.0
+# Waiting for a process to report ready follows the same `startup_timeout` config as
+# `ProcessManager._monitor_instance` (default 60s). The old hard-coded 300s ignored
+# a user who raised or lowered the spawn timeout.
+DEFAULT_START_TIMEOUT_SECONDS = 60.0
+START_TIMEOUT_SECONDS = DEFAULT_START_TIMEOUT_SECONDS
 # Launcher-owned keys a stored/default parameter set may still contain. Passing any of
 # them through would pin a port (or an api_key) the launcher must own — see
 # `ui/src/features/params/dependencies.ts` for the frontend copy of this rule.
@@ -101,6 +103,22 @@ def _headroom_gib() -> float:
         return max(0.0, float(_cfg().get("resident_vram_headroom_gib", 1.0) or 0.0))
     except (TypeError, ValueError):
         return 1.0
+
+
+def _require_on_demand_enabled() -> None:
+    if _resident_max() <= 0:
+        raise ResidencyError(
+            "on-demand model loading is off (resident_max is 0); start the model first"
+        )
+
+
+def _startup_timeout_seconds() -> float:
+    """The configured spawn/readiness timeout, matching process_manager."""
+    try:
+        value = float(_cfg().get("startup_timeout", DEFAULT_START_TIMEOUT_SECONDS))
+    except (TypeError, ValueError):
+        return DEFAULT_START_TIMEOUT_SECONDS
+    return value if value > 0 else DEFAULT_START_TIMEOUT_SECONDS
 
 
 def _key_for_instance(instance_id: str) -> str | None:
@@ -179,23 +197,62 @@ def _launch_params(model_path: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _free_vram_gib() -> float | None:
-    """Free VRAM across all GPUs, or None when no GPU data is available."""
+def _gpu_devices() -> list[dict[str, Any]] | None:
+    """One GPU snapshot for both the residency check and gpu_fit's budget."""
     try:
         from core.gpu_monitor import get_monitor
 
-        devices = get_monitor().snapshot_cached(max_age=10.0).gpus
+        return get_monitor().snapshot_cached(max_age=2.0).gpus
     except Exception:  # noqa: BLE001 - a metric read must not block loading
         return None
-    totals = [d.get("memory_total_mb") for d in devices if d.get("memory_total_mb")]
-    if not totals:
+
+
+def _refresh_gpu_metric_cache() -> None:
+    """Force the next snapshot to re-read the driver after an eviction."""
+    try:
+        from core.gpu_monitor import get_monitor
+
+        get_monitor().clear_cache()
+    except Exception:  # noqa: BLE001 - a metric cache flush must not block loading
+        pass
+
+
+def _free_vram_gib() -> float | None:
+    """Free VRAM across all GPUs, or None when no GPU data is available.
+
+    Prefer the driver's real ``memory.free`` (the same field ``gpu_fit`` budgets
+    against). ``total - used`` overstates headroom by WDDM-reserved memory; the
+    old fallback stays only for devices that do not report a free value.
+    """
+    devices = _gpu_devices()
+    if not devices:
         return None
-    used = [d.get("memory_used_mb") for d in devices if d.get("memory_used_mb") is not None]
-    return sum(totals) / 1024.0 - (sum(used) / 1024.0 if used else 0.0)
+    free_values: list[float] = []
+    for device in devices:
+        free = device.get("memory_free_mb")
+        if free is not None:
+            try:
+                free_values.append(max(0.0, float(free)) / 1024.0)
+                continue
+            except (TypeError, ValueError):
+                pass
+        total = device.get("memory_total_mb")
+        if total is None:
+            continue
+        used = device.get("memory_used_mb")
+        try:
+            used_value = 0.0 if used is None else float(used)
+            free_values.append(max(0.0, float(total) - used_value) / 1024.0)
+        except (TypeError, ValueError):
+            continue
+    if not free_values:
+        return None
+    return sum(free_values)
 
 
 def _estimate_gib(params: dict[str, Any]) -> float | None:
     """Estimated VRAM for these params, or None when it cannot be estimated."""
+    from core.gpu_fit import param_bool
     from core.vram_estimate import estimate_for_model
 
     try:
@@ -207,6 +264,10 @@ def _estimate_gib(params: dict[str, Any]) -> float | None:
     except (TypeError, ValueError):
         pass
     try:
+        try:
+            n_cpu_moe = max(0, int(params.get("n_cpu_moe") or 0))
+        except (TypeError, ValueError):
+            n_cpu_moe = 0
         estimate = estimate_for_model(
             params["model"],
             ctx_size=int(params.get("ctx_size") or 8192),
@@ -215,6 +276,10 @@ def _estimate_gib(params: dict[str, Any]) -> float | None:
             cache_type_v=params.get("cache_type_v", "f16"),
             parallel=int(params.get("parallel") or 1),
             mmproj_path=params.get("mmproj") or None,
+            mmproj_offload=param_bool(params.get("mmproj_offload", True), True),
+            kv_offload=param_bool(params.get("kv_offload", True), True),
+            cpu_moe=param_bool(params.get("cpu_moe", False), False),
+            n_cpu_moe=n_cpu_moe,
         )
     except Exception:  # noqa: BLE001 - estimation is advisory, never a precondition
         return None
@@ -226,6 +291,21 @@ def _estimate_gib(params: dict[str, Any]) -> float | None:
         return None
 
 
+def _fit_refusal_message(ctx_fit: dict[str, Any]) -> str:
+    requested = ctx_fit.get("requested_ctx") or 0
+    requested_label = "auto" if not requested else str(requested)
+    fit_ctx = ctx_fit.get("fit_ctx")
+    estimate = ctx_fit.get("estimated_gib")
+    free = ctx_fit.get("free_mib")
+    estimate_text = f"about {estimate:.1f} GiB" if isinstance(estimate, (int, float)) else "more than"
+    return (
+        f"not enough GPU memory to load this model: all GPU layers need {estimate_text} "
+        f"even at ctx={fit_ctx} (requested ctx {requested_label}) with only {free} MiB free "
+        "after reserving the fit-target and safety headroom. Lower the context size or "
+        "GPU layers, or stop another model first"
+    )
+
+
 def _vram_refusal(params: dict[str, Any]) -> str | None:
     """Why this model cannot fit right now, or None when it may be loaded.
 
@@ -233,14 +313,82 @@ def _vram_refusal(params: dict[str, Any]) -> str | None:
     resident is never stopped to make room — the request that would lose its model
     mid-stream is worse than a clear "not enough memory".
     """
-    estimate = _estimate_gib(params)
-    if estimate is None:
-        return None
+    from core import gpu_fit
+    from core.gguf_probe import probe_gguf_cached
+
+    fit_on = gpu_fit.fit_is_on(params)
+    model = str(params.get("model") or "")
+    info: dict[str, Any] | None = None
+    if fit_on and model:
+        try:
+            info = probe_gguf_cached(model, scan_tensors=True, stop_at_tokenizer=True)
+        except Exception:  # noqa: BLE001 - a probe failure falls back to the old check
+            info = None
+
     headroom = _headroom_gib()
-    needed = estimate + headroom
+    estimate: float | None = None
     for _attempt in range(4):
         free = _free_vram_gib()
-        if free is None or needed <= free:
+        if free is None:
+            return None
+        if fit_on and info is not None:
+            # `--fit` lets the engine choose GPU layers for auto (`-1`/omitted/auto);
+            # gpu_fit handles explicit all-layer requests. Judging either with the
+            # un-fitted 100%-layer estimate is what wrongly refused configurations
+            # that start_instance launches successfully (audit G5).
+            if gpu_fit.layers_are_auto(params):
+                return None
+            try:
+                launch_prep = gpu_fit.prepare_launch_params(
+                    params, devices=_gpu_devices()
+                )
+            except Exception:  # noqa: BLE001 - fall through to the conservative estimate
+                launch_prep = None
+            ctx_fit = (launch_prep or {}).get("ctx_fit")
+            if ctx_fit is not None:
+                if not ctx_fit.get("fallback_auto_layers"):
+                    # gpu_fit found a context that keeps every requested layer on
+                    # the GPU inside its own fit-target + safety budget. Apply the
+                    # residency headroom to that fitted figure too.
+                    try:
+                        estimate = float(ctx_fit.get("estimated_gib") or 0.0)
+                    except (TypeError, ValueError):
+                        estimate = None
+                else:
+                    if not _evict_one_idle():
+                        return _fit_refusal_message(ctx_fit)
+                    _refresh_gpu_metric_cache()
+                    time.sleep(1.5)
+                    continue
+            else:
+                block_count = info.get("block_count")
+                block_count = block_count if isinstance(block_count, int) else None
+                if gpu_fit.requests_all_gpu_layers(params, block_count):
+                    # fit=on left the context alone: it already fits the fit
+                    # budget. Recompute the fitted figure so the residency
+                    # headroom is still checked against the real requirement.
+                    raw_ctx = params.get("ctx_size", 8192)
+                    try:
+                        requested_ctx = int(float(str(raw_ctx).strip()))
+                    except (TypeError, ValueError):
+                        return None
+                    if requested_ctx <= 0:
+                        return None
+                    fitted = gpu_fit.estimate_launch_vram(
+                        params, ctx_size=requested_ctx, model_path=model
+                    )
+                    if not fitted.get("probed"):
+                        return None
+                    try:
+                        estimate = float(fitted.get("gpu_gib") or 0.0)
+                    except (TypeError, ValueError):
+                        return None
+        if estimate is None:
+            estimate = _estimate_gib(params)
+        if estimate is None:
+            return None
+        needed = estimate + headroom
+        if needed <= free:
             return None
         if not _evict_one_idle():
             return (
@@ -250,6 +398,7 @@ def _vram_refusal(params: dict[str, Any]) -> str | None:
                 "GPU layers, or stop another model first"
             )
         # Give the driver a moment to reclaim the stopped process' allocation.
+        _refresh_gpu_metric_cache()
         time.sleep(1.5)
     return (
         "not enough GPU memory to load this model even after unloading idle residents; "
@@ -272,9 +421,10 @@ def _alive(instance_id: str) -> bool:
 def _runtime_for_load() -> tuple[str | None, str | None, str | None]:
     """Which llama-server hosts this model — one resolution point for the whole app.
 
-    Resolution order: explicit/default runtime profile first, then the configured
-    path, because a saved-but-never-probed profile is the normal state right after
-    the user picks a build.
+    Resolution order: the per-format default profile first, then the configured
+    path, because a saved-but-never-probed profile is the normal state right
+    after the user picks a build. Model-specific runtime preferences are layered
+    on top by :func:`_runtime_for_model`.
     """
     configured_runtime: tuple[str | None, str | None, str | None] = (None, None, None)
     try:
@@ -291,6 +441,35 @@ def _runtime_for_load() -> tuple[str | None, str | None, str | None]:
     return configured_runtime
 
 
+def _runtime_for_model(model_path: str | None = None) -> tuple[str | None, str | None, str | None]:
+    """Prefer the runtime profile remembered for this model, else the default.
+
+    A model is not always servable by the global default: ternary-quantised
+    weights load under the prism fork and fail instantly under the main build
+    (`invalid ggml type 143`). Per-model defaults remember the profile the user
+    launched successfully; ignoring it made on-demand loads fail. A removed or
+    broken profile falls back to :func:`_runtime_for_load` via ``fallback=True``.
+    """
+    stored_runtime = ""
+    if model_path:
+        try:
+            from core import config_resolver
+
+            stored_runtime = config_resolver.load_user_runtime_id(model_path)
+        except Exception:  # noqa: BLE001 - a bad defaults file falls back to the default
+            stored_runtime = ""
+    if stored_runtime:
+        try:
+            import main
+
+            resolved = main._runtime_for_launch(stored_runtime, fallback=True)
+            if str(resolved[2] or "").strip():
+                return resolved
+        except Exception:  # noqa: BLE001 - explicit error must not block the fallback
+            pass
+    return _runtime_for_load()
+
+
 def _wait_for_ready(inst: Any, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -301,7 +480,7 @@ def _wait_for_ready(inst: Any, timeout: float) -> None:
             raise ResidencyError(f"the model failed to load: {detail}")
         time.sleep(0.25)
     raise ResidencyError(
-        f"the model did not become ready within {int(timeout)} seconds"
+        f"the model did not become ready within {timeout:g} seconds"
     )
 
 
@@ -309,7 +488,7 @@ def _start(model_path: str, params: dict[str, Any]) -> ResidencyHandle:
     from core import process_manager
 
     manager = process_manager.get_process_manager()
-    runtime_id, runtime_label, server_path = _runtime_for_load()
+    runtime_id, runtime_label, server_path = _runtime_for_model(model_path)
     try:
         inst = manager.start_instance(
             params,
@@ -321,7 +500,7 @@ def _start(model_path: str, params: dict[str, Any]) -> ResidencyHandle:
     except (ValueError, FileNotFoundError, OSError, RuntimeError) as error:
         raise ResidencyError(f"the model could not be started: {error}") from error
     try:
-        _wait_for_ready(inst, START_TIMEOUT_SECONDS)
+        _wait_for_ready(inst, _startup_timeout_seconds())
     except Exception:
         try:
             manager.stop_instance(inst.id, force=True)
@@ -466,36 +645,63 @@ def _release(handle: ResidencyHandle) -> bool:
     return released
 
 
+def _cached_or_running(model_path: str, key: str) -> ResidencyHandle | None:
+    """Resolve a hot ledger entry or an already-running instance without waiting.
+
+    This is deliberately independent of ``_LOAD_LOCK``: a cold load can spend
+    ``startup_timeout`` waiting for its process, and an unrelated hot model must
+    not queue behind it. ``_LOAD_LOCK`` still serialises the cold-load decision
+    (eviction, VRAM check, spawn); callers re-check here under that lock.
+    """
+    with _LOCK:
+        handle = _HANDLES.get(key)
+        if handle is not None and _alive(handle.instance_id):
+            handle.last_used = time.time()
+            return handle
+        if handle is not None:
+            _HANDLES.pop(key, None)
+
+    running = _running_for_path(model_path)
+    if running is None:
+        return None
+    candidate = ResidencyHandle(
+        instance_id=running.id,
+        model_path=model_path,
+        owned=False,
+        name=str(getattr(running, "name", "") or ""),
+    )
+    with _LOCK:
+        existing = _HANDLES.get(key)
+        if existing is not None and _alive(existing.instance_id):
+            existing.last_used = time.time()
+            _ensure_reaper_locked()
+            return existing
+        _HANDLES[key] = candidate
+        _ensure_reaper_locked()
+    return candidate
+
+
 def acquire(hint: str) -> ResidencyHandle:
     """Return a resident instance for `hint`, loading it on demand if allowed."""
-    if _resident_max() <= 0:
-        raise ResidencyError(
-            "on-demand model loading is off (resident_max is 0); start the model first"
-        )
     model_path = resolve_model_path(hint)
     key = _norm(model_path)
 
-    with _LOAD_LOCK:
-        with _LOCK:
-            handle = _HANDLES.get(key)
-            if handle is not None and _alive(handle.instance_id):
-                handle.last_used = time.time()
-                return handle
-            if handle is not None:
-                _HANDLES.pop(key, None)
+    # Fast path: a resident hot model or an already-running instance must not wait
+    # for an unrelated cold load that may take up to `startup_timeout` seconds,
+    # and must still be reused when `resident_max` was later lowered to 0 (it only
+    # disables *new* on-demand loads, never existing instances).
+    handle = _cached_or_running(model_path, key)
+    if handle is not None:
+        return handle
+    _require_on_demand_enabled()
 
-        running = _running_for_path(model_path)
-        if running is not None:
-            handle = ResidencyHandle(
-                instance_id=running.id,
-                model_path=model_path,
-                owned=False,
-                name=str(getattr(running, "name", "") or ""),
-            )
-            with _LOCK:
-                _HANDLES[key] = handle
-                _ensure_reaper_locked()
+    with _LOAD_LOCK:
+        # Re-check after waiting for the lock: an earlier request may have finished
+        # loading this model or attached to a manually started instance meanwhile.
+        handle = _cached_or_running(model_path, key)
+        if handle is not None:
             return handle
+        _require_on_demand_enabled()
 
         _enforce_resident_max()
         params = _launch_params(model_path)

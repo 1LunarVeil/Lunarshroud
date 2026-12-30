@@ -35,8 +35,10 @@ import re
 import subprocess
 import threading
 import time
+from ipaddress import ip_address
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from core import agent_kill, agent_writes, chat_tools
 from core.agent_writes import AgentToolError
@@ -100,6 +102,74 @@ NPM_HIGH_RISK_SUBCOMMANDS = frozenset({"publish", "unpublish", "deprecate"})
 
 #: Test frameworks runnable via `python -m <module>` inside the authorized folder.
 ROUTINE_PYTHON_TEST_MODULES = frozenset({"pytest", "unittest"})
+
+#: Git subcommands that never mutate the repository, index, refs or remote.
+#: Everything else (reset/clean/checkout/restore/push/rebase/commit/...) is high:
+#: at `delegate` only `high` asks for approval, and a destructive git command must
+#: not look like `git status`.
+GIT_READ_ONLY_SUBCOMMANDS = frozenset({
+    "status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files",
+    "ls-tree", "cat-file", "blame", "shortlog", "describe", "version",
+})
+_GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+    "--super-prefix",
+})
+_GIT_CONFIG_WRITE_FLAGS = frozenset({
+    "--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
+    "--remove-section", "--edit", "-e",
+})
+
+#: `git grep` options that cannot execute a program. Anything outside this
+#: allow-list (`-O<pager>`, `--open-files-in-pager`, `--ext-grep`, `--textconv`,
+#: or an option we do not know) is high: git grep reads repository content, and
+#: a few of its options hand that content to a program or pager.
+_GIT_GREP_SAFE_FLAGS = frozenset({
+    "-i", "-I", "-n", "-l", "-L", "-w", "-v", "-c", "-E", "-G", "-F", "-P",
+    "-h", "-H", "-q", "-a", "-p", "-W", "-z",
+    "--ignore-case", "--line-number", "--files-with-matches",
+    "--files-without-match", "--word-regexp", "--invert-match", "--count",
+    "--extended-regexp", "--basic-regexp", "--fixed-strings", "--perl-regexp",
+    "--full-name", "--quiet", "--text", "--only-matching",
+    "--show-function", "--function-context", "--column", "--heading",
+    "--break", "--cached", "--untracked", "--no-exclude-standard",
+    "--exclude-standard", "--recurse-submodules", "--no-recurse-submodules",
+    "--and", "--or", "--not", "--all-match", "--color", "--no-color",
+    "--null", "--no-textconv",
+})
+_GIT_GREP_VALUE_FLAGS = frozenset({
+    "-e", "-f", "-A", "-B", "-C", "-m",
+    "--regexp", "--file", "--after-context", "--before-context", "--context",
+    "--max-count", "--max-depth", "--threads", "--exclude",
+    "--exclude-from", "--exclude-per-directory",
+})
+
+#: Read-only subcommands for package managers. Installs/builds/run arbitrary
+#: code from the network or project scripts, so they must prompt at `delegate`.
+_PIP_READ_ONLY_SUBCOMMANDS = frozenset({"list", "show", "freeze", "check", "help"})
+#: Only local inventory commands stay normal. `view/info/show/outdated/search`
+#: contact the registry (external egress), and `version [<arg>]` runs lifecycle
+#: scripts / mutates package.json, so both classes are high.
+_NPM_READ_ONLY_SUBCOMMANDS = frozenset({"ls", "list", "help"})
+_PACKAGE_MANAGER_OUTBOUND_OPTION_PREFIXES = (
+    "--registry", "--proxy", "--https-proxy", "--http-proxy", "--cafile",
+    "--fetch-", "--userconfig", "--globalconfig",
+)
+
+#: Flags allowed on a loopback-only `curl`/`wget` invocation. Any upload/write
+#: method, output-to-file, redirect-follow or arbitrary option escalates to high.
+_SAFE_CURL_FLAGS = frozenset({
+    "-s", "--silent", "-S", "--show-error", "-f", "--fail", "-i", "--include",
+    "-I", "--head", "-v", "--verbose", "--compressed",
+})
+_SAFE_CURL_VALUE_FLAGS = frozenset({
+    "-m", "--max-time", "--connect-timeout",
+})
+_SAFE_WGET_FLAGS = frozenset({
+    "-q", "--quiet", "-nv", "--no-verbose", "-S", "--server-response",
+    "--spider", "-nc", "--no-clobber",
+})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # The only environment variables a child receives. Everything else is dropped: the
 # launcher's environment may hold API keys and cloud credentials a model must not read,
@@ -277,8 +347,20 @@ def command_risk(argv: list[str], root: Any = None) -> str:
     for fragment in RISKY_FRAGMENTS:
         if fragment in joined:
             return "high"
-    lowered_args = {item.lower() for item in argv[1:]}
-    if lowered_args & INLINE_PROGRAM_FLAGS:
+    raw_args = [str(item) for item in argv[1:]]
+    inline_hits = {
+        item for item in raw_args if item.lower() in INLINE_PROGRAM_FLAGS
+    }
+    # `git -C <dir>` only changes directory. `git -c key=value` can execute a
+    # program through config (`core.fsmonitor`, hooks, aliases), so it is NOT
+    # exempt: `_git_risk` grades `-c` in git's global option position as high.
+    # `-c` after the subcommand (e.g. `git log -c` combined diff) is read-only;
+    # leave it to the git classifier instead of the generic interpreter check.
+    if stem == "git":
+        inline_hits = {
+            item for item in inline_hits if item not in {"-C", "-c"}
+        }
+    if inline_hits:
         return "high"
     if root is not None and _names_a_path_outside(argv, root):
         return "high"
@@ -291,6 +373,13 @@ def command_risk(argv: list[str], root: Any = None) -> str:
     # and stay `high` so `delegate` asks for them explicitly.
     if _is_routine_test_command(argv, stem):
         return "normal"
+    package_risk = _package_manager_risk(argv, stem)
+    if package_risk is not None:
+        return package_risk
+    if stem == "git":
+        return _git_risk(argv)
+    if stem in {"curl", "wget"}:
+        return _http_client_risk(argv, stem)
     if stem == "npm" and len(argv) > 1 and argv[1].lower() in NPM_HIGH_RISK_SUBCOMMANDS:
         return "high"
     if stem in HIGH_RISK_COMMANDS or executable in HIGH_RISK_COMMANDS:
@@ -313,6 +402,302 @@ def _is_routine_test_command(argv: list[str], stem: str) -> bool:
         if argv[1] == "run" and len(argv) >= 3 and argv[2] in {"test", "test:unit", "test:ci"}:
             return True
     return False
+
+
+def _git_subcommand(argv: list[str]) -> tuple[str, list[str]]:
+    """Return ``(subcommand, trailing args)`` skipping git's global options."""
+    index = 1
+    while index < len(argv):
+        token = str(argv[index])
+        if token.startswith("-"):
+            if token in _GIT_GLOBAL_VALUE_FLAGS:
+                index += 2
+            else:
+                index += 1
+            continue
+        return token.lower(), [str(item) for item in argv[index + 1 :]]
+    return "", []
+
+
+def _git_branch_is_read_only(args: list[str]) -> bool:
+    if not args:
+        return True  # bare `git branch` lists local branches
+    read_only_flags = {
+        "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l",
+        "--list", "--show-current", "--contains", "--merged", "--no-merged",
+        "--no-contains",
+    }
+    write_flags = {
+        "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
+        "--edit-description", "--set-upstream-to", "--unset-upstream",
+    }
+    if any(token in write_flags for token in args):
+        return False
+    if any(
+        token in {"-l", "--list"}
+        or token.startswith(
+            (
+                "--contains", "--merged", "--no-merged", "--no-contains",
+                "--points-at", "--sort=", "--format=",
+            )
+        )
+        for token in args
+    ):
+        # Listing filters (`--list pattern`, `--contains <commit>`) are read-only.
+        return True
+    for token in args:
+        if token in read_only_flags:
+            continue
+        return False
+    return True
+
+
+def _git_grep_is_read_only(args: list[str]) -> bool:
+    """True only for `git grep` with known, non-executing options."""
+    index = 0
+    while index < len(args):
+        token = str(args[index])
+        lowered = token.lower()
+        if token == "--":
+            return True
+        if not token.startswith("-") or token == "-":
+            index += 1
+            continue
+        if token in _GIT_GREP_VALUE_FLAGS or (
+            token.startswith("--") and lowered in _GIT_GREP_VALUE_FLAGS
+        ):
+            index += 2
+            continue
+        if any(
+            lowered.startswith(flag + "=")
+            for flag in _GIT_GREP_VALUE_FLAGS
+            if flag.startswith("--")
+        ):
+            index += 1
+            continue
+        if token in _GIT_GREP_SAFE_FLAGS or (
+            token.startswith("--") and lowered in _GIT_GREP_SAFE_FLAGS
+        ):
+            index += 1
+            continue
+        if any(
+            lowered.startswith(flag + "=")
+            for flag in _GIT_GREP_SAFE_FLAGS
+            if flag.startswith("--")
+        ):
+            index += 1
+            continue
+        # Attached short-option values: `-ePATTERN`, `-m5`, `-C2`, ...
+        if len(token) > 2 and token[:2] in {"-e", "-f", "-A", "-B", "-C", "-m"}:
+            index += 1
+            continue
+        return False
+    return True
+
+
+def _git_risk(argv: list[str]) -> str:
+    """High for any git command that can mutate refs/worktree or use the network."""
+    subcommand, args = _git_subcommand(argv)
+    # Only global `-c` (before the subcommand) can inject config that executes
+    # arbitrary programs (`git -c core.fsmonitor=calc.exe status`). The same
+    # token after a subcommand is often a read-only flag (`git log -c`). Also
+    # cover attached `-cname=value` and `--config-env`.
+    index = 1
+    while index < len(argv) and str(argv[index]).startswith("-"):
+        token = str(argv[index])
+        if token == "-c" or (
+            token.startswith("-c") and not token.startswith("--")
+        ):
+            return "high"
+        if token.lower().startswith("--config-env"):
+            return "high"
+        if token in _GIT_GLOBAL_VALUE_FLAGS:
+            index += 2
+        else:
+            index += 1
+    # `git log/diff --output=<file>` writes the result to an arbitrary file even
+    # though the subcommand itself is read-only.
+    if any(
+        str(item).lower() in {"--output", "-o"}
+        or str(item).lower().startswith("--output=")
+        for item in argv[1:]
+    ):
+        return "high"
+    # External diff/textconv drivers can execute configured programs even on
+    # otherwise read-only subcommands.
+    if any(
+        str(item).lower() in {"--ext-diff", "--textconv"} for item in args
+    ):
+        return "high"
+    if not subcommand:
+        rest = [str(item).lower() for item in argv[1:]]
+        if not rest or all(item in {"--version", "-v", "--help", "-h", "help"} for item in rest):
+            return "normal"
+        return "high"
+    if subcommand in {"--version", "--help", "-v", "-h", "version", "help"}:
+        return "normal"
+    if subcommand == "grep":
+        return "normal" if _git_grep_is_read_only(args) else "high"
+    if subcommand in GIT_READ_ONLY_SUBCOMMANDS:
+        return "normal"
+    if subcommand == "branch":
+        return "normal" if _git_branch_is_read_only(args) else "high"
+    if subcommand == "remote":
+        if not args or args[0].lower() in {"-v", "--verbose", "show", "get-url"}:
+            return "normal"
+        return "high"
+    if subcommand == "tag":
+        lowered = [item.lower() for item in args]
+        if not lowered:
+            return "normal"
+        if any(item in {"-l", "--list"} for item in lowered):
+            return "normal"
+        if all(item.startswith("-") and not item.startswith("--create-reflog") for item in lowered):
+            return "normal"
+        return "high"
+    if subcommand == "config":
+        lowered = [item.lower() for item in args]
+        if any(item in _GIT_CONFIG_WRITE_FLAGS for item in lowered):
+            return "high"
+        if any(item in {"-l", "--list"} or item.startswith("--get") for item in lowered):
+            return "normal"
+        positional = [item for item in lowered if not item.startswith("-")]
+        # `git config key` reads; `git config key value` writes.
+        return "normal" if len(positional) <= 1 else "high"
+    if subcommand == "stash":
+        return "normal" if args and args[0].lower() in {"list", "show"} else "high"
+    if subcommand == "reflog":
+        return "normal" if not args or args[0].lower() == "show" else "high"
+    if subcommand == "worktree":
+        return "normal" if args and args[0].lower() == "list" else "high"
+    if subcommand == "submodule":
+        return "normal" if args and args[0].lower() in {"status", "summary"} else "high"
+    return "high"
+
+
+def _package_manager_risk(argv: list[str], stem: str) -> str | None:
+    """Classify install/exec style package managers; ``None`` if not one."""
+    args = [str(item).lower() for item in argv[1:]]
+    if stem in {"pip", "pip3", "pipx"}:
+        subcommand = next((item for item in args if not item.startswith("-")), "")
+        if not subcommand and any(item in {"--version", "-v", "-V", "help"} for item in args):
+            return "normal"
+        return "normal" if subcommand in _PIP_READ_ONLY_SUBCOMMANDS else "high"
+    if stem == "uv":
+        if not args or args[0] in {"--version", "-v", "help"}:
+            return "normal"
+        return "high"
+    if stem == "npm":
+        if not args or args[0] in {"--version", "-v"}:
+            return "normal"
+        if (
+            args[0] in _NPM_READ_ONLY_SUBCOMMANDS
+            and not _has_outbound_package_option(args)
+        ):
+            return "normal"
+        return "high"
+    if stem == "npx":
+        return "high"
+    if stem in {"yarn", "pnpm"}:
+        if not args or args[0] in {"--version", "-v"}:
+            return "normal"
+        if (
+            args[0] in {"list", "why"}
+            and not _has_outbound_package_option(args)
+        ):
+            return "normal"
+        return "high"
+    return None
+
+
+def _has_outbound_package_option(args: list[str]) -> bool:
+    """Whether a package-manager invocation names a registry/proxy gateway."""
+    return any(
+        item.startswith(prefix)
+        for item in args
+        for prefix in _PACKAGE_MANAGER_OUTBOUND_OPTION_PREFIXES
+    )
+
+
+def _is_loopback_url(url: str) -> bool:
+    text = url.strip()
+    if not text or "\\" in text:
+        return False
+    candidate = text if "://" in text else "http://" + text
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in {"http", "https"}:
+        return False
+    host = (parts.hostname or "").lower()
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _http_client_risk(argv: list[str], stem: str) -> str:
+    """curl/wget are high unless they are plain read-only loopback requests.
+
+    At `delegate` a `normal` command runs without a card. Any outbound host,
+    upload/body method (`-T`, `-d`, `-F`, `--post-data`), output file or
+    redirect-following option can exfiltrate data / fetch remote payloads, so
+    it must be `high`. A local `curl -s http://127.0.0.1:.../health` stays
+    `normal` so local development checks are not over-escalated.
+    """
+    args = [str(item) for item in argv[1:]]
+    safe_flags = _SAFE_CURL_FLAGS if stem == "curl" else _SAFE_WGET_FLAGS
+    value_flags = _SAFE_CURL_VALUE_FLAGS if stem == "curl" else frozenset()
+    urls: list[str] = []
+    no_redirects = False
+    index = 0
+    while index < len(args):
+        token = args[index]
+        lowered = token.lower()
+        if stem == "wget" and lowered.startswith("--max-redirect"):
+            # wget follows redirects by default, so a loopback URL can still
+            # be bounced to an external host. Only an explicit zero is safe.
+            if lowered == "--max-redirect=0":
+                no_redirects = True
+                index += 1
+                continue
+            if lowered == "--max-redirect":
+                if index + 1 < len(args) and str(args[index + 1]) == "0":
+                    no_redirects = True
+                    index += 2
+                    continue
+            return "high"
+        if lowered in value_flags:
+            index += 2
+            continue
+        if any(
+            flag.startswith("--") and lowered.startswith(flag + "=")
+            for flag in value_flags
+        ):
+            index += 1
+            continue
+        if token.startswith("-") and token != "-":
+            if lowered in safe_flags:
+                index += 1
+                continue
+            if (
+                not lowered.startswith("--")
+                and len(lowered) > 1
+                and all("-" + char in safe_flags for char in lowered[1:])
+            ):
+                index += 1
+                continue
+            return "high"
+        urls.append(token)
+        index += 1
+    if not urls:
+        return "high"
+    if stem == "wget" and not no_redirects:
+        return "high"
+    return "normal" if all(_is_loopback_url(url) for url in urls) else "high"
 
 
 def _names_a_path_outside(argv: list[str], root: Any) -> bool:

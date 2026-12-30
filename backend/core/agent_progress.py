@@ -57,10 +57,16 @@ class RunProgress:
     def _merge_context_stats(
         self, stats: dict[str, Any], reply: dict[str, Any], *, final: bool
     ) -> None:
-        """Attach run-level RAG citations/notes and this request's dropped-turn count.
+        """Attach run-level RAG citations/notes, dropped-turn count and native speed.
 
         Citations/notes go on the answer row (`final=True`) so intermediate
         tool-calling rows do not repeat the same citation block.
+
+        ``llama-server`` reports prompt/decode speed in a top-level ``timings``
+        chunk next to ``usage``. They are flattened into the stats here as well
+        as in ``assistant_turn_stats``, because the cancelled/partial path
+        starts from a fresh stats dict and would otherwise lose anything the
+        usage blob had picked up.
         """
         meta = self.state.context_meta if isinstance(self.state.context_meta, dict) else {}
         if final:
@@ -71,6 +77,17 @@ class RunProgress:
         dropped = reply.get("dropped_turns")
         if isinstance(dropped, (int, float)) and dropped > 0:
             stats["dropped_turns"] = int(dropped)
+        timings = chat_collect.timing_stats(reply.get("timings"))
+        if timings:
+            stats.update(timings)
+        usage = reply.get("usage")
+        if isinstance(usage, dict):
+            for key in chat_collect.TIMING_KEYS:
+                value = usage.get(key)
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                if value == value and value not in (float("inf"), float("-inf")):
+                    stats[key] = value
 
     def take_turn(self) -> bool:
         """One model turn plus its tool batch. False means the run is over."""
@@ -122,6 +139,7 @@ class RunProgress:
                 # 中途改设置不会把用户开局没看到的服务器注入声明表。
                 mcp_server_ids=self.state.mcp_server_ids,
                 include_packs=self.state.include_tool_packs,
+                enabled_tool_packs=getattr(self.state, "enabled_tool_packs", None),
                 allowed_tools=self.state.allowed_tools,
                 enabled_tools=self.state.enabled_tools,
                 web_search_enabled=self.state.web_search_enabled,

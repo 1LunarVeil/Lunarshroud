@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage, ChatToolCall } from '@/lib/api/types';
+import { translate } from '@/lib/i18n';
 import type { RunApprovalItem } from '@/features/chat/projectRun';
 import { RunApprovalPanel } from '@/components/chat/RunApprovalPanel';
 import {
@@ -13,6 +14,7 @@ import {
   activeToolPreset,
 } from '@/components/chat/ComposerPills';
 import { builtinCheckedState } from '@/features/chat/toolSelection';
+import { useChatPresetHandoff } from '@/lib/stores/chatPreset';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 Element.prototype.scrollIntoView = vi.fn();
@@ -191,6 +193,7 @@ interface CapturedThread {
   messages: ChatMessage[];
   live: { content: string; reasoning: string };
   streaming: boolean;
+  instance: unknown;
   modelReady?: boolean;
   serverRunManaged: boolean;
   inlineError: string | null;
@@ -259,20 +262,21 @@ async function openConv(id: string): Promise<void> {
   });
 }
 
-function cleanupPage() {
+async function cleanupPage(): Promise<void> {
   if (pageRoot) {
     const r = pageRoot;
     pageRoot = null;
-    return act(async () => r.unmount()).then(() => {
-      pageContainer?.remove();
-      pageContainer = null;
-      sidebarHost?.remove();
-      sidebarHost = null;
-      queryClient?.clear();
-      queryClient = null;
-    });
+    // Await `act` as its own statement: React's act returns a thenable, and
+    // chaining `.then(cleanup)` off it can let the hook finish before the
+    // cleanup callback runs, which removes the *next* test's container.
+    await act(async () => r.unmount());
+    pageContainer?.remove();
+    pageContainer = null;
+    sidebarHost?.remove();
+    sidebarHost = null;
+    queryClient?.clear();
+    queryClient = null;
   }
-  return Promise.resolve();
 }
 
 describe('Stage B source contract: unified server-run engine and no local tool loop', () => {
@@ -316,6 +320,7 @@ describe('Stage B ChatPage unified server-run loop', () => {
     for (const fn of Object.values(mocks.toast)) fn.mockReset();
     mocks.capture.thread = null;
     mocks.capture.sidebar = null;
+    useChatPresetHandoff.setState({ pendingPreset: null });
     rowSeq = 100;
     mocks.instances.data = [
       {
@@ -700,6 +705,322 @@ describe('Stage B ChatPage unified server-run loop', () => {
     });
     expect(mocks.apiPost.mock.calls.some((c) => String(c[0]).endsWith('/cancel'))).toBe(false);
   });
+
+  it('shows a loading-model banner and keeps the composer disabled while the bound instance is starting', async () => {
+    // A local root/container: the shared `renderPage` helper's async cleanup can
+    // land mid-test when this spec runs after others, detaching its container.
+    const slot = document.createElement('div');
+    slot.id = 'sidebar-list-slot';
+    const host = document.createElement('div');
+    document.body.appendChild(slot);
+    document.body.appendChild(host);
+    const localRoot = createRoot(host);
+    const localClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    mocks.instances.data = [
+      {
+        id: 'inst_starting',
+        name: 'Loading model',
+        model_path: 'D:/models/loading.gguf',
+        status: 'starting',
+        serves_chat: true,
+        port: 9932,
+        host: '127.0.0.1',
+        context_size: 8192,
+        supports_vision: false,
+        declared_tools: [],
+        runtime_label: 'llama.cpp',
+      },
+    ];
+    try {
+      await act(async () => {
+        localRoot.render(
+          createElement(
+            QueryClientProvider,
+            { client: localClient, ...{ children: createElement(ChatPage) } } as never,
+          ),
+        );
+      });
+      // The launch target is not dropped while starting, and the page says it is
+      // loading instead of presenting an empty "no instance" state.
+      await waitFor(() => {
+        expect(host.querySelector('[data-testid="chat-model-starting"]')?.textContent).toBe(
+          translate('dash.launching'),
+        );
+      });
+      expect(host.querySelector('[data-testid="chat-surface"]')).not.toBeNull();
+      expect(threadProps().instance).toBeNull();
+      expect(threadProps().modelReady).toBe(false);
+    } finally {
+      await act(async () => {
+        localRoot.unmount();
+      });
+      localClient.clear();
+      slot.remove();
+      host.remove();
+    }
+  });
+
+  it('resolves tool_root from the conversation row when sending right after selecting a project chat', async () => {
+    /*
+      Regression for the 2026-12-29 live report: sending while the view's
+      `loadConversation` was still in flight used the page-state `toolRoot` (the
+      previous chat's, or null), so a project run started with `root: ""` and the
+      model reported no filesystem access. The run must read the persisted row.
+    */
+    const startBodies: Array<Record<string, unknown>> = [];
+    mocks.apiPost.mockImplementation(async (url: string, body: unknown) => {
+      if (url === '/api/agent/runs') {
+        startBodies.push(body as Record<string, unknown>);
+        return { run_id: `run_fast_${startBodies.length}`, status: 'running' };
+      }
+      return {};
+    });
+    let detailCalls = 0;
+    let releaseViewLoad: () => void = () => {};
+    mocks.chatsApi.detail.mockImplementation(async (id: string) => {
+      detailCalls += 1;
+      // The view load is still pending when the user sends; the send path's own
+      // read resolves immediately, so the run must get the row's real tool_root.
+      if (id === 'conv_proj' && detailCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseViewLoad = resolve;
+        });
+      }
+      return JSON.parse(JSON.stringify(detailsById[id] ?? makeDetail(id)));
+    });
+
+    await renderPage();
+    await waitFor(() => expect(mocks.capture.sidebar).toBeTruthy());
+    await act(async () => {
+      mocks.capture.sidebar!.onSelect('conv_proj');
+    });
+    await waitFor(() => expect(mocks.capture.thread).toBeTruthy());
+
+    await act(async () => {
+      threadProps().onDraftChange('read note.txt');
+    });
+    await act(async () => {
+      await threadProps().onSend([]);
+    });
+    await waitFor(() => expect(startBodies).toHaveLength(1));
+    expect(startBodies[0]!.conversation_id).toBe('conv_proj');
+    expect(startBodies[0]!.root).toBe('D:/work/proj');
+    // Let the delayed view load settle before teardown so no promise outlives the test.
+    releaseViewLoad();
+    await flush(10);
+  });
+
+  it('shows the project + workspace banner and keeps the project on "New chat"', async () => {
+    const startBodies: Array<Record<string, unknown>> = [];
+    mocks.apiGet.mockImplementation(async (url: string) => {
+      if (url === '/api/projects') {
+        return {
+          projects: [
+            {
+              id: 'proj_1',
+              name: 'aimisi',
+              description: '',
+              knowledge_base_id: null,
+              working_folder: 'D:/work/proj',
+              memory_scope: 'project:proj_1',
+              conversation_count: 1,
+              created_at: 1,
+              updated_at: 1,
+            },
+          ],
+        };
+      }
+      if (url.startsWith('/api/agent/runs')) return { runs: [], pending_approvals: [] };
+      if (url.endsWith('/plan')) return { plan: null };
+      if (url.includes('/notifications')) return { notifications: [], unread_count: 0 };
+      if (url.includes('/cache/status')) return { warning: false };
+      return {};
+    });
+    mocks.apiPost.mockImplementation(async (url: string, body: unknown) => {
+      if (url === '/api/agent/runs') {
+        startBodies.push(body as Record<string, unknown>);
+        return { run_id: `run_new_${startBodies.length}`, status: 'running' };
+      }
+      return {};
+    });
+
+    await renderPage();
+    await waitFor(() => expect(mocks.capture.sidebar).toBeTruthy());
+    await openConv('conv_proj');
+    await waitFor(() => {
+      const el = document.querySelector('[data-testid="chat-workspace-banner"]');
+      if (!el)
+        throw new Error(
+          `no banner; container=${pageContainer?.dataset.debug} html=${pageContainer?.innerHTML.slice(0, 200)} body=${document.body.innerHTML.slice(0, 400)}`,
+        );
+      expect(el.textContent).toContain('aimisi');
+    });
+    const banner = () =>
+      document.querySelector('[data-testid="chat-workspace-banner"]') as HTMLElement;
+    expect(banner().getAttribute('data-context')).toBe('project');
+    expect(banner().getAttribute('data-project-id')).toBe('proj_1');
+    expect(banner().getAttribute('data-workspace')).toBe('D:/work/proj');
+    expect(banner().textContent).toContain(translate('chat.workspaceProject', { name: 'aimisi', path: 'D:/work/proj' }));
+    expect(document.querySelector('[data-testid="chat-workspace-locate"]')).not.toBeNull();
+
+    // The sidebar "New chat" handoff keeps the project the user was reading.
+    mocks.handoffState.takeNewChat.mockImplementation(() => {
+      mocks.handoffState.newChat = false;
+    });
+    mocks.handoffState.newChat = true;
+    await act(async () => {
+      threadProps().onDraftChange('pending draft');
+    });
+    await waitFor(() => expect(banner().getAttribute('data-pending')).toBe('true'));
+    expect(banner().textContent).toContain(
+      translate('chat.workspacePendingProject', { name: 'aimisi' }),
+    );
+    expect(document.querySelector('[data-testid="chat-workspace-use-plain"]')).not.toBeNull();
+
+    // Sending the first message creates the chat inside the project with its root.
+    detailsById.conv_new = makeDetail('conv_new', {
+      project_id: 'proj_1',
+      tool_root: 'D:/work/proj',
+    });
+    mocks.chatsApi.create.mockResolvedValue(detailsById.conv_new);
+    await act(async () => {
+      await threadProps().onSend([]);
+    });
+    await waitFor(() => expect(startBodies).toHaveLength(1));
+    expect(mocks.chatsApi.create).toHaveBeenCalledWith(
+      expect.objectContaining({ project_id: 'proj_1' }),
+    );
+    expect(startBodies[0]!.root).toBe('D:/work/proj');
+
+    // And "use a plain chat" is an explicit way out of the inherited context.
+    mocks.handoffState.newChat = true;
+    await act(async () => {
+      threadProps().onDraftChange('another draft');
+    });
+    await waitFor(() => expect(banner().getAttribute('data-pending')).toBe('true'));
+    await act(async () => {
+      (document.querySelector('[data-testid="chat-workspace-use-plain"]') as HTMLButtonElement).click();
+    });
+    await waitFor(() => expect(banner().getAttribute('data-pending')).toBeNull());
+    expect(banner().getAttribute('data-context')).toBe('plain');
+  });
+
+  it('creates a chat inside the project from the project "+" and sends its tool_root', async () => {
+    const startBodies: Array<Record<string, unknown>> = [];
+    mocks.apiPost.mockImplementation(async (url: string, body: unknown) => {
+      if (url === '/api/agent/runs') {
+        startBodies.push(body as Record<string, unknown>);
+        return { run_id: `run_btn_${startBodies.length}`, status: 'running' };
+      }
+      return {};
+    });
+    detailsById.conv_btn = makeDetail('conv_btn', {
+      project_id: 'proj_1',
+      tool_root: 'D:/btn/workspace',
+    });
+    mocks.chatsApi.create.mockResolvedValue(detailsById.conv_btn);
+
+    await renderPage();
+    await waitFor(() => expect(mocks.capture.sidebar).toBeTruthy());
+    const sidebar = mocks.capture.sidebar as unknown as {
+      onNewInProject: (projectId: string) => void;
+    };
+    await act(async () => {
+      sidebar.onNewInProject('proj_1');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    await waitFor(() =>
+      expect(mocks.chatsApi.create).toHaveBeenCalledWith(
+        expect.objectContaining({ project_id: 'proj_1' }),
+      ),
+    );
+    await waitFor(() => expect(mocks.capture.thread).toBeTruthy());
+    await act(async () => {
+      threadProps().onDraftChange('hello project');
+    });
+    await act(async () => {
+      await threadProps().onSend([]);
+    });
+    await waitFor(() => expect(startBodies).toHaveLength(1));
+    expect(startBodies[0]!.conversation_id).toBe('conv_btn');
+    expect(startBodies[0]!.root).toBe('D:/btn/workspace');
+  });
+
+  it('sends a sidebar-parked preset with a new chat, and omits params otherwise', async () => {
+    const preset = {
+      id: 'preset_a',
+      name: 'Whale',
+      description: '',
+      system: 'You are a whale.',
+      params: {
+        temperature: 0.3,
+        top_p: 0.8,
+        top_k: 20,
+        min_p: 0.01,
+        repeat_penalty: 1.2,
+        max_tokens: 4096,
+        thinking: 'on' as const,
+      },
+      created_at: 1,
+      updated_at: 1,
+    };
+    useChatPresetHandoff.getState().requestPreset(preset);
+    detailsById.conv_preset = makeDetail('conv_preset', {
+      params: { ...preset.params, system: preset.system },
+    });
+    mocks.chatsApi.create.mockResolvedValue(detailsById.conv_preset);
+
+    await renderPage();
+    await waitFor(() => expect(mocks.capture.sidebar).toBeTruthy());
+    const sidebar = mocks.capture.sidebar as unknown as { onNew: () => void };
+    await act(async () => {
+      sidebar.onNew();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    await waitFor(() => expect(mocks.chatsApi.create).toHaveBeenCalledTimes(1));
+    const [body] = mocks.chatsApi.create.mock.calls[0] as [Record<string, unknown>];
+    expect(body.params).toEqual({
+      temperature: 0.3,
+      top_p: 0.8,
+      top_k: 20,
+      min_p: 0.01,
+      repeat_penalty: 1.2,
+      max_tokens: 4096,
+      thinking: 'on',
+      system: 'You are a whale.',
+    });
+    expect(useChatPresetHandoff.getState().pendingPreset).toBeNull();
+
+    // A normal "new chat" must not send params: the backend inherits the default
+    // preset / global defaults only when the create body omits `params`.
+    mocks.chatsApi.create.mockClear();
+    await act(async () => {
+      sidebar.onNew();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    await waitFor(() => expect(mocks.chatsApi.create).toHaveBeenCalledTimes(1));
+    const [plainBody] = mocks.chatsApi.create.mock.calls[0] as [Record<string, unknown>];
+    expect(plainBody).not.toHaveProperty('params');
+  });
+
+  it('shows a plain-chat banner with no fake project for a rootless conversation', async () => {
+    await renderPage();
+    await waitFor(() => expect(mocks.capture.sidebar).toBeTruthy());
+    await openConv('conv_plain');
+    await waitFor(() =>
+      expect(document.querySelector('[data-testid="chat-workspace-banner"]')).not.toBeNull(),
+    );
+    const banner = document.querySelector('[data-testid="chat-workspace-banner"]') as HTMLElement;
+    expect(banner.getAttribute('data-context')).toBe('plain');
+    expect(banner.getAttribute('data-project-id')).toBe('');
+    expect(banner.getAttribute('data-workspace')).toBe('');
+    expect(banner.textContent).toContain(translate('chat.workspacePlain'));
+    expect(banner.textContent).not.toContain(translate('chat.projects'));
+    expect(document.querySelector('[data-testid="chat-workspace-locate"]')).toBeNull();
+  });
+
 });
 
 describe('RunApprovalPanel Stage B batch UX', () => {
@@ -827,6 +1148,7 @@ describe('RunApprovalPanel Stage B batch UX', () => {
     expect(onDecide).toHaveBeenNthCalledWith(5, [{ approval_id: 'ap_write', decision: 'deny' }]);
     expect(onDecide).toHaveBeenCalledTimes(5);
   });
+
 });
 
 describe('ComposerPills Stage B scenario presets', () => {

@@ -15,10 +15,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import math
 import threading
 from typing import Any
-
-from fastapi import HTTPException
 
 from core import chat_proxy
 
@@ -120,6 +119,55 @@ def merge_tool_calls(accumulated: list[dict[str, Any]], deltas: list[Any]) -> No
             function["arguments"] += piece["arguments"]
 
 
+#: Numeric timing fields llama-server puts in the final chunk's top-level
+#: ``timings`` object (measured on b13127 and the prism b12232 fork). They are
+#: copied flat into the message stats so the UI and the usage page can read
+#: prefill/decode speed without knowing the upstream's nested shape.
+TIMING_KEYS = (
+    "cache_n",
+    "prompt_n",
+    "prompt_ms",
+    "prompt_per_token_ms",
+    "prompt_per_second",
+    "predicted_n",
+    "predicted_ms",
+    "predicted_per_token_ms",
+    "predicted_per_second",
+)
+
+
+def timing_stats(timings: Any) -> dict[str, Any]:
+    """Return only the finite numeric timing keys, or an empty dict.
+
+    The ``timings`` blob comes from upstream JSON; a malformed or non-numeric
+    value must never reach ``messages.stats_json`` (where a NaN would make the
+    whole row unwritable).
+    """
+    if not isinstance(timings, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    for key in TIMING_KEYS:
+        value = timings.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if math.isfinite(float(value)):
+            clean[key] = value
+    return clean
+
+
+def merge_usage_timings(usage: Any, timings: Any) -> dict[str, Any]:
+    """Copy usage and flatten native timing fields into it.
+
+    ``llama-server`` reports speed in a top-level ``timings`` object next to
+    ``usage`` only on the final SSE chunk. Keeping the flat keys on the stats
+    blob is what ``usage_stats.summarize`` and the UI already read
+    (``predicted_per_second``), while ``prompt_per_second`` is the prefill half.
+    """
+    merged: dict[str, Any] = dict(usage) if isinstance(usage, dict) else {}
+    merged.update(timing_stats(timings))
+    return merged
+
+
 async def collect_reply(
     inst: Any,
     payload: dict[str, Any],
@@ -129,9 +177,11 @@ async def collect_reply(
 ) -> dict[str, Any]:
     """Send one chat request and collect the streamed reply.
 
-    Returns ``{content, reasoning, tool_calls, usage, finish_reason, cancelled}``.
-    Reasoning is collected separately because reasoning models interleave it with
-    the answer.
+    Returns ``{content, reasoning, tool_calls, usage, timings, finish_reason,
+    cancelled}``. Reasoning is collected separately because reasoning models
+    interleave it with the answer. ``usage`` carries the flattened timing fields
+    (prefill/decode speed) when the upstream sent them; ``timings`` keeps the raw
+    numeric blob.
 
     ``on_delta`` is an optional callable invoked with each text fragment **as it
     arrives**, so a caller that needs to show progress can do so without giving up
@@ -152,6 +202,7 @@ async def collect_reply(
     reasoning: list[str] = []
     tool_calls: list[dict[str, Any]] = []
     usage: dict[str, Any] | None = None
+    timings: dict[str, Any] = {}
     finish_reason: str | None = None
     cancelled = False
     client: Any = None
@@ -165,7 +216,8 @@ async def collect_reply(
             "content": "".join(content),
             "reasoning": "".join(reasoning),
             "tool_calls": tool_calls,
-            "usage": usage,
+            "usage": merge_usage_timings(usage, timings),
+            "timings": dict(timings) if timings else None,
             "finish_reason": finish_reason,
             "cancelled": cancelled or (handle is not None and handle.cancelled),
         }
@@ -181,9 +233,10 @@ async def collect_reply(
                 if handle is not None and handle.cancelled:
                     cancelled = True
                     return result()
-                raise HTTPException(
-                    502, f"llama-server returned {response.status_code}: {detail}"
-                )
+                # Preserve deterministic upstream 4xx (e.g. context overflow)
+                # so the Agent retry rule and the chat page do not mistake a
+                # bad request for a transient server failure.
+                raise chat_proxy.upstream_error(response.status_code, detail)
             async for line in response.aiter_lines():
                 if handle is not None and handle.cancelled:
                     cancelled = True
@@ -197,8 +250,15 @@ async def collect_reply(
                     chunk = json.loads(raw)
                 except ValueError:
                     continue
-                if chunk.get("usage"):
+                if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
                     usage = chunk["usage"]
+                    # Some compatible servers nest timings inside usage; keep
+                    # both spellings so a fork's shape does not lose the speed.
+                    nested = chunk["usage"].get("timings")
+                    if isinstance(nested, dict):
+                        timings.update(timing_stats(nested))
+                if isinstance(chunk.get("timings"), dict):
+                    timings.update(timing_stats(chunk["timings"]))
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue

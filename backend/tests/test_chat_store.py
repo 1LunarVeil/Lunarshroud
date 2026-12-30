@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -820,7 +821,7 @@ def test_a_null_param_means_unset_and_must_not_block_conversation_creation(chats
         params={
             "system": "",
             "temperature": 0.7,
-            "max_tokens": -1,
+            "max_tokens": 2048,
             "top_p": 0.95,
             "top_k": 40,
             "repeat_penalty": 1.1,
@@ -832,11 +833,183 @@ def test_a_null_param_means_unset_and_must_not_block_conversation_creation(chats
     # None 不落库，其余数值保留。
     assert "seed" not in conversation["params"]
     assert conversation["params"]["temperature"] == 0.7
+    assert conversation["params"]["max_tokens"] == 2048
 
     # 真正的类型错误仍然必须拒绝（不能把 None 的豁免扩大成"什么都收"）。
-    with pytest.raises(ValueError, match="must be a number"):
+    with pytest.raises(ValueError, match="must be an integer"):
         chats.create_conversation(title="bad", params={"seed": "abc"})
 
+
+def test_conversation_params_validate_ranges_and_integers(chats):
+    """Dirty sampling values must be refused at the boundary, never stored.
+
+    P3 audit: max_tokens:-5 / temperature:99 / top_p:-3 were accepted with 200
+    and forwarded to llama-server; once stored they also locked the inspector's
+    save button. Conversation params now share chat_presets' range table.
+    """
+    conversation = chats.create_conversation(title="ranges")
+    original = conversation["params"]
+    cases = [
+        ({"max_tokens": -5}, "max_tokens must be between"),
+        ({"max_tokens": 0}, "max_tokens must be between"),
+        ({"max_tokens": 1.5}, "max_tokens must be an integer"),
+        ({"max_tokens": 1_048_577}, "max_tokens must be between"),
+        ({"temperature": 99}, "temperature must be between"),
+        ({"temperature": -0.1}, "temperature must be between"),
+        ({"temperature": float("nan")}, "finite"),
+        ({"temperature": float("inf")}, "finite"),
+        ({"temperature": True}, "temperature must be a number"),
+        ({"top_p": -3}, "top_p must be between"),
+        ({"top_p": 1.1}, "top_p must be between"),
+        ({"top_k": 2.5}, "top_k must be an integer"),
+        ({"top_k": -1}, "top_k must be between"),
+        ({"top_k": 1001}, "top_k must be between"),
+        ({"min_p": 4.0}, "min_p must be between"),
+        ({"repeat_penalty": 0.05}, "repeat_penalty must be between"),
+        ({"repeat_penalty": 5.01}, "repeat_penalty must be between"),
+        ({"seed": -999}, "seed must be between"),
+        ({"seed": 2**53}, "seed must be between -1 and 9007199254740991"),
+        ({"seed": 1.5}, "seed must be an integer"),
+        ({"seed": True}, "seed must be an integer"),
+        ({"thinking": "maybe"}, "thinking must be"),
+    ]
+    for params, fragment in cases:
+        with pytest.raises(ValueError, match=fragment):
+            chats.update_conversation(conversation["id"], {"params": params})
+        assert chats.get_conversation(conversation["id"])["params"] == original
+
+    # The same validation applies on create (no row is written on failure).
+    with pytest.raises(ValueError, match="max_tokens must be between"):
+        chats.create_conversation(title="bad", params={"max_tokens": -5})
+    assert [item["title"] for item in chats.list_conversations()] == ["ranges"]
+
+    # Valid boundaries remain accepted, including the long-system and seed
+    # limits that presets promise.
+    lower = {
+        "temperature": 0,
+        "top_p": 0,
+        "top_k": 0,
+        "min_p": 0,
+        "repeat_penalty": 0.1,
+        "max_tokens": 1,
+        "seed": -1,
+        "system": "中" * 20_000,
+    }
+    saved = chats.update_conversation(conversation["id"], {"params": lower})
+    assert saved["params"]["temperature"] == 0
+    assert saved["params"]["top_k"] == 0
+    assert saved["params"]["seed"] == -1
+    assert saved["params"]["system"] == "中" * 20_000
+
+    upper = {
+        "temperature": 5,
+        "top_p": 1,
+        "top_k": 1000,
+        "min_p": 1,
+        "repeat_penalty": 5,
+        "max_tokens": 1_048_576,
+        "seed": 2**53 - 1,
+    }
+    saved = chats.update_conversation(conversation["id"], {"params": upper})
+    assert saved["params"]["temperature"] == 5
+    assert saved["params"]["top_p"] == 1
+    assert saved["params"]["top_k"] == 1000
+    assert saved["params"]["min_p"] == 1
+    assert saved["params"]["repeat_penalty"] == 5
+    assert saved["params"]["max_tokens"] == 1_048_576
+    assert saved["params"]["seed"] == 2**53 - 1
+
+
+def test_long_system_limit_and_params_byte_budget_reject_without_truncation(
+    chats, monkeypatch
+):
+    with pytest.raises(ValueError, match="system must be at most 20000"):
+        chats.create_conversation(title="long", params={"system": "s" * 20_001})
+    assert chats.list_conversations() == []
+
+    conversation = chats.create_conversation(
+        title="ok", params={"system": "中" * 20_000}
+    )
+    assert conversation["params"]["system"] == "中" * 20_000
+
+    with pytest.raises(ValueError, match="system must be at most 20000"):
+        chats.update_conversation(
+            conversation["id"], {"params": {"system": "s" * 20_001}}
+        )
+    assert (
+        chats.get_conversation(conversation["id"])["params"]["system"]
+        == "中" * 20_000
+    )
+
+    monkeypatch.setattr(chat_store, "MAX_PARAMS_BYTES", 1024)
+    with pytest.raises(ValueError, match="params is too large"):
+        chats.update_conversation(
+            conversation["id"], {"params": {"system": "s" * 2000}}
+        )
+    with pytest.raises(ValueError, match="params is too large"):
+        chats.create_conversation(title="too big", params={"system": "s" * 2000})
+    assert [item["title"] for item in chats.list_conversations()] == ["ok"]
+
+
+def test_worst_case_allowed_params_fit_the_256k_budget(chats):
+    """The session budget must cover every legal combination of allowed fields.
+
+    20,000 NUL characters expand to 6 bytes each in JSON; the three whitelists
+    at their individual maxima add ~77 KB more. 128 KiB would not hold this,
+    256 KiB does — and it is still a hard per-conversation bound.
+    """
+    params = {
+        "system": "\x00" * 20_000,
+        "enabled_tools": ["\x00" * chats.MAX_ENABLED_TOOL_NAME_CHARS] * chats.MAX_ENABLED_TOOL_ENTRIES,
+        "enabled_mcp_servers": ["\x00" * chats.MAX_ENABLED_TOOL_NAME_CHARS] * chats.MAX_ENABLED_TOOL_ENTRIES,
+        "enabled_tool_packs": ["\x00" * 128] * chats.MAX_ENABLED_TOOL_ENTRIES,
+        "skill_id": "\x00" * 64,
+        "temperature": 5,
+        "top_p": 1,
+        "top_k": 1000,
+        "min_p": 1,
+        "repeat_penalty": 5,
+        "max_tokens": 1_048_576,
+        "seed": 2**53 - 1,
+        "thinking": "on",
+    }
+    serialized = json.dumps(params, ensure_ascii=False).encode("utf-8")
+    assert 128 * 1024 < len(serialized) < chats.MAX_PARAMS_BYTES
+    assert chats.MAX_PARAMS_BYTES == 256 * 1024
+
+    conversation = chats.create_conversation(title="worst case")
+    saved = chats.update_conversation(conversation["id"], {"params": params})
+    assert saved["params"]["system"] == params["system"]
+    assert len(saved["params"]["enabled_tool_packs"]) == chats.MAX_ENABLED_TOOL_ENTRIES
+    assert chats.get_conversation(conversation["id"])["params"] == saved["params"]
+
+
+def test_existing_dirty_params_do_not_block_unrelated_updates(chats):
+    """A legacy row with out-of-range values stays readable and title-editable.
+
+    PATCH without ``params`` never re-validates the stored object; saving a new
+    params object replaces the dirty values rather than being locked out.
+    """
+    conversation = chats.create_conversation(title="dirty")
+    dirty = '{"max_tokens": -5, "temperature": 99, "top_p": -3}'
+    with closing(sqlite3.connect(str(chats.CHATS_DB))) as conn:
+        conn.execute(
+            "UPDATE conversations SET params_json = ? WHERE id = ?",
+            (dirty, conversation["id"]),
+        )
+        conn.commit()
+
+    detail = chats.get_conversation(conversation["id"])
+    assert detail["params"] == {"max_tokens": -5, "temperature": 99, "top_p": -3}
+
+    renamed = chats.update_conversation(conversation["id"], {"title": "still editable"})
+    assert renamed["title"] == "still editable"
+    assert renamed["params"] == detail["params"]
+
+    replaced = chats.update_conversation(
+        conversation["id"], {"params": {"temperature": 0.5}}
+    )
+    assert replaced["params"] == {"temperature": 0.5}
 
 
 # ---------------------------------------------------------------------------

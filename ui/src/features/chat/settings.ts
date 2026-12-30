@@ -47,11 +47,23 @@ export interface ResolvedChatSettings {
   params: Record<string, unknown>;
 }
 
-/** Defaults that match what a fresh conversation should send. */
+/**
+ * Defaults that match what a fresh conversation should send.
+ *
+ * These mirror the backend's `chat_presets` defaults exactly. `max_tokens` is
+ * 8192, not the old 2048: a reasoning model spends more than 2048 tokens in its
+ * thinking phase alone and was being truncated before it could answer. The
+ * resolver and the inspector's number rows both read this one table, so an old
+ * conversation row with a partial params record falls back to the same values
+ * the backend applies to a new one.
+ */
 export const CHAT_PARAM_DEFAULTS: Record<string, unknown> = {
   temperature: 0.8,
   top_p: 0.95,
-  max_tokens: 2048,
+  top_k: 40,
+  min_p: 0.05,
+  repeat_penalty: 1.1,
+  max_tokens: 8192,
 };
 
 /**

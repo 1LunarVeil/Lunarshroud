@@ -4,8 +4,9 @@ import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useUiStore } from '@/lib/stores/ui';
 import { useHandoffStore } from '@/lib/stores/handoff';
+import { useChatPresetHandoff } from '@/lib/stores/chatPreset';
 import { translate, localizeBackendError } from '@/lib/i18n';
-import { chatsApi, systemApi } from '@/lib/api';
+import { chatsApi, modelsApi, projectsApi, systemApi } from '@/lib/api';
 import { pickPath } from '@/lib/api/client';
 import type {
   ChatMessage,
@@ -14,6 +15,7 @@ import type {
 } from '@/lib/api/types';
 import { ChatSidebarList } from '@/features/chat/ChatSidebarList';
 import { ChatThread } from '@/features/chat/ChatThread';
+import { ChatWorkspaceBanner } from '@/features/chat/ChatWorkspaceBanner';
 import type { PendingAttachment } from '@/components/chat/Composer';
 import {
   resolveChatSettings,
@@ -29,6 +31,7 @@ import {
 import {
   clearRunApprovalItems,
   dispatchRunEvent,
+  findRetryableRun,
   findResumableRun,
   reconcileSettledRunMessages,
   removeRunApprovals,
@@ -51,6 +54,7 @@ import {
 } from '@/features/chat/permissions';
 import { ComposerPills } from '@/components/chat/ComposerPills';
 import { ChatInspector } from '@/features/chat/ChatInspector';
+import { applyPresetToConversationParams } from '@/features/chat/presetParams';
 import {
   agentKeys,
   chatKeys,
@@ -59,8 +63,18 @@ import {
   useAgentRuns,
   useChatInstances,
 } from '@/features/chat/queries';
-import { selectChatInstance } from '@/features/chat/instanceSelection';
-import { boundModelAvailable, selectAgentRunTarget } from '@/features/chat/agentRunTarget';
+import { resolveInstanceChain, selectChatInstance } from '@/features/chat/instanceSelection';
+import {
+  boundModelAvailable,
+  buildModelBindingUpdate,
+  instanceMatchesBinding,
+  libraryModelKey,
+  sameModelPath,
+  selectAgentRunTarget,
+  selectChatRunInstance,
+  type AgentRunInstanceSource,
+  type ChatModelChoice,
+} from '@/features/chat/agentRunTarget';
 import { aggregateUnreadByConversation } from '@/features/chat/agentNotifications';
 import { formatGibibytes } from '@/features/chat/agentCache';
 import { AgentCacheBanner } from '@/components/chat/AgentCacheBanner';
@@ -68,12 +82,37 @@ import { Button } from '@/components/ui/Button';
 
 /** Key in `inlineErrors` for a brand-new (not yet persisted) conversation. */
 const NEW_CHAT_INLINE_KEY = '__new_chat__';
+/**
+ * Capped backoff for re-subscribing to a run whose event stream gave up while the
+ * server run is still alive. A live connection resets the index.
+ */
+const RUN_RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000, 30000] as const;
+
+/** Last path segment of a model path, for compact option labels. */
+function modelFileName(path: string | null | undefined): string {
+  if (typeof path !== 'string' || !path.trim()) return '';
+  const parts = path.trim().split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+/** The user-facing name of a running instance, falling back to its model file. */
+function instanceLabel(instance: AgentRunInstanceSource & { name?: string | null }): string {
+  return instance.name?.trim() || modelFileName(instance.model_path);
+}
 
 /** Per-conversation context override used when a queued turn drains to its own chat. */
 interface TurnContext {
   settings?: ResolvedChatSettings;
   toolRoot?: string | null;
   instance?: Instance | null;
+  /**
+   * A newly typed user message for the backend to persist as part of starting
+   * the run. Omitted for regenerate/edit/retry (the trailing persisted row is
+   * adopted by the backend).
+   */
+  userMessage?: { content: string; attachments?: Array<{ name: string; content: string }> };
+  /** Optimistic local row id replaced by the stored row / removed on failure. */
+  pendingUserRowId?: string;
 }
 
 type QueuedTurnItem = {
@@ -127,6 +166,17 @@ export function ChatPage() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const activeIdRef = useRef<string | null>(activeId);
   activeIdRef.current = activeId;
+  /**
+   * Project a **not-yet-persisted** new chat will be created in.
+   *
+   * The sidebar's "New chat" keeps the project context of the conversation the
+   * user was just reading (see the handoff effect below): a project chat opened
+   * from "aimisi" must not silently turn into a rootless plain chat on the next
+   * "New chat" click — that is exactly how the reported test conversation ended
+   * up with `project_id = null, tool_root = null`. The home banner names the
+   * project and offers an explicit switch to a plain chat.
+   */
+  const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
   /*
     Agent-workbench server state. Notifications poll only while the page is
     visible; cache status and run history are refreshed after a run settles.
@@ -143,13 +193,20 @@ export function ChatPage() {
   const [clearingCache, setClearingCache] = useState(false);
   const cacheClearInFlight = useRef(false);
   const [resumableRun, setResumableRun] = useState<AgentRunSummary | null>(null);
+  const [retryableRun, setRetryableRun] = useState<AgentRunSummary | null>(null);
   const [resumingRunId, setResumingRunId] = useState<string | null>(null);
+  const [retryingRunId, setRetryingRunId] = useState<string | null>(null);
   const [modelLoadNotice, setModelLoadNotice] = useState<{
     phase: 'loading';
     model: string;
   } | null>(null);
   useEffect(() => {
-    setResumableRun(findResumableRun(agentRuns.data?.runs ?? []));
+    const runs = agentRuns.data?.runs ?? [];
+    const resumable = findResumableRun(runs);
+    setResumableRun(resumable);
+    // A failed run without a durable boundary must not offer Resume (it would
+    // answer 409); offer Retry instead — a fresh run on the existing transcript.
+    setRetryableRun(resumable ? null : findRetryableRun(runs));
   }, [agentRuns.data]);
   const refreshAgentState = useCallback(
     (conversationId?: string | null) => {
@@ -195,6 +252,21 @@ export function ChatPage() {
   const [draftsByConversation, setDraftsByConversation] = useState<Record<string, string>>({});
   const [loadingConversation, setLoadingConversation] = useState(false);
   const [settings, setSettings] = useState<ResolvedChatSettings>(() => resolveChatSettings(null));
+  /**
+   * Synchronous mirrors of `settings` / `activeConversation`.
+   *
+   * Async handlers (a pill click waiting on `createConversation`, a model PATCH)
+   * read these instead of the render closure. The old closure carried the
+   * pre-creation factory defaults into the first pill PATCH and overwrote the
+   * default preset the backend had just injected (audit D4-1). Every write to the
+   * state also updates the ref before awaiting anything.
+   */
+  const settingsRef = useRef<ResolvedChatSettings>(settings);
+  settingsRef.current = settings;
+  /** The single in-flight `POST /api/chats`, so concurrent clicks share one conversation. */
+  const creatingConversationRef = useRef<Promise<Conversation | null> | null>(null);
+  /** Disambiguates optimistic user rows before the stored row comes back. */
+  const pendingUserRowCounter = useRef(0);
   const [toolRoot, setToolRoot] = useState<string | null>(null);
   /**
    * The id of the Agent run currently driving this conversation, if any.
@@ -283,6 +355,64 @@ export function ChatPage() {
   });
   /** Full conversation row, needed by the inspector (params, instance, knowledge). */
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
+  const activeConversationRef = useRef<Conversation | null>(activeConversation);
+  activeConversationRef.current = activeConversation;
+  /**
+   * Immediate per-conversation model switch state.
+   *
+   * The switch is a PATCH of `instance_id`/`model`/`model_key`, not a new run
+   * setting: the conversation row is the authority every later run reads. While
+   * the PATCH is in flight, `modelBindingPromiseRef` is awaited by `send` so a
+   * message sent right after picking a model cannot be answered by the previous
+   * binding (the page re-reads the conversation before starting a run).
+   */
+  const [modelBindingSaving, setModelBindingSaving] = useState(false);
+  const modelBindingPromiseRef = useRef<Promise<void> | null>(null);
+  /**
+   * Project list for the workspace banner. Shares `['projects']` with the sidebar
+   * so a create/rename/delete there repaints the banner from the same cache.
+   */
+  const projectsQuery = useQuery({
+    queryKey: ['projects'],
+    queryFn: async () => {
+      if (typeof projectsApi?.list !== 'function') return { projects: [] };
+      return projectsApi.list();
+    },
+    staleTime: 15_000,
+    enabled: Boolean(activeId ? activeConversation?.project_id : pendingProjectId),
+  });
+  /**
+   * Chat models available to bind on demand from the conversation's model
+   * switcher. `withManifest` supplies the manifest `model_key` so the switch
+   * writes the same identity a launched instance would carry; capability flags
+   * keep mmproj/draft companions out of the list (they are not chat models).
+   */
+  const modelLibrary = useQuery({
+    queryKey: ['models', 'scan', 'conversation-binding'],
+    queryFn: async () => {
+      if (typeof modelsApi?.scan !== 'function') return { directory: '', models: [] };
+      return modelsApi.scan(undefined, true, true);
+    },
+    enabled: Boolean(activeId),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const currentConversation =
+    activeConversation && activeConversation.id === activeId ? activeConversation : null;
+  const contextProjectId = activeId
+    ? (currentConversation?.project_id ?? null)
+    : pendingProjectId;
+  const contextProject = contextProjectId
+    ? ((projectsQuery.data?.projects ?? []).find((project) => project.id === contextProjectId) ??
+      null)
+    : null;
+  /**
+   * `tool_root` is the folder the run actually receives; fall back to the project's
+   * working folder while a freshly created chat's detail is still in flight.
+   */
+  const contextWorkspace = activeId
+    ? (currentConversation?.tool_root ?? contextProject?.working_folder ?? null)
+    : (contextProject?.working_folder ?? null);
   /**
    * The consent dial, read from config and **frozen for this render pass**.
    *
@@ -292,8 +422,9 @@ export function ChatPage() {
    * enforces). Before this the chat page ignored the setting entirely, so picking
    * a level in Settings changed nothing a user could observe.
    *
-   * `web_search` / `web_fetch` are exempt from the dial by `requiresApproval`:
-   * the product's only outbound channel keeps per-call consent at every level.
+   * `web_search` / `web_fetch` run silently by default through the separate
+   * `web_tools_auto_approve` switch; `requiresApproval` mirrors the strict mode
+   * when that switch is off.
    */
   const permissionLevel = normalizePermissionLevel(config.data?.agent_tool_permission);
   /**
@@ -377,6 +508,52 @@ export function ChatPage() {
    */
   const clearLaunchTarget = useCallback(() => setConsumedLaunch(null), []);
 
+  /**
+   * Switch **this conversation's** model binding and persist it immediately.
+   *
+   * This is the one operation the old page lacked: launching another model only
+   * moved the page's active instance (or opened the parameter editor), while the
+   * conversation row kept its original `instance_id`/`model`/`model_key`. Every
+   * later run is built from the conversation row (and the backend also treats it
+   * as authoritative), so without this PATCH the old model kept answering.
+   */
+  const switchConversationModel = useCallback(
+    (conversationId: string, choice: ChatModelChoice): Promise<void> => {
+      if (modelBindingPromiseRef.current) return modelBindingPromiseRef.current;
+      const label =
+        choice.kind === 'instance' ? instanceLabel(choice.instance) : modelFileName(choice.model);
+      const run = (async () => {
+        setModelBindingSaving(true);
+        try {
+          const updated = await chatsApi.update(conversationId, buildModelBindingUpdate(choice));
+          // The user's explicit pick outranks a launch handoff parked in the store.
+          clearLaunchTarget();
+          if (activeIdRef.current === conversationId) {
+            const resolved = resolveChatSettings(updated);
+            settingsRef.current = resolved;
+            setSettings(resolved);
+            activeConversationRef.current = updated;
+            setActiveConversation(updated);
+          }
+          void client.invalidateQueries({ queryKey: ['chats'] });
+          toast.success(translate('chat.modelSwitched', { model: label }));
+        } catch (error) {
+          toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+        } finally {
+          setModelBindingSaving(false);
+        }
+      })();
+      modelBindingPromiseRef.current = run;
+      // `run` never rejects (the catch above reports it); this only clears the
+      // in-flight marker so the next switch is accepted.
+      void run.finally(() => {
+        if (modelBindingPromiseRef.current === run) modelBindingPromiseRef.current = null;
+      });
+      return run;
+    },
+    [clearLaunchTarget, client],
+  );
+
   const activeInstance = useMemo(
     () =>
       selectChatInstance({
@@ -396,6 +573,14 @@ export function ChatPage() {
    */
   /** Only an instance whose status is truly `running` can serve a lightweight chat turn. */
   const runningInstance = activeInstance && activeInstance.status === 'running' ? activeInstance : null;
+  /**
+   * The bound instance is still loading (spawned, waiting for llama-server `/health`).
+   *
+   * The composer must stay disabled until it is actually `running`, but the page
+   * must say why: showing the "no instance" empty state during a normal load is
+   * what made users think the launch had failed and hunt for a pill to click.
+   */
+  const startingInstance = activeInstance && activeInstance.status === 'starting' ? activeInstance : null;
   const hasBoundModel = boundModelAvailable({ model: settings.model });
   const agentModelReady = Boolean(activeId) && hasBoundModel;
   const agentRunTarget = agentModelReady
@@ -407,6 +592,147 @@ export function ChatPage() {
   /** True when this Agent run will be served through residency (no matching instance). */
   const agentUsesResidency = agentModelReady && !agentRunTarget?.instanceId;
   const composerModelReady = Boolean(runningInstance) || agentModelReady;
+
+  /*
+   * The conversation's model switcher (rendered above the transcript).
+   *
+   * Options are exactly the two things a run can target:
+   *  1. a **running chat instance** (`serves_chat`, status `running`), which binds
+   *     that instance id plus its path/key, and
+   *  2. a **library model** not currently running, which clears `instance_id` and
+   *     leaves only `model`/`model_key` so residency acquires it on the next send.
+   * The top-bar Ctrl+L picker still only routes to the parameter page; this is the
+   * control that changes which model the *open conversation* will use.
+   */
+  const libraryModels = useMemo(
+    () =>
+      (modelLibrary.data?.models ?? []).filter(
+        (entry) => !entry.capabilities?.is_mmproj && !entry.capabilities?.is_draft,
+      ),
+    [modelLibrary.data],
+  );
+  const runningChatInstances = useMemo(
+    () =>
+      instanceList.filter(
+        (instance) => instance.status === 'running' && instance.serves_chat !== false,
+      ),
+    [instanceList],
+  );
+  /** Library entries not already represented by a running instance. */
+  const libraryModelsForBinding = useMemo(
+    () =>
+      libraryModels.filter(
+        (entry) =>
+          !runningChatInstances.some((instance) =>
+            instanceMatchesBinding(instance, {
+              model: entry.path,
+              modelKey: libraryModelKey(entry.path, entry.manifest?.model_key),
+            }),
+          ),
+      ),
+    [libraryModels, runningChatInstances],
+  );
+  const currentModelBinding = useMemo(
+    () => ({ model: settings.model, modelKey: settings.modelKey }),
+    [settings.model, settings.modelKey],
+  );
+  /**
+   * The instance that represents the conversation's current binding, if any.
+   * Prefers the bound id (it may still be `starting`), then any running instance
+   * that demonstrably matches the bound path/key.
+   */
+  const currentBoundInstance = useMemo(() => {
+    if (settings.instanceId) {
+      // Follow the restart chain: the conversation keeps the id it was created
+      // with while a restarted instance lives under a new id (audit D-01).
+      const tail = resolveInstanceChain(instanceList, settings.instanceId);
+      const byId =
+        tail && (!settings.model || instanceMatchesBinding(tail, currentModelBinding))
+          ? tail
+          : null;
+      if (byId) return byId;
+    }
+    if (!settings.model) return null;
+    return (
+      instanceList.find(
+        (instance) =>
+          instance.status === 'running' &&
+          instance.serves_chat !== false &&
+          instanceMatchesBinding(instance, currentModelBinding),
+      ) ?? null
+    );
+  }, [instanceList, currentModelBinding, settings.instanceId, settings.model]);
+  const currentModelSelectValue = useMemo(() => {
+    if (settings.model) {
+      if (settings.instanceId) {
+        const tail = resolveInstanceChain(runningChatInstances, settings.instanceId);
+        const running =
+          tail && instanceMatchesBinding(tail, currentModelBinding) ? tail : null;
+        if (running) return `instance:${running.id}`;
+      }
+      return `model:${settings.model}`;
+    }
+    const legacy = resolveInstanceChain(runningChatInstances, settings.instanceId);
+    return legacy ? `instance:${legacy.id}` : '';
+  }, [
+    currentModelBinding,
+    runningChatInstances,
+    settings.instanceId,
+    settings.model,
+  ]);
+  const libraryModelOptions = useMemo(() => {
+    const options = libraryModelsForBinding.map((entry) => ({
+      path: entry.path,
+      modelKey: libraryModelKey(entry.path, entry.manifest?.model_key),
+      name: modelFileName(entry.path),
+    }));
+    // A binding to a stopped model that no longer appears in the scan still needs
+    // an option so the controlled select can show what the conversation uses.
+    if (
+      currentModelSelectValue === `model:${settings.model ?? ''}` &&
+      settings.model &&
+      !options.some((option) => sameModelPath(option.path, settings.model))
+    ) {
+      options.unshift({
+        path: settings.model,
+        modelKey: settings.modelKey ?? '',
+        name: modelFileName(settings.model),
+      });
+    }
+    return options;
+  }, [currentModelSelectValue, libraryModelsForBinding, settings.model, settings.modelKey]);
+  const modelBindingSource = settings.model
+    ? currentBoundInstance?.status === 'running'
+      ? translate('chat.modelSourceRunning', { name: instanceLabel(currentBoundInstance) })
+      : currentBoundInstance?.status === 'starting'
+        ? translate('chat.modelSourceStarting', { name: instanceLabel(currentBoundInstance) })
+        : translate('chat.modelSourceOnDemand')
+    : currentBoundInstance
+      ? translate('chat.modelSourceRunning', { name: instanceLabel(currentBoundInstance) })
+      : translate('chat.modelSourceUnbound');
+  const modelSwitchBlocked =
+    Boolean(activeId) &&
+    (activeRunId !== null || runningConvIds.has(activeId ?? '') || resumingRunId !== null);
+  const residencyLoadingOff =
+    config.data !== undefined && Number(config.data.resident_max) <= 0;
+  const showModelSwitcher = Boolean(activeId && currentConversation);
+
+  /**
+   * Light safety net for on-demand (residency) loads: while a conversation binds a
+   * model but no instance is running yet, refresh the instance list every 2.5 s so
+   * a model the Agent loaded behind the scenes appears without any user click.
+   * (`onModelLoaded` also invalidates; this covers a missed event.)
+   */
+  const waitingForAgentModel = agentModelReady && !runningInstance;
+  useEffect(() => {
+    if (!waitingForAgentModel) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void client.invalidateQueries({ queryKey: chatKeys.instances() });
+      }
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [waitingForAgentModel, client]);
   const activeRunApprovals = useMemo(
     () =>
       activeRunId
@@ -450,7 +776,7 @@ export function ChatPage() {
    * 联网搜索可用性来自**后端**（Task 1.1），前端不再看「端点是否非空」。
    *
    * `web_search_available` 已包含全局开关与服务商前置条件（searxng/custom 需
-   * 端点、tavily 需 key、wikipedia 免端点），判定与后端 `gate_reason()` 同源。
+   * 端点、tavily 需 key、bing 等内置源免端点），判定与后端 `gate_reason()` 同源。
    * 不可用时把后端原因作为图标提示。
    */
   const webSearchAvailable = config.data?.web_search_available === true;
@@ -475,7 +801,10 @@ export function ChatPage() {
       if (!loadGate.current.isCurrent(ticket)) return;
       convMessagesRef.current.set(id, detail.messages ?? []);
       setMessages(detail.messages ?? []);
-      setSettings(resolveChatSettings(detail));
+      const resolvedDetail = resolveChatSettings(detail);
+      settingsRef.current = resolvedDetail;
+      setSettings(resolvedDetail);
+      activeConversationRef.current = detail;
       setActiveConversation(detail);
       setToolRoot(detail.tool_root ?? null);
       /*
@@ -549,7 +878,12 @@ export function ChatPage() {
     attachedViewRunId.current = null;
     setRunLive({ content: '', reasoning: '' });
     setModelLoadNotice(null);
-    if (activeId) void loadConversation(activeId);
+    if (activeId) {
+      // Selecting a real conversation leaves the new-chat draft state; its project
+      // context now comes from the conversation row, not from a pending id.
+      setPendingProjectId(null);
+      void loadConversation(activeId);
+    }
     else {
       // Nothing selected: invalidate any in-flight detail load so it cannot write
       // into the page the user just emptied.
@@ -604,13 +938,32 @@ export function ChatPage() {
   useEffect(() => {
     if (!newChatRequested) return;
     takeNewChat();
+    /*
+      **"New chat" keeps the project context of what is on screen.**
+
+      A project chat is an Agent workspace session; pressing the sidebar's top
+      "New chat" while reading one must not drop the user into a rootless plain
+      chat without saying so. The source conversation is read from state rather
+      than guessed: if the detail is still loading it is null, and the banner
+      truthfully says "plain chat" instead of inheriting a stale project. The home
+      banner names the project + working folder and offers "use a plain chat".
+    */
+    const source =
+      activeConversation && activeConversation.id === activeId ? activeConversation : null;
+    setPendingProjectId(source?.project_id ?? null);
     setActiveId(null);
     activeIdRef.current = null;
     convMessagesRef.current.set(NEW_CHAT_INLINE_KEY, []);
     setMessages([]);
     setDraft('');
+    setToolRoot(null);
+    const freshSettings = resolveChatSettings(null);
+    settingsRef.current = freshSettings;
+    setSettings(freshSettings);
+    activeConversationRef.current = null;
+    setActiveConversation(null);
     composerRef.current?.focus();
-  }, [newChatRequested, takeNewChat]);
+  }, [newChatRequested, takeNewChat, activeConversation, activeId]);
 
   const createConversation = useCallback(
     /**
@@ -623,6 +976,23 @@ export function ChatPage() {
      * capability was unreachable from the product.
      */
     async (projectId?: string | null): Promise<Conversation | null> => {
+      // A pill click while the preset's create is still in flight must join that
+      // request instead of starting a second conversation (audit D4-3): two POSTs
+      // meant two rows, the preset on the first, and the user left on the second.
+      if (creatingConversationRef.current) return creatingConversationRef.current;
+      const run = (async (): Promise<Conversation | null> => {
+      /*
+        A preset chosen from the sidebar while no conversation is open parks its
+        payload in the one-shot handoff. It must be sent **explicitly** here: the
+        backend only injects the default preset/global defaults when the create
+        body has no `params`, and an explicitly chosen preset has to win over that
+        default. With no pending preset we omit `params` entirely so the backend's
+        default inheritance is the single source of truth for a fresh chat.
+      */
+      const pendingPreset = useChatPresetHandoff.getState().takePreset();
+      const presetParams = pendingPreset
+        ? applyPresetToConversationParams({}, pendingPreset)
+        : null;
       try {
         const conversation = await chatsApi.create({
           title: '',
@@ -630,29 +1000,46 @@ export function ChatPage() {
           model: activeInstance?.model_path ?? null,
           model_key: activeInstance?.model_key ?? null,
           ...(projectId ? { project_id: projectId } : {}),
+          ...(presetParams ? { params: presetParams } : {}),
         });
         // The sidebar reads its own query; without this the brand-new conversation
         // exists on the server and the sidebar still says "No conversations yet"
         // until a navigation happens to refetch. `useCreateConversation` already
         // does this — this path creates directly, so it has to do the same. The
         // key carries the limit, so invalidate by the shared prefix.
-        void client.invalidateQueries({ queryKey: ['chats', 'list'] });
+        void client.invalidateQueries({ queryKey: ['chats'] });
+        // The project's conversation count and the workspace banner both read this.
+        void client.invalidateQueries({ queryKey: ['projects'] });
+        setPendingProjectId(null);
         setActiveId(conversation.id);
         activeIdRef.current = conversation.id;
         convMessagesRef.current.set(conversation.id, []);
         setMessages([]);
-        setSettings(resolveChatSettings(conversation));
+        const resolvedConversation = resolveChatSettings(conversation);
+        settingsRef.current = resolvedConversation;
+        setSettings(resolvedConversation);
         // The created chat may carry an inherited root; keeping the previous
         // conversation's would make `tool_root` disagree with what the backend
         // just stored for this one.
         setToolRoot(conversation.tool_root ?? null);
+        activeConversationRef.current = conversation;
         setActiveConversation(conversation);
+        setResumableRun(null);
         composerRef.current?.focus();
         return conversation;
       } catch (error) {
+        // The handoff was consumed and this attempt failed: abandon it. Re-queueing
+        // the preset made the next unrelated chat/pill silently inherit it (D4-6);
+        // the user can pick the preset again when they retry.
         toast.error(localizeBackendError(error instanceof Error ? error.message : error));
         return null;
       }
+      })();
+      creatingConversationRef.current = run;
+      void run.finally(() => {
+        if (creatingConversationRef.current === run) creatingConversationRef.current = null;
+      });
+      return run;
     },
     [activeInstance, client],
   );
@@ -672,8 +1059,9 @@ export function ChatPage() {
    *   there is no way to positively clear an MCP tool here, so MCP calls keep
    *   per-call approval unconditionally.
    * - `tool_*` pack tools are equally not positively identifiable → excluded.
-   * - `web_search` / `web_fetch` are the app's only network egress; their consent
-   *   contract is **per call**, and a standing grant would contradict it.
+   * - `web_search` / `web_fetch` are the app's only network egress. Read-only
+   *   retrieval runs silently by default; strict mode (`web_tools_auto_approve=false`)
+   *   asks every time and must not accept a standing grant.
    */
   /* All tool execution and multi-turn continuation run on the server loop. */
 
@@ -765,7 +1153,12 @@ export function ChatPage() {
   );
 
   const subscribeToRun = useCallback(
-    (runId: string, conversationId: string, after = 0) => {
+    (
+      runId: string,
+      conversationId: string,
+      after = 0,
+      partial: { content?: string; reasoning?: string } = {},
+    ) => {
       const already = activeRunSubscriptionsRef.current.get(runId);
       if (already) {
         if (activeIdRef.current === conversationId) {
@@ -774,8 +1167,15 @@ export function ChatPage() {
         }
         return already;
       }
-      let buffer = '';
-      let reasoningBuffer = '';
+      // A reloaded page re-subscribes at `after=last_seq`, so the deltas already
+      // streamed are not replayed. Seed the buffers from the run's in-flight
+      // snapshot; otherwise the prefix stays missing until the final message, and
+      // new deltas would start a visibly truncated answer (audit D9-4).
+      let buffer = partial.content ?? '';
+      let reasoningBuffer = partial.reasoning ?? '';
+      if (buffer || reasoningBuffer) {
+        setRunLive({ content: buffer, reasoning: reasoningBuffer });
+      }
       let currentTurnNumber = 0;
       let activeTurnEpoch = 1;
       let committedTurnEpoch = 0;
@@ -784,6 +1184,34 @@ export function ChatPage() {
       let ended = false;
       let detachStream: () => void = () => {};
       let hydrateTimer: ReturnType<typeof setTimeout> | null = null;
+      /**
+       * Bounded reconnection after the SSE transport gives up.
+       *
+       * `followEventStream` retries three *consecutive* failures itself and resets
+       * that budget whenever a connection delivered events. When it still reports
+       * a transport error while the server run is alive, the old code left a dead
+       * subscription in the map and only toasted (audit D9-1): approvals after that
+       * point never reached the page. This subscription keeps its buffers and
+       * cursor and reconnects with capped backoff, polling approvals meanwhile.
+       */
+      let lastCursor = after;
+      let reconnectAttempt = 0;
+      let unknownSnapshotAttempts = 0;
+      let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+      let approvalPollTimer: ReturnType<typeof setInterval> | null = null;
+      let rawFn: (() => void) | null = null;
+      let detached = false;
+      let reconnectingNotice = false;
+      const clearReconnectTimers = () => {
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (approvalPollTimer !== null) {
+          clearInterval(approvalPollTimer);
+          approvalPollTimer = null;
+        }
+      };
       const isForeground = () => activeIdRef.current === conversationId;
 
       const scheduleHydrate = () => {
@@ -797,6 +1225,7 @@ export function ChatPage() {
       const settleRun = (status = 'done') => {
         if (ended) return;
         ended = true;
+        clearReconnectTimers();
         if (hydrateTimer !== null) clearTimeout(hydrateTimer);
         setRunApprovals((prev) => clearRunApprovalItems(prev, runId));
         if (runIdsByConvRef.current[conversationId] === runId) {
@@ -822,10 +1251,26 @@ export function ChatPage() {
         void syncSettledTranscript(conversationId, localEchoIds);
       };
 
-      const rawDetach = followRun(
-        runId,
-        {
-          onEvent: (event) =>
+      const startFollowing = (afterCursor: number) => {
+        rawFn?.();
+        const rawDetach = followRun(
+          runId,
+          {
+          onEvent: (event) => {
+            if (typeof event.seq === 'number' && Number.isFinite(event.seq)) {
+              lastCursor = event.seq;
+            }
+            // A live connection again: reset the reconnect budget, stop the
+            // approval fallback poll and clear the "reconnecting" notice.
+            if (reconnectAttempt > 0) reconnectAttempt = 0;
+            if (approvalPollTimer !== null) {
+              clearInterval(approvalPollTimer);
+              approvalPollTimer = null;
+            }
+            if (reconnectingNotice) {
+              reconnectingNotice = false;
+              dismissInlineError(conversationId);
+            }
             dispatchRunEvent(event as unknown as Record<string, unknown> & { type: string }, {
               onTurnStart: (turn) => {
                 activeTurnEpoch += 1;
@@ -979,40 +1424,88 @@ export function ChatPage() {
                 }
               },
               onEnd: (status) => settleRun(status),
-            }),
+            });
+          },
           onEnd: (status) => settleRun(status),
           onTransportError: (message) => {
+            if (ended) return;
             void hydrateRunApprovals(runId).then((snap) => {
-              if (snap && snap.status === 'running') {
-                // Server run is still alive; keep its Stop button and approvals visible.
-                reportInlineError(conversationId, localizeBackendError(message));
+              if (ended) return;
+              if (snap && snap.status !== 'running') {
+                // The run reached a terminal state while the stream was down.
+                settleRun(snap.status);
+                const reason = snap.error
+                  ? localizeBackendError(String(snap.error))
+                  : localizeBackendError(message);
+                reportInlineError(conversationId, reason);
                 if (isForeground()) toast.error(localizeBackendError(message));
                 return;
               }
-              settleRun(snap?.status ?? 'failed');
-              const reason = snap?.error
-                ? localizeBackendError(String(snap.error))
-                : localizeBackendError(message);
-              reportInlineError(conversationId, reason);
-              if (isForeground()) toast.error(localizeBackendError(message));
+              if (!snap) {
+                // Snapshot unreadable: the backend may be restarting. Give it a
+                // bounded number of reconnect attempts before declaring failure.
+                unknownSnapshotAttempts += 1;
+                if (unknownSnapshotAttempts > 5) {
+                  settleRun('failed');
+                  reportInlineError(conversationId, localizeBackendError(message));
+                  if (isForeground()) toast.error(localizeBackendError(message));
+                  return;
+                }
+              } else {
+                unknownSnapshotAttempts = 0;
+              }
+              /*
+                The server run is still alive (or its state is temporarily
+                unreadable). Keep the Stop button and approvals visible, show a
+                reconnecting notice, re-subscribe from the last cursor with capped
+                backoff, and poll approvals meanwhile so a pending approval is never
+                silently lost. The old code only returned here and left a dead
+                subscription in the map (audit D9-1).
+              */
+              reconnectingNotice = true;
+              reportInlineError(conversationId, translate('chat.agentReconnecting'));
+              const delay =
+                RUN_RECONNECT_DELAYS_MS[
+                  Math.min(reconnectAttempt, RUN_RECONNECT_DELAYS_MS.length - 1)
+                ]!;
+              reconnectAttempt += 1;
+              if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+              reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                if (ended) return;
+                void hydrateRunApprovals(runId);
+                startFollowing(lastCursor);
+              }, delay);
+              if (approvalPollTimer === null) {
+                approvalPollTimer = setInterval(() => {
+                  if (!ended) void hydrateRunApprovals(runId);
+                }, 3000);
+              }
             });
           },
           onReconnect: () => {
             void hydrateRunApprovals(runId);
           },
-        },
-        { after },
-      );
-      const rawFn = typeof rawDetach === 'function' ? rawDetach : () => {};
-      let detached = false;
+          },
+          { after: afterCursor },
+        );
+        rawFn = typeof rawDetach === 'function' ? rawDetach : () => {};
+      };
       detachStream = () => {
         if (detached) return;
         detached = true;
+        clearReconnectTimers();
+        if (hydrateTimer !== null) {
+          clearTimeout(hydrateTimer);
+          hydrateTimer = null;
+        }
         activeRunSubscriptionsRef.current.delete(runId);
         subscriptionsRef.current.delete(detachStream);
-        rawFn();
+        rawFn?.();
+        rawFn = null;
       };
 
+      startFollowing(after);
       subscriptionsRef.current.add(detachStream);
       activeRunSubscriptionsRef.current.set(runId, detachStream);
       if (isForeground()) {
@@ -1023,7 +1516,7 @@ export function ChatPage() {
       void hydrateRunApprovals(runId);
       return detachStream;
     },
-    [client, hydrateRunApprovals, refreshAgentState, reportInlineError, setRunIdForConversation, syncSettledTranscript, updateConvList],
+    [client, dismissInlineError, hydrateRunApprovals, refreshAgentState, reportInlineError, setRunIdForConversation, syncSettledTranscript, updateConvList],
   );
 
   const attachExistingRun = useCallback(
@@ -1046,13 +1539,19 @@ export function ChatPage() {
         activeRunDetach.current = null;
         attachedViewRunId.current = null;
         setRunIdForConversation(conversationId, live.id);
-        setRunLive({ content: '', reasoning: '' });
+        setRunLive({
+          content: live.partial_content ?? '',
+          reasoning: live.partial_reasoning ?? '',
+        });
         if (Array.isArray(live.pending_approvals)) {
           setRunApprovals((prev) =>
             replaceRunApprovalItems(prev, live.id, live.pending_approvals ?? []),
           );
         }
-        subscribeToRun(live.id, conversationId, live.last_seq);
+        subscribeToRun(live.id, conversationId, live.last_seq, {
+          content: live.partial_content ?? '',
+          reasoning: live.partial_reasoning ?? '',
+        });
       } catch {
         // Re-attaching is a convenience; a failed read never breaks the transcript.
       }
@@ -1061,13 +1560,58 @@ export function ChatPage() {
   );
   attachRunRef.current = attachExistingRun;
 
+  /**
+   * Drop page state for a conversation that no longer exists.
+   *
+   * Used when the sidebar deletes/clears the active chat and as the fallback
+   * after a "conversation not found" response. It returns to a clean new-chat
+   * state and clears the view's run/subscription state so the next send creates
+   * a fresh conversation instead of answering 404 against a ghost id (D9-3).
+   */
+  const clearActiveConversation = useCallback(
+    (removedId?: string) => {
+      const id = removedId ?? activeIdRef.current;
+      if (!id) return;
+      if (activeIdRef.current && activeIdRef.current !== id) return;
+      activeRunDetach.current?.();
+      activeRunDetach.current = null;
+      attachedViewRunId.current = null;
+      if (runIdsByConvRef.current[id]) setRunIdForConversation(id, null);
+      setRunApprovals((prev) => clearRunApprovalItems(prev, id));
+      setRunLive({ content: '', reasoning: '' });
+      setModelLoadNotice(null);
+      setResumableRun(null);
+      setRetryableRun(null);
+      setQueuedByConv((current) => {
+        if (!(id in current)) return current;
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+      loadGate.current.cancel();
+      setActiveId(null);
+      activeIdRef.current = null;
+      activeConversationRef.current = null;
+      setActiveConversation(null);
+      convMessagesRef.current.delete(id);
+      setMessages([]);
+      const fresh = resolveChatSettings(null);
+      settingsRef.current = fresh;
+      setSettings(fresh);
+      setToolRoot(null);
+      setPendingProjectId(null);
+      setDraft('');
+    },
+    [setRunIdForConversation],
+  );
+
   /** Unified server-run entry for every chat (project folder or rootless chat). */
   const startProjectRun = useCallback(
     async (
       conversationId: string,
       history: ChatMessage[],
       turnContext?: TurnContext,
-    ): Promise<void> => {
+    ): Promise<{ ok: boolean; conversationGone?: boolean }> => {
       const rawRoot = turnContext?.toolRoot !== undefined ? turnContext.toolRoot : toolRoot;
       const root = typeof rawRoot === 'string' && rawRoot.trim() ? rawRoot : '';
       const s = turnContext?.settings ?? settings;
@@ -1079,10 +1623,11 @@ export function ChatPage() {
       if (!target) {
         toast.error(translate('chat.agentNeedsModel'));
         reportInlineError(conversationId, translate('chat.agentNeedsModel'));
-        return;
+        return { ok: false };
       }
 
       let runId: string;
+      let storedUserMessage: ChatMessage | null = null;
       markStreamStart(conversationId);
       try {
         const started = await agentApi.start({
@@ -1092,6 +1637,7 @@ export function ChatPage() {
           ...(target.modelKey ? { modelKey: target.modelKey } : {}),
           root,
           messages: toRunMessages(history),
+          ...(turnContext?.userMessage ? { userMessage: turnContext.userMessage } : {}),
           params: s.params,
           systemPrompt: s.systemPrompt,
           mcpServerIds: Array.isArray(s.params.enabled_mcp_servers)
@@ -1108,13 +1654,29 @@ export function ChatPage() {
           thinking: s.thinking,
         });
         runId = started.run_id;
+        storedUserMessage = started.user_message ?? null;
       } catch (error) {
-        const message = localizeBackendError(error instanceof Error ? error.message : error);
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const conversationGone = /conversation not found/i.test(rawMessage);
+        const message = localizeBackendError(rawMessage);
         reportInlineError(conversationId, message);
         toast.error(message);
-        return;
+        return { ok: false, ...(conversationGone ? { conversationGone: true } : {}) };
       } finally {
         markStreamEnd(conversationId);
+      }
+
+      // The backend persisted the user row itself and returned the stored row:
+      // swap it in for the optimistic echo, or drop the echo when an older
+      // backend did not return one (the transcript refetch below settles it).
+      if (turnContext?.pendingUserRowId) {
+        const pendingId = turnContext.pendingUserRowId;
+        const stored = storedUserMessage;
+        if (stored && stored.id !== undefined && stored.id !== null) {
+          updateConvList(conversationId, (current) =>
+            current.map((row) => (row.id === pendingId ? { ...row, ...stored } : row)),
+          );
+        }
       }
 
       setRunIdForConversation(conversationId, runId);
@@ -1128,6 +1690,7 @@ export function ChatPage() {
         setRunLive({ content: '', reasoning: '' });
       }
       subscribeToRun(runId, conversationId, 0);
+      return { ok: true };
     },
     [
       client,
@@ -1140,6 +1703,7 @@ export function ChatPage() {
       settings,
       subscribeToRun,
       toolRoot,
+      updateConvList,
     ],
   );
 
@@ -1193,13 +1757,80 @@ export function ChatPage() {
     }
   }, [activeRunId, client, resumableRun, resumingRunId, setRunIdForConversation, subscribeToRun]);
 
+  /**
+   * Retry a failed run that has no durable transcript to resume.
+   *
+   * Never calls `/resume` (which answers 409 for `last_message_id === null`).
+   * Re-sends the existing transcript as a brand-new run: the trailing persisted
+   * user message is adopted by the backend, so no duplicate user bubble appears.
+   */
+  const retryRun = useCallback(async () => {
+    if (!retryableRun || retryingRunId !== null || activeRunId !== null) return;
+    const run = retryableRun;
+    const conversationId = run.conversation_id;
+    if (activeIdRef.current !== conversationId) return;
+    setRetryingRunId(run.id);
+    try {
+      const detail = await chatsApi.detail(conversationId);
+      const transcript = detail.messages ?? [];
+      if (!transcript.some((row) => row.role === 'user')) {
+        toast.error(translate('chat.agentRetryNoMessage'));
+        return;
+      }
+      const s = resolveChatSettings(detail);
+      const inst = selectChatRunInstance(
+        instanceList,
+        { model: s.model, modelKey: s.modelKey },
+        s.instanceId,
+      );
+      updateConvList(conversationId, () => transcript);
+      const result = await startProjectRun(conversationId, transcript, {
+        settings: s,
+        toolRoot: detail.tool_root ?? null,
+        instance: inst,
+      });
+      if (result.ok) setRetryableRun(null);
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+      void client.invalidateQueries({ queryKey: agentKeys.runs(conversationId) });
+    } finally {
+      setRetryingRunId(null);
+    }
+  }, [
+    activeRunId,
+    client,
+    instanceList,
+    retryableRun,
+    retryingRunId,
+    startProjectRun,
+    updateConvList,
+  ]);
+
   const send = useCallback(
     async (attachments: PendingAttachment[], explicitText?: string) => {
+      // A message sent in the same breath as a model pick must not race the
+      // binding PATCH: wait for it, then resolve the run from the freshly
+      // persisted conversation row below.
+      if (modelBindingPromiseRef.current) {
+        await modelBindingPromiseRef.current;
+      }
       // Dead-instance guard: block BEFORE persisting the user row so a non-running
       // instance never swallows a user message with a fake ready state. A bound
       // model with no instance object at all may start via server residency.
       if (!runningInstance) {
-        if (activeInstance && activeInstance.status !== 'running') {
+        // A `starting` instance only blocks when it is the conversation's own
+        // bound instance. An unrelated instance that happens to be starting (the
+        // first row of the list) must not override a bound model that residency
+        // can acquire, or a switch to a stopped model would be blocked by an
+        // unrelated startup.
+        const boundToActive = Boolean(
+          activeInstance && settingsRef.current.instanceId === activeInstance.id,
+        );
+        if (
+          activeInstance &&
+          activeInstance.status !== 'running' &&
+          (!hasBoundModel || boundToActive)
+        ) {
           const message = translate('chat.instanceNotRunning');
           reportInlineError(activeId, message);
           toast.error(message);
@@ -1216,7 +1847,9 @@ export function ChatPage() {
       let conversationId = activeId;
       let createdConversation: Conversation | null = null;
       if (!conversationId) {
-        const created = await createConversation();
+        // A pending project comes from the "New chat while reading a project chat"
+        // handoff; the plain-chat "+" clears it explicitly.
+        const created = await createConversation(pendingProjectId);
         if (!created) return;
         createdConversation = created;
         conversationId = created.id;
@@ -1224,45 +1857,128 @@ export function ChatPage() {
       }
 
       const text = (explicitText ?? draft).trim();
+      const attached = attachments.length
+        ? attachments.map(({ name, content }) => ({ name, content }))
+        : [];
+      const attachedRows = attachments.map(({ name, content, size }) => ({ name, content, size }));
       setDraft('');
 
-      let userMessage: ChatMessage;
-      try {
-        userMessage = await chatsApi.appendMessage(conversationId, {
-          role: 'user',
-          content: text,
-          ...(attachments.length
-            ? { attachments: attachments.map(({ name, content }) => ({ name, content })) }
-            : {}),
-        });
-      } catch (error) {
-        const message = localizeBackendError(error instanceof Error ? error.message : error);
-        reportInlineError(conversationId, message);
-        toast.error(message);
-        setDraft(text);
-        return;
-      }
+      /*
+        The backend persists the user message as part of `POST /api/agent/runs`
+        (`user_message`), validates first and rolls back if the run cannot start.
+        Pre-writing it here left an orphan user row when the start failed and let
+        the next send replay two user turns (audit D-03/D-06). The echo below is
+        page state only; `startProjectRun` swaps in the stored row.
+      */
+      pendingUserRowCounter.current += 1;
+      const pendingUserRowId = `agent-user-${Date.now()}-${pendingUserRowCounter.current}`;
+      const optimisticRow: ChatMessage = {
+        id: pendingUserRowId,
+        conversation_id: conversationId,
+        role: 'user',
+        content: text,
+        reasoning: '',
+        tool_call_id: null,
+        stats: {},
+        created_at: Date.now(),
+        attachments: attachedRows,
+      };
+      const runUserMessage = attached.length
+        ? { content: text, attachments: attached }
+        : { content: text };
       dismissInlineError(conversationId);
       const nextHistory = updateConvList(conversationId, (current) =>
-        appendUniqueMessage(current, userMessage),
+        appendUniqueMessage(current, optimisticRow),
       );
+      const rollbackSend = () => {
+        updateConvList(conversationId, (current) =>
+          current.filter((row) => row.id !== pendingUserRowId),
+        );
+        setDraft((current) => current || text);
+      };
 
       if (createdConversation) {
-        return startProjectRun(conversationId, nextHistory, {
-          settings: resolveChatSettings(createdConversation),
+        const createdSettings = resolveChatSettings(createdConversation);
+        const result = await startProjectRun(conversationId, nextHistory, {
+          settings: createdSettings,
           toolRoot: createdConversation.tool_root ?? null,
-          instance: runningInstance,
+          instance: selectChatRunInstance(
+            instanceList,
+            { model: createdSettings.model, modelKey: createdSettings.modelKey },
+            createdConversation.instance_id,
+          ),
+          userMessage: runUserMessage,
+          pendingUserRowId,
         });
+        if (!result.ok) rollbackSend();
+        return;
       }
-      return startProjectRun(conversationId, nextHistory);
+      /*
+        **Resolve the folder from the conversation row, not from page state.**
+
+        `toolRoot` is a view-state copy updated by the async `loadConversation`
+        effect. Sending right after clicking a project chat (or after a reload)
+        could beat that effect and start the run with the *previous* chat's root —
+        or none at all — so the model answered "I have no filesystem access" while
+        the sidebar said "project". One read of the persisted row makes the run's
+        root agree with what the backend just stored as `tool_root`.
+      */
+      let runRoot: string | null =
+        currentConversation?.id === conversationId ? (currentConversation.tool_root ?? null) : null;
+      let runSettings = settingsRef.current;
+      try {
+        const latest = await chatsApi.detail(conversationId);
+        runRoot = latest.tool_root ?? null;
+        runSettings = resolveChatSettings(latest);
+        if (activeIdRef.current === conversationId) {
+          setToolRoot(runRoot);
+          activeConversationRef.current = latest;
+          setActiveConversation(latest);
+          // Keep the page's binding view in step with the persisted row: a switch
+          // made in another window (or just before this send) must show here too.
+          settingsRef.current = runSettings;
+          setSettings(runSettings);
+        }
+      } catch {
+        // Keep the values derived above; the run route still falls back to the
+        // conversation's stored `tool_root` server-side.
+      }
+      // Resolve the instance from the **persisted** binding, not from the render
+      // that created this callback: when the send awaited an in-flight model
+      // switch, the closure's `runningInstance` still names the previous model.
+      // `selectAgentRunTarget` then drops any instance that does not match the
+      // new binding, so a mismatched id is never sent.
+      const runInstance = selectChatRunInstance(
+        instanceList,
+        { model: runSettings.model, modelKey: runSettings.modelKey },
+        runSettings.instanceId,
+      );
+      const result = await startProjectRun(conversationId, nextHistory, {
+        settings: runSettings,
+        toolRoot: runRoot,
+        instance: runInstance,
+        userMessage: runUserMessage,
+        pendingUserRowId,
+      });
+      if (!result.ok) {
+        rollbackSend();
+        if (result.conversationGone) {
+          clearActiveConversation(conversationId);
+          toast.info(translate('chat.conversationGone'));
+        }
+      }
     },
     [
       activeId,
       activeInstance,
+      clearActiveConversation,
       createConversation,
+      currentConversation,
       dismissInlineError,
       draft,
       hasBoundModel,
+      instanceList,
+      pendingProjectId,
       reportInlineError,
       runningInstance,
       startProjectRun,
@@ -1281,35 +1997,63 @@ export function ChatPage() {
         const detail = await chatsApi.detail(targetConversationId);
         const s = resolveChatSettings(detail);
         const root = detail.tool_root ?? null;
-        const inst = instanceList.find((row) => row.status === 'running') ?? null;
+        /*
+          Never grab "the first running instance": a queued item belongs to a
+          conversation with its own model binding, and answering it with another
+          model silently wrote that model's reply into the history (audit D-05).
+          Prefer the bound instance's restart-chain tail; otherwise a running chat
+          instance that demonstrably matches the bound path/key. With no match the
+          request carries only the binding so the backend's residency resolves it.
+        */
+        const inst = selectChatRunInstance(
+          instanceList,
+          { model: s.model, modelKey: s.modelKey },
+          s.instanceId,
+        );
         if (!inst && !boundModelAvailable({ model: s.model })) {
           const message = translate('chat.instanceNotRunning');
           reportInlineError(targetConversationId, message);
           toast.error(message);
           return;
         }
-        const userMessage = await chatsApi.appendMessage(targetConversationId, {
+        const base = convMessagesRef.current.get(targetConversationId) ?? detail.messages ?? [];
+        const attached = item.attachments.map(({ name, content }) => ({ name, content }));
+        const attachedRows = item.attachments.map(({ name, content, size }) => ({
+          name,
+          content,
+          size,
+        }));
+        pendingUserRowCounter.current += 1;
+        const pendingUserRowId = `agent-user-${Date.now()}-${pendingUserRowCounter.current}`;
+        const optimisticRow: ChatMessage = {
+          id: pendingUserRowId,
+          conversation_id: targetConversationId,
           role: 'user',
           content: item.text,
-          ...(item.attachments.length
-            ? {
-                attachments: item.attachments.map(({ name, content }) => ({
-                  name,
-                  content,
-                })),
-              }
-            : {}),
-        });
-        const base = convMessagesRef.current.get(targetConversationId) ?? detail.messages ?? [];
+          reasoning: '',
+          tool_call_id: null,
+          stats: {},
+          created_at: Date.now(),
+          attachments: attachedRows,
+        };
         const nextHistory = updateConvList(targetConversationId, (current) => [
           ...(current.length ? current : base),
-          ...(current.some((row) => row.id === userMessage.id) ? [] : [userMessage]),
+          optimisticRow,
         ]);
-        await startProjectRun(targetConversationId, nextHistory, {
+        const result = await startProjectRun(targetConversationId, nextHistory, {
           settings: s,
           toolRoot: root,
           instance: inst,
+          userMessage: attached.length
+            ? { content: item.text, attachments: attached }
+            : { content: item.text },
+          pendingUserRowId,
         });
+        if (!result.ok) {
+          updateConvList(targetConversationId, (current) =>
+            current.filter((row) => row.id !== pendingUserRowId),
+          );
+        }
       } catch (error) {
         const message = localizeBackendError(error instanceof Error ? error.message : error);
         reportInlineError(targetConversationId, message);
@@ -1434,18 +2178,42 @@ export function ChatPage() {
    */
   const patchConversationParams = useCallback(
     async (changes: Record<string, unknown>, explicitId?: string) => {
-      const targetId = explicitId ?? activeId;
+      const targetId = explicitId ?? activeIdRef.current;
       if (!targetId) {
         toast.error(translate('chat.toolNeedConversation'));
         return;
       }
-      setSettings((current) => ({ ...current, params: applyParamChanges(current.params, changes) }));
-      setActiveConversation((current) =>
-        current ? { ...current, params: applyParamChanges(current.params, changes) } : current,
+      /*
+        Base the merge on the **latest** settings, never on this render's closure.
+        The old code read `settings.params` here after awaiting `ensureConversation`;
+        for a new chat that closure still held the factory defaults, so the PATCH
+        wiped the default preset's system prompt / seed / temperature / max_tokens
+        the backend had just injected (audit D4-1). `settingsRef` is updated
+        synchronously by `createConversation` before this runs.
+      */
+      const base = settingsRef.current;
+      const mergedLocalParams = applyParamChanges(base.params, changes);
+      const merged: Record<string, unknown> = { ...mergedLocalParams };
+      if (base.systemPrompt.trim()) merged.system = base.systemPrompt;
+      else delete merged.system;
+      merged.thinking = base.thinking;
+      const nextSettings: ResolvedChatSettings = { ...base, params: mergedLocalParams };
+      settingsRef.current = nextSettings;
+      setSettings((current) =>
+        current === base ? nextSettings : { ...current, params: mergedLocalParams },
       );
-      const merged = applyParamChanges(settings.params, changes);
-      if (settings.systemPrompt.trim()) merged.system = settings.systemPrompt;
-      merged.thinking = settings.thinking;
+      setActiveConversation((current) =>
+        current && current.id === targetId
+          ? (() => {
+              const nextConversation = {
+                ...current,
+                params: applyParamChanges(current.params, changes),
+              };
+              activeConversationRef.current = nextConversation;
+              return nextConversation;
+            })()
+          : current,
+      );
       try {
         await chatsApi.update(targetId, { params: merged });
       } catch (error) {
@@ -1453,7 +2221,7 @@ export function ChatPage() {
         void loadConversation(targetId);
       }
     },
-    [activeId, settings, loadConversation],
+    [loadConversation],
   );
 
   /**
@@ -1472,17 +2240,26 @@ export function ChatPage() {
    */
   const setKnowledgeBases = useCallback(
     async (ids: string[], explicitId?: string) => {
-      const targetId = explicitId ?? activeId;
+      const targetId = explicitId ?? activeIdRef.current;
       if (!targetId) {
         toast.error(translate('chat.toolNeedConversation'));
         return;
       }
       const next = normalizeKnowledgeIds(ids);
       const primary = primaryKnowledgeBaseId(next);
+      settingsRef.current = { ...settingsRef.current, knowledgeBaseIds: next };
       setSettings((current) => ({ ...current, knowledgeBaseIds: next }));
       setActiveConversation((current) =>
-        current
-          ? { ...current, knowledge_base_ids: next, knowledge_base_id: primary }
+        current && current.id === targetId
+          ? (() => {
+              const nextConversation = {
+                ...current,
+                knowledge_base_ids: next,
+                knowledge_base_id: primary,
+              };
+              activeConversationRef.current = nextConversation;
+              return nextConversation;
+            })()
           : current,
       );
       try {
@@ -1495,7 +2272,7 @@ export function ChatPage() {
         void loadConversation(targetId);
       }
     },
-    [activeId, loadConversation],
+    [loadConversation],
   );
 
   /*
@@ -1523,10 +2300,19 @@ export function ChatPage() {
     the whole panel look dead.
   */
   const ensureConversation = useCallback(async (): Promise<string | null> => {
-    if (activeId) return activeId;
-    const created = await createConversation();
-    return created?.id ?? null;
-  }, [activeId, createConversation]);
+    // Read the ref, not the render closure: a conversation just created by a
+    // concurrent call is visible here before React re-renders.
+    if (activeIdRef.current) return activeIdRef.current;
+    // Pills clicked before the first message materialise the chat in the same
+    // project the pending new-chat banner names. If a create is already in flight
+    // (e.g. a preset selected from the sidebar), join it instead of POSTing again.
+    if (creatingConversationRef.current) {
+      const created = await creatingConversationRef.current;
+      return created?.id ?? activeIdRef.current ?? null;
+    }
+    const created = await createConversation(pendingProjectId);
+    return created?.id ?? activeIdRef.current ?? null;
+  }, [createConversation, pendingProjectId]);
 
   /**
    * Authorize (or revoke) the folder the filesystem tools resolve against.
@@ -1584,9 +2370,10 @@ export function ChatPage() {
       onPatchParams={async (changes) => {
         const id = await ensureConversation();
         if (!id) return;
-        // `patchConversationParams` reads `activeId` from this render's closure;
-        // right after creation it is still null, so the patch is applied through
-        // the same writer with the fresh id instead of being dropped.
+        // The explicit id is needed because this handler's closure predates the
+        // creation; `patchConversationParams` reads the *latest* settings from
+        // `settingsRef` (updated synchronously by `createConversation`), so the
+        // default preset's params survive the merge.
         await patchConversationParams(changes, id);
       }}
       onSetKnowledgeBases={async (ids) => {
@@ -1637,7 +2424,10 @@ export function ChatPage() {
         const detail = await chatsApi.detail(activeId);
         const transcript = detail.messages ?? [];
         updateConvList(activeId, () => transcript);
-        await startProjectRun(activeId, transcript);
+        await startProjectRun(activeId, transcript, {
+          settings: resolveChatSettings(detail),
+          toolRoot: detail.tool_root ?? null,
+        });
       } catch (error) {
         toast.error(localizeBackendError(error instanceof Error ? error.message : error));
       }
@@ -1669,7 +2459,10 @@ export function ChatPage() {
       });
       const prefix = transcript.slice(0, lastUser + 1);
       updateConvList(activeId, () => prefix);
-      await startProjectRun(activeId, prefix);
+      await startProjectRun(activeId, prefix, {
+        settings: resolveChatSettings(detail),
+        toolRoot: detail.tool_root ?? null,
+      });
     } catch (error) {
       toast.error(localizeBackendError(error instanceof Error ? error.message : error));
     }
@@ -1701,6 +2494,29 @@ export function ChatPage() {
       */}
       <h1 className="sr-only">{translate('nav.chat')}</h1>
       <div className="flex min-w-0 flex-1 flex-col">
+        {/*
+          Which project / working folder this conversation will send to. Fixed
+          above the thread (not inside the scrolling transcript, not in the
+          composer dock where RagServicesNotice lives) so it is visible in the
+          home state too — including "new chat will be created in project X".
+        */}
+        <ChatWorkspaceBanner
+          project={contextProject}
+          projectId={contextProjectId}
+          workspace={contextWorkspace}
+          pending={!activeId && Boolean(pendingProjectId)}
+          onLocateProject={
+            contextProjectId
+              ? () =>
+                  window.dispatchEvent(
+                    new CustomEvent('lunarshroud:locate-project', {
+                      detail: { projectId: contextProjectId },
+                    }),
+                  )
+              : undefined
+          }
+          onUsePlain={() => setPendingProjectId(null)}
+        />
         {/*
           **There is no second transcript** (pi removed 2026-12-08).
 
@@ -1752,6 +2568,35 @@ export function ChatPage() {
             </Button>
           </div>
         ) : null}
+        {retryableRun && !activeRunId && !resumableRun ? (
+          <div
+            data-testid="agent-retry-banner"
+            role="region"
+            aria-label={translate('chat.agentRetryButton')}
+            className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface-sunken)] px-3 py-2"
+          >
+            <div className="min-w-[14rem] flex-1">
+              <p className="text-[length:var(--text-xs)] font-medium text-[var(--text)]">
+                {translate('chat.agentRetryTitle')}
+              </p>
+              <p className="text-[length:var(--text-2xs)] text-[var(--text-tertiary)]">
+                {translate('chat.agentRetryHint')}
+              </p>
+            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              data-testid="agent-retry-button"
+              loading={retryingRunId === retryableRun.id}
+              disabled={retryingRunId !== null}
+              onClick={() => void retryRun()}
+            >
+              {retryingRunId === retryableRun.id
+                ? translate('chat.agentRetryInProgress')
+                : translate('chat.agentRetryButton')}
+            </Button>
+          </div>
+        ) : null}
         {modelLoadNotice ? (
           <div
             data-testid="agent-model-loading"
@@ -1762,6 +2607,16 @@ export function ChatPage() {
             {translate('chat.agentModelLoading')}
           </div>
         ) : null}
+        {startingInstance ? (
+          <div
+            data-testid="chat-model-starting"
+            role="status"
+            aria-live="polite"
+            className="border-b border-[var(--border)] bg-[var(--surface-sunken)] px-3 py-1.5 text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
+          >
+            {translate('dash.launching')}
+          </div>
+        ) : null}
         {agentUsesResidency ? (
           <div
             data-testid="agent-model-binding-note"
@@ -1769,6 +2624,109 @@ export function ChatPage() {
             className="border-b border-[var(--border)] bg-[var(--accent-subtle)] px-3 py-1.5 text-[length:var(--text-2xs)] text-[var(--accent-text)]"
           >
             {translate('chat.modelBindingResidencyHint')}
+          </div>
+        ) : null}
+        {showModelSwitcher ? (
+          <div
+            data-testid="conversation-model-switch"
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-[var(--border)] bg-[var(--surface-sunken)] px-3 py-1.5 text-[length:var(--text-2xs)] text-[var(--text-secondary)]"
+          >
+            <label
+              htmlFor="conversation-model-select"
+              className="shrink-0 text-[var(--text-tertiary)]"
+            >
+              {translate('chat.modelSwitchLabel')}
+            </label>
+            <select
+              id="conversation-model-select"
+              data-testid="conversation-model-select"
+              aria-label={translate('chat.modelSwitchLabel')}
+              aria-busy={modelBindingSaving || undefined}
+              value={currentModelSelectValue}
+              disabled={modelBindingSaving || modelSwitchBlocked}
+              onChange={(event) => {
+                if (!activeId || modelSwitchBlocked || modelBindingSaving) return;
+                const value = event.target.value;
+                let choice: ChatModelChoice | null = null;
+                if (value.startsWith('instance:')) {
+                  const instance = runningChatInstances.find(
+                    (row) => row.id === value.slice('instance:'.length),
+                  );
+                  if (instance) choice = { kind: 'instance', instance };
+                } else if (value.startsWith('model:')) {
+                  const path = value.slice('model:'.length);
+                  const entry = libraryModelOptions.find(
+                    (option) => option.path === path || sameModelPath(option.path, path),
+                  );
+                  choice = {
+                    kind: 'model',
+                    model: entry?.path ?? path,
+                    modelKey: entry
+                      ? entry.modelKey
+                      : sameModelPath(path, settings.model)
+                        ? settings.modelKey
+                        : null,
+                  };
+                }
+                if (choice) void switchConversationModel(activeId, choice);
+              }}
+              className="h-[var(--control-h-sm)] max-w-[min(24rem,60vw)] min-w-0 rounded-[var(--radius-sm)] border border-[var(--border-control)] bg-[var(--surface)] px-1.5 text-[length:var(--text-2xs)] text-[var(--text)] disabled:cursor-not-allowed"
+            >
+              <option value="" disabled>
+                {translate('chat.modelSelectPlaceholder')}
+              </option>
+              {runningChatInstances.length ? (
+                <optgroup label={translate('chat.modelGroupRunning')}>
+                  {runningChatInstances.map((instance) => (
+                    <option key={instance.id} value={`instance:${instance.id}`}>
+                      {instanceLabel(instance)}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+              {libraryModelOptions.length ? (
+                <optgroup label={translate('chat.modelGroupLibrary')}>
+                  {libraryModelOptions.map((option) => (
+                    <option key={`model:${option.path}`} value={`model:${option.path}`}>
+                      {option.name}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+            </select>
+            <span
+              data-testid="conversation-model-source"
+              className="min-w-0 truncate text-[var(--text-tertiary)]"
+            >
+              {modelBindingSource}
+            </span>
+            {modelBindingSaving ? (
+              <span role="status" aria-live="polite" className="text-[var(--text-tertiary)]">
+                {translate('chat.modelSwitching')}
+              </span>
+            ) : null}
+            {modelSwitchBlocked ? (
+              <span data-testid="conversation-model-switch-blocked" className="text-[var(--text-tertiary)]">
+                {translate('chat.modelSwitchBlocked')}
+              </span>
+            ) : null}
+            {residencyLoadingOff ? (
+              <span
+                data-testid="conversation-model-residency-off"
+                className="text-[var(--warning)]"
+              >
+                {translate('chat.modelSwitchResidencyOff')}
+              </span>
+            ) : null}
+            <Button
+              variant="ghost"
+              size="sm"
+              className="ms-auto"
+              data-testid="conversation-model-load-other"
+              onClick={() => navigate('params')}
+            >
+              {translate('chat.loadOtherModel')}
+            </Button>
           </div>
         ) : null}
         <ChatThread
@@ -1941,7 +2899,7 @@ export function ChatPage() {
                 toast.error(translate('chat.firstRunDismissFailed')),
               );
           }}
-          onNewConversation={() => void createConversation()}
+          onNewConversation={() => void createConversation(activeId ? null : pendingProjectId)}
           onNavigate={(page) => navigate(page)}
           onOpenModel={() => setModelPickerOpen(true)}
           onDeleteMessage={async (message) => {
@@ -1961,6 +2919,13 @@ export function ChatPage() {
             if (!activeId) return;
             try {
               const branch = await chatsApi.branch(activeId, { message_id: message.id });
+              // The branch is a new conversation row: refresh both the chat list
+              // (including the active search results) and the project counts, or
+              // the sidebar shows no highlighted row for the branch (audit D9-2).
+              await Promise.all([
+                client.invalidateQueries({ queryKey: ['chats'] }),
+                client.invalidateQueries({ queryKey: ['projects'] }),
+              ]);
               setActiveId(branch.id);
               toast.success(translate('chat.branchCreated'));
             } catch (error) {
@@ -1979,14 +2944,28 @@ export function ChatPage() {
               unreadByConversation={unreadByConversation}
               onSelect={(id) => {
                 clearLaunchTarget();
+                setPendingProjectId(null);
                 if (id === activeId) {
                   void markNotificationsRead(id);
                   return;
                 }
                 setActiveId(id);
               }}
-              onNew={() => void createConversation()}
-              onNewInProject={(projectId) => void createConversation(projectId)}
+              onNew={() => {
+                setPendingProjectId(null);
+                return createConversation(null);
+              }}
+              onNewInProject={(projectId) => createConversation(projectId)}
+              onPresetApplied={(id) => {
+                if (id === activeIdRef.current) void loadConversation(id);
+              }}
+              onActiveRemoved={(id) => {
+                if (id === activeIdRef.current) clearActiveConversation(id);
+              }}
+              onAllRemoved={() => {
+                setQueuedByConv({});
+                if (activeIdRef.current) clearActiveConversation(activeIdRef.current);
+              }}
             />,
             sidebarHost,
           )
@@ -1997,9 +2976,10 @@ export function ChatPage() {
           conversation={activeConversation}
           instances={instanceList}
           activeInstanceId={activeInstance?.id ?? null}
-          toolRoot={toolRoot}
           width={inspectorWidth}
-          webSearchAvailable={webSearchAvailable}
+          libraryModels={libraryModelsForBinding}
+          onLoadOtherModel={() => navigate('params')}
+          modelSwitchBlocked={modelSwitchBlocked}
           onClose={() => setInspectorOpen(false)}
           onSaved={(next) => {
             clearLaunchTarget();

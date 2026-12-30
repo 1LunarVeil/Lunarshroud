@@ -28,6 +28,7 @@ export function DialogContent({
   showClose = true,
   title,
   description,
+  testId,
 }: {
   children: ReactNode;
   className?: string;
@@ -35,6 +36,8 @@ export function DialogContent({
   showClose?: boolean;
   title: ReactNode;
   description?: ReactNode;
+  /** Stable handle for tests; lands on the `role="dialog"` content element. */
+  testId?: string;
 }) {
   return (
     <DialogPrimitive.Portal>
@@ -45,6 +48,7 @@ export function DialogContent({
         )}
       />
       <DialogPrimitive.Content
+        data-testid={testId}
         className={cn(
           'fixed left-1/2 top-1/2 z-[var(--z-modal)] -translate-x-1/2 -translate-y-1/2',
           'flex max-h-[86vh] flex-col overflow-hidden',

@@ -114,3 +114,31 @@ coll = COLLECT(
     upx_exclude=[],
     name='backend',
 )
+
+# Content stamp for the packaging freshness gate. The same digest is computed
+# by tools/package_portable.py:backend_source_digest(); a comment-only touch no
+# longer looks stale, while any real source edit after this build does.
+try:
+    import hashlib as _hashlib
+    import os as _os
+    from pathlib import Path as _Path
+
+    _root = _Path(SPECPATH)
+    _skip = {'dist', 'build', '__pycache__', 'tests', '_internal', 'data'}
+    _files = []
+    for _current, _dirs, _names in _os.walk(_root):
+        _dirs[:] = sorted(_item for _item in _dirs if _item not in _skip)
+        for _name in _names:
+            if _name.endswith('.py'):
+                _files.append((_Path(_current) / _name).relative_to(_root).as_posix())
+    _digest = _hashlib.sha256()
+    for _rel in sorted(_files):
+        _digest.update(_rel.encode('utf-8'))
+        _digest.update(b'\0')
+        _digest.update((_root / _rel).read_bytes())
+        _digest.update(b'\0')
+    (_Path(DISTPATH) / 'backend' / '.source-sha256').write_text(
+        f'{_digest.hexdigest()}  backend\n', encoding='utf-8'
+    )
+except Exception as _stamp_error:  # stamp is helpful but must not hide build output
+    print(f'WARNING: could not write backend source stamp: {_stamp_error}')

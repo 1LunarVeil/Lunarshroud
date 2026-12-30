@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 from typing import Any
 
 import httpx
 from fastapi import HTTPException
+
+LOGGER = logging.getLogger(__name__)
 
 # 单次对话的形状上限。这些是**传输层/内存**护栏，与模型的上下文窗口无关
 # （后者由 chat_context 按 token 计量并在转发前裁剪）。
@@ -60,6 +63,7 @@ CHAT_ALLOWED_FIELDS = frozenset({
     "temperature",
     "top_p",
     "top_k",
+    "min_p",
     "max_tokens",
     "max_completion_tokens",
     "stop",
@@ -104,6 +108,7 @@ _NUMERIC_FIELDS = frozenset({
     "temperature",
     "top_p",
     "top_k",
+    "min_p",
     "max_tokens",
     "max_completion_tokens",
     "seed",
@@ -122,6 +127,7 @@ def _normalize_content(
     content: Any,
     role: str,
     budget: dict[str, int],
+    max_chars: int = CHAT_MAX_MESSAGE_CHARS,
 ) -> tuple[Any, int]:
     """校验一条消息的 content，返回 ``(归一化后的 content, 计入的字符数)``。
 
@@ -141,7 +147,7 @@ def _normalize_content(
     让一个巨大日志附件挤爆内存。两条通道量级差一个数量级，必须分开。
     """
     if isinstance(content, str):
-        if len(content) > CHAT_MAX_MESSAGE_CHARS:
+        if len(content) > max_chars:
             raise HTTPException(400, "message content is too long")
         return content, len(content)
     if not isinstance(content, list):
@@ -159,7 +165,7 @@ def _normalize_content(
             if not isinstance(text, str):
                 raise HTTPException(400, "text part must carry a string 'text'")
             text_chars += len(text)
-            if text_chars > CHAT_MAX_MESSAGE_CHARS:
+            if text_chars > max_chars:
                 raise HTTPException(400, "message content is too long")
             parts.append({"type": "text", "text": text})
             continue
@@ -418,7 +424,7 @@ def _validate_numeric_fields(payload: dict[str, Any]) -> None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise HTTPException(400, f"{key} must be a number")
         try:
-            finite = math.isfinite(value) if isinstance(value, float) else True
+            finite = math.isfinite(float(value))
         except (OverflowError, ValueError):
             # 超大整数（10**400）连 float 都转不过去。
             finite = False
@@ -439,10 +445,15 @@ def normalize_chat_payload(body: Any) -> dict[str, Any]:
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise HTTPException(400, "messages must be a non-empty list")
-    if len(messages) > CHAT_MAX_MESSAGES:
-        raise HTTPException(400, "too many messages")
+    # The 500-message / 200k-per-message / 2M-total ceilings are **send-time**
+    # safety limits, not pre-fit admission limits.  A long history or a large
+    # tool result that the context fitter can trim/truncate must be allowed to
+    # reach the fitter; `enforce_message_caps` runs again after fitting and at
+    # `open_chat_upstream`, so nothing over the caps can reach llama-server.
+    # user/system content is not trimmed by the fitter, so its per-message cap
+    # still applies here; assistant/tool content is deferred to the fitter.
+    prefit_limit = max(CHAT_MAX_MESSAGE_CHARS, CHAT_MAX_TOTAL_CHARS)
     normalized: list[dict[str, Any]] = []
-    total = 0
     budget = {"image_chars": 0}
     dropped_call_ids: set[str] = set()
     for item in messages:
@@ -465,10 +476,12 @@ def normalize_chat_payload(body: Any) -> dict[str, Any]:
         content = item.get("content")
         if content is None:
             content = ""
-        clean, chars = _normalize_content(content, role, budget)
-        total += chars
-        if total > CHAT_MAX_TOTAL_CHARS:
-            raise HTTPException(400, "conversation is too long")
+        content_cap = (
+            CHAT_MAX_MESSAGE_CHARS
+            if role in {"system", "user"}
+            else prefit_limit
+        )
+        clean, _chars = _normalize_content(content, role, budget, content_cap)
         message: dict[str, Any] = {"role": role, "content": clean}
         if role in _TOOL_ROLES:
             message["tool_call_id"] = clean_id
@@ -509,6 +522,99 @@ def normalize_chat_payload(body: Any) -> dict[str, Any]:
             payload["chat_template_kwargs"]
         )
     return payload
+
+
+def _message_text_chars(message: Any) -> int:
+    """Count the text characters of a normalized message for the send-time caps."""
+    if not isinstance(message, dict):
+        return 0
+    content = message.get("content")
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        total = 0
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str):
+                    total += len(text)
+        return total
+    return 0
+
+
+def enforce_message_caps(messages: Any) -> None:
+    """Enforce the send-time shape ceilings on the final message list.
+
+    Called after context fitting and again at the single upstream send boundary
+    (`open_chat_upstream`).  Raising here is a readable 400; an over-cap payload
+    is never forwarded to llama-server.
+    """
+    if not isinstance(messages, list):
+        return
+    if len(messages) > CHAT_MAX_MESSAGES:
+        raise HTTPException(400, "too many messages")
+    total = 0
+    for message in messages:
+        chars = _message_text_chars(message)
+        if chars > CHAT_MAX_MESSAGE_CHARS:
+            raise HTTPException(400, "message content is too long")
+        total += chars
+        if total > CHAT_MAX_TOTAL_CHARS:
+            raise HTTPException(400, "conversation is too long")
+
+
+def _has_oversized_tool(messages: Any) -> bool:
+    if not isinstance(messages, list):
+        return False
+    return any(
+        isinstance(message, dict)
+        and message.get("role") == "tool"
+        and _message_text_chars(message) > CHAT_MAX_MESSAGE_CHARS
+        for message in messages
+    )
+
+
+def upstream_error(status_code: int, detail: str) -> HTTPException:
+    """Translate one non-200 llama-server response into a client-visible error.
+
+    Upstream **4xx** is deterministic ("your request is wrong"): preserve its
+    status code so callers (notably the Agent retry rule) can tell it apart
+    from a transient 5xx and do not blindly retry it three times.  Context
+    overflow is still 400, with a readable prefix in front of the upstream body.
+    Everything else (5xx/redirects) becomes 502 as before.
+    """
+    snippet = (detail or "")[:500]
+    if 400 <= status_code < 500:
+        message = f"llama-server returned HTTP {status_code}: {snippet}"
+        if (
+            "exceed_context_size_error" in snippet
+            or "exceeds the available context size" in snippet
+        ):
+            message = (
+                "prompt exceeds the model context window; " + message
+            )
+        return HTTPException(status_code, message)
+    return HTTPException(502, f"llama-server returned HTTP {status_code}: {snippet}")
+
+
+def _clamp_reply_tokens(payload: dict[str, Any], context_size: int) -> None:
+    """Keep the upstream reply request within the same ceiling the budget uses.
+
+    ``reply_reserve`` caps an explicit ``max_tokens`` at 80% of the window, but
+    the value forwarded to llama-server used to stay at, e.g., 8192 on a 4096
+    window.  Clamping only affects values above that ceiling; explicit values
+    that fit the window are untouched.
+    """
+    ceiling = max(1, int(context_size * 0.8))
+    for key in ("max_tokens", "max_completion_tokens"):
+        value = payload.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        try:
+            if value > ceiling:
+                payload[key] = ceiling
+        except (TypeError, OverflowError):
+            continue
 
 
 # 允许透传给对话模板的键。模板是第三方 GGUF 自带的 Jinja 源码，`chat_template_kwargs`
@@ -565,8 +671,24 @@ def instance_api_key(inst: Any) -> str:
     2026-12-07：多引擎通道移除后这里只剩本机实例一种来源。`EngineTarget` 与
     `engine_registry.api_key_for` 一并删除——同一个密钥不再有两个权威。
     """
-    key = str(((inst.params if inst is not None else None) or {}).get("api_key") or "").strip()
+    effective = getattr(inst, "effective_api_key", None) if inst is not None else None
+    if isinstance(effective, str) and effective.strip():
+        return effective.strip()
+    params = getattr(inst, "params", None) if inst is not None else None
+    if not isinstance(params, dict):
+        params = {}
     argv = getattr(inst, "argv", None) or []
+    if not isinstance(argv, (list, tuple)):
+        argv = []
+    try:
+        from core import param_builder
+
+        resolved = param_builder.effective_api_key(params, list(argv))
+        if isinstance(resolved, str) and resolved.strip():
+            return resolved.strip()
+    except Exception:  # noqa: BLE001 - fall back to the local parser below
+        pass
+    key = str(params.get("api_key") or "").strip()
     for index, token in enumerate(argv):
         if token == "--api-key" and index + 1 < len(argv):
             key = str(argv[index + 1]).strip()
@@ -601,6 +723,10 @@ async def open_chat_upstream(inst: Any, payload: dict[str, Any]):
 
     if isinstance(payload.get("messages"), list):
         payload["messages"] = chat_context.sanitize_tool_pairing(payload["messages"])
+        # Final safety ceiling on every path that reaches llama-server.  Fitting
+        # runs earlier on the chat/Agent/gateway paths; this catches callers that
+        # skipped it (or a payload that still exceeds the shape caps after fit).
+        enforce_message_caps(payload["messages"])
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
@@ -656,10 +782,67 @@ async def count_chat_tokens(client: Any, base: str, inst: Any, text: str) -> int
         raise HTTPException(
             502, f"llama-server /tokenize returned HTTP {response.status_code}"
         )
-    tokens = response.json().get("tokens")
+    try:
+        data = response.json()
+    except (ValueError, TypeError, AttributeError) as error:
+        raise HTTPException(
+            502, f"llama-server /tokenize returned invalid JSON: {error}"
+        ) from error
+    if not isinstance(data, dict):
+        raise HTTPException(
+            502, "llama-server /tokenize returned an unexpected response shape"
+        )
+    tokens = data.get("tokens")
     if not isinstance(tokens, list):
         raise HTTPException(502, "llama-server /tokenize returned no token list")
     return len(tokens)
+
+
+def _context_size_from_props(data: Any) -> int:
+    """Read the live slot context from llama-server's ``/props`` payload."""
+    if not isinstance(data, dict):
+        return 0
+    candidates: list[Any] = []
+    settings = data.get("default_generation_settings")
+    if isinstance(settings, dict):
+        candidates.append(settings.get("n_ctx"))
+    candidates.extend((data.get("n_ctx"), data.get("context_size")))
+    for raw in candidates:
+        if isinstance(raw, bool) or raw is None:
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if value > 0:
+            return value
+    return 0
+
+
+async def read_instance_context_size(
+    client: Any, base: str, inst: Any, *, fallback: int = 0
+) -> int:
+    """Prefer the live ``/props`` window over the launch parameter.
+
+    ``ctx_size`` in params is what the user *asked for*; ``--fit`` (or a
+    platform clamp) can make the running slot smaller. Budgeting against the
+    bigger number is how an agent payload gets sent past the real window.
+    Any failure (old build without /props, cold starting instance) falls back
+    to the configured value instead of turning a missing metric into an error.
+    """
+    headers: dict[str, str] = {}
+    key = instance_api_key(inst)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        response = await client.get(f"{base}/props", headers=headers, timeout=5.0)
+        if response.status_code == 200:
+            live = _context_size_from_props(response.json())
+            if live > 0:
+                return live
+    except Exception as error:  # noqa: BLE001 - fallback is the documented contract
+        LOGGER.debug("could not read /props context size from %s: %s", base, error)
+    return fallback
 
 
 async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
@@ -677,14 +860,19 @@ async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
     压缩不可用或失败时静默降级为裁剪——**这一轮必须继续**，但调用方（路由）会
     在裁剪发生且没有压缩模型时把原因写进响应头，用户看得到"为什么丢了内容"。
 
-    上下文未知（``ctx_size`` 拿不到）时**不裁**：宁可按原样发出去让上游报错，
-    也不要凭一个猜的窗口丢用户的内容。``/tokenize`` 失败会直接抛出——静默降级
-    成估算值就等于悄悄放弃"按 token 计量"这个前提。
+    窗口优先取实例的真实 ``/props``（``--fit`` 可能把用户填的 ctx 调小），取不到
+    才回退到参数里的 ``ctx_size``；两者都未知时**不裁**。``/tokenize`` 失败会直接
+    抛出——静默降级成估算值就等于悄悄放弃"按 token 计量"这个前提。
+
+    工具声明（``payload["tools"]``）也占窗口：先量一次 JSON 文本并从消息预算里
+    扣掉。裁完历史仍超预算时，最后一道硬裁剪只截 ``role="tool"`` 的正文（保持
+    tool_call/tool_result 配对）；还是放不下就给一条可读的 400，绝不超窗发送。
     """
     from config import get_config
 
     from core import chat_context
 
+    _validate_numeric_fields(payload)
     cfg = get_config()
     original_messages = payload["messages"]
     messages = chat_context.sanitize_tool_pairing(original_messages)
@@ -694,18 +882,23 @@ async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
     dropped_messages = pairing_dropped + limit_dropped
     payload["messages"] = messages
 
-    context_size = chat_context.context_size_of(inst)
-    if context_size <= 0:
-        return dropped_messages
-    budget = chat_context.token_budget(context_size, payload)
-    if budget <= 0:
-        return dropped_messages
-    truncate_percent = _config_int(cfg, "context_truncate_percent", 0, 0, 90)
-    effective_budget = max(1, budget * (100 - truncate_percent) // 100)
-
     base = upstream_base(inst)
     client = httpx.AsyncClient(trust_env=False, timeout=15.0)
     try:
+        configured = chat_context.context_size_of(inst)
+        context_size = await read_instance_context_size(
+            client, base, inst, fallback=configured
+        )
+        if context_size <= 0:
+            enforce_message_caps(payload["messages"])
+            return dropped_messages
+        _clamp_reply_tokens(payload, context_size)
+        budget = chat_context.token_budget(context_size, payload)
+        truncate_percent = _config_int(cfg, "context_truncate_percent", 0, 0, 90)
+        effective_budget = (
+            max(1, budget * (100 - truncate_percent) // 100) if budget > 0 else 0
+        )
+
         async def count_text(text: str) -> int:
             try:
                 return await count_chat_tokens(client, base, inst, text)
@@ -716,6 +909,41 @@ async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
                 raise HTTPException(
                     502, f"could not measure the prompt against the model context: {error}"
                 ) from error
+            except (ValueError, TypeError, AttributeError) as error:
+                # 解析异常已被 count_chat_tokens 转成 HTTPException(502)；这里兜底
+                # 任何漏网的响应形状错误，绝不变成误导性的 400/500。
+                raise HTTPException(
+                    502,
+                    f"could not parse the prompt measurement from llama-server /tokenize: {error}",
+                ) from error
+
+        tools_tokens = 0
+        tools = payload.get("tools")
+        if isinstance(tools, list) and tools:
+            try:
+                tools_text = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+            except (TypeError, ValueError):
+                tools_text = str(tools)
+            tools_tokens = await count_text(tools_text)
+            # 工具声明与消息共用同一个窗口；扣掉它，消息预算才是真实的可用量。
+            if effective_budget > 0:
+                effective_budget = max(1, effective_budget - tools_tokens)
+
+        if budget <= 0:
+            # 预算为 0 只说明"没有留给输入的余量"，不等于"输入为空且合法"。
+            # 必须真的测一次并显式拒绝，不能静默原样发给上游（§2.79）。
+            measured = await chat_context.measure_messages(
+                payload["messages"], count_text
+            )
+            total = measured + tools_tokens
+            if total <= 0:
+                return dropped_messages
+            detail = (
+                f"this prompt needs about {total} tokens but the {context_size}-token "
+                "context window leaves no room for it after reserving reply tokens and "
+                "template overhead; raise ctx_size, lower max_tokens, or shorten the message"
+            )
+            raise HTTPException(400, detail)
 
         # 先量一次整体；只有可能超了才进入逐步裁剪，短对话不多花往返。
         #
@@ -729,7 +957,10 @@ async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
         original = await chat_context.measure_messages(
             payload["messages"], count_text
         )
-        if original <= effective_budget:
+        if original <= effective_budget and not _has_oversized_tool(
+            payload["messages"]
+        ):
+            enforce_message_caps(payload["messages"])
             return dropped_messages
 
         compress_model = _resolve_compress_model(
@@ -745,21 +976,37 @@ async def fit_payload_to_context(inst: Any, payload: dict[str, Any]) -> int:
             if compressed is not None:
                 payload["messages"] = chat_context.sanitize_tool_pairing(compressed)
                 original = await chat_context.measure_messages(compressed, count_text)
-                if original <= effective_budget:
+                if original <= effective_budget and not _has_oversized_tool(
+                    payload["messages"]
+                ):
+                    enforce_message_caps(payload["messages"])
                     return dropped_messages
 
         kept, dropped, final = await chat_context.fit_messages_to_context(
             payload["messages"], effective_budget, count_text
         )
-        # 裁到只剩"system + 当前问题"还装不下：这不是历史太长，是窗口或这条
-        # 输入本身的问题。必须说清楚，而不是继续丢内容或让上游回一句看不懂的话。
-        if final > effective_budget and len(kept) <= 2:
+        if final > effective_budget or _has_oversized_tool(kept):
+            kept, final = await chat_context.truncate_tool_results_to_budget(
+                kept,
+                effective_budget,
+                count_text,
+                max_message_chars=CHAT_MAX_MESSAGE_CHARS,
+            )
+        # 裁到工具结果都截短了还装不下：这不是历史太长，是窗口或当前输入本身
+        # 的问题。必须说清楚，而不是超窗发送让 llama-server 崩在 CUDA 分配里。
+        if final > effective_budget:
+            detail = (
+                f"this prompt alone needs about {final} tokens but the context window is "
+                f"{context_size}"
+            )
+            if tools_tokens:
+                detail += f" ({tools_tokens} of them are tool declarations)"
             raise HTTPException(
                 400,
-                f"this prompt alone needs about {final} tokens but the context window is "
-                f"{context_size}; raise ctx_size or shorten the message",
+                detail + "; raise ctx_size or shorten the message",
             )
         payload["messages"] = chat_context.sanitize_tool_pairing(kept)
+        enforce_message_caps(payload["messages"])
         return max(dropped_messages + dropped, len(original_messages) - len(payload["messages"]))
     finally:
         await client.aclose()
@@ -917,4 +1164,3 @@ async def read_first_stream_chunk(
     except StopAsyncIteration:
         return iterator, None
     return iterator, first
-

@@ -116,6 +116,15 @@ MAX_STRING_KEEP = 512
 # 把 _skip_array 打成 RecursionError —— 而它不在 probe_gguf 的捕获清单里，
 # 会一路逃逸到 /api/system/capabilities 变成 500。
 MAX_ARRAY_DEPTH = 32
+# 只对显存估算需要的小整数数组（如 attention.head_count_kv 的每层头数）物化。
+# 上限同时约束条目数与读取字节，超大数组仍走 skip 路径，不改变预算语义。
+MAX_SMALL_ARRAY = 1024
+
+# MoE expert tensors as llama.cpp names them (`--cpu-moe` rewrites exactly this
+# family to CPU): blk.N.ffn_{gate,up,down,gate_up}_[ch]exps.weight. Dense FFN
+# tensors (`ffn_gate.weight`), the router (`ffn_gate_inp`) and shared experts
+# (`*_shexp`) are not matched.
+_EXPERT_TENSOR_RE = re.compile(r"\.ffn_(?:up|down|gate|gate_up)_(?:ch)?exps(?:\.|$)")
 
 # probe_gguf 的文档契约是"永不抛异常"（调用方据此跳过坏文件，而不是让整批
 # 扫描中断）。畸形文件能触发的不止 EOF/ValueError：seek 到天文数字是
@@ -203,6 +212,10 @@ class _Reader:
     def u64(self) -> int:
         return struct.unpack("<Q", self.read(8))[0]
 
+    def position(self) -> int:
+        """当前逻辑读位置（含缓冲内未消费部分），用于定位张量数据段起点。"""
+        return self._fh.tell() - (len(self._buf) - self._pos)
+
     def string(self) -> str:
         length = self.u64()
         # 长度字段本身不可信：畸形文件里可能是天文数字
@@ -223,14 +236,7 @@ def _read_scalar(reader: _Reader, vtype: int) -> Any:
     return struct.unpack(fmt, reader.read(_SCALAR_SIZE[vtype]))[0]
 
 
-def _skip_array(reader: _Reader, depth: int = 0) -> None:
-    """跳过数组值。定长元素直接 seek；字符串数组必须逐个读长度前缀。"""
-    if depth > MAX_ARRAY_DEPTH:
-        # 用预算异常而不是 RecursionError：调用方已经把 _BudgetExceeded 当作
-        # "截断但保留已解析部分"处理，语义正好合适。
-        raise _BudgetExceeded
-    elem_type = reader.u32()
-    count = reader.u64()
+def _skip_array_body(reader: _Reader, elem_type: int, count: int, depth: int = 0) -> None:
     if elem_type == TYPE_STRING:
         for _ in range(count):
             length = reader.u64()
@@ -247,6 +253,52 @@ def _skip_array(reader: _Reader, depth: int = 0) -> None:
     if size is None:
         raise ValueError(f"未知数组元素类型 {elem_type}")
     reader.skip(size * count)
+
+
+def _skip_array(reader: _Reader, depth: int = 0) -> None:
+    """跳过数组值。定长元素直接 seek；字符串数组必须逐个读长度前缀。"""
+    if depth > MAX_ARRAY_DEPTH:
+        # 用预算异常而不是 RecursionError：调用方已经把 _BudgetExceeded 当作
+        # "截断但保留已解析部分"处理，语义正好合适。
+        raise _BudgetExceeded
+    elem_type = reader.u32()
+    count = reader.u64()
+    _skip_array_body(reader, elem_type, count, depth)
+
+
+def _read_small_number_array(reader: _Reader, depth: int = 0) -> list[float] | None:
+    """Read a bounded numeric array into a list; skip it and return None otherwise.
+
+    Only used for ``attention.head_count_kv``. Several architectures (BailingMoE /
+    Ling 3.0) store one value per layer — ``[0,0,0,1,0,0,0,1,...]`` — and zeros
+    mean "this layer has no KV cache". Skipping the array lost both the per-layer
+    head count and the true KV-layer count (24 vs 6 on Ling 3.0), which made the
+    estimator report 8.25 GiB of KV where llama.cpp allocates 864 MiB.
+
+    The array stays subject to the same byte budget and nesting depth as every
+    other metadata value; oversized or non-numeric arrays are skipped without
+    failing the probe.
+    """
+    if depth > MAX_ARRAY_DEPTH:
+        raise _BudgetExceeded
+    elem_type = reader.u32()
+    count = reader.u64()
+    if elem_type == TYPE_ARRAY:
+        for _ in range(count):
+            _skip_array(reader, depth + 1)
+        return None
+    if elem_type == TYPE_STRING:
+        _skip_array_body(reader, elem_type, count, depth)
+        return None
+    size = _SCALAR_SIZE.get(elem_type)
+    if size is None:
+        raise ValueError(f"未知数组元素类型 {elem_type}")
+    if count > MAX_SMALL_ARRAY or elem_type == TYPE_BOOL:
+        reader.skip(size * count)
+        return None
+    raw = reader.read(size * int(count))
+    fmt = _SCALAR_STRUCT[elem_type]
+    return [struct.unpack_from(fmt, raw, index * size)[0] for index in range(int(count))]
 
 
 def _has_essentials(meta: dict[str, Any]) -> bool:
@@ -290,6 +342,11 @@ def _read_metadata(
             return False, visited
         vtype = reader.u32()
         if vtype == TYPE_ARRAY:
+            if key.endswith("attention.head_count_kv"):
+                values = _read_small_number_array(reader)
+                if values is not None:
+                    meta[key] = values
+                continue
             _skip_array(reader)
             continue
         if vtype == TYPE_STRING:
@@ -299,7 +356,7 @@ def _read_metadata(
     return True, visited
 
 
-def _scan_tensor_names(reader: _Reader, tensor_count: int, max_tensors: int) -> dict[str, int]:
+def _scan_tensor_names(reader: _Reader, tensor_count: int, max_tensors: int) -> dict[str, Any]:
     """扫张量名找 MTP/NextN 头，并数出**真正带 KV cache 的层**。
 
     比元数据键更硬的信号：有些模型带 nextn 权重却不写 ``nextn_predict_layers``。
@@ -314,8 +371,17 @@ def _scan_tensor_names(reader: _Reader, tensor_count: int, max_tensors: int) -> 
     判据是张量名里的 ``attn_k``：只有真正的 attention 层才持有 K/V 投影张量，
     SSM 层有的是 ``ssm_*``。按层号去重后就是 KV 层数。
     """
-    stats = {"scanned": 0, "nextn": 0, "attn_layers": 0, "tts_ref_encoder": 0}
+    stats: dict[str, Any] = {
+        "scanned": 0,
+        "nextn": 0,
+        "attn_layers": 0,
+        "tts_ref_encoder": 0,
+        "tensor_records": [],
+    }
     attn_layer_ids: set[str] = set()
+    offsets: list[int] = []
+    token_embd_offset: int | None = None
+    tensor_records: list[tuple[str, int]] = []
     for _ in range(min(tensor_count, max_tensors)):
         name = reader.string()
         stats["scanned"] += 1
@@ -333,8 +399,16 @@ def _scan_tensor_names(reader: _Reader, tensor_count: int, max_tensors: int) -> 
         if "a.gen.enc.quant.rest.codebook" in lowered:
             stats["tts_ref_encoder"] = 1
         n_dims = reader.u32()
-        reader.skip(n_dims * 8 + 4 + 8)  # dims + type + offset
+        reader.skip(n_dims * 8 + 4)  # dims + type
+        offset = reader.u64()
+        offsets.append(offset)
+        tensor_records.append((name, offset))
+        if name == "token_embd.weight":
+            token_embd_offset = offset
     stats["attn_layers"] = len(attn_layer_ids)
+    stats["token_embd_offset"] = token_embd_offset
+    stats["tensor_offsets"] = offsets
+    stats["tensor_records"] = tensor_records
     return stats
 
 
@@ -411,12 +485,31 @@ def probe_gguf(
                 return None
             truncated = True
 
-        tensor_stats = {"scanned": 0, "nextn": 0, "attn_layers": 0, "tts_ref_encoder": 0}
+        tensor_stats: dict[str, Any] = {
+            "scanned": 0, "nextn": 0, "attn_layers": 0, "tts_ref_encoder": 0,
+        }
+        token_embedding_bytes: int | None = None
+        expert_weight_bytes: int | None = None
+        expert_layer_bytes: dict[int, int] | None = None
         if scan_tensors and not truncated and not stopped_early:
             try:
                 tensor_stats = _scan_tensor_names(reader, tensor_count, max_tensors)
+                token_embedding_bytes = _token_embedding_bytes(
+                    p,
+                    reader,
+                    meta,
+                    tensor_stats.pop("token_embd_offset", None),
+                    tensor_stats.pop("tensor_offsets", []),
+                )
+                tensor_records = tensor_stats.pop("tensor_records", [])
+                expert_weight_bytes, expert_layer_bytes = _expert_weight_bytes(
+                    p, reader, meta, tensor_records
+                )
             except _BUDGET_OR_PARSE:
                 truncated = True
+                token_embedding_bytes = None
+                expert_weight_bytes = None
+                expert_layer_bytes = None
 
         return _normalize(
             p,
@@ -430,7 +523,102 @@ def probe_gguf(
             metadata_parsed=metadata_parsed,
             bytes_read=reader.bytes_read,
             bytes_skipped=reader.bytes_skipped,
+            token_embedding_bytes=token_embedding_bytes,
+            expert_weight_bytes=expert_weight_bytes,
+            expert_layer_bytes=expert_layer_bytes,
         )
+
+
+def _token_embedding_bytes(
+    path: Path,
+    reader: _Reader,
+    meta: dict[str, Any],
+    token_offset: int | None,
+    tensor_offsets: list[int],
+) -> int | None:
+    """Size of ``token_embd.weight`` from tensor offsets (CPU-mapped by llama.cpp).
+
+    llama.cpp with ``--load-mode mmap`` keeps the token embedding tensor in a
+    CPU-mapped buffer while the remaining weights are offloaded to CUDA. On the
+    three measured models the GPU ``model buffer size`` equals the file size
+    minus exactly this tensor (Ling 129.5 MiB, MiMo 545.6 MiB, Bonsai 265.2 MiB).
+
+    Offsets are available without decoding tensor types, so this also works for
+    custom fork quant types (Bonsai PTQ1_0 uses a non-standard ggml type id).
+    Returns None when the tensor or a trustworthy span cannot be determined.
+    """
+    if token_offset is None:
+        return None
+    later = [offset for offset in tensor_offsets if offset > token_offset]
+    if later:
+        size = min(later) - token_offset
+        return size if size > 0 else None
+    # token_embd is the last tensor in the data section: its span runs to EOF.
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return None
+    alignment = meta.get("general.alignment", 32)
+    if not isinstance(alignment, int) or alignment <= 0 or alignment > 4096:
+        alignment = 32
+    header_end = reader.position()
+    data_start = header_end + ((-header_end) % alignment)
+    size = file_size - data_start - token_offset
+    return size if size > 0 else None
+
+
+def _data_start(reader: _Reader, meta: dict[str, Any]) -> int:
+    """Start of the tensor data section (after header + tensor table, aligned)."""
+    alignment = meta.get("general.alignment", 32)
+    if not isinstance(alignment, int) or alignment <= 0 or alignment > 4096:
+        alignment = 32
+    header_end = reader.position()
+    return header_end + ((-header_end) % alignment)
+
+
+def _expert_weight_bytes(
+    path: Path,
+    reader: _Reader,
+    meta: dict[str, Any],
+    records: list[tuple[str, int]],
+) -> tuple[int, dict[int, int]]:
+    """Bytes held by MoE expert tensors, total and per block index.
+
+    Uses the same tensor-table spans as :func:`_token_embedding_bytes`: a tensor
+    runs to the next offset in the data section (the last one to EOF). That makes
+    ``--cpu-moe`` / ``--n-cpu-moe N`` account for the weights llama.cpp keeps on
+    the host instead of treating the switches as no-ops.
+    """
+    if not records:
+        return 0, {}
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return 0, {}
+    offsets = sorted({offset for _, offset in records if offset >= 0})
+    if not offsets:
+        return 0, {}
+    data_end = file_size - _data_start(reader, meta)
+    spans: dict[int, int] = {}
+    for index, offset in enumerate(offsets):
+        end = offsets[index + 1] if index + 1 < len(offsets) else data_end
+        size = end - offset
+        if size > 0:
+            spans[offset] = size
+    total = 0
+    by_layer: dict[int, int] = {}
+    for name, offset in records:
+        if not _EXPERT_TENSOR_RE.search(name.lower()):
+            continue
+        size = spans.get(offset, 0)
+        if size <= 0:
+            continue
+        total += size
+        layer = _layer_index(name)
+        if layer is not None:
+            layer_index = int(layer)
+            by_layer[layer_index] = by_layer.get(layer_index, 0) + size
+    return min(total, max(0, data_end)), by_layer
 
 
 def _normalize(
@@ -446,6 +634,9 @@ def _normalize(
     metadata_parsed: int,
     bytes_read: int,
     bytes_skipped: int,
+    token_embedding_bytes: int | None = None,
+    expert_weight_bytes: int | None = None,
+    expert_layer_bytes: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     arch = meta.get("general.architecture")
     arch = arch if isinstance(arch, str) and arch else None
@@ -555,6 +746,14 @@ def _normalize(
         # KV term collapsed while the UI still printed a confident figure
         # (measured 2026-11-29).
         "head_count_kv": pick("attention.head_count_kv"),
+        # 留在 CPU_Mapped 缓冲里的 token embedding 大小（来自张量 offset），
+        # 供显存估算从 GPU 权重里扣除；None = 没扫张量或无法确定。
+        "token_embedding_bytes": token_embedding_bytes,
+        # MoE expert weights measured from the tensor table (bytes). Used by
+        # --cpu-moe / --n-cpu-moe in the VRAM estimate; None when tensors were
+        # not scanned (fast path), never a fabricated zero.
+        "expert_weight_bytes": expert_weight_bytes,
+        "expert_layer_bytes": expert_layer_bytes,
         # MoE topology. Feeding these to the estimator is what makes the number
         # meaningful for a 128-expert model: the file is 4.5 GiB, but a single
         # forward reads only 8 of the 128 experts (measured on Ling-3.0-tiny,
@@ -863,6 +1062,3 @@ def find_companion_files(model_path: str | Path, *, max_entries: int = 4000) -> 
                 )
                 break  # 一个文件只归一类，避免 mtp 同时算 draft
     return result
-
-
-

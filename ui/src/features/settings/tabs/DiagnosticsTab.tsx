@@ -60,11 +60,13 @@ export function DiagnosticsTab() {
   const downloadBundle = async () => {
     setDownloading(true);
     try {
-      await downloadFile(
+      const result = await downloadFile(
         systemApi.logsBundlePath(),
         `lunarshroud-logs-${Date.now()}.zip`,
       );
-      toast.success(translate('logs.downloaded'));
+      // A cancelled Save dialog is not a download; stay quiet, like every other
+      // native picker.
+      if (result.saved) toast.success(translate('logs.downloaded'));
     } catch (error) {
       toast.error(localizeBackendError(error instanceof Error ? error.message : error));
     } finally {

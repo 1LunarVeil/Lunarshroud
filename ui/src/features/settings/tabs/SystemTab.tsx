@@ -21,6 +21,7 @@ import { PackagePanel } from '@/features/settings/PackagePanel';
   what preserves the reconciliation gate.
 */
 export const SEARCH_PROVIDERS = [
+  { id: 'bing', labelKey: 'settings.webSearchProviderBing', needsEndpoint: false, needsKey: false },
   { id: 'wikipedia', labelKey: 'settings.webSearchProviderWikipedia', needsEndpoint: false, needsKey: false },
   { id: 'duckduckgo', labelKey: 'settings.webSearchProviderDdg', needsEndpoint: false, needsKey: false },
   { id: 'searxng', labelKey: 'settings.webSearchProviderSearxng', needsEndpoint: true, needsKey: false },

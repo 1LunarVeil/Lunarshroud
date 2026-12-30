@@ -61,6 +61,18 @@ def init_db() -> None:
                 )
                 """
             )
+            # Additive migration for databases created before tasks carried a
+            # stable model target. Old rows keep NULL and fall back to the
+            # legacy "pinned / most recent chat instance" behaviour.
+            columns = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(scheduled_tasks)").fetchall()
+            }
+            for column in ("model", "model_key"):
+                if column not in columns:
+                    conn.execute(
+                        f"ALTER TABLE scheduled_tasks ADD COLUMN {column} TEXT"
+                    )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS scheduled_task_runs (
@@ -88,6 +100,7 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
         schedule = json.loads(row["schedule_json"] or "{}")
     except (TypeError, ValueError):
         schedule = {}
+    keys = set(row.keys())
     return {
         "id": row["id"],
         "name": row["name"],
@@ -95,6 +108,8 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
         "schedule": schedule if isinstance(schedule, dict) else {},
         "anchored_at": row["anchored_at"],
         "instance_id": row["instance_id"],
+        "model": row["model"] if "model" in keys else None,
+        "model_key": row["model_key"] if "model_key" in keys else None,
         "enabled": bool(row["enabled"]),
         "next_run_at": row["next_run_at"],
         "created_at": row["created_at"],
@@ -157,6 +172,8 @@ def insert_task(
     next_run_at: float | None,
     instance_id: str | None,
     enabled: bool,
+    model: str | None = None,
+    model_key: str | None = None,
 ) -> None:
     now = time.time()
     # `anchored_at` is an epoch **millisecond**: it is fed straight back into
@@ -173,8 +190,8 @@ def insert_task(
                 """
                 INSERT INTO scheduled_tasks
                     (id, name, prompt, schedule_json, anchored_at, instance_id,
-                     enabled, next_run_at, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     enabled, next_run_at, created_at, updated_at, model, model_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -187,6 +204,8 @@ def insert_task(
                     next_run_at,
                     now,
                     now,
+                    model,
+                    model_key,
                 ),
             )
 
@@ -277,6 +296,19 @@ def set_instance(task_id: str, instance_id: str | None) -> None:
                 UPDATE scheduled_tasks SET instance_id = ?, updated_at = ? WHERE id = ?
                 """,
                 (instance_id, time.time(), task_id),
+            )
+
+
+def set_model(task_id: str, model: str | None, model_key: str | None) -> None:
+    with closing(_connect()) as conn:
+        with conn:
+            conn.execute(
+                """
+                UPDATE scheduled_tasks
+                   SET model = ?, model_key = ?, updated_at = ?
+                 WHERE id = ?
+                """,
+                (model, model_key, time.time(), task_id),
             )
 
 

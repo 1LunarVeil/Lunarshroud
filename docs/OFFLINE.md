@@ -25,8 +25,11 @@ mean "the app never sends a request", and search ships on. The automated guard i
 - Native chat stores conversations in local `chats.db` and streams through the
   backend's loopback proxy. Markdown rendering is a shipped ES module; there is
   no remote chat, analytics or sync service.
-- Backups are local files under `DATA_DIR/backups/`; restore is verified and
-  applied at the next startup. No cloud backup or remote account is involved.
+- Backups are local files under `DATA_DIR/backups/` covering configuration, chat
+  presets/defaults, MCP configuration, tool packs and their state, model
+  defaults, SQLite snapshots and optional logs; restore is verified, applied at
+  the next startup, and rolls back on failure. No cloud backup or remote
+  account is involved.
 - Integration packages and tools are local. Detecting a build directory reads
   its files and runs the package's own `llama-server.exe --version`; the memory-fit
   preview runs the package's own `llama-fit-params.exe`. The launcher never runs
@@ -100,27 +103,31 @@ test and this document together only when the product decision is explicit.
 ## The opted-in exceptions: web search and web fetch
 
 `web_search` 与 `web_fetch` 是仅有的两个联网工具，且**共用同一组开关**——
-fetch 不另设开关，因为"搜到的链接再多一次批准点击就能抓"意味着单独的 fetch
+fetch 不另设开关，因为"搜到的链接再多一次点击就能抓"意味着单独的 fetch
 开关控制不了真实边界。
 
 **联网不等于把数据交出去。** 产品承诺是"数据存在本地、不依赖云端"，不是"这台
-机器永远不接触网络"。搜索是用户显式启用、逐次批准的出站动作，默认开启且开箱
-可用——这两件事并不冲突，把搜索默认关死只是把一个能力做成摆设。
+机器永远不接触网络"。搜索是用户显式启用的只读出站动作，默认开启、开箱可用；
+只读检索默认静默并留痕，设置里的「联网检索免逐次审批」可恢复每次确认——这两件事
+并不冲突，把搜索默认关死只是把一个能力做成摆设。
 
 - **One switch, owned by the user.** `web_search_enabled` ships **on**, and the
   in-app toggle is how a user turns it off. There is no second "endpoint required"
-  gate for the built-in providers: `wikipedia` (the default) needs neither key nor
+  gate for the built-in providers: `bing` (the default) needs neither key nor
   endpoint, so a fresh install can search immediately. A conversation may still tick
   whether search participates, and a provider that *does* need a key (`tavily`) or an
   endpoint (`searxng`, `custom`) reports a readable reason until it is configured.
 - **The provider is a visible choice.** The catalogue is built in
   (`core/web_search_providers.py`), and the settings row names the service and states
   where queries go. `custom` and `searxng` stay loopback-only unless
-  `LUNARSHROUD_ALLOW_REMOTE_ENGINES=1`; the three named public providers are, by
+  `LUNARSHROUD_ALLOW_REMOTE_ENGINES=1`; the named public providers are, by
   definition, remote.
-- **Every call is approved individually**, and the approval card shows the exact
-  query (for `web_fetch`: the full URL). A query is user text leaving the machine;
-  it is not a background request.
+- **Read-only retrieval runs silently by default and every call is recorded.**
+  `web_tools_auto_approve=true` lets search/fetch run without approval cards; their
+  `tool_call` / `tool_result` events stay in the transcript. Setting it to `false`
+  restores per-call approval at every tier, with the query (for `web_fetch`: the
+  full URL) on the card. A query is user text leaving the machine; it is not a
+  background request.
 - **Bounded, and proxy-aware in the right direction.** `follow_redirects=False`
   everywhere (a redirect to another host would silently change the destination), with
   caps on response bytes and result count. Proxy use follows the traffic: a

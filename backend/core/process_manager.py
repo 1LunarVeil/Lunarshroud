@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import os
 import socket
@@ -32,12 +33,17 @@ from config import get_config
 
 from core import history_store
 from core.config_resolver import model_identity, model_variant_key
+from core.gpu_fit import prepare_launch_params
 from core.param_builder import (
     build_argv,
     build_command_string,
+    effective_api_key,
     effective_host_and_key,
     find_forbidden_extra_args,
+    fit_is_on,
     split_cli_snippet,
+    validate_api_key_files,
+    validate_extra_managed_values,
     validate_param_values,
 )
 from core.param_schema import SPEC_TYPES_REQUIRING_DRAFT_MODEL, split_multi_value
@@ -170,6 +176,16 @@ def _rotate_instance_log_file(path: Path) -> None:
         os.replace(path, path.with_name(path.name + ".1"))
     except OSError:
         pass
+
+
+def _gpu_devices_for_fit() -> list[dict[str, Any]] | None:
+    """GPU headroom for the launcher-side ctx fit; None when unreadable."""
+    try:
+        from core.gpu_monitor import get_monitor
+
+        return get_monitor().snapshot_cached(max_age=2.0).gpus
+    except Exception:  # noqa: BLE001 - no GPU data simply means no adaptation
+        return None
 
 
 def _child_env() -> dict[str, str]:
@@ -440,6 +456,195 @@ class LogEntry:
     line: str                  # 日志内容
 
 
+_CTX_CLI_FLAGS = ("-c", "--ctx-size")
+_NGL_CLI_FLAGS = ("-ngl", "--gpu-layers")
+_FIT_CLI_FLAGS = ("--fit",)
+_FIT_TARGET_CLI_FLAGS = ("--fit-target",)
+
+
+def _last_cli_value(tokens: list[str], flags: tuple[str, ...]) -> str | None:
+    """Last value written for any of ``flags`` (llama-server is last-wins).
+
+    Both ``flag value`` and ``flag=value`` spellings are recognised, because
+    ``extra_args`` is free text and upstream accepts both. A bare flag at the end
+    has no value and is returned as ``""`` so validation can reject it instead of
+    silently ignoring the override.
+    """
+    value: str | None = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not isinstance(token, str):
+            index += 1
+            continue
+        head, sep, tail = token.partition("=")
+        if head in flags:
+            if sep:
+                value = tail
+                index += 1
+                continue
+            if index + 1 < len(tokens):
+                value = str(tokens[index + 1])
+                index += 2
+                continue
+            value = ""
+        index += 1
+    return value
+
+
+def _flag_present(tokens: list[str], flags: tuple[str, ...]) -> bool:
+    for token in tokens:
+        if not isinstance(token, str):
+            continue
+        if token.partition("=")[0] in flags:
+            return True
+    return False
+
+
+def _ctx_size_from_argv(argv: list[str]) -> int | None:
+    raw = _last_cli_value(argv, _CTX_CLI_FLAGS)
+    if raw is None:
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _validate_managed_override_values(extra_tokens: list[str]) -> None:
+    """Validate the last-wins values extra_args is allowed to override."""
+    validate_extra_managed_values(
+        extra_tokens,
+        ctx_flags=_CTX_CLI_FLAGS,
+        ngl_flags=_NGL_CLI_FLAGS,
+        fit_flags=_FIT_CLI_FLAGS,
+    )
+
+
+def _parse_extra_tokens(params: Mapping[str, Any]) -> list[str]:
+    raw = params.get("extra_args", "")
+    if isinstance(raw, str) and raw.strip():
+        return split_cli_snippet(raw)
+    return []
+
+
+def _final_launch_warnings(
+    *,
+    params: Mapping[str, Any],
+    extra_tokens: list[str],
+    argv: list[str],
+    fit_warnings: list[str],
+    launch_ctx: int,
+    effective_ctx: int,
+) -> list[str]:
+    """Make warnings describe the command line that will actually be launched.
+
+    ``gpu_fit`` runs before ``extra_args`` are appended. If a trailing ``-c`` or
+    ``-ngl`` changes what is effective, a warning that still names the fitted
+    value would be a false statement. Drop that claim and state the real value /
+    the override instead; never print a fitted value as if it were effective.
+    """
+    warnings = list(fit_warnings)
+    extra_ctx = _flag_present(extra_tokens, _CTX_CLI_FLAGS)
+    extra_ngl = _flag_present(extra_tokens, _NGL_CLI_FLAGS)
+    extra_fit = _flag_present(extra_tokens, _FIT_CLI_FLAGS)
+    extra_fit_target = _flag_present(extra_tokens, _FIT_TARGET_CLI_FLAGS)
+
+    fit_raw = _last_cli_value(argv, _FIT_CLI_FLAGS)
+    fit_now = fit_is_on({"fit": fit_raw}) if fit_raw is not None else fit_is_on(dict(params))
+
+    if extra_ctx and (effective_ctx != launch_ctx or not warnings):
+        # The fit warning names a context value that is not what -c ends up as.
+        # Never keep a number that contradicts the launched command.
+        warnings = [w for w in warnings if not str(w).startswith("GPU fit:")]
+        warnings.append(
+            "extra_args overrides the context size: "
+            f"the effective -c is {effective_ctx}"
+        )
+    elif not extra_ctx and effective_ctx != launch_ctx and warnings:
+        warnings = [w for w in warnings if not str(w).startswith("GPU fit:")]
+        warnings.append(f"the effective context size is {effective_ctx}")
+
+    panel_ngl = str(params.get("n_gpu_layers", "") or "").strip().lower()
+    auto_ngl = ("", "-1", "auto")
+    final_ngl_raw = _last_cli_value(argv, _NGL_CLI_FLAGS)
+    if extra_ngl and final_ngl_raw is not None:
+        final_ngl = str(final_ngl_raw).strip()
+        if final_ngl and final_ngl.lower() not in ("-1", "auto"):
+            # An explicit trailing -ngl makes llama.cpp abandon its own --fit
+            # layer adjustment. Saying nothing here is how `-ngl 99` in
+            # extra_args silently disabled the layer fitter.
+            warnings = [w for w in warnings if "(-ngl omitted)" not in str(w)]
+            if fit_now:
+                warnings.append(
+                    f"extra_args sets GPU layers -ngl {final_ngl}; "
+                    "llama.cpp --fit will not adjust GPU layers automatically"
+                )
+            else:
+                warnings.append(f"extra_args sets GPU layers -ngl {final_ngl}")
+        elif fit_now and panel_ngl not in auto_ngl:
+            warnings = [w for w in warnings if "(-ngl omitted)" not in str(w)]
+            warnings.append(
+                "extra_args sets -ngl auto; the explicit panel GPU layer count is overridden"
+            )
+
+    if extra_fit:
+        if not fit_now:
+            warnings.append(
+                "extra_args sets --fit off; llama.cpp's own context/layer fitting is disabled"
+            )
+        elif not any("--fit" in str(w) for w in warnings):
+            warnings.append(
+                "extra_args overrides the --fit setting; it remains on in the final command"
+            )
+    if extra_fit_target and fit_warnings:
+        warnings.append(
+            "extra_args overrides --fit-target; the launcher's GPU-fit calculation "
+            "used the panel value, not this trailing value"
+        )
+    return warnings
+
+
+def finalize_launch_metadata(
+    *,
+    params: Mapping[str, Any],
+    launch_prep: Mapping[str, Any],
+    argv: list[str],
+    extra_tokens: list[str] | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for effective ctx + warnings after extra_args.
+
+    Used by ``ProcessManager.start_instance`` and by the command preview route
+    so the warning shown before launching cannot disagree with the argv that is
+    actually launched (last-wins extra_args / GPU-fit interplay).
+    """
+    base_params = dict(params or {})
+    effective_params = dict(launch_prep.get("params") or base_params)
+    try:
+        launch_ctx = max(0, int(effective_params.get("ctx_size") or 0))
+    except (TypeError, ValueError):
+        launch_ctx = 0
+    effective_ctx = _ctx_size_from_argv(list(argv or []))
+    if effective_ctx is None:
+        effective_ctx = launch_ctx
+    warnings = _final_launch_warnings(
+        params=base_params,
+        extra_tokens=(
+            list(extra_tokens) if extra_tokens is not None else _parse_extra_tokens(base_params)
+        ),
+        argv=list(argv or []),
+        fit_warnings=list(launch_prep.get("warnings") or []),
+        launch_ctx=launch_ctx,
+        effective_ctx=effective_ctx,
+    )
+    return {
+        "effective_ctx_size": effective_ctx,
+        "launch_ctx": launch_ctx,
+        "warnings": warnings,
+    }
+
+
 # ========== 实例数据 ==========
 
 @dataclass
@@ -486,6 +691,12 @@ class Instance:
     # 渲染成红色错误。前端在 `ui/src/features/observability/` 里按 `warnings`
     # 与 `error_message` 分开渲染（`dashboard.js` 是 1.0 的文件，2026-12-08 更正）。
     warnings: list[str] = field(default_factory=list)
+    # Effective launch values after GPU-fit and extra_args last-wins overrides.
+    # `params` keeps the user's requested values; these are what actually ran.
+    effective_ctx_size: int | None = None
+    # Never serialized/logged: the resolved bearer key (including --api-key-file
+    # content) so the chat proxy can authenticate without re-reading secrets.
+    effective_api_key: str = field(default="", repr=False)
     history_record_id: int | None = None  # 启动历史记录 ID（用于状态同步）
     logs: deque[LogEntry] = field(default_factory=lambda: deque(maxlen=5000))
     _log_buffer_max_lines: int = 5000
@@ -564,8 +775,16 @@ class Instance:
 
     def to_dict(self, include_logs: bool = False, log_limit: int = 200) -> dict[str, Any]:
         """转为字典（用于 API 响应）"""
+        effective_ctx = getattr(self, "effective_ctx_size", None)
+        if effective_ctx is None:
+            effective_ctx = _ctx_size_from_argv(list(self.argv or []))
+        if effective_ctx is None:
+            try:
+                effective_ctx = max(0, int(self.params.get("ctx_size") or 0))
+            except (TypeError, ValueError):
+                effective_ctx = 0
         try:
-            context_size = max(0, int(self.params.get("ctx_size") or 0))
+            context_size = max(0, int(effective_ctx or 0))
         except (TypeError, ValueError):
             context_size = 0
         d = {
@@ -574,6 +793,8 @@ class Instance:
             "preset_id": self.preset_id,
             "preset_name": self.preset_name,
             "restarted_from": self.restarted_from,
+            "replaced_by": self.replaced_by,
+            "chain_root": self.chain_root,
             "runtime_id": self.runtime_id,
             "runtime_label": self.runtime_label,
             "model_key": self.model_key,
@@ -599,6 +820,7 @@ class Instance:
             # 只回布尔，不回 `params` 整包：params 里含 api_key。
             "serves_chat": self.is_serving_model,
             "context_size": context_size,
+            "effective_ctx_size": context_size,
             "command": self.command_string,
             # 图片附件只在这台实例真的带视觉编码器时才可用。判据是**启动参数
             # 里是否传了 mmproj**：llama-server 只有带 `--mmproj` 时才会把
@@ -651,6 +873,13 @@ class ProcessManager:
         # Manager-level listeners fire on every instance status change and
         # feed the /ws/instances broadcast (push instead of client polling).
         self._instance_change_listeners: list[Callable[[], None]] = []
+        # Persisted child registry for orphan recovery after a backend crash.
+        self._registry_lock = threading.RLock()
+        self._orphans_reconciled = False
+        self._orphan_reports: list[dict[str, Any]] = []
+        # model path (normalized) -> pid of an unverified/undeniable leftover
+        # that still blocks a duplicate start of the same model.
+        self._unresolved_orphan_models: dict[str, int] = {}
 
     # ========== 实例查询 ==========
 
@@ -751,6 +980,28 @@ class ProcessManager:
         # 显式选择的 runtime profile 优先；没有则保持原有全局配置行为。
         llama_server_path = server_path or cfg["llama_server_path"]
 
+        # Recover/clean leftover launcher-owned children from a crashed backend
+        # before spawning anything new (a direct ProcessManager never went
+        # through get_process_manager's startup reconcile).
+        self._ensure_orphans_reconciled()
+        requested_model = str(params.get("model") or "").strip()
+        if requested_model:
+            norm_requested = os.path.normcase(os.path.abspath(requested_model))
+            if norm_requested in self._unresolved_orphan_models:
+                # Never trust a stale in-memory blocker: re-inspect right before
+                # refusing/spawning. A process that has exited (or can now be
+                # verified and stopped) must not wedge this model for the whole
+                # backend session.
+                self.recheck_orphan_blockers(requested_model)
+            blocker_pid = self._unresolved_orphan_models.get(norm_requested)
+            if blocker_pid is not None:
+                raise RuntimeError(
+                    "a process from a previous launcher session (pid "
+                    f"{blocker_pid}) may still be serving this model; its identity "
+                    "could not be verified safely and it was left untouched, so "
+                    "starting a duplicate is refused"
+                )
+
         # 1. 校验
         llama_server_path = self._validate_start(params, llama_server_path)
 
@@ -760,6 +1011,15 @@ class ProcessManager:
         requested_port = int(params.get("port", 0) or 0)
         auto_port = requested_port == 0
         base_params = dict(params)
+        # Launcher-side VRAM-aware context fit for `fit=on` + explicit all-layer
+        # requests. The user's saved params stay untouched; only the effective
+        # argv gets the adjusted -c (or the fallback -ngl omission), and the
+        # change is surfaced through instance warnings + launch log.
+        launch_prep = prepare_launch_params(
+            base_params, devices_provider=_gpu_devices_for_fit
+        )
+        effective_base_params = launch_prep["params"]
+        extra_tokens = _parse_extra_tokens(base_params)
         tried_ports: set[int] = set()
         attempts = 0
 
@@ -785,12 +1045,26 @@ class ProcessManager:
 
             params_for_instance = dict(base_params)
             params_for_instance["port"] = port
+            argv_params = dict(effective_base_params)
+            argv_params["port"] = port
 
             # 3. 构建 argv 并注册实例；任一失败都必须释放已预留的端口，
             #    否则它会永久占用自动分配范围或让后续显式启动误报冲突
             try:
-                argv = build_argv(params_for_instance, llama_server_path)
+                argv = build_argv(argv_params, llama_server_path)
                 command_string = build_command_string(argv)
+                launch_metadata = finalize_launch_metadata(
+                    params=base_params,
+                    launch_prep=launch_prep,
+                    argv=argv,
+                    extra_tokens=extra_tokens,
+                )
+                effective_ctx = int(launch_metadata["effective_ctx_size"])
+                final_warnings = list(launch_metadata["warnings"])
+                # Resolve the bearer credential from the final argv (including
+                # --api-key-file). Only the in-memory Instance keeps it; it is
+                # never serialized into to_dict/history/warnings/logs.
+                resolved_api_key = effective_api_key(params_for_instance, argv)
 
                 # 4. 创建实例（完整 UUID，避免截断 ID 碰撞时静默覆盖旧实例）
                 instance_id = str(uuid.uuid4())
@@ -816,6 +1090,8 @@ class ProcessManager:
                     server_path=llama_server_path,
                     model_key=model_key,
                     variant_key=variant_key,
+                    effective_ctx_size=effective_ctx,
+                    effective_api_key=resolved_api_key,
                 )
                 # 日志环形缓冲按配置分配（config: log_buffer_lines，默认 5000）
                 try:
@@ -849,6 +1125,10 @@ class ProcessManager:
 
                 with self._lock:
                     self._instances[instance_id] = instance
+                for warning in final_warnings:
+                    instance.warnings.append(warning)
+                    self._append_log(instance, "system", f"vram fit: {warning}")
+                    LOGGER.warning("instance %s %s", instance_id, warning)
             except BaseException:
                 with self._lock:
                     self._reserved_ports.discard((host, port))
@@ -890,6 +1170,10 @@ class ProcessManager:
                 self._prune_terminal_instances()
                 raise
             LOGGER.info("instance %s started pid=%s", instance_id, instance.pid)
+            # Persist the child identity so a crash of the backend (which skips
+            # lifespan cleanup) leaves enough evidence to find and safely retire
+            # the orphan next time instead of spawning a duplicate beside it.
+            self._register_instance(instance)
 
             # 只在锁外观察启动初期的 bind 结果；不能持 instance._operation_lock
             # 阻塞等待，否则并发 stop 会被锁挡住。
@@ -997,6 +1281,13 @@ class ProcessManager:
                     + ", ".join(forbidden)
                     + " (set them in the parameter panel instead)"
                 )
+            # `--api-key-file` stays allowed (upstream supports it) but the
+            # referenced file must be readable before we start anything; a
+            # missing file would otherwise surface as a confusing 401/502 from
+            # the proxy after a "successful" launch. Also validate the last-wins
+            # values for the managed flags extra_args is allowed to shape.
+            validate_api_key_files(extra_tokens)
+            _validate_managed_override_values(extra_tokens)
 
         # 安全边界按**命令行上最终生效的值**判定，而不是 params 声明的值。
         # 上面那条黑名单给的是清晰的错误信息；这一条才是承重墙 —— 即使将来
@@ -1459,11 +1750,106 @@ class ProcessManager:
         except Exception as exc:
             instance._last_probe = f"{url} -> {type(exc).__name__}: {str(exc)[:120]}"
             return False
-        if r.status_code == 200:
+        if r.status_code != 200:
+            instance._last_probe = f"{url} -> HTTP {r.status_code}"
+            return False
+        # A synthetic Instance in unit tests has no child handle; HTTP 200 is
+        # all the historical status-only probe contract there. Every real
+        # launch has a live Popen handle, and that is where 200 alone was
+        # misleading: a foreign service answering /health could mark a child
+        # that never bound its port as running/ever_ready.
+        if instance.process is None:
             instance._last_probe = f"{url} -> HTTP 200"
             return True
-        instance._last_probe = f"{url} -> HTTP {r.status_code}"
-        return False
+        process = instance.process
+        if process.poll() is not None:
+            instance._last_probe = f"{url} -> HTTP 200 but the instance process already exited"
+            return False
+        content_type = ""
+        try:
+            content_type = str((r.headers or {}).get("content-type", "") or "").lower()
+        except Exception:  # noqa: BLE001 - headers are advisory; body below is authoritative
+            content_type = ""
+        if content_type and "json" not in content_type:
+            instance._last_probe = (
+                f"{url} -> HTTP 200 with non-JSON Content-Type {content_type!r}"
+            )
+            return False
+        try:
+            payload = r.json()
+        except Exception:  # noqa: BLE001 - malformed/non-JSON 200 is not readiness
+            instance._last_probe = f"{url} -> HTTP 200 but body is not JSON"
+            return False
+        if not isinstance(payload, dict) or str(payload.get("status", "")).strip().lower() != "ok":
+            instance._last_probe = (
+                f"{url} -> HTTP 200 but body is not llama-server health (status != ok)"
+            )
+            return False
+        pid = getattr(instance, "pid", None) or getattr(process, "pid", None)
+        if not pid:
+            instance._last_probe = f"{url} -> HTTP 200 but instance has no pid to verify"
+            return False
+        owners = self._listening_owner_pids(port)
+        # Accept the direct child or a listener inside its process tree. A
+        # wrapper (.bat/.cmd → python or an engine that spawns a worker) puts the
+        # listening socket in a child, which is still the instance we launched;
+        # an unrelated local service is never in that tree and stays rejected.
+        instance_tree = self._process_tree_pids(int(pid))
+        if owners and not (owners & instance_tree):
+            instance._last_probe = (
+                f"{url} -> HTTP 200 from listener pid(s) {sorted(owners)}; "
+                f"expected instance pid {pid} or a descendant"
+            )
+            return False
+        instance._last_probe = f"{url} -> HTTP 200 (llama-server status ok)"
+        return True
+
+    def _listening_owner_pids(self, port: int) -> set[int]:
+        """PIDs listening on ``port`` (empty = unknown/unavailable, not 'foreign').
+
+        Read-only identity check used by the readiness probe. If psutil cannot
+        enumerate connections on this platform we do not fail readiness on a
+        missing answer; the body/schema check above already rejects foreign
+        HTML/JSON services.
+        """
+        try:
+            import psutil
+        except Exception:  # noqa: BLE001 - optional diagnostic helper
+            return set()
+        try:
+            connections = psutil.net_connections(kind="inet")
+        except Exception:  # noqa: BLE001 - access denied etc.: treat as unknown
+            LOGGER.debug("could not enumerate listeners for port %s", port, exc_info=True)
+            return set()
+        owners: set[int] = set()
+        for connection in connections:
+            try:
+                if (
+                    connection.status == psutil.CONN_LISTEN
+                    and connection.laddr is not None
+                    and int(connection.laddr.port) == int(port)
+                    and connection.pid
+                ):
+                    owners.add(int(connection.pid))
+            except Exception:  # noqa: BLE001 - partial/protocol row shapes vary
+                continue
+        return owners
+
+    def _process_tree_pids(self, pid: int) -> set[int]:
+        """PID plus all live descendants; just ``{pid}`` when psutil cannot tell."""
+        pids = {int(pid)}
+        try:
+            import psutil
+
+            root = psutil.Process(int(pid))
+            for child in root.children(recursive=True):
+                try:
+                    pids.add(int(child.pid))
+                except Exception:  # noqa: BLE001 - disappearing child
+                    continue
+        except Exception:  # noqa: BLE001 - missing process/access denied
+            pass
+        return pids
 
     # ========== 停止流程 ==========
 
@@ -1683,12 +2069,16 @@ class ProcessManager:
                     stream.close()
                 except OSError:
                     pass
+        # The child is gone: its crash-recovery registry row is no longer needed.
+        self._unregister_instance(instance.id)
 
     def _prune_terminal_instances(self) -> None:
         """Bound retained log buffers and terminal metadata during long sessions.
 
-        被剪枝实例的落盘日志一并删除，避免 data/logs/instances 无界增长；
-        文件删除放在锁外做，不给热路径添 I/O。
+        Pruning drops only in-memory metadata. On-disk logs are evidence and are
+        cleaned solely by the ``log_retention_days`` sweep (core/log_retention),
+        so a pruned/unloaded instance no longer erases its own troubleshooting
+        trail.
         """
         with self._lock:
             terminal = [
@@ -1709,7 +2099,6 @@ class ProcessManager:
         for item in dropped:
             # _release_port 自己取 self._lock；在上面持锁时调用会死锁。
             self._release_port(item)
-            self._delete_instance_log_files(item)
 
     def _terminate(self, instance: Instance) -> None:
         """优雅停止（SIGTERM）"""
@@ -1761,11 +2150,15 @@ class ProcessManager:
                     return
             self._reserved_ports.discard(key)
 
-    def _restart_chain(self, instance_id: str) -> list[Instance]:
+    def resolve_instance_chain(self, instance_id: str) -> list[Instance]:
         """从被点名的 ID 出发，沿 ``replaced_by`` 走到当前代次，返回途经的每一代。
 
         ``seen`` 不是多余的防御：链路一旦成环，这里会无限循环，而我们正打算把
         整条链的锁都握在手里。
+
+        Public contract for callers that need to follow a bound old instance ID
+        to today's generation (agent runs, scheduled tasks): the returned list is
+        ordered oldest→newest and ends at the current tail; unknown IDs give [].
         """
         chain: list[Instance] = []
         seen: set[str] = set()
@@ -1777,6 +2170,14 @@ class ProcessManager:
                 break
             current = self.get_instance(current.replaced_by)
         return chain
+
+    def resolve_current_instance(self, instance_id: str) -> Instance | None:
+        """The newest generation reachable from ``instance_id`` (None if unknown)."""
+        chain = self.resolve_instance_chain(instance_id)
+        return chain[-1] if chain else None
+
+    def _restart_chain(self, instance_id: str) -> list[Instance]:
+        return self.resolve_instance_chain(instance_id)
 
     def restart_instance(
         self,
@@ -1879,6 +2280,12 @@ class ProcessManager:
                 on_launched=on_launched,
             )
             target.replaced_by = new.id
+            # Every generation in a restarted lineage carries the same chain
+            # root, including the original root once its first successor exists.
+            root.chain_root = root.id
+            for item in chain:
+                if not item.chain_root:
+                    item.chain_root = root.id
             return new
 
     def remove_instance(self, instance_id: str) -> bool:
@@ -1893,18 +2300,54 @@ class ProcessManager:
             # FAILED 但进程句柄仍活着：必须先停掉，否则从列表删除就再也
             # 无法通过 API 处理这个仍占端口/显存的进程。
             raise RuntimeError(f"instance {instance_id} still has a live process; stop it before removing")
+        model_path = str((instance.params or {}).get("model") or "").strip()
+        if model_path:
+            # Removing the recovered visible row is also an explicit recheck:
+            # dead/now-verifiable leftovers are cleared so the model is usable
+            # again; an alive unverifiable leftover stays fail-closed and its
+            # visible row is restored below.
+            try:
+                self.recheck_orphan_blockers(model_path)
+            except Exception:  # noqa: BLE001 - removal itself must still work
+                LOGGER.exception(
+                    "orphan blocker recheck failed before removing instance %s",
+                    instance_id,
+                )
         with self._lock:
             removed = self._instances.pop(instance_id, None)
         if removed is None:
             # 状态检查与删除之间被 _prune_terminal_instances 抢先移除。
             return False
         self._release_port(instance)
-        # 落盘日志随实例一并清理。
-        self._delete_instance_log_files(instance)
+        still_blocked = False
+        if model_path:
+            norm_model = os.path.normcase(os.path.abspath(model_path))
+            still_blocked = norm_model in self._unresolved_orphan_models
+            if still_blocked:
+                try:
+                    # Re-add the visible FAILED row from the registry (fail-closed
+                    # requires the leftover to stay visible).
+                    self.recheck_orphan_blockers(model_path)
+                except Exception:  # noqa: BLE001
+                    LOGGER.exception(
+                        "could not restore visible orphan record for %s", instance_id
+                    )
+                still_blocked = norm_model in self._unresolved_orphan_models
+        # Keep the on-disk log: removal only drops the in-memory row. Logs are
+        # bounded by rotation + `log_retention_days` (core/log_retention.py),
+        # not by whether the user removed the stopped instance from the list.
+        # An unresolved orphan's registry row is the identity needed to keep
+        # blocking/cleaning it, so do not unregister it while still blocked.
+        if not still_blocked:
+            self._unregister_instance(instance_id)
         return True
 
     def _delete_instance_log_files(self, instance: Instance) -> None:
-        """删除某实例的落盘日志（含轮转备份）。best-effort，失败不影响主流程。
+        """Explicitly purge one instance's log files (including .log.1).
+
+        Not called by terminal pruning/removal any more: those paths preserve
+        the troubleshooting evidence and let the retention policy bound disk
+        usage. Kept as an explicit helper for callers that truly mean to purge.
 
         先关流再删：正常终态路径里 finalize 已经关过（关已关的流是 no-op），
         但手工构造/异常路径下漏关时，Windows 会拒绝删除仍被占用的文件。
@@ -1924,6 +2367,654 @@ class ProcessManager:
                 (log_dir / name).unlink(missing_ok=True)
             except OSError:
                 pass
+
+    # ========== 崩溃后的孤儿进程识别 / 清理 ==========
+    #
+    # A clean shutdown stops every child. A backend crash or a forced kill of
+    # only the backend leaves owned llama-server children alive with no memory
+    # of them in the new process. Before spawning anything, the new ProcessManager
+    # reads this registry and only touches a process whose PID **and** creation
+    # time **and** command line (server + model + port) all match a child this
+    # launcher itself started. Anything unverifiable is left alone fail-closed
+    # and recorded; a user's manually started llama-server is never in the
+    # registry and can therefore never be targeted.
+
+    def _registry_path(self) -> Path:
+        return Path(_config.DATA_DIR) / "instance-registry.json"
+
+    def _read_registry_locked(self) -> dict[str, dict[str, Any]]:
+        path = self._registry_path()
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            LOGGER.warning("could not read instance registry %s", path, exc_info=True)
+            return {}
+        try:
+            document = json.loads(raw)
+        except (TypeError, ValueError):
+            LOGGER.warning("instance registry %s is not valid JSON; ignoring it", path)
+            return {}
+        entries = document.get("instances") if isinstance(document, dict) else None
+        if not isinstance(entries, dict):
+            return {}
+        return {
+            str(key): value
+            for key, value in entries.items()
+            if isinstance(value, dict)
+        }
+
+    def _write_registry_locked(self, entries: dict[str, dict[str, Any]]) -> None:
+        path = self._registry_path()
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(
+                json.dumps({"version": 1, "instances": entries}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except OSError:
+            LOGGER.warning("could not write instance registry %s", path, exc_info=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _process_create_time(pid: int) -> float | None:
+        try:
+            import psutil
+
+            return float(psutil.Process(int(pid)).create_time())
+        except Exception:  # noqa: BLE001 - no identity handle means no registry row
+            return None
+
+    def _register_instance(self, instance: Instance) -> None:
+        """Persist enough identity to recover this child after a backend crash."""
+        pid = getattr(instance, "pid", None)
+        if not pid:
+            return
+        create_time = self._process_create_time(int(pid))
+        if create_time is None:
+            # Synthetic/scaffolded Popen doubles have no real OS process; there
+            # is nothing an orphan scan could ever verify later.
+            return
+        entry = {
+            "instance_id": instance.id,
+            "pid": int(pid),
+            "create_time": create_time,
+            "host": str(instance.host or "127.0.0.1"),
+            "port": int(instance.port or 0),
+            "server_path": str(
+                instance.server_path
+                or (instance.argv[0] if instance.argv else "")
+                or ""
+            ),
+            "model_path": str((instance.params or {}).get("model") or ""),
+            "name": str(instance.name or ""),
+            "started_at": instance.started_at,
+            "restarted_from": instance.restarted_from,
+            "chain_root": instance.chain_root,
+            "preset_id": instance.preset_id,
+            "preset_name": instance.preset_name,
+            "runtime_id": instance.runtime_id,
+            "runtime_label": instance.runtime_label,
+            "model_key": instance.model_key,
+            "variant_key": instance.variant_key,
+        }
+        with self._registry_lock:
+            entries = self._read_registry_locked()
+            entries[instance.id] = entry
+            self._write_registry_locked(entries)
+
+    def _unregister_instance(self, instance_id: str) -> None:
+        with self._registry_lock:
+            entries = self._read_registry_locked()
+            if instance_id not in entries:
+                return
+            entries.pop(instance_id, None)
+            self._write_registry_locked(entries)
+
+    def _inspect_process(self, pid: int) -> dict[str, Any] | None:
+        """Snapshot one PID for orphan verification; None means it is gone."""
+        try:
+            import psutil
+        except Exception:  # noqa: BLE001 - no psutil: cannot verify anything
+            return {"alive": True, "create_time": None, "cmdline": None}
+        try:
+            process = psutil.Process(int(pid))
+        except psutil.NoSuchProcess:
+            return None
+        except Exception:  # noqa: BLE001 - access denied etc.: alive but unverified
+            return {"alive": True, "create_time": None, "cmdline": None}
+        try:
+            if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
+                return None
+        except psutil.NoSuchProcess:
+            return None
+        except Exception:  # noqa: BLE001 - keep verifying what we can
+            pass
+        try:
+            create_time: float | None = float(process.create_time())
+        except Exception:  # noqa: BLE001
+            create_time = None
+        try:
+            cmdline: list[str] | None = [
+                str(part) for part in (process.cmdline() or [])
+            ]
+        except Exception:  # noqa: BLE001
+            cmdline = None
+        return {"alive": True, "create_time": create_time, "cmdline": cmdline}
+
+    @staticmethod
+    def _orphan_identity_matches(
+        entry: Mapping[str, Any], snapshot: Mapping[str, Any] | None
+    ) -> bool:
+        """Strict identity check: PID reuse or a foreign process must fail closed."""
+        if not snapshot or not snapshot.get("alive"):
+            return False
+        try:
+            recorded_ct = float(entry.get("create_time"))
+            actual_ct = float(snapshot.get("create_time"))
+        except (TypeError, ValueError):
+            return False
+        if abs(recorded_ct - actual_ct) > 2.0:
+            return False
+        cmdline = snapshot.get("cmdline")
+        if not isinstance(cmdline, list) or not cmdline:
+            return False
+        server = str(entry.get("server_path") or "").strip()
+        model = str(entry.get("model_path") or "").strip()
+        if not server or not model:
+            return False
+
+        def norm(value: str) -> str:
+            return os.path.normcase(os.path.normpath(str(value)))
+
+        if norm(cmdline[0]) != norm(server):
+            return False
+        if not any(norm(part) == norm(model) for part in cmdline[1:]):
+            return False
+        try:
+            port = int(entry.get("port") or 0)
+        except (TypeError, ValueError):
+            return False
+        if port <= 0:
+            return False
+        tokens = [str(part) for part in cmdline[1:]]
+        found_port = False
+        for index, token in enumerate(tokens):
+            if token == "--port" and index + 1 < len(tokens):
+                found_port = tokens[index + 1] == str(port)
+            elif token.startswith("--port="):
+                found_port = token.split("=", 1)[1] == str(port)
+            if found_port:
+                break
+        return found_port
+
+    def _terminate_orphan_process(self, pid: int) -> bool:
+        """Stop one *verified* launcher child tree; return True only when gone."""
+        try:
+            import psutil
+        except Exception:  # noqa: BLE001 - cannot kill safely without psutil
+            LOGGER.warning(
+                "psutil unavailable; refusing to stop verified orphan pid %s", pid
+            )
+            return False
+        try:
+            process = psutil.Process(int(pid))
+        except psutil.NoSuchProcess:
+            return True
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("could not open orphan pid %s", pid, exc_info=True)
+            return False
+        try:
+            children = process.children(recursive=True)
+        except Exception:  # noqa: BLE001 - still try the direct process
+            children = []
+        for child in children:
+            try:
+                child.terminate()
+            except psutil.Error:
+                pass
+        try:
+            process.terminate()
+        except psutil.NoSuchProcess:
+            return True
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("could not terminate orphan pid %s", pid, exc_info=True)
+            return False
+        targets = [process, *children]
+        try:
+            _gone, alive = psutil.wait_procs(targets, timeout=5)
+        except Exception:  # noqa: BLE001
+            alive = targets
+        if alive:
+            for item in alive:
+                try:
+                    item.kill()
+                except psutil.Error:
+                    pass
+            try:
+                _gone, alive = psutil.wait_procs(alive, timeout=3)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            return not process.is_running()
+        except psutil.NoSuchProcess:
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _record_orphan_instance(
+        self, entry: Mapping[str, Any], *, cleaned: bool, warning: str
+    ) -> Instance | None:
+        """Expose a recovered/unverified previous child in the instance list."""
+        instance_id = str(entry.get("instance_id") or "")
+        if not instance_id:
+            return None
+        model_path = str(entry.get("model_path") or "")
+        name = str(entry.get("name") or "")
+        if not name:
+            name = (
+                model_path.split("\\")[-1].split("/")[-1]
+                if model_path
+                else f"recovered-{instance_id[:8]}"
+            )
+        try:
+            started_at = float(entry.get("started_at")) if entry.get("started_at") is not None else None
+        except (TypeError, ValueError):
+            started_at = None
+        status = InstanceStatus.STOPPED if cleaned else InstanceStatus.FAILED
+        instance = Instance(
+            id=instance_id,
+            name=name,
+            preset_id=entry.get("preset_id"),
+            preset_name=entry.get("preset_name"),
+            params={"model": model_path} if model_path else {},
+            argv=[],
+            command_string="",
+            restarted_from=entry.get("restarted_from"),
+            chain_root=entry.get("chain_root"),
+            runtime_id=entry.get("runtime_id"),
+            runtime_label=entry.get("runtime_label"),
+            server_path=str(entry.get("server_path") or "") or None,
+            model_key=entry.get("model_key"),
+            variant_key=entry.get("variant_key"),
+            status=status,
+            pid=int(entry.get("pid")) if entry.get("pid") is not None else None,
+            port=int(entry.get("port") or 0),
+            host=str(entry.get("host") or "127.0.0.1"),
+            started_at=started_at,
+            stopped_at=time.time() if cleaned else None,
+            ready_at=started_at if cleaned else None,
+            error_message="" if cleaned else warning,
+            warnings=[warning],
+        )
+        try:
+            instance._log_persist_enabled = bool(
+                get_config().get("persist_instance_logs", True)
+            )
+        except Exception:  # noqa: BLE001 - visibility must not depend on config
+            instance._log_persist_enabled = True
+        with self._lock:
+            if instance_id in self._instances:
+                return self._instances[instance_id]
+            self._instances[instance_id] = instance
+        self._append_log(instance, "system", warning)
+        return instance
+
+    @staticmethod
+    def _orphan_cleaned_warning(pid: int, port: Any) -> str:
+        return (
+            "recovered an orphan llama-server process left by a previous "
+            f"launcher session (pid {pid}, port {port}) and "
+            "stopped it safely; the model can now be loaded once"
+        )
+
+    @staticmethod
+    def _orphan_unverified_warning(pid: int, port: Any) -> str:
+        return (
+            "found a process registered by a previous launcher session "
+            f"(pid {pid}, port {port}) but its identity could not be verified "
+            "(PID reuse, unreadable command line, or a different server/model/port); "
+            "left it untouched fail-closed"
+        )
+
+    @staticmethod
+    def _orphan_unterminated_warning(pid: int, port: Any) -> str:
+        return (
+            "found a verified orphan llama-server process from a previous "
+            f"launcher session (pid {pid}, port {port}) but could not stop it; "
+            "it was left untouched and is still registered"
+        )
+
+    def _mark_recovered_instance_stopped(
+        self,
+        instance_id: str,
+        *,
+        warning: str,
+        ready: bool = False,
+    ) -> Instance | None:
+        """Mark a recovered visible row STOPPED after dead/cleaned resolution."""
+        with self._lock:
+            instance = self._instances.get(instance_id)
+            if instance is None or instance.process is not None:
+                return instance
+            if instance.status not in (InstanceStatus.FAILED, InstanceStatus.STOPPED):
+                return instance
+            if warning in instance.warnings:
+                return instance
+            instance.status = InstanceStatus.STOPPED
+            instance.error_message = ""
+            if instance.stopped_at is None:
+                instance.stopped_at = time.time()
+            if ready and instance.ready_at is None and instance.started_at:
+                instance.ready_at = instance.started_at
+            instance.warnings.append(warning)
+        self._append_log(instance, "system", warning)
+        return instance
+
+    def _ensure_unresolved_visible(
+        self,
+        entry: Mapping[str, Any],
+        instance_id: str,
+        warning: str,
+    ) -> Instance:
+        """Keep a FAILED visible row for an unverified/unterminated leftover."""
+        existing = self.get_instance(instance_id)
+        if existing is None:
+            recorded = self._record_orphan_instance(
+                entry, cleaned=False, warning=warning
+            )
+            if recorded is not None:
+                return recorded
+        if existing is not None and existing.process is not None:
+            return existing
+        changed = False
+        if existing is not None:
+            with self._lock:
+                if existing.status != InstanceStatus.FAILED:
+                    existing.status = InstanceStatus.FAILED
+                    existing.stopped_at = None
+                    existing.error_message = warning
+                    if warning not in existing.warnings:
+                        existing.warnings.append(warning)
+                    changed = True
+            if changed:
+                self._append_log(existing, "system", warning)
+            return existing
+        # _record_orphan_instance can fail only for an empty/invalid id.
+        return self._record_orphan_instance(  # pragma: no cover - defensive
+            entry, cleaned=False, warning=warning
+        )
+
+    def _record_cleaned_visible(
+        self,
+        entry: Mapping[str, Any],
+        instance_id: str,
+        pid: int,
+        warning: str,
+    ) -> Instance | None:
+        existing = self.get_instance(instance_id)
+        if existing is None:
+            return self._record_orphan_instance(entry, cleaned=True, warning=warning)
+        updated = self._mark_recovered_instance_stopped(
+            instance_id, warning=warning, ready=True
+        )
+        if updated is None:
+            return self._record_orphan_instance(entry, cleaned=True, warning=warning)
+        return updated
+
+    def recheck_orphan_blockers(
+        self, model_path: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Re-inspect unresolved orphan blockers instead of blocking forever.
+
+        A previous session's unverified/unterterminated child used to leave a
+        permanent in-memory blocker. Rechecking is now the single recovery path
+        (called before starting the same model, from ``remove_instance`` and
+        available explicitly):
+
+        - process gone -> drop registry row, clear blocker, allow start;
+        - process alive and identity now confirmed -> stop it, clear blocker;
+        - still alive and unverifiable / stop failed -> keep fail-closed blocker
+          and keep/restore a visible FAILED row.
+        """
+        reports: list[dict[str, Any]] = []
+        with self._registry_lock:
+            if model_path is None:
+                keys = list(self._unresolved_orphan_models)
+            else:
+                text = str(model_path or "").strip()
+                if not text:
+                    return []
+                key = os.path.normcase(os.path.abspath(text))
+                keys = [key] if key in self._unresolved_orphan_models else []
+            if not keys:
+                return []
+            entries = self._read_registry_locked()
+            changed = False
+            for key in keys:
+                pid = self._unresolved_orphan_models.get(key)
+                if pid is None:
+                    continue
+                matching: list[tuple[str, dict[str, Any]]] = []
+                for instance_id, entry in entries.items():
+                    try:
+                        entry_pid = int(entry.get("pid"))
+                    except (TypeError, ValueError):
+                        continue
+                    if entry_pid != int(pid):
+                        continue
+                    entry_model = str(entry.get("model_path") or "").strip()
+                    entry_key = (
+                        os.path.normcase(os.path.abspath(entry_model))
+                        if entry_model
+                        else ""
+                    )
+                    if entry_key and entry_key != key:
+                        continue
+                    matching.append((instance_id, entry))
+                if not matching:
+                    self._unresolved_orphan_models.pop(key, None)
+                    reports.append(
+                        {
+                            "model": key,
+                            "pid": int(pid),
+                            "status": "cleared_no_registry",
+                        }
+                    )
+                    continue
+                blocking = False
+                port = matching[0][1].get("port")
+                for instance_id, entry in matching:
+                    snapshot = self._inspect_process(int(pid))
+                    if snapshot is None:
+                        entries.pop(instance_id, None)
+                        changed = True
+                        note = (
+                            "the registered leftover process "
+                            f"(pid {pid}) is no longer running; the model lock was released"
+                        )
+                        self._mark_recovered_instance_stopped(
+                            instance_id, warning=note
+                        )
+                        reports.append(
+                            {
+                                "instance_id": instance_id,
+                                "pid": int(pid),
+                                "status": "cleared_dead",
+                            }
+                        )
+                        continue
+                    if self._orphan_identity_matches(entry, snapshot):
+                        if self._terminate_orphan_process(int(pid)):
+                            entries.pop(instance_id, None)
+                            changed = True
+                            warning = self._orphan_cleaned_warning(int(pid), port)
+                            LOGGER.warning(
+                                "recheck stopped verified orphan instance=%s pid=%s",
+                                instance_id,
+                                pid,
+                            )
+                            self._record_cleaned_visible(
+                                entry, instance_id, int(pid), warning
+                            )
+                            reports.append(
+                                {
+                                    "instance_id": instance_id,
+                                    "pid": int(pid),
+                                    "status": "cleaned",
+                                }
+                            )
+                        else:
+                            blocking = True
+                            warning = self._orphan_unterminated_warning(int(pid), port)
+                            self._ensure_unresolved_visible(entry, instance_id, warning)
+                            reports.append(
+                                {
+                                    "instance_id": instance_id,
+                                    "pid": int(pid),
+                                    "status": "unterminated",
+                                }
+                            )
+                    else:
+                        blocking = True
+                        warning = self._orphan_unverified_warning(int(pid), port)
+                        self._ensure_unresolved_visible(entry, instance_id, warning)
+                        reports.append(
+                            {
+                                "instance_id": instance_id,
+                                "pid": int(pid),
+                                "status": "unverified",
+                            }
+                        )
+                if not blocking:
+                    self._unresolved_orphan_models.pop(key, None)
+            if changed:
+                self._write_registry_locked(entries)
+            self._orphan_reports.extend(reports)
+        return reports
+
+    def reconcile_orphans(self) -> list[dict[str, Any]]:
+        """Find/clean children left by a crashed backend; safe to call repeatedly.
+
+        Returns a list of report dicts (also kept on ``self._orphan_reports``).
+        Only processes proven to be our own (persisted PID + creation time +
+        exact server/model/port command line) are terminated. Unverifiable
+        entries are left running and recorded fail-closed.
+        """
+        with self._registry_lock:
+            entries = self._read_registry_locked()
+            if not entries:
+                self._orphans_reconciled = True
+                self._unresolved_orphan_models = {}
+                return []
+            reports: list[dict[str, Any]] = []
+            remaining: dict[str, dict[str, Any]] = {}
+            unresolved_models: dict[str, int] = {}
+
+            def remember_unresolved(entry: Mapping[str, Any], pid: int) -> None:
+                model_path = str(entry.get("model_path") or "").strip()
+                if model_path:
+                    unresolved_models[
+                        os.path.normcase(os.path.abspath(model_path))
+                    ] = int(pid)
+
+            for instance_id, entry in entries.items():
+                try:
+                    pid = int(entry.get("pid"))
+                except (TypeError, ValueError):
+                    continue
+                with self._lock:
+                    existing = self._instances.get(instance_id)
+                if existing is not None and getattr(existing, "process", None) is not None:
+                    remaining[instance_id] = entry
+                    continue
+                snapshot = self._inspect_process(pid)
+                if snapshot is None:
+                    note = (
+                        "the registered leftover process "
+                        f"(pid {pid}) is no longer running; the model lock was released"
+                    )
+                    self._mark_recovered_instance_stopped(
+                        instance_id,
+                        warning=note,
+                    )
+                    reports.append(
+                        {"instance_id": instance_id, "pid": pid, "status": "dead"}
+                    )
+                    continue
+                if not self._orphan_identity_matches(entry, snapshot):
+                    warning = self._orphan_unverified_warning(pid, entry.get("port"))
+                    LOGGER.warning(
+                        "unverified orphan candidate instance=%s pid=%s; not touching it",
+                        instance_id,
+                        pid,
+                    )
+                    self._ensure_unresolved_visible(entry, instance_id, warning)
+                    reports.append(
+                        {
+                            "instance_id": instance_id,
+                            "pid": pid,
+                            "status": "unverified",
+                        }
+                    )
+                    # Keep the row so a later session can retry verification
+                    # instead of forgetting a possibly launcher-owned child.
+                    remaining[instance_id] = entry
+                    remember_unresolved(entry, pid)
+                    continue
+                terminated = self._terminate_orphan_process(pid)
+                if terminated:
+                    warning = self._orphan_cleaned_warning(pid, entry.get("port"))
+                    LOGGER.warning(
+                        "stopped verified orphan instance=%s pid=%s",
+                        instance_id,
+                        pid,
+                    )
+                    self._record_cleaned_visible(entry, instance_id, pid, warning)
+                    reports.append(
+                        {
+                            "instance_id": instance_id,
+                            "pid": pid,
+                            "status": "cleaned",
+                        }
+                    )
+                else:
+                    warning = self._orphan_unterminated_warning(pid, entry.get("port"))
+                    LOGGER.warning(
+                        "could not stop verified orphan instance=%s pid=%s",
+                        instance_id,
+                        pid,
+                    )
+                    self._ensure_unresolved_visible(entry, instance_id, warning)
+                    reports.append(
+                        {
+                            "instance_id": instance_id,
+                            "pid": pid,
+                            "status": "unterminated",
+                        }
+                    )
+                    remaining[instance_id] = entry
+                    remember_unresolved(entry, pid)
+            self._write_registry_locked(remaining)
+            self._orphan_reports.extend(reports)
+            self._unresolved_orphan_models = unresolved_models
+            self._orphans_reconciled = True
+            return reports
+
+    def _ensure_orphans_reconciled(self) -> None:
+        if self._orphans_reconciled:
+            return
+        try:
+            self.reconcile_orphans()
+        except Exception:  # noqa: BLE001 - recovery must never block launching
+            LOGGER.exception("orphan reconciliation failed")
+            self._orphans_reconciled = True
 
     # ========== 日志和订阅 ==========
 
@@ -2134,5 +3225,11 @@ def get_process_manager() -> ProcessManager:
         # 构造一个 manager，后者的实例/端口预留对前者不可见。
         with _process_manager_lock:
             if _process_manager is None:
-                _process_manager = ProcessManager()
+                manager = ProcessManager()
+                # The backend process may have died without running lifespan
+                # cleanup and left launcher-owned llama-server children alive.
+                # Recover them before any route/model-residency call can spawn
+                # a second copy of the same model.
+                manager._ensure_orphans_reconciled()
+                _process_manager = manager
     return _process_manager

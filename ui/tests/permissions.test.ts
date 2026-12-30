@@ -62,15 +62,31 @@ describe('requiresApproval', () => {
     expect(requiresApproval('full', risky)).toBe(false);
   });
 
-  it('always asks about the outbound network pair, at every level', () => {
-    // AGENTS §2.48: search/fetch are the product's only egress. A standing grant
-    // would make "where did my query go" unanswerable, so this is not a dial.
+  it('runs the outbound network pair silently by default and asks every level in strict mode', () => {
+    // AGENTS §2.48 (2026-12-30): read-only retrieval runs silently by default.
+    // `web_tools_auto_approve=false` restores per-call approval at every level.
     for (const level of ['request', 'delegate', 'auto', 'full'] as const) {
       expect(
         requiresApproval(level, { isWrite: true, risk: 'command', tool: 'web_search' }),
-      ).toBe(true);
+      ).toBe(false);
       expect(
         requiresApproval(level, { isWrite: true, risk: 'command', tool: 'web_fetch' }),
+      ).toBe(false);
+      expect(
+        requiresApproval(level, {
+          isWrite: true,
+          risk: 'command',
+          tool: 'web_search',
+          autoApproveWeb: false,
+        }),
+      ).toBe(true);
+      expect(
+        requiresApproval(level, {
+          isWrite: true,
+          risk: 'command',
+          tool: 'web_fetch',
+          autoApproveWeb: false,
+        }),
       ).toBe(true);
     }
   });

@@ -147,7 +147,7 @@ const TAB_GROUPS: TabGroup[] = [
         the GPU meters, the data directory and the runtime registry. It is a chat
         capability, not a hardware fact, so it gets its own entry here.
       */
-      { id: 'search', labelKey: 'settings.catWebSearch', icon: Globe, keywords: ['web', 'search', 'tavily', 'duckduckgo', 'searxng', 'wikipedia', '联网', '搜索', '联网搜索'] },
+  { id: 'search', labelKey: 'settings.catWebSearch', icon: Globe, keywords: ['web', 'search', 'bing', 'tavily', 'duckduckgo', 'searxng', 'wikipedia', '联网', '搜索', '联网搜索'] },
       // pi is an external *process*, not a model runtime: its tab lives beside the
       // tools it can call and reports its own live state.
       { id: 'tools', labelKey: 'settings.catTools', icon: Wrench, keywords: ['mcp', 'tool', 'pack', '工具', '工具包'] },

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 import uuid
@@ -31,7 +32,7 @@ from typing import Any
 
 from storage import scheduled_tasks_db as store
 
-from core import chat_collect, chat_proxy, chat_store, schedule_rules
+from core import chat_collect, chat_proxy, chat_store, model_residency, schedule_rules
 
 LOGGER = logging.getLogger("lunarshroud.backend.task_runner")
 
@@ -64,9 +65,17 @@ _SAMPLING_KEYS = (
 class TaskError(RuntimeError):
     """A run that ended without a chat. `code` is a reason the UI words itself."""
 
-    def __init__(self, code: str, message: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        conversation_id: str | None = None,
+    ) -> None:
         super().__init__(message or code)
         self.code = code
+        # The conversation already created before a model call failed, so the
+        # run row can point at the partial history instead of orphaning it.
+        self.conversation_id = conversation_id
 
 
 def _validate_prompt(value: Any) -> str:
@@ -114,12 +123,118 @@ def _validate_once_future(
         raise ValueError("run_at must be in the future")
 
 
+def _norm_model(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return os.path.normcase(os.path.abspath(text))
+
+
+def _model_identity_for_path(path: Any) -> tuple[str | None, str | None]:
+    text = str(path or "").strip()
+    if not text:
+        return None, None
+    key: str | None = None
+    try:
+        from core.config_resolver import model_identity
+
+        key = model_identity(text)
+    except Exception:  # noqa: BLE001 - contract field is best-effort
+        key = None
+    return text, key
+
+
+def _model_identity_for_instance(instance: Any) -> tuple[str | None, str | None]:
+    params = getattr(instance, "params", None)
+    model_path = str(params.get("model") or "") if isinstance(params, dict) else ""
+    if not model_path:
+        model_path = str(getattr(instance, "model_path", "") or "")
+    if not model_path:
+        return None, None
+    key = getattr(instance, "model_key", None) or None
+    if key is None:
+        _path, key = _model_identity_for_path(model_path)
+    return model_path, str(key) if key else None
+
+
+def _resolve_chain(manager: Any, instance_id: str) -> list[Any]:
+    """Follow replaced_by (preferring the manager's public chain resolver)."""
+    resolver = getattr(manager, "resolve_instance_chain", None)
+    if callable(resolver):
+        try:
+            chain = resolver(str(instance_id))
+        except Exception:  # noqa: BLE001 - fall back to the attribute walk
+            chain = None
+        if isinstance(chain, list):
+            return chain
+    chain: list[Any] = []
+    seen: set[str] = set()
+    current = manager.get_instance(str(instance_id))
+    while current is not None and getattr(current, "id", None) not in seen:
+        chain.append(current)
+        seen.add(str(getattr(current, "id", "")))
+        nxt = getattr(current, "replaced_by", None)
+        if not nxt:
+            break
+        try:
+            current = manager.get_instance(str(nxt))
+        except Exception:  # noqa: BLE001
+            current = None
+    return chain
+
+
+def _resolve_model_at_creation(
+    instance_id: Any, explicit_model: Any = None
+) -> tuple[str | None, str | None]:
+    """Freeze the task's model target at creation time.
+
+    A pinned instance contributes its model (following a restart chain to the
+    current generation). Without a pin, the most recently started running chat
+    instance is the model the user was just using. Failures are non-fatal: old
+    rows / tests without a manager keep the legacy ``model=None`` behaviour.
+    """
+    if isinstance(explicit_model, str) and explicit_model.strip():
+        return _model_identity_for_path(explicit_model.strip())
+    try:
+        import main
+
+        manager = main.get_process_manager()
+    except Exception:  # noqa: BLE001 - creation must not depend on a live manager
+        return None, None
+    try:
+        instance = None
+        if instance_id:
+            chain = _resolve_chain(manager, str(instance_id))
+            if chain:
+                instance = chain[-1]
+        else:
+            status_running = main.InstanceStatus.RUNNING
+            candidates = []
+            for item in manager.list_instances():
+                if getattr(item, "status", None) != status_running:
+                    continue
+                if not getattr(item, "is_serving_model", True):
+                    continue
+                candidates.append(item)
+            candidates.sort(
+                key=lambda item: getattr(item, "started_at", 0.0) or 0.0,
+                reverse=True,
+            )
+            instance = candidates[0] if candidates else None
+        if instance is not None:
+            return _model_identity_for_instance(instance)
+    except Exception:  # noqa: BLE001 - creation must not fail on manager quirks
+        LOGGER.debug("could not resolve scheduled task model target", exc_info=True)
+    return None, None
+
+
 def create_task(
     name: Any,
     prompt: Any,
     schedule: Any,
     instance_id: Any = None,
     enabled: bool = True,
+    model: Any = None,
 ) -> dict[str, Any]:
     if not isinstance(enabled, bool):
         raise ValueError("enabled must be a boolean")
@@ -133,6 +248,7 @@ def create_task(
     if store.count_tasks() >= store.MAX_TASKS:
         raise ValueError("scheduled task limit reached: maximum is " + str(store.MAX_TASKS))
     task_id = "task_" + uuid.uuid4().hex[:20]
+    target_model, target_model_key = _resolve_model_at_creation(instance_id, model)
     store.insert_task(
         task_id,
         clean_name,
@@ -141,6 +257,8 @@ def create_task(
         _first_run(parsed, now_ms),
         str(instance_id)[:64] if instance_id else None,
         enabled,
+        target_model,
+        target_model_key,
     )
     return get_task(task_id)  # type: ignore[return-value]
 
@@ -148,7 +266,7 @@ def create_task(
 def update_task(task_id: Any, updates: Any) -> dict[str, Any]:
     if not isinstance(updates, dict):
         raise ValueError("updates must be an object")
-    allowed = {"name", "prompt", "schedule", "instance_id", "enabled"}
+    allowed = {"name", "prompt", "schedule", "instance_id", "enabled", "model"}
     unknown = set(updates) - allowed
     if unknown:
         raise ValueError("unsupported task field(s): " + ", ".join(sorted(unknown)))
@@ -178,9 +296,22 @@ def update_task(task_id: Any, updates: Any) -> dict[str, Any]:
             updates["schedule"] if isinstance(updates["schedule"], dict) else {},
             _first_run(parsed, now_ms),
         )
+    model_explicitly_set = False
+    if "model" in updates:
+        raw_model = updates["model"]
+        target_model, target_model_key = _model_identity_for_path(raw_model)
+        store.set_model(key, target_model, target_model_key)
+        model_explicitly_set = True
     if "instance_id" in updates:
         raw = updates["instance_id"]
         store.set_instance(key, str(raw)[:64] if raw else None)
+        if not model_explicitly_set:
+            if raw:
+                target_model, target_model_key = _resolve_model_at_creation(raw)
+                if target_model:
+                    store.set_model(key, target_model, target_model_key)
+            # Unpinning keeps the already-frozen model target: that is the
+            # stable model identity this task was created to use.
     if "enabled" in updates:
         value = updates["enabled"]
         refreshed = store.get_task(key) or current
@@ -240,20 +371,96 @@ def _pick_instance(task: dict[str, Any]) -> Any:
     def chat_capable(instance: Any) -> bool:
         return running(instance) and bool(getattr(instance, "is_serving_model", True))
 
+    target_model = str(task.get("model") or "").strip()
+    target_key = str(task.get("model_key") or "").strip()
+    has_model_target = bool(target_model or target_key)
+
+    def matches_model(instance: Any) -> bool:
+        if target_model:
+            params = getattr(instance, "params", None)
+            instance_model = (
+                str(params.get("model") or "") if isinstance(params, dict) else ""
+            )
+            if not instance_model:
+                instance_model = str(getattr(instance, "model_path", "") or "")
+            if instance_model and _norm_model(instance_model) == _norm_model(target_model):
+                return True
+            if not target_key:
+                return False
+        if target_key:
+            instance_key = str(getattr(instance, "model_key", "") or "").lower()
+            if instance_key and instance_key == target_key.lower():
+                return True
+        return False
+
+    def matching_model_candidates() -> list[Any]:
+        matches = [
+            item
+            for item in manager.list_instances()
+            if chat_capable(item) and matches_model(item)
+        ]
+        matches.sort(key=lambda item: item.started_at or 0.0, reverse=True)
+        return matches
+
+    def not_chat_capable() -> TaskError:
+        return TaskError(
+            "instance_not_chat_capable",
+            "the chosen instance is an embedding/rerank or knowledge service and "
+            "cannot answer chat completions",
+        )
+
     pinned = task.get("instance_id")
     if pinned:
-        instance = manager.get_instance(str(pinned))
-        if instance is None:
-            raise TaskError("instance_missing", "the chosen instance no longer exists")
-        if not running(instance):
-            raise TaskError("instance_stopped", "the chosen instance is not running")
-        if not getattr(instance, "is_serving_model", True):
-            raise TaskError(
-                "instance_not_chat_capable",
-                "the chosen instance is an embedding/rerank or knowledge service and "
-                "cannot answer chat completions",
-            )
-        return instance
+        chain = _resolve_chain(manager, str(pinned))
+        if chain:
+            tail = chain[-1]
+            if has_model_target and not matches_model(tail):
+                # A chain normally keeps the same model, but if a hand-edited
+                # task crossed models prefer a running generation that matches
+                # the frozen model intent.
+                for item in reversed(chain):
+                    if chat_capable(item) and matches_model(item):
+                        return item
+                matches = matching_model_candidates()
+                if matches:
+                    return matches[0]
+                raise TaskError(
+                    "model_not_running",
+                    f"the task's model is not running: {target_model or target_key}",
+                )
+            if not running(tail):
+                # If the tail was itself replaced but that successor has been
+                # pruned, a running instance of the same frozen model is still
+                # the right target. A plain stopped pin stays stopped.
+                if getattr(tail, "replaced_by", None) and has_model_target:
+                    matches = matching_model_candidates()
+                    if matches:
+                        return matches[0]
+                raise TaskError("instance_stopped", "the chosen instance is not running")
+            if not getattr(tail, "is_serving_model", True):
+                raise not_chat_capable()
+            return tail
+        # Pinned row refers to an instance record that no longer exists. If the
+        # task froze a model, a running instance of that same model is the
+        # stable target (e.g. the old record was pruned after a restart).
+        if has_model_target:
+            matches = matching_model_candidates()
+            if matches:
+                return matches[0]
+        raise TaskError("instance_missing", "the chosen instance no longer exists")
+
+    if has_model_target:
+        matches = matching_model_candidates()
+        if matches:
+            return matches[0]
+        if target_model:
+            loaded = _load_model_on_demand(target_model)
+            if loaded is not None:
+                return loaded
+        raise TaskError(
+            "model_not_running",
+            f"the task's model is not running: {target_model or target_key}",
+        )
 
     candidates = [item for item in manager.list_instances() if chat_capable(item)]
     if not candidates:
@@ -261,9 +468,39 @@ def _pick_instance(task: dict[str, Any]) -> Any:
             "no_instance",
             "no running chat-capable instance is available",
         )
-    # Deterministic pick: the most recently started one.
+    # Deterministic pick: the most recently started one (legacy unpinned rows
+    # with no frozen model target only).
     candidates.sort(key=lambda item: item.started_at or 0.0, reverse=True)
     return candidates[0]
+
+
+def _load_model_on_demand(model_path: str) -> Any | None:
+    """Bring the task's frozen model up through residency when nothing serves it."""
+    text = str(model_path or "").strip()
+    if not text or not os.path.isfile(text):
+        return None
+    try:
+        handle = model_residency.acquire(text)
+    except Exception as error:  # noqa: BLE001 - surface as a readable task failure
+        message = str(error).strip() or type(error).__name__
+        raise TaskError(
+            "model_not_running",
+            f"the task's model is not running and could not be loaded: {message}",
+        ) from error
+    import main
+
+    manager = main.get_process_manager()
+    instance = manager.get_instance(str(getattr(handle, "instance_id", "")))
+    if (
+        instance is not None
+        and getattr(instance, "status", None) == main.InstanceStatus.RUNNING
+        and getattr(instance, "is_serving_model", True)
+    ):
+        return instance
+    raise TaskError(
+        "model_not_running",
+        f"the task's model is not running: {text}",
+    )
 
 
 def _request_payload(instance: Any, prompt: str) -> dict[str, Any]:
@@ -298,6 +535,15 @@ def _stats(elapsed_ms: float, usage: Any) -> dict[str, Any]:
 def _execute(task: dict[str, Any]) -> str:
     """Run one task and return the conversation id it filed its answer in."""
     instance = _pick_instance(task)
+    # Legacy/unpinned rows created before any model was running still get a
+    # stable target on their first run; otherwise a later-started model could
+    # silently steal the task.
+    if not task.get("model") and not task.get("model_key") and task.get("id"):
+        frozen_model, frozen_key = _model_identity_for_instance(instance)
+        if frozen_model:
+            store.set_model(str(task["id"]), frozen_model, frozen_key)
+            task["model"] = frozen_model
+            task["model_key"] = frozen_key
     payload = _request_payload(instance, task["prompt"])
 
     params = instance.params or {}
@@ -308,23 +554,72 @@ def _execute(task: dict[str, Any]) -> str:
         params={},
     )
     conversation_id = str(conversation["id"])
-    chat_store.append_message(conversation_id, "user", task["prompt"])
+    lease_held = False
+    try:
+        chat_store.append_message(conversation_id, "user", task["prompt"])
+        # Hold the residency lease for the whole model call: an on-demand
+        # instance used by a scheduled task must not be evicted/unloaded
+        # mid-stream by LRU or the idle reaper. Must be released in `finally`
+        # on success, failure, retry and timeout alike.
+        try:
+            model_residency.begin_use(str(instance.id))
+            lease_held = True
+        except Exception:  # noqa: BLE001 - unknown/manual instances are fine
+            LOGGER.debug("could not begin residency use for %s", instance.id, exc_info=True)
+        started = time.time()
+        reply = asyncio.run(chat_collect.collect_reply(instance, payload))
+        elapsed_ms = (time.time() - started) * 1000.0
 
-    started = time.time()
-    reply = asyncio.run(chat_collect.collect_reply(instance, payload))
-    elapsed_ms = (time.time() - started) * 1000.0
+        content = str(reply.get("content") or "")
+        if not content.strip():
+            raise TaskError(
+                "empty_reply",
+                "the model returned no text",
+                conversation_id=conversation_id,
+            )
+        chat_store.append_message(
+            conversation_id,
+            "assistant",
+            content,
+            stats=_stats(elapsed_ms, reply.get("usage")),
+            reasoning=str(reply.get("reasoning") or ""),
+        )
+        return conversation_id
+    except TaskError as error:
+        if error.conversation_id is None:
+            error.conversation_id = conversation_id
+        raise
+    except BaseException as error:
+        # Carry the already-created conversation to run_once even for generic
+        # exceptions (HTTPException, RuntimeError, CancelledError, ...), so the
+        # failed run row links to its partial history instead of orphaning it.
+        try:
+            error.conversation_id = conversation_id
+        except Exception:  # noqa: BLE001 - some built-in exception types reject attrs
+            pass
+        raise
+    finally:
+        if lease_held:
+            try:
+                model_residency.end_use(str(instance.id))
+            except Exception:  # noqa: BLE001 - release must not mask the real error
+                LOGGER.debug("could not end residency use for %s", instance.id, exc_info=True)
 
-    content = str(reply.get("content") or "")
-    if not content.strip():
-        raise TaskError("empty_reply", "the model returned no text")
-    chat_store.append_message(
-        conversation_id,
-        "assistant",
-        content,
-        stats=_stats(elapsed_ms, reply.get("usage")),
-        reasoning=str(reply.get("reasoning") or ""),
-    )
-    return conversation_id
+
+def _error_text(error: BaseException, limit: int = 500) -> str:
+    """A readable non-empty failure message for the run history."""
+    text = str(error).strip()
+    if not text:
+        detail = getattr(error, "detail", None)
+        if detail is not None:
+            text = str(detail).strip()
+    if not text:
+        name = type(error).__name__
+        rendered = repr(error)
+        text = name if rendered == f"{name}()" else f"{name}: {rendered}"
+    if not text:
+        text = "scheduled task failed"
+    return text[:limit]
 
 
 def _advance(task: dict[str, Any]) -> None:
@@ -371,22 +666,29 @@ def run_once(task_id: Any) -> dict[str, Any]:
     try:
         conversation_id = _execute(task)
     except TaskError as error:
+        message = _error_text(error)
         store.finish_run(
             str(run["id"]),
             status="failed",
-            error=str(error),
+            conversation_id=error.conversation_id,
+            error=message,
             error_code=error.code,
         )
         raise
     except Exception as error:  # noqa: BLE001 - filed, then reported
         LOGGER.exception("scheduled task failed: %s", task["id"])
+        message = _error_text(error)
+        conversation_id = getattr(error, "conversation_id", None)
         store.finish_run(
             str(run["id"]),
             status="failed",
-            error=str(error)[:500],
+            conversation_id=conversation_id,
+            error=message,
             error_code="run_failed",
         )
-        raise TaskError("run_failed", str(error)[:500]) from error
+        raise TaskError(
+            "run_failed", message, conversation_id=conversation_id
+        ) from error
     store.finish_run(str(run["id"]), status="ok", conversation_id=conversation_id)
     store.prune_runs(str(task["id"]))
     return {"run_id": run["id"], "conversation_id": conversation_id}

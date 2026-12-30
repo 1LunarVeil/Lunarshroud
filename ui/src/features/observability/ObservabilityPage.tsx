@@ -5,8 +5,7 @@ import { toast } from 'sonner';
 import { useInstanceStore } from '@/lib/stores/instances';
 import { useHandoffStore } from '@/lib/stores/handoff';
 import { instancesApi, historyApi, systemApi } from '@/lib/api';
-import { openPath } from '@/lib/api/client';
-import { downloadFile } from '@/lib/api/client';
+import { downloadFile, openPath, saveTextAsFile } from '@/lib/api/client';
 import type { HistoryRecord, InstanceSocketMessage, LogLine } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { cn, formatDuration, formatTime } from '@/lib/utils';
@@ -348,15 +347,17 @@ function LogsPanel() {
     });
   }, [lines, level, search]);
 
-  const download = () => {
+  const download = async () => {
     const body = filtered.map((line) => `${line.timestamp} [${line.source}] ${line.line}`).join('\n');
-    const blob = new Blob([body], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `lunarshroud-logs-${Date.now()}.txt`;
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    try {
+      const result = await saveTextAsFile(`lunarshroud-logs-${Date.now()}.txt`, body, {
+        filters: [{ name: 'Text', extensions: ['txt'] }],
+        mimeType: 'text/plain;charset=utf-8',
+      });
+      if (result.saved) toast.success(translate('logs.downloaded'));
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    }
   };
 
   /**
@@ -497,7 +498,7 @@ function LogsPanel() {
         <Button
           size="sm"
           variant="ghost"
-          onClick={download}
+            onClick={() => void download()}
           disabled={!filtered.length}
           aria-label={translate('logs.download')}
           title={translate('logs.download')}

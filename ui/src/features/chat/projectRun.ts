@@ -702,9 +702,24 @@ export function reconcileSettledRunMessages(
       .filter((row) => row.role === 'tool' && row.tool_call_id)
       .map((row) => row.tool_call_id),
   );
+  // A user row echoed optimistically by the page (the backend may not have
+  // returned its stored row to an older client) is the same message once the
+  // persisted transcript contains a matching user turn: drop the echo, do not
+  // show the question twice.
+  const userRowKey = (row: ChatMessage) =>
+    `${typeof row.content === 'string' ? row.content : ''}\u0000${JSON.stringify(
+      (Array.isArray(row.attachments) ? row.attachments : []).map((item) => [
+        String(item?.name ?? ''),
+        String(item?.content ?? ''),
+      ]),
+    )}`;
+  const persistedUserKeys = new Set(
+    persisted.filter((row) => row.role === 'user').map(userRowKey),
+  );
   const extras: ChatMessage[] = [];
   for (const row of current) {
     if (persistedIds.has(row.id)) continue;
+    if (row.role === 'user' && persistedUserKeys.has(userRowKey(row))) continue;
     if (localEchoIds.has(String(row.id)) && row.role === 'assistant') continue;
     if (row.role === 'tool' && row.tool_call_id && persistedToolCallIds.has(row.tool_call_id)) continue;
     extras.push(row);
@@ -726,11 +741,18 @@ export interface ResumableRunLike {
   status: string;
   started_at?: number;
   restarted_from?: string | null;
+  /**
+   * Backend's own verdict: failed + a valid resume boundary (durable
+   * transcript, no unanswered/truncated tool call) + no successor. A `false`
+   * here is authoritative even when `last_message_id` is a number — `/resume`
+   * would answer 409 in that case.
+   */
+  resumable?: boolean;
+  /** Id of the last persisted message (null before any durable transcript). */
+  last_message_id?: number | null;
 }
 
-export function findResumableRun<T extends ResumableRunLike>(
-  runs: readonly T[],
-): T | null {
+function latestRun<T extends ResumableRunLike>(runs: readonly T[]): T | null {
   if (runs.length === 0) return null;
   let latest = runs[0]!;
   for (const run of runs) {
@@ -742,9 +764,49 @@ export function findResumableRun<T extends ResumableRunLike>(
       : 0;
     if (at > latestAt) latest = run;
   }
+  return latest;
+}
+
+/** A failed run the backend can actually resume (`resumable` or a durable boundary). */
+function isResumable(latest: ResumableRunLike): boolean {
+  if (latest.status !== 'failed') return false;
+  if (latest.resumable === true) return true;
+  if (latest.resumable === false) return false;
+  // Backward-compatible conservative fallback for a backend that has not sent
+  // `resumable` yet: `/resume` needs a persisted message id (409 otherwise).
+  return typeof latest.last_message_id === 'number' && Number.isInteger(latest.last_message_id);
+}
+
+export function findResumableRun<T extends ResumableRunLike>(
+  runs: readonly T[],
+): T | null {
+  const latest = latestRun(runs);
+  if (!latest) return null;
   if (latest.status !== 'failed') return null;
   if (runs.some((run) => run.id !== latest.id && run.restarted_from === latest.id)) {
     return null;
   }
+  if (!isResumable(latest)) return null;
+  return latest;
+}
+
+/**
+ * The newest failed run when it is **not** resumable and has no successor.
+ *
+ * The UI offers "Retry" instead of "Resume": it starts a fresh run with the
+ * existing transcript (the backend adopts the trailing persisted user row), never
+ * calling `/resume`, which used to answer 409 for every first-turn failure whose
+ * `last_message_id` was null (audit D-02).
+ */
+export function findRetryableRun<T extends ResumableRunLike>(
+  runs: readonly T[],
+): T | null {
+  const latest = latestRun(runs);
+  if (!latest) return null;
+  if (latest.status !== 'failed') return null;
+  if (runs.some((run) => run.id !== latest.id && run.restarted_from === latest.id)) {
+    return null;
+  }
+  if (isResumable(latest)) return null;
   return latest;
 }

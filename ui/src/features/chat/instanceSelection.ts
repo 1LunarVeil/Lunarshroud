@@ -25,6 +25,8 @@
  */
 export interface SelectableInstance {
   id: string;
+  /** Successor of a restart: this stopped generation was replaced by that id. */
+  replaced_by?: string | null;
 }
 
 export interface ChatInstanceSelection<T extends SelectableInstance> {
@@ -46,11 +48,44 @@ export function selectChatInstance<T extends SelectableInstance>({
   }
 
   if (conversationInstanceId) {
-    const bound = instances.find((instance) => instance.id === conversationInstanceId);
+    const bound = resolveInstanceChain(instances, conversationInstanceId);
     if (bound) return bound;
   }
 
   return instances[0] ?? null;
+}
+
+/**
+ * Follow the restart chain (`replaced_by`) from an instance id to its current
+ * generation.
+ *
+ * A restart creates a **new instance id** and leaves the old row stopped with
+ * `replaced_by` pointing at the successor. The conversation keeps the id it was
+ * created with, so selecting that row directly made the chat page say "instance
+ * not running" even though the same model was running under the new id (audit
+ * D-01). Walking the chain is read-only: the backend also resolves old ids for
+ * runs, and display/selection follows the same tail. The walk is cycle-guarded
+ * and stops when a successor is not present in the list.
+ */
+export function resolveInstanceChain<T extends SelectableInstance>(
+  instances: readonly T[],
+  instanceId: string | null | undefined,
+): T | null {
+  if (!instanceId) return null;
+  const start = instances.find((instance) => instance.id === instanceId);
+  if (!start) return null;
+  let current: T = start;
+  const seen = new Set<string>();
+  for (;;) {
+    if (seen.has(current.id)) break;
+    seen.add(current.id);
+    const nextId = current.replaced_by;
+    if (!nextId) break;
+    const next = instances.find((instance) => instance.id === nextId);
+    if (!next) break;
+    current = next;
+  }
+  return current;
 }
 
 /** True only for an instance whose status is actually `running` (not `starting`). */

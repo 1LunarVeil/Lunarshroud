@@ -47,7 +47,7 @@ Archive material lives outside the published docs tree and is not an instruction
 | Document | What it answers | Status |
 | --- | --- | --- |
 | [`README.md`](README.md) | 本索引 | CURRENT |
-| [`GETTING_STARTED.md`](GETTING_STARTED.md) | 首次使用、常见错误、失败排查 | CURRENT |
+| [`GETTING_STARTED.md`](GETTING_STARTED.md) | 首次使用、备份/恢复与另存为、常见错误、失败排查 | CURRENT |
 | [`BUILDING.md`](BUILDING.md) | 源码构建、浏览器门禁、打包顺序 | CURRENT |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 组件、进程、数据与网络出口 | CURRENT |
 | [`DESIGN_2.0.md`](DESIGN_2.0.md) | 当前设计语言、令牌与布局 | CURRENT |

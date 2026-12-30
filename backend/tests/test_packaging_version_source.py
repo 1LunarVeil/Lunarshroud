@@ -108,8 +108,11 @@ def test_packager_refuses_a_backend_older_than_its_source():
     与 `test_packaging_contracts.py` 用同一套 mtime 口径，两处指向同一个事实。
     """
     source = PACKAGER.read_text(encoding="utf-8")
-    assert "_newest_backend_source()" in source, (
-        "packager must compute the newest backend source mtime"
+    assert "_newest_backend_source(repo)" in source, (
+        "packager must keep the mtime fallback for runtimes built before stamps"
+    )
+    assert "backend_freshness_problem(backend)" in source, (
+        "packager must run the backend freshness gate before writing the zip"
     )
     assert "stale backend runtime" in source, (
         "packager must refuse to ship a backend that predates its own source"
@@ -118,8 +121,8 @@ def test_packager_refuses_a_backend_older_than_its_source():
         "a stale backend must abort packaging with a non-zero exit, not a warning"
     )
     # 口径必须与契约测试一致，否则一个说旧、一个说新。
-    assert '"dist", "build", "__pycache__", "tests", "_internal"' in source or (
-        re.search(r'skip\s*=\s*\{[^}]*"dist"[^}]*\}', source) is not None
+    assert '{"dist", "build", "__pycache__", "tests", "_internal", "data"}' in source or (
+        re.search(r'_BACKEND_SOURCE_SKIP\s*=\s*\{[^}]*"dist"[^}]*\}', source) is not None
     ), "the freshness scan must exclude build outputs and tests"
 
 
@@ -357,3 +360,64 @@ def test_workflows_run_ui_lint_smoke_and_real_packaging_contracts():
     assert "发布签名由后续步骤统一处理" not in release
     # CI 必须在 PyInstaller 之后补跑打包契约，消除新鲜度测试的 CI 恒 skip。
     assert ci.index("PyInstaller backend.spec") < ci.index("pytest backend/tests/test_packaging_contracts.py")
+
+
+def test_freshness_gates_use_content_digests_not_bare_mtime(tmp_path):
+    """A comment touch must not look stale; a real edit or missing asset must."""
+    import importlib.util
+    import os
+
+    spec = importlib.util.spec_from_file_location("packager_digest", PACKAGER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    # --- UI: source digest + embedded asset fingerprint ---
+    (tmp_path / "ui" / "src").mkdir(parents=True)
+    (tmp_path / "ui" / "dist").mkdir(parents=True)
+    src_file = tmp_path / "ui" / "src" / "App.tsx"
+    src_file.write_text("export const answer = 42;\n", encoding="utf-8")
+    dist_file = tmp_path / "ui" / "dist" / "index.html"
+    dist_file.write_text(
+        '<script type="module" src="./assets/index-abc123.js"></script>', encoding="utf-8"
+    )
+    stamp = tmp_path / "ui" / ".build-source-sha256"
+    stamp.write_text(f"{module.ui_source_digest(tmp_path)}  ui/src\n", encoding="utf-8")
+    launcher = tmp_path / "LunarShroud.exe"
+    launcher.write_bytes(b"MZ ... assets/index-abc123.js ...")
+    # Source mtime and dist mtime newer than the launcher: mtime would say stale.
+    os.utime(launcher, (1000, 1000))
+    os.utime(dist_file, (2000, 2000))
+    os.utime(src_file, (3000, 3000))
+    assert module.launcher_freshness_problem(launcher, tmp_path) is None
+
+    # Real source edit after build -> content digest mismatch.
+    src_file.write_text("export const answer = 43;\n", encoding="utf-8")
+    problem = module.launcher_freshness_problem(launcher, tmp_path)
+    assert problem is not None and "content digest" in problem
+    src_file.write_text("export const answer = 42;\n", encoding="utf-8")
+    assert module.launcher_freshness_problem(launcher, tmp_path) is None
+
+    # Dist rebuilt (stamp refreshed) but launcher still embeds the old bundle name.
+    launcher.write_bytes(b"MZ ... assets/index-old999.js ...")
+    problem = module.launcher_freshness_problem(launcher, tmp_path)
+    assert problem is not None and "index-abc123.js" in problem
+
+    # --- Backend: stamped content digest ignores comment-only mtime changes ---
+    (tmp_path / "backend" / "api").mkdir(parents=True)
+    backend_main = tmp_path / "backend" / "main.py"
+    backend_main.write_text("print('hello')\n", encoding="utf-8")
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    runtime = runtime_dir / "backend.exe"
+    runtime.write_bytes(b"MZ")
+    backend_stamp = runtime_dir / ".source-sha256"
+    backend_stamp.write_text(
+        f"{module.backend_source_digest(tmp_path)}  backend\n", encoding="utf-8"
+    )
+    os.utime(runtime, (1000, 1000))
+    os.utime(backend_main, (3000, 3000))
+    assert module.backend_freshness_problem(runtime, tmp_path) is None
+
+    backend_main.write_text("print('hello world')\n", encoding="utf-8")
+    problem = module.backend_freshness_problem(runtime, tmp_path)
+    assert problem is not None and "content digest" in problem

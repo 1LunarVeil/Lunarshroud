@@ -32,6 +32,11 @@ vi.mock('@/components/chat/Composer', () => ({
     );
   }),
 }));
+// This test mounts ChatThread without a QueryClientProvider; the RAG notice
+// has its own dedicated suite (ragServicesNotice.test.tsx).
+vi.mock('@/features/chat/RagServicesNotice', () => ({
+  RagServicesNotice: () => null,
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

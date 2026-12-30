@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Copy, Download, RefreshCw, Trash2 } from 'lucide-react';
 import { apiServerApi, systemApi } from '@/lib/api';
+import { saveTextAsFile } from '@/lib/api/client';
 import type { ApiServerLogEntry, ApiServerStatus } from '@/lib/api/types';
 import { translate, localizeBackendError } from '@/lib/i18n';
 import { cn, generateApiKey } from '@/lib/utils';
@@ -87,17 +88,18 @@ export function ServingPage() {
   };
 
   /** Export the log as JSONL: one JSON object per line is what `jq` and log tools read. */
-  const exportLogs = () => {
+  const exportLogs = async () => {
     const entries: ApiServerLogEntry[] = logs.data?.entries ?? [];
     if (!entries.length) return;
     const body = entries.map((entry) => JSON.stringify(entry)).join('\n');
-    const blob = new Blob([body], { type: 'application/x-ndjson' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = 'lunarshroud-api-requests.jsonl';
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    try {
+      await saveTextAsFile('lunarshroud-api-requests.jsonl', body, {
+        filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
+        mimeType: 'application/x-ndjson',
+      });
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    }
   };
 
   /** Generate, save and apply a new key in one action. */
@@ -418,7 +420,7 @@ export function ServingPage() {
               </p>
             </div>
             <div className="flex gap-1">
-              <Button size="sm" variant="secondary" onClick={exportLogs} disabled={!logs.data?.entries?.length}>
+          <Button size="sm" variant="secondary" onClick={() => void exportLogs()} disabled={!logs.data?.entries?.length}>
                 <Download size={12} aria-hidden="true" />
                 {translate('apiServer.exportLog')}
               </Button>

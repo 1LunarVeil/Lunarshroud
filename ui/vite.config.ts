@@ -2,6 +2,52 @@ import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { fileURLToPath, URL } from 'node:url';
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
+
+/**
+ * Stamp the content digest of `ui/src` next to the built bundle. The portable
+ * packager compares it with the current sources, so a comment-only timestamp
+ * change is not reported as "stale UI source", while a real source edit after
+ * the build is rejected. Must match `ui_source_digest` in
+ * `tools/package_portable.py` (relative POSIX path + NUL + bytes + NUL).
+ */
+function uiSourceDigest(): string {
+  const root = fileURLToPath(new URL('./src', import.meta.url));
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) files.push(full);
+    }
+  };
+  walk(root);
+  files.sort();
+  const hash = createHash('sha256');
+  for (const file of files) {
+    hash.update(relative(root, file).split(sep).join('/'));
+    hash.update('\0');
+    hash.update(readFileSync(file));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+function uiSourceStamp() {
+  return {
+    name: 'lunarshroud-ui-source-stamp',
+    apply: 'build' as const,
+    closeBundle() {
+      // Not inside `dist/`: that directory is the shipped web root, and every
+      // file in it is embedded into the launcher/served by the backend. The
+      // stamp is build metadata for the packager, not an app asset.
+      const ui = fileURLToPath(new URL('./', import.meta.url));
+      writeFileSync(join(ui, '.build-source-sha256'), `${uiSourceDigest()}  ui/src\n`, 'utf8');
+    },
+  };
+}
 
 /**
  * Build target is `ui/dist`, which is what Tauri embeds (`frontendDist`) and what
@@ -15,7 +61,7 @@ import { fileURLToPath, URL } from 'node:url';
  */
 export default defineConfig({
   base: './',
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), uiSourceStamp()],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

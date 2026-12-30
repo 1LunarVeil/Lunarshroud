@@ -392,6 +392,35 @@ def test_resume_route_builds_new_run_from_persisted_history(env, monkeypatch):
     assert second.status_code == 409, second.text
 
 
+def test_resume_uses_the_conversations_rebound_model_not_the_old_runs_key(env, monkeypatch):
+    """Resuming after a model switch must not carry the failed run's old key."""
+    client, _main, _config, _pm = env
+    record, _old_run = _make_failed_run_with_history(env, monkeypatch)
+    conversation_id = record["conversation_id"]
+    # The user rebinds the conversation to a manifest-less model (no key).
+    switched = client.patch(
+        f"/api/chats/{conversation_id}",
+        json={"instance_id": None, "model": "D:/models/mimo.gguf", "model_key": None},
+    )
+    assert switched.status_code == 200, switched.text
+
+    captured: dict[str, Any] = {}
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_resumed_switch", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.update(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+    response = client.post(f"/api/agent/runs/{record['id']}/resume", json={})
+    assert response.status_code == 200, response.text
+    assert captured["instance"] is None
+    assert captured["model_binding"] == "D:/models/mimo.gguf"
+    assert captured["model_key"] is None
+
+
 def test_resume_rejects_active_cancelled_and_missing_model_cases(env, monkeypatch):
     client, _main, config, _pm = env
     from core import agent_progress
@@ -783,6 +812,231 @@ def test_start_route_accepts_conversation_model_binding_without_instance(env, mo
     assert "start the model" in refused.text.lower() or "on-demand" in refused.text.lower()
 
 
+def test_switching_a_conversation_model_binding_drives_the_next_run(env, monkeypatch):
+    """The persisted conversation row is the authority for the next run.
+
+    Reproduces the user's report: conversation A was created while Ling was
+    running and kept that instance/model forever. After the user starts MiMo and
+    switches the conversation's binding, a stale page (old instance/model in its
+    request) must not get the old model back: naming the old instance is refused,
+    and a binding-only request resolves to the newly stored model.
+    """
+    client, _main, _config, pm = env
+
+    ling = FakeInstance("inst_ling", "D:/models/ling.gguf")
+    ling.model_key = "ling"
+    mimo = FakeInstance("inst_mimo", "D:/models/mimo.gguf")
+    mimo.model_key = "mimo"
+    pm.instances = [ling, mimo]
+    conversation = chat_store.create_conversation(
+        "switch models",
+        instance_id="inst_ling",
+        model="D:/models/ling.gguf",
+        model_key="ling",
+    )
+
+    switched = client.patch(
+        f"/api/chats/{conversation['id']}",
+        json={
+            "instance_id": "inst_mimo",
+            "model": "D:/models/mimo.gguf",
+            "model_key": "mimo",
+        },
+    )
+    assert switched.status_code == 200, switched.text
+    body = switched.json()
+    assert (body["instance_id"], body["model"], body["model_key"]) == (
+        "inst_mimo",
+        "D:/models/mimo.gguf",
+        "mimo",
+    )
+
+    captured: list[dict[str, Any]] = []
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_switch", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.append(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+
+    # 1. A stale tab that still names Ling's instance is refused readably instead
+    #    of silently running the previous model in the rebound conversation.
+    stale_instance = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "inst_ling",
+            "model": "D:/models/ling.gguf",
+            "model_key": "ling",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert stale_instance.status_code == 409, stale_instance.text
+    assert "the bound model does not match the running instance" in stale_instance.text
+    assert captured == []
+
+    # 2. A stale binding-only request (old model, no instance) resolves to the
+    #    conversation's newly stored model rather than the old one from the body.
+    stale_binding = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "model": "D:/models/ling.gguf",
+            "model_key": "ling",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert stale_binding.status_code == 200, stale_binding.text
+    # P2-4: an already-running chat instance for the bound model is reused
+    # directly (without waiting on residency/on-demand gating).
+    assert captured[-1]["instance"] is mimo
+    assert captured[-1]["model_binding"] == "D:/models/mimo.gguf"
+    assert captured[-1]["model_key"] == "mimo"
+
+    # 3. The new target the page sends after the switch is accepted and named.
+    fresh = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "inst_mimo",
+            "model": "D:/models/mimo.gguf",
+            "model_key": "mimo",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert fresh.status_code == 200, fresh.text
+    assert captured[-1]["instance"] is mimo
+    assert captured[-1]["model_binding"] == "D:/models/mimo.gguf"
+    assert captured[-1]["model_key"] == "mimo"
+
+    # Old instance was not killed by a switch: only the user's stop does that.
+    assert ling in pm.instances
+    pm.instances = []
+
+
+def test_switching_to_an_on_demand_model_clears_old_instance_and_runs_by_binding(env, monkeypatch):
+    client, _main, _config, pm = env
+
+    ling = FakeInstance("inst_ling", "D:/models/ling.gguf")
+    ling.model_key = "ling"
+    pm.instances = [ling]
+    conversation = chat_store.create_conversation(
+        "on demand switch",
+        instance_id="inst_ling",
+        model="D:/models/ling.gguf",
+        model_key="ling",
+    )
+    # The library model is not running: the switch clears the instance id and
+    # leaves only the model binding for residency to acquire.
+    switched = client.patch(
+        f"/api/chats/{conversation['id']}",
+        json={"instance_id": None, "model": "D:/models/mimo.gguf", "model_key": "mimo"},
+    )
+    assert switched.status_code == 200, switched.text
+    stored = switched.json()
+    assert stored["instance_id"] is None
+    assert (stored["model"], stored["model_key"]) == ("D:/models/mimo.gguf", "mimo")
+    # Nothing in the PATCH stops the old instance.
+    assert pm.instances == [ling]
+
+    captured: dict[str, Any] = {}
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_resident", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.update(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+    response = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            # A stale page may still send the old instance; it must not win over
+            # the stored binding.
+            "instance_id": "inst_ling",
+            "model": "D:/models/ling.gguf",
+            "model_key": "ling",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    # The old instance does not match the stored model, so the request is refused
+    # rather than answered by Ling.
+    assert response.status_code == 409, response.text
+    # The page's real post-switch target carries no instance at all.
+    response = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert captured["instance"] is None
+    assert captured["model_binding"] == "D:/models/mimo.gguf"
+    assert captured["model_key"] == "mimo"
+    pm.instances = []
+
+
+def test_run_binding_prefers_stored_key_and_never_imports_another_models_key(env, monkeypatch):
+    client, _main, _config, _pm = env
+    captured: list[dict[str, Any]] = []
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_key", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.append(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+    # Legacy row: path stored without a key. A matching request may supply it.
+    no_key = chat_store.create_conversation("no key", model="D:/models/ling.gguf")
+    client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": no_key["id"],
+            "model": "D:/models/ling.gguf",
+            "model_key": "ling-key",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert captured[-1]["model_binding"] == "D:/models/ling.gguf"
+    assert captured[-1]["model_key"] == "ling-key"
+    # A request naming a *different* model's key must not attach that key to the
+    # stored path.
+    other = chat_store.create_conversation("no key other", model="D:/models/ling.gguf")
+    client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": other["id"],
+            "model": "D:/models/mimo.gguf",
+            "model_key": "mimo-key",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert captured[-1]["model_binding"] == "D:/models/ling.gguf"
+    assert captured[-1]["model_key"] is None
+
+
+def test_resume_instance_lookup_rejects_a_different_manifest_key(env):
+    _client, _main, _config, pm = env
+    from api import agent as agent_api
+
+    ling = FakeInstance("inst_ling", "D:/models/ling.gguf")
+    ling.model_key = "ling-key"
+    pm.instances = [ling]
+    assert agent_api._running_instance_for_model("inst_ling", "D:/models/ling.gguf", "ling-key") is ling
+    assert agent_api._running_instance_for_model("inst_ling", "D:/models/ling.gguf", "variant-key") is None
+    assert agent_api._running_instance_for_model(None, "D:/models/ling.gguf", "ling-key") is ling
+    assert agent_api._running_instance_for_model("inst_ling", "D:/models/mimo.gguf", "ling-key") is None
+    pm.instances = []
+
+
 # ---------------------------------------------------------------------------
 # Phase 5 wiring — artifact metadata reaches tool rows, events, and HTTP read
 # ---------------------------------------------------------------------------
@@ -941,3 +1195,625 @@ def test_truncated_text_tool_result_is_retained_as_an_artifact(env, tmp_path):
     # read_file object), not just the raw file body the model sees after
     # truncation. The complete long value is present in that result.
     assert b"alpha-beta-" * 4000 in stored["content"]
+
+
+# ---------------------------------------------------------------------------
+# Audit P1-04: resumable contract for failed runs without a durable boundary
+# ---------------------------------------------------------------------------
+
+
+def test_resumable_flag_and_retry_contract_for_null_boundary_runs(env, monkeypatch):
+    client, _main, _config, pm = env
+    pm.instances.append(FakeInstance("inst", "D:/models/demo.gguf"))
+    conversation = chat_store.create_conversation(
+        "first turn failed",
+        instance_id="inst",
+        model="D:/models/demo.gguf",
+        model_key="demo",
+    )
+    chat_store.upsert_agent_run(
+        run_id="run_first_turn_null_boundary",
+        conversation_id=conversation["id"],
+        status="failed",
+        started_at=100.0,
+        ended_at=101.0,
+        error="model returned 400",
+        last_message_id=None,
+        config={"root": "", "params": {}},
+    )
+    listed = client.get(
+        "/api/agent/runs",
+        params={"conversation_id": conversation["id"], "active_only": "false"},
+    )
+    assert listed.status_code == 200, listed.text
+    summary = next(
+        item for item in listed.json()["runs"] if item["id"] == "run_first_turn_null_boundary"
+    )
+    assert summary["last_message_id"] is None
+    assert summary["resumable"] is False
+
+    detail = client.get("/api/agent/runs/run_first_turn_null_boundary")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["last_message_id"] is None
+    assert detail.json()["resumable"] is False
+
+    refused = client.post("/api/agent/runs/run_first_turn_null_boundary/resume", json={})
+    assert refused.status_code == 409
+    assert "transcript" in refused.text.lower()
+
+    captured: list[dict[str, Any]] = []
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_retry", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.append(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+    retried = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "inst",
+            "messages": [{"role": "user", "content": "please answer this now"}],
+        },
+    )
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["run_id"] == "run_retry"
+    assert isinstance(retried.json()["user_message_id"], int)
+    assert captured[-1]["conversation_id"] == conversation["id"]
+
+    # A failed run that does have a durable boundary stays resumable.
+    boundary = retried.json()["user_message_id"]
+    chat_store.upsert_agent_run(
+        run_id="run_failed_with_boundary",
+        conversation_id=conversation["id"],
+        status="failed",
+        started_at=200.0,
+        ended_at=201.0,
+        error="model boom",
+        last_message_id=boundary,
+        config={"root": "", "params": {}},
+    )
+    listed2 = client.get(
+        "/api/agent/runs",
+        params={"conversation_id": conversation["id"], "active_only": "false"},
+    ).json()["runs"]
+    summary2 = next(item for item in listed2 if item["id"] == "run_failed_with_boundary")
+    assert summary2["last_message_id"] == boundary
+    assert summary2["resumable"] is True
+    resumed = client.post("/api/agent/runs/run_failed_with_boundary/resume", json={})
+    assert resumed.status_code == 200, resumed.text
+
+    # A successor run makes the old failed run non-resumable (already resumed).
+    chat_store.upsert_agent_run(
+        run_id="run_successor",
+        conversation_id=conversation["id"],
+        status="running",
+        started_at=300.0,
+        restarted_from="run_failed_with_boundary",
+    )
+    listed3 = client.get(
+        "/api/agent/runs",
+        params={"conversation_id": conversation["id"], "active_only": "false"},
+    ).json()["runs"]
+    summary3 = next(item for item in listed3 if item["id"] == "run_failed_with_boundary")
+    assert summary3["resumable"] is False
+
+
+def _unanswered_tool_call_messages(conversation_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    user = chat_store.append_message(conversation_id, "user", "read this")
+    assistant = chat_store.append_message(
+        conversation_id,
+        "assistant",
+        "checking the file",
+        stats={
+            "tool_calls": [
+                {
+                    "id": "call_unanswered",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path": "a.txt"}',
+                    },
+                }
+            ]
+        },
+    )
+    return user, assistant
+
+
+def test_resumable_reflects_transcript_recoverability_not_only_boundary(env):
+    client, _main, _config, _pm = env
+    conversation = chat_store.create_conversation(
+        "resumable transcript",
+        instance_id="inst",
+        model="D:/models/demo.gguf",
+        model_key="demo",
+    )
+    user, assistant = _unanswered_tool_call_messages(conversation["id"])
+
+    # Failed run whose boundary is an assistant row with an unanswered tool
+    # call: /resume refuses it, so the summary/detail must not offer resume.
+    chat_store.upsert_agent_run(
+        run_id="run_unanswered",
+        conversation_id=conversation["id"],
+        status="failed",
+        started_at=100.0,
+        ended_at=101.0,
+        error="boom",
+        last_message_id=assistant["id"],
+        config={"root": "", "params": {}},
+    )
+    listed = client.get(
+        "/api/agent/runs",
+        params={"conversation_id": conversation["id"], "active_only": "false"},
+    )
+    assert listed.status_code == 200, listed.text
+    summary = next(
+        item for item in listed.json()["runs"] if item["id"] == "run_unanswered"
+    )
+    assert summary["resumable"] is False
+    detail = client.get("/api/agent/runs/run_unanswered")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["resumable"] is False
+    refused = client.post("/api/agent/runs/run_unanswered/resume", json={})
+    assert refused.status_code == 409
+    assert "unanswered tool calls" in refused.text.lower()
+
+    # A valid prefix ending at the user row is still resumable.
+    chat_store.upsert_agent_run(
+        run_id="run_valid_prefix",
+        conversation_id=conversation["id"],
+        status="failed",
+        started_at=110.0,
+        ended_at=111.0,
+        error="boom",
+        last_message_id=user["id"],
+        config={"root": "", "params": {}},
+    )
+    valid = client.get("/api/agent/runs/run_valid_prefix")
+    assert valid.status_code == 200, valid.text
+    assert valid.json()["resumable"] is True
+
+    # An integer boundary that covers no persisted message is also unresumable.
+    chat_store.upsert_agent_run(
+        run_id="run_bad_boundary",
+        conversation_id=conversation["id"],
+        status="failed",
+        started_at=120.0,
+        ended_at=121.0,
+        error="boom",
+        last_message_id=0,
+        config={"root": "", "params": {}},
+    )
+    bad = client.get("/api/agent/runs/run_bad_boundary")
+    assert bad.status_code == 200, bad.text
+    assert bad.json()["resumable"] is False
+    bad_resume = client.post("/api/agent/runs/run_bad_boundary/resume", json={})
+    assert bad_resume.status_code == 409
+
+
+def test_live_snapshot_resumable_uses_transcript_validation(env, monkeypatch):
+    client, _main, _config, _pm = env
+
+    conversation = chat_store.create_conversation(
+        "live resumable",
+        instance_id="inst",
+        model="D:/models/demo.gguf",
+        model_key="demo",
+    )
+    user, assistant = _unanswered_tool_call_messages(conversation["id"])
+    current: dict[str, Any] = {
+        "id": "run_live",
+        "conversation_id": conversation["id"],
+        "status": "failed",
+        "last_message_id": assistant["id"],
+        "events": [],
+    }
+
+    def fake_get_run(run_id: str):
+        if run_id != "run_live":
+            return None
+        snapshot = dict(current)
+        state = SimpleNamespace(as_snapshot=lambda: dict(snapshot))
+        return SimpleNamespace(state=state)
+
+    monkeypatch.setattr(agent_registry, "get_run", fake_get_run)
+    bad = client.get("/api/agent/runs/run_live")
+    assert bad.status_code == 200, bad.text
+    assert bad.json()["resumable"] is False
+
+    current["last_message_id"] = user["id"]
+    good = client.get("/api/agent/runs/run_live")
+    assert good.status_code == 200, good.text
+    assert good.json()["resumable"] is True
+
+
+# ---------------------------------------------------------------------------
+# Audit P1-03: replaced_by chain resolution in the agent API
+# ---------------------------------------------------------------------------
+
+
+def _set_status(instance: FakeInstance, status_value: str) -> None:
+    from core.process_manager import InstanceStatus
+
+    instance.status = getattr(InstanceStatus, status_value.upper())
+
+
+def test_run_and_resume_resolve_replaced_by_chain_to_the_running_tail(env, monkeypatch):
+    client, _main, _config, pm = env
+    old = FakeInstance("old", "D:/models/demo.gguf")
+    old.model_key = "demo"
+    _set_status(old, "stopped")
+    new = FakeInstance("new", "D:/models/demo.gguf")
+    new.model_key = "demo"
+    new.started_at = 2.0
+    old.replaced_by = "new"
+    pm.instances = [old, new]
+    conversation = chat_store.create_conversation(
+        "chain follow",
+        instance_id="old",
+        model="D:/models/demo.gguf",
+        model_key="demo",
+    )
+    captured: list[dict[str, Any]] = []
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_chain", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.append(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+    started = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "old",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert started.status_code == 200, started.text
+    assert captured[-1]["instance"] is new
+    assert captured[-1]["instance_id"] == "new"
+
+    # If the replacement tail is not running, the old id fails with a clear 409.
+    _set_status(new, "stopped")
+    stopped = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "old",
+            "messages": [{"role": "user", "content": "again"}],
+        },
+    )
+    assert stopped.status_code == 409, stopped.text
+    assert "not running" in stopped.text.lower()
+
+    # Resume resolves the same chain for the conversation's preferred instance.
+    _set_status(new, "running")
+    msg = chat_store.append_message(conversation["id"], "user", "resume me")
+    chat_store.upsert_agent_run(
+        run_id="run_chain_failed",
+        conversation_id=conversation["id"],
+        status="failed",
+        started_at=10.0,
+        ended_at=11.0,
+        error="boom",
+        last_message_id=msg["id"],
+        config={"root": "", "params": {}},
+    )
+    resumed = client.post("/api/agent/runs/run_chain_failed/resume", json={})
+    assert resumed.status_code == 200, resumed.text
+    assert captured[-1]["instance"] is new
+
+
+def test_run_rejects_a_replaced_chain_that_changed_model(env, monkeypatch):
+    client, _main, _config, pm = env
+    old = FakeInstance("old", "D:/models/model_a.gguf")
+    old.model_key = "a"
+    _set_status(old, "stopped")
+    new = FakeInstance("new", "D:/models/model_b.gguf")
+    new.model_key = "b"
+    old.replaced_by = "new"
+    pm.instances = [old, new]
+    conversation = chat_store.create_conversation(
+        "chain model mismatch",
+        instance_id="old",
+        model="D:/models/model_a.gguf",
+        model_key="a",
+    )
+    monkeypatch.setattr(
+        agent_registry,
+        "start_run",
+        lambda **kwargs: SimpleNamespace(
+            state=SimpleNamespace(id="run_unused", status="running")
+        ),
+    )
+    response = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "old",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert response.status_code == 409, response.text
+
+
+# ---------------------------------------------------------------------------
+# Audit P2-1 / P2-4 / P2-5 / P2-2: chat-capable instances, residency order,
+# local model keys, legacy bindings
+# ---------------------------------------------------------------------------
+
+
+def test_run_rejects_a_non_chat_instance_and_resume_skips_embedding_instances(
+    env, monkeypatch
+):
+    client, _main, _config, pm = env
+    embedding = FakeInstance("emb", "D:/models/demo.gguf")
+    embedding.model_key = "demo"
+    embedding.is_serving_model = False
+    chat = FakeInstance("chat", "D:/models/demo.gguf")
+    chat.model_key = "demo"
+    pm.instances = [embedding, chat]  # embedding sorts first, as in the audit
+    conversation = chat_store.create_conversation(
+        "chat capable",
+        instance_id="chat",
+        model="D:/models/demo.gguf",
+        model_key="demo",
+    )
+    captured: list[dict[str, Any]] = []
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_capable", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.append(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+    refused = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "emb",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert refused.status_code == 409, refused.text
+    assert "chat-capable" in refused.text.lower()
+
+    accepted = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "chat",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert captured[-1]["instance"] is chat
+
+    # Resume's preferred lookup must skip the embedding instance and pick chat.
+    msg = chat_store.append_message(conversation["id"], "user", "resume")
+    chat_store.upsert_agent_run(
+        run_id="run_resume_embedding",
+        conversation_id=conversation["id"],
+        status="failed",
+        started_at=20.0,
+        ended_at=21.0,
+        error="boom",
+        last_message_id=msg["id"],
+        config={
+            "root": "",
+            "params": {},
+            "instance_id": "emb",
+            "model_binding": "D:/models/demo.gguf",
+            "model_key": "demo",
+        },
+    )
+    resumed = client.post("/api/agent/runs/run_resume_embedding/resume", json={})
+    assert resumed.status_code == 200, resumed.text
+    assert captured[-1]["instance"] is chat
+
+
+def test_run_reuses_a_running_chat_instance_even_when_resident_max_is_zero(
+    env, monkeypatch
+):
+    client, _main, config, pm = env
+    running = FakeInstance("inst_running", "D:/models/demo.gguf")
+    running.model_key = "demo"
+    pm.instances = [running]
+    conversation = chat_store.create_conversation(
+        "resident zero reuse",
+        instance_id=None,
+        model="D:/models/demo.gguf",
+        model_key="demo",
+    )
+    monkeypatch.setitem(config.get_config(), "resident_max", 0)
+    captured: list[dict[str, Any]] = []
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_reuse", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.append(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+    reused = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert reused.status_code == 200, reused.text
+    assert captured[-1]["instance"] is running
+    assert captured[-1]["instance_id"] == "inst_running"
+
+    # With no running instance at all the disabled on-demand path still 409s.
+    pm.instances = []
+    refused = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "messages": [{"role": "user", "content": "again"}],
+        },
+    )
+    assert refused.status_code == 409, refused.text
+    assert "on-demand" in refused.text.lower() or "start the model" in refused.text.lower()
+
+
+def test_local_model_keys_compare_case_and_slash_insensitively_but_manifest_keys_are_exact(
+    env, monkeypatch
+):
+    from api import agent as agent_api
+
+    client, _main, _config, pm = env
+    instance = FakeInstance("inst_local", "D:/models/demo.gguf")
+    instance.model_key = "local:D:\\models\\demo.gguf"
+    pm.instances = [instance]
+    conversation = chat_store.create_conversation(
+        "local key",
+        instance_id="inst_local",
+        model="d:/models/demo.gguf",
+        model_key="local:d:/models/demo.gguf",
+    )
+    captured: list[dict[str, Any]] = []
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_local_key", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.append(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+    accepted = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "inst_local",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert captured[-1]["instance"] is instance
+
+    # Manifest (non-local) keys still distinguish two variants of the same file.
+    chat_store.update_conversation(
+        conversation["id"],
+        {
+            "model": "D:/models/demo.gguf",
+            "model_key": "variant-a",
+        },
+    )
+    instance.model_key = "variant-b"
+    refused = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "inst_local",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert refused.status_code == 409, refused.text
+    assert "does not match" in refused.text.lower()
+
+    # Resume/model lookup compares local keys through the same canonical path.
+    instance.model_key = "local:D:\\models\\demo.gguf"
+    assert (
+        agent_api._running_instance_for_model(
+            None, "d:/models/demo.gguf", "local:d:/models/demo.gguf"
+        )
+        is instance
+    )
+    assert (
+        agent_api._running_instance_for_model(
+            None, "D:/models/demo.gguf", "local:d:\\models\\demo.gguf"
+        )
+        is instance
+    )
+    assert (
+        agent_api._model_keys_conflict(
+            "local:d:/models/demo.gguf/",
+            "local:D:\\models\\demo.gguf",
+            path_matched=True,
+        )
+        is False
+    )
+
+
+def test_legacy_empty_model_conversation_derives_validates_and_persists_binding(
+    env, monkeypatch
+):
+    client, _main, _config, pm = env
+    old_b = FakeInstance("b1", "D:/models/model_b.gguf")
+    old_b.model_key = "key_b"
+    _set_status(old_b, "stopped")
+    old_b.replaced_by = "b2"
+    a2 = FakeInstance("a2", "D:/models/model_a.gguf")
+    a2.model_key = "key_a"
+    b2 = FakeInstance("b2", "D:/models/model_b.gguf")
+    b2.model_key = "key_b"
+    pm.instances = [old_b, a2, b2]
+    conversation = chat_store.create_conversation(
+        "legacy empty model",
+        instance_id="b1",
+        model=None,
+        model_key=None,
+    )
+    assert not conversation.get("model")
+    captured: list[dict[str, Any]] = []
+
+    class DummyRun:
+        state = SimpleNamespace(id="run_legacy", status="running")
+
+    def fake_start_run(**kwargs):
+        captured.append(kwargs)
+        return DummyRun()
+
+    monkeypatch.setattr(agent_registry, "start_run", fake_start_run)
+    # A blind pick from another model must not answer in this legacy conversation.
+    wrong = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "a2",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert wrong.status_code == 409, wrong.text
+    assert "does not match" in wrong.text.lower()
+    assert not chat_store.get_conversation(conversation["id"]).get("model")
+
+    # The stored legacy instance's model (model_b) is derived and persisted.
+    accepted = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "b1",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert captured[-1]["instance"] is b2  # b1 stopped -> replaced_by b2
+    stored = chat_store.get_conversation(conversation["id"])
+    assert stored["model"] == "D:/models/model_b.gguf"
+    assert stored["model_key"] == "key_b"
+
+    # A later run no longer silently accepts another model's running instance.
+    polite = client.post(
+        "/api/agent/runs",
+        json={
+            "conversation_id": conversation["id"],
+            "instance_id": "a2",
+            "messages": [{"role": "user", "content": "again"}],
+        },
+    )
+    assert polite.status_code == 409, polite.text

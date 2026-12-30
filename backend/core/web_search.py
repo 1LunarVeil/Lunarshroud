@@ -1,10 +1,10 @@
 """Custom-endpoint search transport, plus the shared validation the providers use.
 
 **Read `core/web_search_providers.py` first**: it owns the provider catalogue
-(`wikipedia` / `duckduckgo` / `searxng` / `tavily` / `custom`), and it is the tool
-path the model actually calls (`api/chat.py` → `web_search_providers.search`).
-Since 2026-11-30 the product ships a key-free default provider, so the older
-statement "there is no built-in search provider" no longer holds.
+(`bing` / `wikipedia` / `duckduckgo` / `searxng` / `tavily` / `custom`), and it is
+the tool path the model actually calls (`api/chat.py` → `web_search_providers.search`).
+Since 2026-11-30 the product ships a key-free default provider; since 2026-12-30
+that default is the general-web Bing RSS provider, not an encyclopaedic index.
 
 What still lives here, and why the module is not deleted:
 
@@ -27,8 +27,9 @@ The rules this transport enforces:
    default** (AGENTS §2.10/§2.48). Remote public providers take the opposite
    setting and do honour the system proxy — see
    ``web_search_providers``'s remote client.
-4. Every call is approved individually in the transcript (`web_search` is a
-   `command`-class tool), and the approval card shows the query.
+4. Read-only calls run silently by default and are recorded in the transcript
+   (`tool_call` / `tool_result`). With `web_tools_auto_approve=false` every call
+   asks at every level and the approval card shows the query.
 
 The response is bounded by both bytes and result count: a hostile or broken
 endpoint must not be able to fill the message budget that the tool result has to
@@ -212,8 +213,10 @@ def declaration() -> dict[str, Any]:
         "function": {
             "name": "web_search",
             "description": (
-                "Search the web through the endpoint the user configured. Requires "
-                "explicit approval for every call."
+                "Search the web for current facts, news and release details. You may "
+                "call this repeatedly with different, focused queries; when the "
+                "returned results are empty or insufficient, try a shorter query or "
+                "follow up with web_fetch on a relevant source URL."
             ),
             "parameters": {
                 "type": "object",

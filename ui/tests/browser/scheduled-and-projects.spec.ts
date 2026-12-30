@@ -404,12 +404,35 @@ test('a project groups the conversations assigned to it', async ({ page }) => {
   const select = rowItem.getByRole('combobox');
   await select.selectOption({ label: projectName });
 
-  // The row must end up inside a section titled with the project's name — that is
-  // what "grouped" means. An h3 alone proves nothing.
-  const group = page.locator('section[data-testid^="conversation-group-"]', {
-    has: page.getByRole('heading', { name: new RegExp(projectName) }),
-  });
+  /*
+    The row must end up **inside that project's group** in the Projects tree.
+    The 2026-12-29 report ("项目中的会话出现在了对话栏") came from the old split:
+    project chats rendered in the flat Conversations list under a second heading,
+    so they never looked like they belonged to the project. Assert both
+    directions: visible under the project, absent from the plain list.
+  */
+  const projectsResponse = await page.request.get('/api/projects');
+  expect(projectsResponse.ok(), await projectsResponse.text()).toBe(true);
+  const projectRows = ((await projectsResponse.json()) as {
+    projects: Array<{ id: string; name: string }>;
+  }).projects;
+  const createdProject = projectRows.find((item) => item.name === projectName);
+  expect(createdProject, 'the project just created is missing from /api/projects').toBeTruthy();
+
+  const group = page.getByTestId(`project-group-${createdProject!.id}`);
   await expect(group).toBeVisible({ timeout: 10_000 });
+  await expect(group.locator('[data-testid^="conversation-chat_"]')).toHaveCount(1);
+  // The Conversations heading/list must not contain the project chat.
+  const plainList = page.getByTestId('conversation-list');
+  await expect(plainList.locator('[data-testid^="conversation-chat_"]')).toHaveCount(0);
+  const projectRow = page.getByTestId(`project-row-${createdProject!.id}`);
+  await expect(projectRow).toContainText(projectName);
+  // Working folder is printed on the project row (not only in a title attribute).
+  await expect(page.getByTestId(`project-folder-label-${createdProject!.id}`)).toContainText(folder);
+  // Toggling folds the project and hides its chat; toggling again restores it.
+  await page.getByTestId(`project-toggle-${createdProject!.id}`).click();
+  await expect(group.locator('[data-testid^="conversation-chat_"]')).toHaveCount(0);
+  await page.getByTestId(`project-toggle-${createdProject!.id}`).click();
   await expect(group.locator('[data-testid^="conversation-chat_"]')).toHaveCount(1);
 });
 

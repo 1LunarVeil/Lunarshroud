@@ -405,8 +405,13 @@ export const MessageRow = memo(function MessageRow({
     typeof message.stats?.dropped_turns === 'number' && message.stats.dropped_turns > 0
       ? Math.floor(message.stats.dropped_turns)
       : 0;
+  // §2.75: the thinking duration is `reasoning_ms`, not the whole turn's
+  // `elapsed_ms` — labelling answer-generation time as "thinking" would
+  // overstate it. No reasoning_ms means no duration, never a substituted clock.
   const durationMs =
-    typeof message.stats?.elapsed_ms === 'number' ? (message.stats.elapsed_ms as number) : null;
+    typeof message.stats?.reasoning_ms === 'number'
+      ? (message.stats.reasoning_ms as number)
+      : null;
 
   const actions = (
     <MessageActions
@@ -750,13 +755,22 @@ export function MessageStats({
   if (show && stats) {
     const total = number('total_tokens');
     const completion = number('completion_tokens');
-    const speed = number('predicted_per_second');
+    const prefillSpeed = number('prompt_per_second');
+    const decodeSpeed = number('predicted_per_second');
     const elapsed = number('elapsed_ms');
     const tokens = total ?? completion;
     if (tokens !== null) {
       parts.push(translate('chat.statsTokens', { count: Math.round(tokens) }));
     }
-    if (speed !== null) parts.push(`${speed.toFixed(1)} tok/s`);
+    // Native llama-server timings: prefill is the prompt pass, decode is the
+    // generated reply. Each is shown only when the upstream actually reported
+    // it, so old rows without timings keep the plain token/elapsed line.
+    if (prefillSpeed !== null && prefillSpeed > 0) {
+      parts.push(translate('chat.statsPrefill', { speed: prefillSpeed.toFixed(1) }));
+    }
+    if (decodeSpeed !== null && decodeSpeed > 0) {
+      parts.push(translate('chat.statsDecode', { speed: decodeSpeed.toFixed(1) }));
+    }
     if (elapsed !== null) {
       const seconds = Math.max(0, elapsed / 1000);
       parts.push(translate('chat.statsTime', { seconds: seconds.toFixed(1) }));

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import zipfile
@@ -75,7 +76,7 @@ llama-server 按显卡选包（文件名里含）：
 安全说明：
   - 管理端口只监听 127.0.0.1，并带一次性会话令牌；
   - 不检查更新、不上传遥测；本地模型推理不经过云端；
-  - 联网搜索工具默认开启（内置 Wikipedia 源，无需密钥），但只有模型发起
+- 联网搜索工具默认开启（内置 Bing RSS 通用源，无需密钥），但只有模型发起
     搜索且你逐次批准时才会联网；可在「设置 → 联网搜索（可选）」关闭；
   - 不打包、不下载 llama-server，模型与运行时都由你自己提供。
 
@@ -92,18 +93,102 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _newest_backend_source() -> tuple[float, str] | None:
+_BACKEND_SOURCE_SKIP = {"dist", "build", "__pycache__", "tests", "_internal", "data"}
+_UI_SOURCE_STAMP = ".source-sha256"
+_UI_BUILD_STAMP = ".build-source-sha256"
+
+
+def _source_digest(base: Path, exclude_dirs: set[str], suffix: str | None = None) -> str | None:
+    """Content digest of a source tree (relative path + bytes, sorted).
+
+    A bare mtime comparison called a comment-only touch a "stale build" and
+    could not prove what bytes a binary actually contains. The build stamps the
+    same digest next to the artifact; source edits that do not change content
+    keep the digest, while any real change makes the stamp mismatch.
+    """
+    if not base.is_dir():
+        return None
+    files: list[str] = []
+    for current, dirs, names in os.walk(base):
+        dirs[:] = sorted(item for item in dirs if item not in exclude_dirs)
+        for name in names:
+            if suffix is not None and not name.endswith(suffix):
+                continue
+            path = Path(current) / name
+            files.append(path.relative_to(base).as_posix())
+    if not files:
+        return None
+    digest = hashlib.sha256()
+    for rel in sorted(files):
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((base / rel).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def backend_source_digest(repo: Path | None = None) -> str | None:
+    repo = repo if repo is not None else REPO
+    return _source_digest(repo / "backend", _BACKEND_SOURCE_SKIP, ".py")
+
+
+def ui_source_digest(repo: Path | None = None) -> str | None:
+    repo = repo if repo is not None else REPO
+    return _source_digest(repo / "ui" / "src", set())
+
+
+def _stamp_value(stamp: Path) -> str | None:
+    try:
+        token = stamp.read_text(encoding="utf-8").split(None, 1)[0]
+    except (OSError, IndexError):
+        return None
+    return token or None
+
+
+def backend_freshness_problem(runtime: Path, repo: Path | None = None) -> str | None:
+    """Verify the frozen runtime was built from the current backend sources.
+
+    Prefer the content digest PyInstaller stamps in `.source-sha256`; fall back
+    to the old mtime rule only for a runtime built before stamps existed.
+    """
+    repo = repo if repo is not None else REPO
+    stamp = runtime.parent / _UI_SOURCE_STAMP
+    current = backend_source_digest(repo)
+    if stamp.is_file() and current is not None:
+        expected = _stamp_value(stamp)
+        if expected != current:
+            return (
+                f"stale backend runtime: {runtime} was built from different backend "
+                "sources (content digest mismatch); rebuild with "
+                "`cd backend && python -m PyInstaller backend.spec --clean -y`, "
+                "re-deploy the pair, then package again."
+            )
+        return None
+    newest_source = _newest_backend_source(repo)
+    if newest_source is not None and runtime.stat().st_mtime < newest_source[0]:
+        return (
+            f"stale backend runtime: {runtime} is older than "
+            f"{newest_source[1]}; the zip would ship a backend that predates its "
+            "own source. Rebuild with "
+            "`cd backend && python -m PyInstaller backend.spec --clean -y`, "
+            "re-deploy the pair, then package again."
+        )
+    return None
+
+
+def _newest_backend_source(repo: Path | None = None) -> tuple[float, str] | None:
     """返回后端源码里最新的 mtime 与路径；找不到返回 None。
 
     与 `test_packaging_contracts.py` 用同一套口径（排除 dist/build/__pycache__/
     tests/_internal），这样"打包脚本拒绝"与"测试变红"指向同一个事实，不会
     一个说旧、一个说新。
     """
-    base = REPO / "backend"
+    repo = repo if repo is not None else REPO
+    base = repo / "backend"
     if not base.is_dir():
         return None
     newest: tuple[float, str] | None = None
-    skip = {"dist", "build", "__pycache__", "tests", "_internal", "data"}
+    skip = _BACKEND_SOURCE_SKIP
     for current, dirs, files in os.walk(base):
         dirs[:] = [item for item in dirs if item not in skip]
         for name in files:
@@ -115,7 +200,7 @@ def _newest_backend_source() -> tuple[float, str] | None:
             except OSError:
                 continue
             if newest is None or mtime > newest[0]:
-                newest = (mtime, str(path.relative_to(REPO)))
+                newest = (mtime, str(path.relative_to(repo)))
     return newest
 
 
@@ -147,6 +232,38 @@ def launcher_freshness_problem(launcher: Path, repo: Path | None = None) -> str 
     dist_index = repo / "ui" / "dist" / "index.html"
     if not dist_index.is_file():
         return f"missing {dist_index}; run the UI build before packaging"
+    # Build metadata lives beside `dist/`, never inside the shipped web root.
+    dist_stamp = dist_index.parent.parent / _UI_BUILD_STAMP
+    current_ui = ui_source_digest(repo)
+    if dist_stamp.is_file() and current_ui is not None:
+        expected = _stamp_value(dist_stamp)
+        if expected != current_ui:
+            return (
+                "stale launcher UI source: ui/src changed since the last "
+                "`npm run build` (content digest mismatch); rebuild `ui/dist` "
+                "and the shell, then re-deploy"
+            )
+        # Vite names bundles by content hash. Every asset the built index.html
+        # references must be embedded in the launcher; a launcher built before
+        # the last `vite build` cannot contain the new names.
+        html = dist_index.read_text(encoding="utf-8", errors="ignore")
+        asset_names = sorted(
+            {
+                Path(match).name
+                for match in re.findall(r"(?:src|href)=\"\.?/?(assets/[^\"?#]+)", html)
+            }
+        )
+        if asset_names:
+            payload = launcher.read_bytes()
+            missing = [name for name in asset_names if name.encode("utf-8") not in payload]
+            if missing:
+                return (
+                    f"stale launcher UI bundle: {launcher.name} does not embed the "
+                    f"current dist asset(s) {', '.join(missing)}; rebuild the shell "
+                    "after `vite build` and re-deploy"
+                )
+        return None
+    # Compatibility fallback for a dist built before `.source-sha256` existed.
     launcher_mtime = launcher.stat().st_mtime
     dist_mtime = dist_index.stat().st_mtime
     if launcher_mtime < dist_mtime:
@@ -397,18 +514,10 @@ def main() -> int:
     #
     # 那条测试仍然保留（它是 CI 里的探测器），但发布链路不能只依赖"有人记得跑
     # 全量测试"。这里在**打 zip 之前**直接比较，失败就拒绝产出。
-    newest_source = _newest_backend_source()
-    if newest_source is not None:
-        runtime_mtime = backend.stat().st_mtime
-        if runtime_mtime < newest_source[0]:
-            print(
-                f"stale backend runtime: {backend} is older than "
-                f"{newest_source[1]}; the zip would ship a backend that predates its "
-                "own source. Rebuild with "
-                "`cd backend && python -m PyInstaller backend.spec --clean -y`, "
-                "re-deploy the pair, then package again."
-            )
-            return 5
+    backend_problem = backend_freshness_problem(backend)
+    if backend_problem is not None:
+        print(backend_problem)
+        return 5
 
     launcher_ui_problem = launcher_freshness_problem(launcher)
     if launcher_ui_problem is not None:

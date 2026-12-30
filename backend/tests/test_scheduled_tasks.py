@@ -36,11 +36,24 @@ def db(tmp_path, monkeypatch):
 
 
 class _FakeInstance:
-    def __init__(self, instance_id: str = "inst-1", status: str = "running"):
+    def __init__(
+        self,
+        instance_id: str = "inst-1",
+        status: str = "running",
+        params: dict | None = None,
+        started_at: float = 1.0,
+        replaced_by: str | None = None,
+    ):
         self.id = instance_id
         self.status = status
-        self.params = {"model": "/models/qwen.gguf", "temperature": 0.7}
-        self.started_at = 1.0
+        self.params = (
+            dict(params)
+            if params is not None
+            else {"model": "/models/qwen.gguf", "temperature": 0.7}
+        )
+        self.started_at = started_at
+        self.replaced_by = replaced_by
+        self.is_serving_model = True
 
 
 class _FakeManager:
@@ -596,3 +609,261 @@ def test_a_task_created_through_the_real_path_actually_fires(db, monkeypatch):
     )
     runs = task_runner.list_runs(task["id"])
     assert runs and runs[0]["status"] in ("ok", "failed")
+
+
+# ---------------------------------------------------------------------------
+# Model-stable scheduled tasks (P2-9) and lease/error integrity (P2-7)
+# ---------------------------------------------------------------------------
+
+
+def test_pinned_task_follows_the_restart_chain_to_the_new_running_instance(
+    db, monkeypatch
+):
+    old = _FakeInstance(
+        "old-gen",
+        status="stopped",
+        params={"model": "/models/a.gguf"},
+        replaced_by="mid-gen",
+    )
+    mid = _FakeInstance(
+        "mid-gen",
+        status="stopped",
+        params={"model": "/models/a.gguf"},
+        replaced_by="new-gen",
+    )
+    new = _FakeInstance(
+        "new-gen",
+        status="running",
+        params={"model": "/models/a.gguf"},
+        started_at=5.0,
+    )
+    _patch_manager(monkeypatch, [old, mid, new])
+    task = task_runner.create_task(
+        "pinned", "hello", {"kind": "hourly"}, instance_id="old-gen"
+    )
+    assert task["instance_id"] == "old-gen"
+    assert task["model"] == "/models/a.gguf"
+    assert task["model_key"]
+
+    picked: list[str] = []
+
+    async def fake_collect(instance, payload):
+        picked.append(instance.id)
+        return {"content": "from the new generation", "reasoning": "", "usage": None}
+
+    monkeypatch.setattr(task_runner.chat_collect, "collect_reply", fake_collect)
+    result = task_runner.run_once(task["id"])
+
+    assert picked == ["new-gen"], "a restarted pinned task must follow replaced_by"
+    runs = task_runner.list_runs(task["id"])
+    assert runs[0]["status"] == "ok"
+    assert runs[0]["conversation_id"] == result["conversation_id"]
+    conversation = chat_store.get_conversation(result["conversation_id"])
+    assert conversation["instance_id"] == "new-gen"
+    assert conversation["model"] == "/models/a.gguf"
+
+
+def test_unpinned_task_keeps_its_frozen_model_when_another_model_starts_later(
+    db, monkeypatch
+):
+    model_a = _FakeInstance(
+        "a", status="running", params={"model": "/models/a.gguf"}, started_at=1.0
+    )
+    manager = _patch_manager(monkeypatch, [model_a])
+    task = task_runner.create_task("unpinned", "hello", {"kind": "hourly"})
+    assert task["instance_id"] is None
+    assert task["model"] == "/models/a.gguf"
+
+    # A newer instance of a different model appears later; the task must not
+    # drift to it.
+    manager._instances["b"] = _FakeInstance(
+        "b", status="running", params={"model": "/models/b.gguf"}, started_at=99.0
+    )
+    picked: list[tuple[str, str]] = []
+
+    async def fake_collect(instance, payload):
+        picked.append((instance.id, payload["model"]))
+        return {"content": "still model a", "reasoning": "", "usage": None}
+
+    monkeypatch.setattr(task_runner.chat_collect, "collect_reply", fake_collect)
+    result = task_runner.run_once(task["id"])
+
+    assert picked == [("a", "/models/a.gguf")]
+    conversation = chat_store.get_conversation(result["conversation_id"])
+    assert conversation["instance_id"] == "a"
+    assert conversation["model"] == "/models/a.gguf"
+
+
+def test_unpinned_task_created_before_any_instance_freezes_on_first_run(
+    db, monkeypatch
+):
+    manager = _patch_manager(monkeypatch, [])
+    task = task_runner.create_task("first-run", "hello", {"kind": "hourly"})
+    assert task["model"] is None
+
+    manager._instances["a"] = _FakeInstance(
+        "a", status="running", params={"model": "/models/a.gguf"}, started_at=1.0
+    )
+
+    async def fake_collect(instance, payload):
+        return {"content": "first", "reasoning": "", "usage": None}
+
+    monkeypatch.setattr(task_runner.chat_collect, "collect_reply", fake_collect)
+    task_runner.run_once(task["id"])
+    refreshed = task_runner.get_task(task["id"])
+    assert refreshed["model"] == "/models/a.gguf"
+
+    manager._instances["b"] = _FakeInstance(
+        "b", status="running", params={"model": "/models/b.gguf"}, started_at=99.0
+    )
+    picked: list[str] = []
+
+    async def capture(instance, payload):
+        picked.append(instance.id)
+        return {"content": "second", "reasoning": "", "usage": None}
+
+    monkeypatch.setattr(task_runner.chat_collect, "collect_reply", capture)
+    task_runner.run_once(task["id"])
+    assert picked == ["a"]
+
+
+def test_failed_task_run_keeps_readable_error_and_conversation_and_releases_lease(
+    db, monkeypatch
+):
+    _patch_manager(monkeypatch, [_FakeInstance("task-inst")])
+    task = task_runner.create_task("failing", "hello", {"kind": "hourly"})
+    events: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        task_runner.model_residency,
+        "begin_use",
+        lambda instance_id: events.append(("begin", instance_id)),
+    )
+    monkeypatch.setattr(
+        task_runner.model_residency,
+        "end_use",
+        lambda instance_id: events.append(("end", instance_id)),
+    )
+
+    async def explode(instance, payload):
+        # Exception with an empty str() is exactly the case that used to store
+        # error="" and surface only "run_failed".
+        raise RuntimeError("")
+
+    monkeypatch.setattr(task_runner.chat_collect, "collect_reply", explode)
+    with pytest.raises(task_runner.TaskError) as raised:
+        task_runner.run_once(task["id"])
+
+    assert raised.value.code == "run_failed"
+    assert str(raised.value).strip()
+    assert "RuntimeError" in str(raised.value)
+    assert events == [("begin", "task-inst"), ("end", "task-inst")]
+
+    runs = task_runner.list_runs(task["id"])
+    failed = runs[0]
+    assert failed["status"] == "failed"
+    assert failed["error_code"] == "run_failed"
+    assert failed["error"].strip(), "failed run stored an empty error"
+    assert "RuntimeError" in failed["error"]
+    conversation_id = failed["conversation_id"]
+    assert conversation_id, "failed run orphaned its created conversation"
+    conversation = chat_store.get_conversation(conversation_id)
+    assert conversation is not None
+    assert [item["role"] for item in conversation["messages"]] == ["user"]
+
+    # A retry after the failure must still acquire/release the lease cleanly.
+    async def succeed(instance, payload):
+        return {"content": "recovered", "reasoning": "", "usage": None}
+
+    monkeypatch.setattr(task_runner.chat_collect, "collect_reply", succeed)
+    result = task_runner.run_once(task["id"])
+    assert result["conversation_id"] != conversation_id
+    assert events == [
+        ("begin", "task-inst"),
+        ("end", "task-inst"),
+        ("begin", "task-inst"),
+        ("end", "task-inst"),
+    ]
+    assert task_runner.list_runs(task["id"])[0]["status"] == "ok"
+
+
+def test_task_success_holds_the_residency_lease_during_collect(db, monkeypatch):
+    _patch_manager(monkeypatch, [_FakeInstance("leased")])
+    task = task_runner.create_task("leased", "hello", {"kind": "hourly"})
+    events: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        task_runner.model_residency,
+        "begin_use",
+        lambda instance_id: events.append(("begin", instance_id)),
+    )
+    monkeypatch.setattr(
+        task_runner.model_residency,
+        "end_use",
+        lambda instance_id: events.append(("end", instance_id)),
+    )
+
+    async def fake_collect(instance, payload):
+        events.append(("collect", instance.id))
+        return {"content": "ok", "reasoning": "", "usage": None}
+
+    monkeypatch.setattr(task_runner.chat_collect, "collect_reply", fake_collect)
+    task_runner.run_once(task["id"])
+    assert events == [
+        ("begin", "leased"),
+        ("collect", "leased"),
+        ("end", "leased"),
+    ]
+
+
+def test_task_database_without_model_columns_is_migrated_and_old_rows_stay_valid(
+    db, monkeypatch
+):
+    import sqlite3
+
+    legacy = db.parent / "legacy-tasks.db"
+    monkeypatch.setattr(store, "CHATS_DB", legacy)
+    with sqlite3.connect(legacy) as conn:
+        conn.execute(
+            """
+            CREATE TABLE scheduled_tasks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                schedule_json TEXT NOT NULL,
+                anchored_at REAL,
+                instance_id TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO scheduled_tasks
+                (id, name, prompt, schedule_json, anchored_at, instance_id,
+                 enabled, next_run_at, created_at, updated_at)
+            VALUES ('task_legacy', 'legacy', 'hello', '{"kind":"hourly"}', 1.0,
+                    'inst-old', 1, 2.0, 1.0, 1.0)
+            """
+        )
+    store.init_db()
+    with sqlite3.connect(legacy) as conn:
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(scheduled_tasks)").fetchall()
+        }
+    assert {"model", "model_key"} <= columns
+    old = store.get_task("task_legacy")
+    assert old is not None
+    assert old["model"] is None and old["model_key"] is None
+    assert old["instance_id"] == "inst-old"
+    # A legacy row still runs through the pinned-instance path.
+    stopped = _FakeInstance("inst-old", status="running", params={"model": "/models/legacy.gguf"})
+    _patch_manager(monkeypatch, [stopped])
+
+    async def fake_collect(instance, payload):
+        return {"content": "legacy ok", "reasoning": "", "usage": None}
+
+    monkeypatch.setattr(task_runner.chat_collect, "collect_reply", fake_collect)
+    result = task_runner.run_once("task_legacy")
+    assert result["conversation_id"]

@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import time
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -485,16 +487,31 @@ def pick_instance(model_hint: str | None):
         raise HTTPException(503, "no running instance; start a model first")
 
     if hint:
-        low = hint.lower()
+        hint = hint.strip().strip('"')
+        normalized_hint = _normalize_model_path(hint)
         for inst in instances:
-            if str(getattr(inst, "model_path", "") or "") == hint:
+            raw_path = str(getattr(inst, "model_path", "") or "")
+            if raw_path and _normalize_model_path(raw_path) == normalized_hint:
+                _touch_resident(inst)
+                return inst
+            inst_key = getattr(inst, "model_key", None)
+            if isinstance(inst_key, str) and inst_key and inst_key == hint:
                 _touch_resident(inst)
                 return inst
         matches = []
+        hint_is_absolute = os.path.isabs(hint)
+        low = hint.casefold()
         for inst in instances:
-            path = str(getattr(inst, "model_path", "") or "").lower()
-            name = str(getattr(inst, "name", "") or "").lower()
-            if low in {path, name} or path.endswith(low):
+            path = str(getattr(inst, "model_path", "") or "")
+            name = str(getattr(inst, "name", "") or "")
+            if low == name.casefold():
+                matches.append(inst)
+                continue
+            if hint_is_absolute or not path:
+                continue
+            path_key = _model_match_key(path)
+            hint_key = _model_match_key(hint)
+            if path_key == hint_key or path_key.endswith("/" + hint_key):
                 matches.append(inst)
         if len(matches) == 1:
             _touch_resident(matches[0])
@@ -545,6 +562,29 @@ def _touch_resident(inst) -> None:
         pass
 
 
+def _normalize_model_path(value: Any) -> str:
+    """Same normalization as `api.agent._same_model_path` / residency keys."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(os.path.normpath(text)))
+    except (OSError, ValueError):
+        return os.path.normcase(text.replace("/", "\\"))
+
+
+def _model_match_key(value: Any) -> str:
+    """Comparable path/filename text: case-folded, one slash style, no `..`."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        text = os.path.normpath(text)
+    except (OSError, ValueError):
+        pass
+    return text.replace("\\", "/").casefold()
+
+
 def _hold_resident(inst):
     """Keep an on-demand instance out of the idle reaper for this request.
 
@@ -572,6 +612,138 @@ def _hold_resident(inst):
             pass
 
     return release
+
+
+_PRECHECK_MEASUREMENT_PREFIXES = (
+    # `chat_proxy.fit_payload_to_context.count_text` wraps a transport failure.
+    "could not measure the prompt against the model context:",
+    # ...and wraps a malformed /tokenize response shape.
+    "could not parse the prompt measurement from llama-server /tokenize:",
+    # `chat_proxy.count_chat_tokens` reports non-200/malformed /tokenize itself.
+    "llama-server /tokenize ",
+)
+
+
+def _is_precheck_measurement_error(error: HTTPException) -> bool:
+    """True only for the fit pre-check's tokenizer-measurement 502.
+
+    `fit_payload_to_context` deliberately surfaces tokenizer failures as 502
+    (`could not measure…` / `llama-server /tokenize …`) while deterministic
+    over-window failures are 400. The gateway treats only those named pre-check
+    measurement failures as best-effort; every other HTTPException — including
+    400 over-window, 502 from an unknown source, and real upstream failures —
+    propagates unchanged.
+    """
+    if error.status_code != 502:
+        return False
+    return str(error.detail).startswith(_PRECHECK_MEASUREMENT_PREFIXES)
+
+
+async def _fit_payload_before_send(inst, payload: dict[str, Any]) -> None:
+    """Fit history to the live context window before any upstream request.
+
+    Only the pre-check's own tokenizer-measurement failure is best-effort: a
+    tokenizer that cannot be reached or measured must not abort the request; the
+    upstream call itself still reports whether the instance is reachable.
+    Deterministic errors (notably the 400 when trimming still cannot fit the
+    prompt) and every other `HTTPException` must propagate — swallowing them sends
+    an over-window payload and returns 200 (AGENTS §2.79).
+    """
+    import main
+
+    try:
+        await main._fit_chat_payload_to_context(inst, payload)
+    except HTTPException as error:
+        if _is_precheck_measurement_error(error):
+            return
+        raise
+    except httpx.HTTPError:
+        # Defensive: a future fit implementation may let the transport error
+        # escape directly instead of wrapping it as the pre-check 502.
+        pass
+
+
+def _upstream_closer(client, upstream, release_hold):
+    """Idempotently close upstream/client and release the residency lease."""
+    done = False
+
+    async def close() -> None:
+        nonlocal done
+        if done:
+            return
+        done = True
+        try:
+            await upstream.aclose()
+        except Exception:  # noqa: BLE001 - cleanup must not mask the response
+            pass
+        finally:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                release_hold()
+
+    return close
+
+
+class _LeaseStreamingResponse(StreamingResponse):
+    """StreamingResponse that releases its lease even if streaming never starts."""
+
+    def __init__(self, content, *, on_close, **kwargs):
+        super().__init__(content, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._on_close()
+
+
+async def _forward_embeddings(instance, body: dict[str, Any]) -> dict[str, Any]:
+    """POST `/v1/embeddings` to the instance, carrying its API key like chat does."""
+    from core import llama_services
+    from core.chat_proxy import instance_api_key
+
+    input_value = body.get("input")
+    if input_value in (None, "", []):
+        raise llama_services.LlamaServiceError("input is required")
+    base = _instance_base(instance)
+    api_key = instance_api_key(instance)
+    if not api_key:
+        # No key configured: keep using the shared forwarder and its error wording.
+        return await asyncio.to_thread(
+            llama_services.forward_embeddings, base, body, timeout=120.0
+        )
+    payload: dict[str, Any] = {"input": input_value}
+    for key in ("model", "encoding_format", "dimensions"):
+        if body.get(key) is not None:
+            payload[key] = body[key]
+    url = llama_services._base_url(base) + "/v1/embeddings"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    try:
+        async with httpx.AsyncClient(
+            trust_env=False,
+            timeout=httpx.Timeout(connect=10.0, read=120.0, write=120.0, pool=10.0),
+        ) as client:
+            response = await client.post(url, json=payload, headers=headers)
+    except httpx.HTTPError as error:
+        raise llama_services.LlamaServiceError(
+            f"service unreachable at {url}: {error}"
+        ) from error
+    if response.status_code != 200:
+        raise llama_services.LlamaServiceError(
+            f"/v1/embeddings returned HTTP {response.status_code}: "
+            f"{llama_services._detail(response)}"
+        )
+    try:
+        data = response.json()
+    except ValueError as error:
+        raise llama_services.LlamaServiceError("/v1/embeddings returned invalid JSON") from error
+    if not isinstance(data, dict):
+        raise llama_services.LlamaServiceError("/v1/embeddings returned an unexpected payload")
+    return data
 
 
 async def pick_instance_async(model_hint: str | None):
@@ -678,21 +850,23 @@ def _router():
         payload = main._normalize_chat_payload(body)
         payload["model"] = str(getattr(inst, "model_path", "") or inst.name)
         _force_stream(payload, want_stream=want_stream)
-        try:
-            await main._fit_chat_payload_to_context(inst, payload)
-        except Exception:  # noqa: BLE001 - 裁剪失败不该阻断请求
-            pass
+        await _fit_payload_before_send(inst, payload)
 
         # Keep an on-demand resident out of the idle reaper until this request ends.
         release_hold = _hold_resident(inst)
-        client, upstream = await main._open_chat_upstream(inst, payload)
+        try:
+            client, upstream = await main._open_chat_upstream(inst, payload)
+        except BaseException:
+            release_hold()
+            raise
+        close_upstream = _upstream_closer(client, upstream, release_hold)
         model_label = payload["model"]
 
         if upstream.status_code >= 400:
-            detail = (await upstream.aread()).decode("utf-8", "replace")
-            await upstream.aclose()
-            await client.aclose()
-            release_hold()
+            try:
+                detail = (await upstream.aread()).decode("utf-8", "replace")
+            finally:
+                await close_upstream()
             record_request(started, method="POST", path="/v1/chat/completions",
                            status=upstream.status_code, model=model_label,
                            stream=want_stream, error=detail[:200])
@@ -708,22 +882,28 @@ def _router():
                     async for chunk in upstream.aiter_bytes():
                         yield chunk
                 finally:
-                    await upstream.aclose()
-                    await client.aclose()
-                    release_hold()
+                    await close_upstream()
 
-            record_request(started, method="POST", path="/v1/chat/completions",
-                           status=200, model=model_label, stream=True)
-            return StreamingResponse(
-                passthrough(),
-                media_type="text/event-stream",
-                headers=_cors_header_dict(request, cfg),
-            )
+            try:
+                record_request(started, method="POST", path="/v1/chat/completions",
+                               status=200, model=model_label, stream=True)
+                return _LeaseStreamingResponse(
+                    passthrough(),
+                    on_close=close_upstream,
+                    media_type="text/event-stream",
+                    headers=_cors_header_dict(request, cfg),
+                )
+            except BaseException:
+                await close_upstream()
+                raise
 
         try:
-            payload_out = await _aggregate(client, upstream, started, model_label)
-        finally:
-            release_hold()
+            payload_out = await _aggregate(
+                client, upstream, started, model_label, on_close=close_upstream
+            )
+        except BaseException:
+            await close_upstream()
+            raise
         return JSONResponse(payload_out, headers=_cors_header_dict(request, cfg))
 
     @router.post("/v1/responses")
@@ -769,19 +949,21 @@ def _router():
         # not decide whether upstream includes it. With the flag wired through, every
         # streamed Responses reply reported `usage: 0`.
         _force_stream(payload, want_stream=False)
-        try:
-            await main._fit_chat_payload_to_context(inst, payload)
-        except Exception:  # noqa: BLE001
-            pass
+        await _fit_payload_before_send(inst, payload)
 
         release_hold = _hold_resident(inst)
-        client, upstream = await main._open_chat_upstream(inst, payload)
+        try:
+            client, upstream = await main._open_chat_upstream(inst, payload)
+        except BaseException:
+            release_hold()
+            raise
+        close_upstream = _upstream_closer(client, upstream, release_hold)
         model_label = payload["model"]
         if upstream.status_code >= 400:
-            detail = (await upstream.aread()).decode("utf-8", "replace")
-            await upstream.aclose()
-            await client.aclose()
-            release_hold()
+            try:
+                detail = (await upstream.aread()).decode("utf-8", "replace")
+            finally:
+                await close_upstream()
             return JSONResponse(
                 status_code=upstream.status_code,
                 content={"error": {"message": detail}},
@@ -800,22 +982,28 @@ def _router():
                     ):
                         yield chunk
                 finally:
-                    await upstream.aclose()
-                    await client.aclose()
-                    release_hold()
+                    await close_upstream()
 
-            record_request(started, method="POST", path="/v1/responses",
-                           status=200, model=model_label, stream=True)
-            return StreamingResponse(
-                passthrough_responses(),
-                media_type="text/event-stream",
-                headers=_cors_header_dict(request, cfg),
-            )
+            try:
+                record_request(started, method="POST", path="/v1/responses",
+                               status=200, model=model_label, stream=True)
+                return _LeaseStreamingResponse(
+                    passthrough_responses(),
+                    on_close=close_upstream,
+                    media_type="text/event-stream",
+                    headers=_cors_header_dict(request, cfg),
+                )
+            except BaseException:
+                await close_upstream()
+                raise
 
         try:
-            answer = await _aggregate(client, upstream, started, model_label)
-        finally:
-            release_hold()
+            answer = await _aggregate(
+                client, upstream, started, model_label, on_close=close_upstream
+            )
+        except BaseException:
+            await close_upstream()
+            raise
         record_request(started, method="POST", path="/v1/responses",
                        status=200, model=model_label, stream=False)
         return JSONResponse(
@@ -857,19 +1045,21 @@ def _router():
         payload["model"] = str(getattr(inst, "model_path", "") or inst.name)
         # Same reason as `/v1/responses`: the stream converter needs the usage chunk.
         _force_stream(payload, want_stream=False)
-        try:
-            await main._fit_chat_payload_to_context(inst, payload)
-        except Exception:  # noqa: BLE001
-            pass
+        await _fit_payload_before_send(inst, payload)
 
         release_hold = _hold_resident(inst)
-        client, upstream = await main._open_chat_upstream(inst, payload)
+        try:
+            client, upstream = await main._open_chat_upstream(inst, payload)
+        except BaseException:
+            release_hold()
+            raise
+        close_upstream = _upstream_closer(client, upstream, release_hold)
         model_label = payload["model"]
         if upstream.status_code >= 400:
-            detail = (await upstream.aread()).decode("utf-8", "replace")
-            await upstream.aclose()
-            await client.aclose()
-            release_hold()
+            try:
+                detail = (await upstream.aread()).decode("utf-8", "replace")
+            finally:
+                await close_upstream()
             return JSONResponse(
                 status_code=upstream.status_code,
                 content={"type": "error", "error": {"type": "api_error", "message": detail}},
@@ -888,22 +1078,28 @@ def _router():
                     ):
                         yield chunk
                 finally:
-                    await upstream.aclose()
-                    await client.aclose()
-                    release_hold()
+                    await close_upstream()
 
-            record_request(started, method="POST", path="/v1/messages",
-                           status=200, model=model_label, stream=True)
-            return StreamingResponse(
-                passthrough_messages(),
-                media_type="text/event-stream",
-                headers=_cors_header_dict(request, cfg),
-            )
+            try:
+                record_request(started, method="POST", path="/v1/messages",
+                               status=200, model=model_label, stream=True)
+                return _LeaseStreamingResponse(
+                    passthrough_messages(),
+                    on_close=close_upstream,
+                    media_type="text/event-stream",
+                    headers=_cors_header_dict(request, cfg),
+                )
+            except BaseException:
+                await close_upstream()
+                raise
 
         try:
-            answer = await _aggregate(client, upstream, started, model_label)
-        finally:
-            release_hold()
+            answer = await _aggregate(
+                client, upstream, started, model_label, on_close=close_upstream
+            )
+        except BaseException:
+            await close_upstream()
+            raise
         record_request(started, method="POST", path="/v1/messages",
                        status=200, model=model_label, stream=False)
         return JSONResponse(
@@ -939,11 +1135,8 @@ def _router():
 
         from core import llama_services
 
-        base = _instance_base(instance)
         try:
-            data = await asyncio.to_thread(
-                llama_services.forward_embeddings, base, body, timeout=120.0
-            )
+            data = await _forward_embeddings(instance, body)
         except llama_services.LlamaServiceError as error:
             record_request(started, method="POST", path="/v1/embeddings",
                            status=503, model=str(body.get("model") or ""), stream=False,
@@ -982,7 +1175,7 @@ def _router():
 
         hint = body.get("model") if isinstance(body.get("model"), str) else None
         inst = await pick_instance_async(hint)
-        total = await tokenize_text(_instance_base(inst), text)
+        total = await tokenize_text(_instance_base(inst), text, inst=inst)
         model_label = str(getattr(inst, "model_path", "") or inst.name)
         record_request(started, method="POST", path=path,
                        status=200, model=model_label, stream=False)
@@ -1018,7 +1211,9 @@ def _cors_header_dict(request: Request, cfg: dict[str, Any]) -> dict[str, str]:
     return {}
 
 
-async def _aggregate(client, upstream, started: float, model_label: str) -> dict[str, Any]:
+async def _aggregate(
+    client, upstream, started: float, model_label: str, *, on_close=None
+) -> dict[str, Any]:
     """把上游 SSE 聚合成一个非流式 JSON 响应。
 
     ``tool_calls`` 必须在这里合并而不是丢弃：上游（llama-server）永远以流式
@@ -1035,6 +1230,7 @@ async def _aggregate(client, upstream, started: float, model_label: str) -> dict
     tool_calls: list[dict[str, Any]] = []
     finish_reason = None
     usage: dict[str, Any] = {}
+    timings: dict[str, Any] = {}
     model_echo = model_label
     try:
         async for line in upstream.aiter_lines():
@@ -1051,6 +1247,11 @@ async def _aggregate(client, upstream, started: float, model_label: str) -> dict
                 model_echo = event["model"]
             if event.get("usage"):
                 usage = event["usage"]
+            if isinstance(event.get("timings"), dict):
+                # llama-server reports native prefill/decode speed next to
+                # usage on the final chunk. A non-streaming OpenAI client
+                # never sees SSE, so preserve it at the top level here.
+                timings = event["timings"]
             for choice in event.get("choices") or []:
                 delta = choice.get("delta") or {}
                 if delta.get("content"):
@@ -1062,8 +1263,11 @@ async def _aggregate(client, upstream, started: float, model_label: str) -> dict
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
     finally:
-        await upstream.aclose()
-        await client.aclose()
+        if on_close is not None:
+            await on_close()
+        else:
+            await upstream.aclose()
+            await client.aclose()
 
     message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
     if reasoning_parts:
@@ -1072,7 +1276,7 @@ async def _aggregate(client, upstream, started: float, model_label: str) -> dict
         message["tool_calls"] = tool_calls
     record_request(started, method="POST", path="/v1/chat/completions",
                    status=200, model=model_echo, stream=False)
-    return {
+    response_body = {
         "id": f"lunarshroud-{int(started * 1000)}",
         "object": "chat.completion",
         "created": int(started),
@@ -1082,6 +1286,9 @@ async def _aggregate(client, upstream, started: float, model_label: str) -> dict
         ],
         "usage": usage or {},
     }
+    if timings:
+        response_body["timings"] = timings
+    return response_body
 
 
 # ---------- 服务生命周期 ----------

@@ -57,7 +57,8 @@ FastAPI management backend (backend/)
      eviction, idle unload, a VRAM pre-check that refuses instead of OOM-ing),
      and only ever stops instances it started itself
   -> network egress is explicit, not accidental: web_search / web_fetch
-     (core/web_search.py, core/web_fetch.py; one shared gate, approved per call),
+     (core/web_search.py, core/web_fetch.py; one shared gate, read-only calls silent and
+     recorded by default, per-call approval behind `web_tools_auto_approve`),
      MCP HTTP/SSE/streamableHttp transports (loopback by default, remote opt-in),
      and the optional model downloader (core/model_download.py; off unless the
      user enables it and supplies a source). run_command and tool packs can start
@@ -96,8 +97,8 @@ Inference
      Both external-engine names and the withdrawn native TTS wiring stay removed.
   -> one Agent runtime per pane. The native loop carries multi-turn tool calls,
      four-tier approval, incremental streaming, reattachment after reload and a
-     readable message when the model service dies. Plans are in memory only;
-     plan persistence and instance-free runs are not implemented yet. The second
+     readable message when the model service dies. Plans are persisted in
+     `chats.db` (`agent_runs.plan_json`), so a run can resume them. The second
      runtime was deleted because two transcripts with different runtimes in one
      pane produce two failure modes and no way to tell which one answered.
 ```

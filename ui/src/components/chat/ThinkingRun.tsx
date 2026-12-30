@@ -49,7 +49,7 @@ export interface ThinkingRunProps {
   onDeny?: (call: ChatToolCall) => void;
   onSessionAllow?: (call: ChatToolCall) => void;
   permissionLevel?: string;
-  /** Whole-turn elapsed time, shown only while there is no per-run figure. */
+  /** Reasoning time (`stats.reasoning_ms`); omitted when it was never recorded. */
   durationMs?: number | null;
   /** Server-run calls are approved in `RunApprovalPanel`, never locally here. */
   serverRunManaged?: boolean;
@@ -140,7 +140,9 @@ export function ThinkingRun({
   if (!reasoning && !calls.length) return null;
 
   const seconds =
-    typeof durationMs === 'number' && durationMs > 0 ? Math.round(durationMs / 1000) : null;
+    typeof durationMs === 'number' && durationMs > 0
+      ? Math.max(1, Math.round(durationMs / 1000))
+      : null;
   const timeline = summarizeTimeline(calls);
   const reasoningTail = reasoning.trim().split('\n').filter(Boolean).pop() ?? '';
   const streamingPreview =
@@ -151,10 +153,7 @@ export function ThinkingRun({
       ref={rootRef}
       data-testid="thinking-run"
       data-open={open}
-      className={cn(
-        'my-2 overflow-hidden rounded-[var(--radius-md)] border',
-        'border-[var(--tool-run-border)] bg-[var(--tool-run-bg)]',
-      )}
+      className="my-1"
     >
       <button
         type="button"
@@ -166,9 +165,10 @@ export function ThinkingRun({
         aria-expanded={open}
         aria-label={translate(open ? 'chat.thinkingRunCollapse' : 'chat.thinkingRunExpand')}
         className={cn(
-          'flex w-full items-center gap-1.5 px-2.5 py-1.5 text-start',
-          'text-[length:var(--text-xs)] font-medium text-[var(--text-secondary)]',
+          'flex w-full items-center gap-1.5 rounded-[var(--radius-sm)] px-1 py-0.5 text-start',
+          'text-[length:var(--text-xs)] text-[var(--text-tertiary)]',
           !forceOpen && 'hover:bg-[var(--hover)]',
+          !forceOpen && 'hover:text-[var(--text-secondary)]',
           forceOpen && 'cursor-default',
           'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)]',
         )}
@@ -185,7 +185,7 @@ export function ThinkingRun({
               {streaming ? (
                 <span className="shimmer-text">{translate('chat.thinkingLive')}</span>
               ) : seconds !== null ? (
-                translate('chat.workedFor', { duration: `${seconds}s` })
+                translate('chat.reasoningDone', { seconds: String(seconds) })
               ) : (
                 translate('chat.thinking')
               )}
@@ -227,36 +227,46 @@ export function ThinkingRun({
         ) : null}
       </button>
       {open ? (
-        <div className="flex max-h-[240px] flex-col gap-2 overflow-y-auto border-t border-[var(--tool-run-border)] px-2.5 py-2">
+        <div className="mt-1 flex flex-col gap-2" data-testid="thinking-run-body">
           {reasoning ? (
-            <div className="trace">
+            <div
+              className="trace max-h-[240px] overflow-y-auto pe-2"
+              data-testid="thinking-run-reasoning"
+            >
               <MessageBoundary fallbackText={reasoning}>
                 <Markdown text={reasoning} className="markdown" />
               </MessageBoundary>
             </div>
           ) : null}
-          {calls.map((entry) => (
-            <RunCallRow
-              key={entry.call.id || `${entry.call.function.name}-${summaryOf(entry.call.function.name, entry.args)}`}
-              entry={entry}
-              level={level}
-              pending={pending}
-              serverRunManaged={serverRunManaged}
-              sessionAllowed={
-                !serverRunManaged &&
-                Boolean(
-                  entry.call.function.name && sessionAllowedNames?.has(entry.call.function.name),
-                )
-              }
-              canSessionAllow={
-                !serverRunManaged && Boolean(canSessionAllow?.(entry.call.function.name || ''))
-              }
-              onApprove={onApprove}
-              onDeny={onDeny}
-              onSessionAllow={onSessionAllow}
-              busy={Boolean(entry.call.id && busyToolCallIds?.has(entry.call.id))}
-            />
-          ))}
+          {calls.length ? (
+            <div
+              data-testid="thinking-run-calls"
+              className="flex max-h-[240px] flex-col gap-2 overflow-y-auto rounded-[var(--radius-md)] border border-[var(--tool-run-border)] bg-[var(--tool-run-bg)] px-2.5 py-2"
+            >
+              {calls.map((entry) => (
+                <RunCallRow
+                  key={entry.call.id || `${entry.call.function.name}-${summaryOf(entry.call.function.name, entry.args)}`}
+                  entry={entry}
+                  level={level}
+                  pending={pending}
+                  serverRunManaged={serverRunManaged}
+                  sessionAllowed={
+                    !serverRunManaged &&
+                    Boolean(
+                      entry.call.function.name && sessionAllowedNames?.has(entry.call.function.name),
+                    )
+                  }
+                  canSessionAllow={
+                    !serverRunManaged && Boolean(canSessionAllow?.(entry.call.function.name || ''))
+                  }
+                  onApprove={onApprove}
+                  onDeny={onDeny}
+                  onSessionAllow={onSessionAllow}
+                  busy={Boolean(entry.call.id && busyToolCallIds?.has(entry.call.id))}
+                />
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>

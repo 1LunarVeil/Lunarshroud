@@ -15,6 +15,7 @@
  */
 
 import { ApiError, formatApiErrorPayload } from './errors';
+import { requestSaveFile } from '@/lib/stores/saveDialog';
 
 export interface BackendSession {
   url: string;
@@ -64,8 +65,9 @@ export interface PickPathOptions {
   /** Directory the dialog opens in — usually the field's current value. */
   current?: string;
   /**
-   * Question to ask when no native dialog is available (browser dev channel).
-   * Omit to return `null` instead of prompting.
+   * Legacy dialog label passed by existing fields. Not used to prompt: the browser
+   * dev channel has no native picker, so `pickPath` returns `null` and the field's
+   * own text input stays available for typing the path.
    */
   prompt?: string;
 }
@@ -74,9 +76,10 @@ export interface PickPathOptions {
  * Ask the OS for a file or directory, returning an absolute path or `null`.
  *
  * **`null` means "the user did not choose", not "error".** Every caller must leave
- * its field untouched on `null`: the two pre-existing call sites fall back to
- * `window.prompt` whenever the result is falsy, which pops a dialog every time the
- * user cancels. `prompt` here is opt-in and used only outside Tauri.
+ * its field untouched on `null`. Outside Tauri there is no native dialog and this
+ * returns `null` without calling `window.prompt`: `window.prompt` is disabled in
+ * WebView2 (it returns `null` immediately), so a fallback there was a silent no-op
+ * that could never let the user enter a path; the inline field is the input.
  *
  * This is the single place that talks to the shell's dialog commands. Before it,
  * `KnowledgePage` and `ChatPage` each hand-rolled a `window.__TAURI__` cast, and the
@@ -98,9 +101,8 @@ export async function pickPath(
       return null;
     }
   }
-  if (options.prompt === undefined) return null;
-  const typed = window.prompt(options.prompt, options.current ?? '');
-  return typed && typed.trim() ? typed.trim() : null;
+  // Browser dev channel: no native picker. Never call `window.prompt`.
+  return null;
 }
 
 /**
@@ -123,6 +125,183 @@ export async function openPath(path: string): Promise<{ ok: boolean; error?: str
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+export interface SaveFileOptions {
+  /** File types the export belongs to; drives the suggested extension. Ignored by the browser fallback. */
+  filters?: PathFilter[];
+  /** MIME type for the browser fallback's blob only. */
+  mimeType?: string;
+}
+
+export interface SaveFileResult {
+  /**
+   * `false` only when the user cancelled the in-app save dialog. In the browser
+   * fallback an anchor download has no completion signal, so it reports `true`.
+   */
+  saved: boolean;
+  /** Absolute path the shell wrote — known on the native path only. */
+  path?: string;
+  /** Folder that actually received the file (the export folder after a fallback). */
+  folder?: string;
+  /**
+   * `true` when the chosen folder refused the write and Rust saved the file in
+   * the app export folder instead. The host shows a warning for this case.
+   */
+  fallback?: boolean;
+  /** Why the chosen folder was refused, present when `fallback` is `true`. */
+  originalError?: string;
+  /**
+   * The destination already exists and the shell refused to overwrite it without
+   * explicit confirmation (`overwrite: true`). Nothing was written.
+   */
+  exists?: boolean;
+}
+
+/** Browser-only fallback: hand a blob to the browser's own download machinery. */
+function triggerBrowserDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Base64 for the IPC payload of `write_user_file`.
+ *
+ * Tauri's invoke serialises arguments as JSON, so raw bytes cannot cross as an
+ * ArrayBuffer. Chunked `String.fromCharCode` avoids the argument-count limit that
+ * `String.fromCharCode(...bytes)` hits on large log bundles.
+ */
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/** What `write_user_file` returns (serde `rename_all = "camelCase"`). */
+interface WriteUserFileOutcome {
+  path: string;
+  folder?: string;
+  fallback?: boolean;
+  originalError?: string;
+  /** True when the target exists and `overwrite` was not confirmed. */
+  exists?: boolean;
+}
+
+/**
+ * Write the payload into the destination the in-app dialog collected.
+ *
+ * All IPC for saving lives here, like `pickPath` for pickers: the dialog host
+ * and the callers never cast `window.__TAURI__` themselves. A failure rejects
+ * with the shell's readable reason (permission, disk, invalid path); the host
+ * keeps the dialog open and shows it.
+ */
+async function writeUserFile(
+  folder: string,
+  filename: string,
+  contents: { contents: string } | { contentsBase64: string },
+  options?: { overwrite?: boolean },
+): Promise<SaveFileResult> {
+  const outcome = await invokeCommand<WriteUserFileOutcome>('write_user_file', {
+    folder,
+    filename,
+    ...contents,
+    ...(options?.overwrite ? { overwrite: true } : {}),
+  });
+  if (outcome?.exists === true) {
+    return { saved: false, exists: true };
+  }
+  if (!outcome || typeof outcome.path !== 'string' || !outcome.path.trim()) {
+    return { saved: false };
+  }
+  return {
+    saved: true,
+    path: outcome.path,
+    ...(outcome.folder ? { folder: outcome.folder } : {}),
+    ...(outcome.fallback ? { fallback: true } : {}),
+    ...(outcome.originalError ? { originalError: outcome.originalError } : {}),
+  };
+}
+
+/**
+ * Absolute path of the app export folder (`<data dir>/exports`), or `null`
+ * outside Tauri / when no writable data directory exists. The save dialog shows
+ * it as the destination preview and as the fallback destination in its hint.
+ */
+export async function appExportDirectory(): Promise<string | null> {
+  if (!inTauri()) return null;
+  try {
+    const folder = await invokeCommand<string>('export_directory');
+    return typeof folder === 'string' && folder.trim() ? folder : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Save UTF-8 text as a file chosen by the user.
+ *
+ * In the packaged app this opens the in-app save dialog and, once confirmed,
+ * calls `write_user_file` so Rust writes the file directly. The OS Save dialog's
+ * pre-flight refuses folders the account can write to (WebView2's anchor path
+ * fails even earlier), so neither is used as the main path. Outside Tauri
+ * (source-run channel) the anchor download remains the only option.
+ */
+export async function saveTextAsFile(
+  filename: string,
+  text: string,
+  options: SaveFileOptions = {},
+): Promise<SaveFileResult> {
+  if (inTauri()) {
+    return requestSaveFile({
+      filename,
+      kind: 'text',
+      filters: options.filters,
+      mimeType: options.mimeType,
+      commit: (folder, name, options) =>
+        writeUserFile(folder, name, { contents: text }, options),
+    });
+  }
+  triggerBrowserDownload(
+    new Blob([text], { type: options.mimeType ?? 'text/plain;charset=utf-8' }),
+    filename,
+  );
+  return { saved: true };
+}
+
+/**
+ * Save binary data as a file chosen by the user (logs zip, etc.).
+ *
+ * Same contract as `saveTextAsFile`; the bytes cross IPC base64-encoded because
+ * invoke arguments are JSON. A cancelled dialog returns `{ saved: false }`.
+ */
+export async function saveBinaryAsFile(
+  filename: string,
+  data: ArrayBuffer | Uint8Array,
+  options: SaveFileOptions = {},
+): Promise<SaveFileResult> {
+  // Copy into a fresh ArrayBuffer-backed view: a caller may hand over a view on
+  // a SharedArrayBuffer, which `Blob` refuses to accept.
+  const bytes = new Uint8Array(data);
+  if (inTauri()) {
+    const contentsBase64 = bytesToBase64(bytes);
+    return requestSaveFile({
+      filename,
+      kind: 'binary',
+      filters: options.filters,
+      mimeType: options.mimeType,
+      commit: (folder, name, options) =>
+        writeUserFile(folder, name, { contentsBase64 }, options),
+    });
+  }
+  triggerBrowserDownload(new Blob([bytes], { type: options.mimeType ?? 'application/octet-stream' }), filename);
+  return { saved: true };
 }
 
 let cached: BackendSession | null = null;
@@ -578,15 +757,20 @@ export function readContractHeader(response: Response, name: string): string | n
  * would arrive unauthenticated and get a 401. This reuses `attempt` (the same auth
  * path as every other call) and then hands the bytes to a blob URL.
  *
- * Blob rather than streaming: the only caller is the log bundle, which the backend
- * caps at 50 MiB — a size the page can hold once. A larger export would need a
- * stream-to-disk path through Tauri, which is a different feature.
+ * In the packaged app the bytes are handed to `saveBinaryAsFile`, so the user
+ * picks the destination in the in-app save dialog and the shell writes it.
+ * Going through `<a download>` in WebView2 fails with a native permission error
+ * for every folder, which is why the browser fallback is kept only for the
+ * source-run channel.
+ *
+ * The whole body is still held in memory: the only caller is the log bundle, which
+ * the backend caps at 50 MiB. A larger export would need a stream-to-disk path.
  */
 export async function downloadFile(
   path: string,
   filename: string,
   options: RequestOptions = {},
-): Promise<void> {
+): Promise<SaveFileResult> {
   const response = await attempt('GET', path, undefined, {
     ...options,
     noRetry: true,
@@ -605,13 +789,12 @@ export async function downloadFile(
     }
     throw new ApiError(detail, response.status, null);
   }
-  const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  if (inTauri()) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return saveBinaryAsFile(filename, bytes);
+  }
+  triggerBrowserDownload(await response.blob(), filename);
+  return { saved: true };
 }
 
 /**

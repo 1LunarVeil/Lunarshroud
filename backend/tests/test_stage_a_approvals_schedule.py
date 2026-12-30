@@ -192,7 +192,10 @@ def test_batch_timeout_distinct_from_user_deny_and_network_never_skipped(registr
     assert denied2["denied"] is True and denied2.get("approval_timeout") is not True
     assert denied2["executed"] is False and denied2["ok"] is False
 
-    # Conversation / session trust never skips web_search even with a matching session grant
+    # In strict mode, session trust never skips web_search even with a matching grant.
+    import config as backend_config
+
+    monkeypatch.setitem(backend_config.get_config(), "web_tools_auto_approve", False)
     from core import agent_preview as preview_mod
 
     net_state = _make_state("run_net", "conv_net", str(tmp_path), permission_level="full", web_search_enabled=True)
@@ -208,7 +211,7 @@ def test_batch_timeout_distinct_from_user_deny_and_network_never_skipped(registr
     monkeypatch.setattr(registry, "wait", spy_wait)
     monkeypatch.setattr(preview_mod, "describe", lambda *a, **kw: dict(web_preview))
     agent_batch.run_batch(net_state, [_call("web_search", {"query": "x"})])
-    assert called_wait, "web_search must still wait for approval even with session/conversation grants"
+    assert called_wait, "strict-mode web_search must wait even with session/conversation grants"
     assert executed == []
 
 

@@ -583,3 +583,63 @@ def test_find_companion_files_stops_consuming_the_directory_at_max_entries(tmp_p
 
     assert set(result) == {"mmproj", "mtp", "draft"}
     assert consumed["count"] <= 5, f"把整个目录都消费了: {consumed['count']}"
+
+def test_per_layer_head_count_kv_array_is_materialized_for_kv_sizing(tmp_path):
+    """Ling 3.0 stores KV heads per layer; zeros mean no KV cache on that layer.
+
+    Skipping the array lost the true KV layer count (24 vs 6) and the VRAM
+    estimator reported 8.25 GiB of KV where llama.cpp allocates 864 MiB.
+    """
+    from gguf_fixtures import kv_u32_array
+
+    p = write_gguf(
+        tmp_path / "per-layer-kv.gguf",
+        kvs=[
+            kv_str("general.architecture", "bailingmoe3"),
+            kv_u32("bailingmoe3.block_count", 8),
+            kv_u32("bailingmoe3.context_length", 131072),
+            kv_u32_array("bailingmoe3.attention.head_count_kv", [0, 0, 0, 1, 0, 0, 0, 1]),
+            kv_u32("bailingmoe3.attention.key_length", 576),
+            kv_u32("bailingmoe3.attention.value_length", 128),
+        ],
+        tensors=[tensor("blk.0.attn_k.weight", ttype=0)],
+    )
+    info = probe_gguf(p)
+    assert info["head_count_kv"] == [0, 0, 0, 1, 0, 0, 0, 1]
+    assert info["block_count"] == 8
+
+
+def test_expert_tensor_bytes_are_reported_per_layer(tmp_path):
+    """`--cpu-moe` / `--n-cpu-moe` need to know how much weight is expert tensors.
+
+    Offsets come from the tensor table; each tensor spans to the next offset (the
+    last one to EOF), exactly like the token-embedding span. Only `ffn_*exps`
+    tensors are expert weights — the dense leading block and shared/expert router
+    tensors stay on the GPU under `--cpu-moe`.
+    """
+    p = write_gguf(
+        tmp_path / "moe.gguf",
+        kvs=[
+            kv_str("general.architecture", "bailingmoe3"),
+            kv_u32("bailingmoe3.block_count", 2),
+            kv_u32("bailingmoe3.context_length", 131072),
+        ],
+        tensors=[
+            tensor("blk.0.ffn_gate_exps.weight", offset=0),
+            tensor("blk.0.attn_q.weight", offset=1000),
+            tensor("blk.1.ffn_down_exps.weight", offset=2000),
+            tensor("output.weight", offset=3000),
+        ],
+    )
+    header = p.stat().st_size
+    data_start = header + (-header % 32)
+    p.write_bytes(p.read_bytes() + b"\0" * (data_start + 4000 - header))
+
+    info = probe_gguf(p)
+
+    assert info["expert_weight_bytes"] == 2000
+    assert info["expert_layer_bytes"] == {0: 1000, 1: 1000}
+    # The fast path never scans tensors, so the facts are unknown (None), not zero.
+    fast = probe_gguf(p, scan_tensors=False)
+    assert fast["expert_weight_bytes"] is None
+    assert fast["expert_layer_bytes"] is None

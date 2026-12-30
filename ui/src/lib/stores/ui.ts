@@ -158,7 +158,12 @@ interface UiState {
    * hardcoded copy next to the settings page.
    */
   commandPaletteOpen: boolean;
-  /** 'config' = how this conversation generates, 'integrations' = what the model can use. */
+  /**
+   * Legacy two-view preference. The inspector now has a single configuration
+   * panel (the Integrations view was removed in 2.3.1), so nothing renders from
+   * this any more; the field and its persisted key stay so an older build's
+   * stored value still hydrates without a migration.
+   */
   chatRightView: 'config' | 'integrations';
   /**
    * Whether the chat page currently has a conversation open.

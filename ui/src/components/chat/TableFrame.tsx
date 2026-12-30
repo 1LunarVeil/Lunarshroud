@@ -1,6 +1,8 @@
 import { Check, Copy, Download } from 'lucide-react';
 import { useCallback, useRef, useState, type ReactNode } from 'react';
-import { translate } from '@/lib/i18n';
+import { toast } from 'sonner';
+import { saveTextAsFile } from '@/lib/api/client';
+import { localizeBackendError, translate } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
 /**
@@ -47,7 +49,7 @@ export function TableFrame({ children }: { children: ReactNode }) {
     }
   }, [readRows]);
 
-  const downloadCsv = useCallback(() => {
+  const downloadCsv = useCallback(async () => {
     const rows = readRows();
     if (!rows.length) return;
     /*
@@ -58,15 +60,14 @@ export function TableFrame({ children }: { children: ReactNode }) {
     const csv = rows
       .map((row) => row.map((cell) => `"${cell.replace(/"/g, '""')}"`).join(','))
       .join('\r\n');
-    const blob = new Blob([`\ufeff${csv}`], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'table.csv';
-    link.click();
-    // Revoke on the next tick: revoking synchronously cancels the download in
-    // some Chromium builds.
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    try {
+      await saveTextAsFile('table.csv', `\ufeff${csv}`, {
+        filters: [{ name: 'CSV', extensions: ['csv'] }],
+        mimeType: 'text/csv;charset=utf-8',
+      });
+    } catch (error) {
+      toast.error(localizeBackendError(error instanceof Error ? error.message : error));
+    }
   }, [readRows]);
 
   return (
@@ -89,7 +90,7 @@ export function TableFrame({ children }: { children: ReactNode }) {
         </button>
         <button
           type="button"
-          onClick={downloadCsv}
+          onClick={() => void downloadCsv()}
           title={translate('chat.downloadCsv')}
           aria-label={translate('chat.downloadCsv')}
           className={cn(

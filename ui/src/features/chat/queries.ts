@@ -35,12 +35,32 @@ export function useChatSearch(query: string) {
   });
 }
 
-/** Running instances that can accept chat completions. */
+/**
+ * Instances that can accept chat completions, including ones still `starting`.
+ *
+ * **`starting` rows stay in the list and keep the query polling.** A freshly
+ * spawned instance is `starting` until llama-server answers `/health`; the chat
+ * page has to show the launch target during that window and flip to
+ * `running` on its own. Without the short `refetchInterval` the page was served
+ * a stale pre-launch list (staleTime 1.5 s, no focus refetch) and the composer
+ * stayed disabled until some unrelated pill click invalidated the query — the
+ * "pseudo UI that only works after clicking a feature box" report.
+ */
 export function useChatInstances() {
   return useQuery({
     queryKey: chatKeys.instances(),
     queryFn: () => instancesApi.list(),
     staleTime: 1500,
+    refetchOnWindowFocus: true,
+    // Poll fast only while a chat instance is still coming up; stop once every
+    // row is stable (`running` / failed / stopped), so an idle page is quiet.
+    refetchInterval: (query) => {
+      const list = query.state.data;
+      return Array.isArray(list) &&
+        list.some((instance) => instance.serves_chat && instance.status === 'starting')
+        ? 700
+        : false;
+    },
     select: (list) =>
       list.filter(
         (instance) =>

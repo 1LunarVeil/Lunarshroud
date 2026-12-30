@@ -456,15 +456,46 @@ def test_host_and_port_are_written_even_when_the_probe_agrees():
 
 
 def test_sentinel_values_are_not_gated_by_the_default_comparison():
-    """n_gpu_layers=-1 是哨兵（交给上游自动判断），不等于它的 schema 默认值 99。
-
-    所以它留在 build_argv 的显式分支里，不受三态裁决影响。
-    """
+    """n_gpu_layers=-1 是哨兵（交给上游自动判断），不等于它的 schema 默认值 99。"""
     params = {**get_default_params(), "model": "D:/m.gguf", "n_gpu_layers": "-1"}
     assert "-ngl" not in build_argv(params, FAKE_EXE)
 
+    # 关掉 fit 时 99 仍然是显式的"全部层"，必须照写。
     params["n_gpu_layers"] = "99"
+    params["fit"] = "off"
     assert value_of(build_argv(params, FAKE_EXE), "-ngl") == "99"
+
+
+def test_fit_on_emits_explicit_layer_requests_and_only_omits_auto():
+    """99/all/auto are explicit GPU layer requests; only -1/empty means auto.
+
+    Swallowing ``99`` under fit=on made llama.cpp fall back to its auto layer
+    fitter: measured on the 8 GB RTX 5060, MiMo loaded only 21 of 33 layers on
+    the GPU (the other 12 stayed on CPU, decode 14-17 tok/s instead of ~56).
+    Explicit all-layer requests are now written as ``-ngl``; the launcher's
+    VRAM-aware context fit (``core.gpu_fit``) is what keeps them safe.
+    """
+    for explicit in ("99", "all", "auto"):
+        argv = build_argv(
+            {**get_default_params(), "model": "D:/m.gguf", "fit": "on", "n_gpu_layers": explicit},
+            FAKE_EXE,
+        )
+        assert value_of(argv, "-ngl") == explicit, f"{explicit!r} must stay explicit: {argv}"
+
+    # -1 / empty keep meaning "let the engine decide" and stay omitted.
+    for auto in ("-1", ""):
+        argv = build_argv(
+            {**get_default_params(), "model": "D:/m.gguf", "fit": "on", "n_gpu_layers": auto},
+            FAKE_EXE,
+        )
+        assert "-ngl" not in argv, f"{auto!r} should be omitted: {argv}"
+
+    # A concrete layer count is always respected.
+    explicit = build_argv(
+        {**get_default_params(), "model": "D:/m.gguf", "fit": "on", "n_gpu_layers": "20"},
+        FAKE_EXE,
+    )
+    assert value_of(explicit, "-ngl") == "20"
 
 
 # ========== 开关类：沉默必须由探测背书 ==========

@@ -75,6 +75,23 @@ def _move_path(args: dict[str, Any], root: Any) -> dict[str, Any]:
     return agent_writes.move_path(root, args.get("source"), args.get("destination"))
 
 
+def _move_path_confined(
+    args: dict[str, Any], root: Any, *, confined: bool
+) -> dict[str, Any]:
+    """`move_path` with the level's two-endpoint confinement rule.
+
+    Below `full` both endpoints must resolve inside the authorized root; at
+    `full` the same rebase the single-`path` tools receive applies to both
+    endpoints (UNC and the root itself remain refused).
+    """
+    return agent_writes.move_path(
+        root,
+        args.get("source"),
+        args.get("destination"),
+        confined=confined,
+    )
+
+
 def _command(args: dict[str, Any], root: Any) -> dict[str, Any]:
     return agent_commands.run_command(
         root, args.get("argv"), args.get("timeout_seconds"), args.get("cwd")
@@ -479,6 +496,8 @@ def run(
     permission_level: str = "request",
     *,
     bound_mcp_server_ids: list[str] | None = None,
+    include_tool_packs: bool = False,
+    bound_tool_pack_ids: list[str] | None = None,
     cancel: Any | None = None,
     deadline: float | None = None,
     artifact: Any | None = None,
@@ -509,6 +528,19 @@ def run(
     args = arguments if isinstance(arguments, dict) else {}
     handler = _HANDLERS.get(tool)
     if handler is None:
+        # **The network pair is declared conditionally, not statically listed**
+        # (`web_fetch.gate_reason`). The unified agent loop still dispatches every
+        # call through this function, so this branch is the executor the model's
+        # `web_search` / `web_fetch` calls need. Without it every call failed with
+        # `unknown tool: web_fetch` while the declaration and preview looked fine.
+        # `web_tools.execute` re-checks the config gate before any outbound request.
+        if tool in tool_permissions.NETWORK_TOOLS:
+            from core import web_tools
+
+            try:
+                return web_tools.execute(tool, args)
+            except web_tools.WebToolError as error:
+                raise AgentToolError(str(error)) from error
         # 静态表没有的名字先试动态命名空间，再拒绝：一个恰好以 `tool_` 开头的
         # 未来静态工具不会被这里抢走（上面已经命中了）。
         from core import mcp_tools
@@ -532,7 +564,13 @@ def run(
         if tool.startswith("tool_"):
             from core import tools_dir
 
-            return tools_dir.execute_pack_tool(tool)
+            if not include_tool_packs:
+                raise AgentToolError(
+                    f"tool {tool!r} is not enabled for this run"
+                )
+            return tools_dir.execute_pack_tool(
+                tool, bound_pack_ids=bound_tool_pack_ids
+            )
         raise AgentToolError("unknown tool: " + tool)
 
     # **`kb_manage` names arbitrary absolute paths, so it is confined here.**
@@ -598,6 +636,13 @@ def run(
             if isinstance(result, dict) and "path" in result:
                 result = {**result, "path": str(absolute)}
             return result
+
+    if tool == "move_path":
+        return _move_path_confined(
+            args,
+            root,
+            confined=tool_permissions.confines_to_root(permission_level),
+        )
 
     if tool == "run_command":
         # The command handler needs the level for one thing only: how a `cwd` is

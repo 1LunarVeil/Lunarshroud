@@ -160,6 +160,11 @@ const ERROR_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/conversation attachments are too large/, 'err.attachmentTooLarge'],
   [/attachment .* is too large/, 'err.attachmentTooLarge'],
   [/too many launch parameters/, 'err.tooManyParams'],
+  [
+    /--api-key-file (?:was not found|requires a path|could not be read|is empty|is not valid UTF-8 text|is too large)/,
+    'err.apiKeyFileInvalid',
+  ],
+  [/extra_args sets an invalid (?:context size|GPU layer count|--fit value)/, 'err.extraArgsInvalid'],
   [/llama-server executable is not configured/, 'err.serverNotConfigured'],
   // llama.cpp's fitter, run for the editor's memory-fit preview. A tool that
   // fails keeps its own stderr in the message, which is not translated.
@@ -171,6 +176,8 @@ const ERROR_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
     'err.instanceInterrupted',
   ],
   [/conversation limit reached/, 'err.conversationLimit'],
+  [/conversation not found/, 'err.conversationNotFound'],
+  [/params is too large/, 'err.paramsTooLarge'],
   [/message limit reached/, 'err.messageLimit'],
   [/prompt limit reached/, 'err.promptLimit'],
   [/role must be system, user or assistant/, 'err.chatRole'],
@@ -219,7 +226,20 @@ const ERROR_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
     'err.modelOrInstanceRequired',
   ],
   [/the instance is not running/, 'err.instanceNotRunning'],
+  [/the instance is not chat-capable|is not a chat-capable instance/, 'err.instanceNotChatCapable'],
   [/no model is bound to this run/, 'err.noBoundModel'],
+  [
+    /model process (?:exited|is no longer running).*out of memory|running out of GPU memory|cuda error: out of memory/i,
+    'err.modelOutOfMemory',
+  ],
+  [
+    /the model process (?:is unavailable|is no longer running|exited)|the model service stopped responding mid-run/i,
+    'err.modelProcessExited',
+  ],
+  [
+    /the conversation could not be fitted to the model context|this prompt alone needs about .* tokens but the context window is/i,
+    'err.promptTooLong',
+  ],
   [/the run is still active|the run is still marked active/, 'err.runStillActive'],
   [/this run was already resumed|already resumed by another run/, 'err.runAlreadyResumed'],
   [/a cancelled run is not resumed/, 'err.runCancelledNotResumed'],
@@ -247,7 +267,7 @@ const ERROR_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   // Generic field-type error, last. Callers append the backend's own message so
   // the offending field name survives.
   [
-    /(must be a number|must be a string|must be a boolean|must be an integer|must be at most|must be finite)/,
+    /(must be a number|must be a string|must be a boolean|must be an integer|must be at most|must be finite|must be between|must be 'on', 'off' or 'auto')/,
     'err.invalidValue',
   ],
 ];
@@ -260,7 +280,13 @@ export function localizeBackendError(message: unknown): string {
       // `err.invalidValue` says nothing on its own, so the raw backend text is
       // appended; "invalid parameter" without a field name is as useless as no
       // translation at all.
-      if (key === 'err.invalidValue') return `${translate(key)}: ${text}`;
+      if (
+        key === 'err.invalidValue' ||
+        key === 'err.apiKeyFileInvalid' ||
+        key === 'err.extraArgsInvalid'
+      ) {
+        return `${translate(key)}: ${text}`;
+      }
       return translate(key);
     }
   }

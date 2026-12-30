@@ -396,11 +396,27 @@ fn navigation_is_internal(url: &tauri::Url) -> bool {
     if scheme == "tauri" {
         return true;
     }
-    if scheme != "http" && scheme != "https" {
+    if scheme != "http" {
         return false;
     }
     match url.host_str() {
-        Some("localhost") | Some("127.0.0.1") | Some("[::1]") => true,
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]") => {
+            // Only the app's own origin: the launcher API port or the packaged
+            // default. Debug builds also allow the Vite dev server. An arbitrary
+            // loopback port could be any other local service.
+            let port = url.port_or_known_default().unwrap_or(0);
+            if port == 17520 || port == configured_backend_port() {
+                return true;
+            }
+            #[cfg(debug_assertions)]
+            {
+                return port == 5173;
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                false
+            }
+        }
         // 打包态的页面源。
         Some("tauri.localhost") => true,
         _ => false,
@@ -580,6 +596,8 @@ pub fn run() {
             quit_app,
             open_file_dialog,
             open_directory_dialog,
+            write_user_file,
+            export_directory,
             open_path
         ])
         .setup(move |app| {
@@ -1163,13 +1181,11 @@ fn data_dir_candidates() -> Vec<PathBuf> {
             }
         }
 
-        // 2. 迁移指针：<launcher_dir>/data-location.txt。
-        if let Ok(text) = std::fs::read_to_string(dir.join("data-location.txt")) {
-            let trimmed = text.trim().trim_start_matches('\u{feff}').trim();
-            let path = PathBuf::from(trimmed);
-            if !trimmed.is_empty() && path.is_absolute() {
-                candidates.push(path);
-            }
+        // 2. 迁移指针：后端写入 <launcher_dir>/backend/data-location.txt（旧版
+        //    写在 <launcher_dir>/data-location.txt）。两处都要读，否则迁移后
+        //    外壳仍读旧目录的 config.json，导致端口/托盘/导出目录与后端分叉。
+        if let Some(path) = read_data_location_pointer(dir) {
+            candidates.push(path);
         }
 
         // 3. 便携标记：portable.txt（只认显式标记，不认"data 目录恰好存在"）。
@@ -1203,6 +1219,27 @@ fn data_dir_candidates() -> Vec<PathBuf> {
     }
     candidates.push(std::env::temp_dir().join("LunarShroud"));
     candidates
+}
+
+/// Read the data-directory migration pointer, accepting both locations the
+/// backend may have written: `<install>/data-location.txt` (legacy) and
+/// `<install>/backend/data-location.txt` (current frozen layout). Only an
+/// absolute path is honored; a missing/blank/relative pointer is ignored.
+fn read_data_location_pointer(dir: &Path) -> Option<PathBuf> {
+    for candidate in [
+        dir.join("data-location.txt"),
+        dir.join("backend").join("data-location.txt"),
+    ] {
+        let Ok(text) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        let trimmed = text.trim().trim_start_matches('\u{feff}').trim();
+        let path = PathBuf::from(trimmed);
+        if !trimmed.is_empty() && path.is_absolute() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn read_port_from(dir: &Path) -> Option<u16> {
@@ -2081,9 +2118,30 @@ fn open_path_verdict(path: &str) -> Result<&str, String> {
         // `.hta` runs an HTML application. The original list only covered
         // executables and scripts (2026-12-04 audit finding 5), which left the
         // "documents and folders only" promise incomplete.
-        const EXECUTABLE_SUFFIXES: [&str; 20] = [
-            "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
-            "msi", "scr", "lnk", "url", "msc", "cpl", "jar", "hta",
+        const EXECUTABLE_SUFFIXES: [&str; 23] = [
+            "exe",
+            "com",
+            "bat",
+            "cmd",
+            "ps1",
+            "psm1",
+            "vbs",
+            "vbe",
+            "js",
+            "jse",
+            "wsf",
+            "wsh",
+            "msi",
+            "scr",
+            "lnk",
+            "url",
+            "msc",
+            "cpl",
+            "jar",
+            "hta",
+            "pif",
+            "application",
+            "appref-ms",
         ];
         if EXECUTABLE_SUFFIXES.contains(&extension.as_str()) {
             return Err(format!(
@@ -2106,16 +2164,398 @@ fn open_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// The file name a Save dialog starts with, safe to display and safe on disk.
+///
+/// The destination directory always comes from the user's own choice in the system
+/// dialog. The *suggested name* is page data (a chat title), though, so only its
+/// last path component survives: `..\..\x.md` becomes `x.md` and can never steer
+/// the write outside the chosen folder. Characters Windows refuses and trailing
+/// dots/spaces are dropped, and reserved device names (`CON`, `NUL`, `COM1`, …)
+/// are prefixed. The fallback is used when nothing usable is left.
+fn sanitize_save_file_name(raw: &str, fallback: &str) -> String {
+    let last_component = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    // `C:name.md` is drive-relative: drop the drive prefix first. Any remaining
+    // colon is an alternate data stream (`name.md:stream`) — keep the base name.
+    let without_drive = match last_component.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => last_component.get(2..).unwrap_or(""),
+        _ => last_component,
+    };
+    let without_stream = without_drive.split(':').next().unwrap_or("");
+    // NTFS caps a file name at 255 UTF-16 code units, not 255 code points. An
+    // emoji outside the BMP takes two units, so taking 180 code points could
+    // produce a 360-unit name and fail with os error 123. Budget UTF-16 units
+    // instead, leaving room for the extension the dialog appends.
+    let mut cleaned = String::new();
+    let mut units = 0usize;
+    for c in without_stream.chars().filter(|c| {
+        !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        let width = c.len_utf16();
+        if units + width > 180 {
+            break;
+        }
+        cleaned.push(c);
+        units += width;
+    }
+    cleaned = cleaned
+        .trim()
+        .trim_end_matches(|c| c == '.' || c == ' ')
+        .to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return fallback.to_string();
+    }
+    // Windows reserves these stems regardless of extension (`CON.md` included).
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem_end = cleaned.rfind('.').unwrap_or(cleaned.len());
+    let stem = cleaned[..stem_end].to_ascii_uppercase();
+    if RESERVED.contains(&stem.as_str()) {
+        cleaned.insert(0, '_');
+    }
+    cleaned
+}
+
+/// Write the bytes the user confirmed in the in-app save dialog.
+///
+/// The dialog is the confirmation, so this deliberately writes through. It never
+/// applies an allowlist to the user's chosen folder — "save anywhere I can write"
+/// is the point — but it does refuse a relative path or a directory, both of
+/// which mean the caller is not handing over a validated destination.
+fn write_saved_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("no destination was chosen".into());
+    }
+    if !path.is_absolute() {
+        return Err(format!(
+            "cannot save to a relative path: {}",
+            path.display()
+        ));
+    }
+    if path.is_dir() {
+        return Err(format!("cannot save: {} is a directory", path.display()));
+    }
+    std::fs::write(path, bytes).map_err(|error| {
+        // Keep the OS reason (`Access is denied`, disk full, invalid path) — the
+        // frontend shows it verbatim in a toast, and a bare "save failed" would
+        // hide the one fact the user can act on.
+        format!("could not save to {}: {error}", path.display())
+    })
+}
+
+/// Decode the standard base64 the webview sends for binary saves.
+///
+/// A small local decoder instead of a new crate: `base64` exists in the lockfile
+/// only as a transitive dependency and adding it directly would change Cargo.toml
+/// for one call site. Whitespace is ignored; padding is only accepted at the end.
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if bytes.len() % 4 != 0 {
+        return Err("contentsBase64 is not valid base64 (length must be a multiple of 4)".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut index = 0;
+    while index < bytes.len() {
+        let chunk = &bytes[index..index + 4];
+        let padding = chunk.iter().rev().take_while(|b| **b == b'=').count();
+        if padding > 2 {
+            return Err("contentsBase64 is not valid base64 (too much padding)".into());
+        }
+        if padding > 0 && index + 4 != bytes.len() {
+            return Err("contentsBase64 is not valid base64 (padding inside the payload)".into());
+        }
+        let mut values = [0u8; 4];
+        for (position, &byte) in chunk.iter().enumerate() {
+            values[position] = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' if position >= 4 - padding => 0,
+                _ => {
+                    return Err(
+                        "contentsBase64 is not valid base64 (character outside the alphabet)"
+                            .into(),
+                    )
+                }
+            };
+        }
+        out.push((values[0] << 2) | (values[1] >> 4));
+        if padding < 2 {
+            out.push((values[1] << 4) | (values[2] >> 2));
+        }
+        if padding < 1 {
+            out.push((values[2] << 6) | values[3]);
+        }
+        index += 4;
+    }
+    Ok(out)
+}
+
+/// Where `write_user_file` actually landed.
+///
+/// `fallback` is `true` only when the folder the user chose refused the write
+/// and the file went to the app export folder instead; `original_error` carries
+/// that refusal so the UI can explain why the path differs from the preview.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveOutcome {
+    /// Absolute path of the file that was written.
+    path: String,
+    /// Absolute path of the folder that received it (never a file path).
+    folder: String,
+    /// `true` when the chosen folder failed and the export folder was used.
+    fallback: bool,
+    /// The write failure that triggered the fallback (absent on a direct save).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_error: Option<String>,
+    /// `true` when the target already exists and `overwrite` was not confirmed;
+    /// nothing was written and the UI must ask the user before retrying.
+    exists: bool,
+}
+
+/// First data-directory candidate that is actually writable.
+///
+/// Mirrors the backend's "writable before use" rule (§2.16) and the candidate
+/// order in `data_dir_candidates`. Kept injectable so tests exercise the
+/// selection without touching the real user profile.
+fn resolve_writable_data_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|dir| dir_is_writable(dir)).cloned()
+}
+
+/// `<writable data dir>/exports`, created on demand.
+///
+/// This is the app-owned folder that always accepts saves: it sits beside the
+/// database and logs, under the directory the backend already proved writable.
+fn resolve_export_directory(candidates: &[PathBuf]) -> Result<PathBuf, String> {
+    let mut last_error = "no writable data directory is available for exported files".to_string();
+    for data in candidates {
+        if !dir_is_writable(data) {
+            continue;
+        }
+        let exports = data.join("exports");
+        match std::fs::create_dir_all(&exports) {
+            Ok(()) => return Ok(exports),
+            Err(error) => last_error = format!("could not create {}: {error}", exports.display()),
+        }
+    }
+    Err(last_error)
+}
+
+/// Tauri command: absolute path of the app export folder.
+///
+/// The in-app save dialog shows this as the destination preview when the folder
+/// field is left empty, and as the fallback destination in its hint.
+#[tauri::command]
+fn export_directory() -> Result<String, String> {
+    resolve_export_directory(&data_dir_candidates()).map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Validate the folder typed or picked in the save dialog.
+///
+/// This is a real boundary: the field is free text. Only an existing absolute
+/// local directory is accepted. UNC paths are refused for the same reason
+/// `open_path` refuses them — a network location is an outbound connection the
+/// user did not ask for — and drive-relative paths (`C:folder`) are not absolute.
+fn validate_save_folder(folder: &str) -> Result<PathBuf, String> {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return Err("a destination folder is required".into());
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err("network paths cannot be a save destination".into());
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return Err(format!("save folder must be an absolute path: {trimmed}"));
+    }
+    if !candidate.is_dir() {
+        return Err(format!("save folder does not exist: {trimmed}"));
+    }
+    Ok(candidate)
+}
+
+/// Core of `write_user_file`.
+///
+/// - `folder` empty → write straight into the app export folder (`fallback: false`).
+/// - `folder` invalid (relative, UNC, missing, not a directory) → `Err`; invalid
+///   input must not be hidden by silently using another folder.
+/// - `folder` valid but the write fails → retry in the export folder and report
+///   `fallback: true` plus the original failure.
+fn write_user_file_bytes(
+    folder: &str,
+    filename: &str,
+    bytes: &[u8],
+    data_candidates: &[PathBuf],
+) -> Result<SaveOutcome, String> {
+    write_user_file_bytes_with_mode(folder, filename, bytes, data_candidates, true)
+}
+
+/// Write directly into the app export folder, trying every writable data
+/// candidate in order. `overwrite == false` reports an existing target with
+/// `exists: true` without touching it.
+fn write_export_with_mode(
+    name: &str,
+    bytes: &[u8],
+    data_candidates: &[PathBuf],
+    overwrite: bool,
+) -> Result<(String, String, bool), String> {
+    let mut last_error = "no writable data directory is available for exported files".to_string();
+    for data in data_candidates {
+        if !dir_is_writable(data) {
+            continue;
+        }
+        let exports = data.join("exports");
+        if let Err(error) = std::fs::create_dir_all(&exports) {
+            last_error = format!("could not create {}: {error}", exports.display());
+            continue;
+        }
+        let target = exports.join(name);
+        if !overwrite && target.is_file() {
+            return Ok((
+                target.to_string_lossy().into_owned(),
+                exports.to_string_lossy().into_owned(),
+                true,
+            ));
+        }
+        match write_saved_bytes(&target, bytes) {
+            Ok(()) => {
+                return Ok((
+                    target.to_string_lossy().into_owned(),
+                    exports.to_string_lossy().into_owned(),
+                    false,
+                ))
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(format!(
+        "saving to the app export folder also failed: {last_error}"
+    ))
+}
+
+fn write_user_file_bytes_with_mode(
+    folder: &str,
+    filename: &str,
+    bytes: &[u8],
+    data_candidates: &[PathBuf],
+    overwrite: bool,
+) -> Result<SaveOutcome, String> {
+    // `sanitize_save_file_name` keeps only the last path component, so a
+    // caller-supplied name can never escape the destination folder. An empty
+    // fallback turns "nothing usable was left" into an explicit refusal.
+    let name = sanitize_save_file_name(filename, "");
+    if name.is_empty() {
+        return Err("a file name is required".into());
+    }
+    let folder = folder.trim();
+    if folder.is_empty() {
+        let (path, folder, exists) =
+            write_export_with_mode(&name, bytes, data_candidates, overwrite)?;
+        return Ok(SaveOutcome {
+            path,
+            folder,
+            fallback: false,
+            original_error: None,
+            exists,
+        });
+    }
+    let chosen = validate_save_folder(folder)?;
+    let target = chosen.join(&name);
+    if !overwrite && target.is_file() {
+        return Ok(SaveOutcome {
+            path: target.to_string_lossy().into_owned(),
+            folder: chosen.to_string_lossy().into_owned(),
+            fallback: false,
+            original_error: None,
+            exists: true,
+        });
+    }
+    match write_saved_bytes(&target, bytes) {
+        Ok(()) => Ok(SaveOutcome {
+            path: target.to_string_lossy().into_owned(),
+            folder: chosen.to_string_lossy().into_owned(),
+            fallback: false,
+            original_error: None,
+            exists: false,
+        }),
+        Err(primary_error) => {
+            // The OS Save dialog used to refuse these folders in its own
+            // pre-flight ("you don't have permission to save in this location")
+            // while the same account could write there. The app now writes
+            // directly; when that write is refused, the file still has to land
+            // somewhere the user can find it, so use the app export folder.
+            let fallback = write_export_with_mode(&name, bytes, data_candidates, overwrite);
+            match fallback {
+                Ok((path, export, exists)) => Ok(SaveOutcome {
+                    path,
+                    folder: export,
+                    fallback: true,
+                    original_error: Some(primary_error),
+                    exists,
+                }),
+                Err(fallback_error) => Err(format!("{primary_error}; {fallback_error}")),
+            }
+        }
+    }
+}
+
+/// Payload of a `write_user_file` call: exactly one of UTF-8 text or base64.
+fn write_payload(
+    contents: Option<String>,
+    contents_base64: Option<String>,
+) -> Result<Vec<u8>, String> {
+    match (contents, contents_base64) {
+        (Some(text), None) => Ok(text.into_bytes()),
+        (None, Some(encoded)) => decode_base64(&encoded),
+        _ => Err("provide exactly one of contents or contentsBase64".into()),
+    }
+}
+
+/// Tauri command：把文本或二进制内容直接写到用户确认的文件夹。
+///
+/// 应用内“另存为”对话框已经替代系统 Save 对话框作为主路径：系统的预检会在
+/// 实际 ACL 允许的目录（如 the user profile folder、桌面、文档）上直接拒绝，用户
+/// 拿不到文件。这里只做真正的写盘；所选目录写失败时自动回退到应用导出目录
+/// （`<DATA_DIR>/exports`），并在返回值里说明是回退以及原始原因。
+/// 二进制内容以 base64 过 IPC（日志 zip 等）；`folder` 为空表示直接用导出目录。
+#[tauri::command]
+async fn write_user_file(
+    folder: String,
+    filename: String,
+    contents: Option<String>,
+    contents_base64: Option<String>,
+    overwrite: Option<bool>,
+) -> Result<SaveOutcome, String> {
+    let bytes = write_payload(contents, contents_base64)?;
+    write_user_file_bytes_with_mode(
+        &folder,
+        &filename,
+        &bytes,
+        &data_dir_candidates(),
+        overwrite.unwrap_or(false),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         append_launcher_log_at, backend_readiness_is_authentic, backend_runtime_temp,
-        dir_is_writable, external_url_is_allowed, navigation_is_internal, next_generation_failures,
-        open_path_verdict, parse_backend_port, parse_close_to_tray, random_session_secret,
-        readiness_proof, ready_probe_url, supervision_backoff, system_tool, wait_for_process_exit,
-        webview2_data_dir, BackendSupervisor, LAUNCHER_LOG_MAX_BYTES,
+        decode_base64, dir_is_writable, external_url_is_allowed, navigation_is_internal,
+        next_generation_failures, open_path_verdict, parse_backend_port, parse_close_to_tray,
+        random_session_secret, read_data_location_pointer, readiness_proof, ready_probe_url,
+        resolve_export_directory, resolve_writable_data_dir, sanitize_save_file_name,
+        supervision_backoff, system_tool, wait_for_process_exit, webview2_data_dir, write_payload,
+        write_saved_bytes, write_user_file_bytes, write_user_file_bytes_with_mode,
+        BackendSupervisor, LAUNCHER_LOG_MAX_BYTES,
     };
     use std::path::Path;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     /// 测试专用目录：放在测试二进制旁边（Cargo 刚写过它，保证可写），
@@ -2348,7 +2788,6 @@ mod tests {
             "http://tauri.localhost/",
             "http://127.0.0.1:17520/",
             "http://localhost:5173/",
-            "https://localhost/",
         ] {
             assert!(
                 navigation_is_internal(&Url::parse(allowed).unwrap()),
@@ -2360,6 +2799,9 @@ mod tests {
             "https://evil.example/",
             "http://127.0.0.1.evil.example/",
             "https://tauri.localhost.evil.example/",
+            "http://127.0.0.1:8080/",
+            "http://localhost:9999/",
+            "https://localhost/",
             "file:///C:/Windows/win.ini",
             "ms-settings:privacy",
             "javascript:alert(1)",
@@ -2591,5 +3033,428 @@ mod tests {
     #[cfg(windows)]
     fn wait_for_process_exit_returns_false_for_a_missing_pid() {
         assert!(!wait_for_process_exit(u32::MAX, Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn save_default_name_keeps_only_one_safe_path_component() {
+        assert_eq!(
+            sanitize_save_file_name("mimo测试.md", "download"),
+            "mimo测试.md"
+        );
+        // Path traversal and absolute paths cannot escape the dialog's folder: only
+        // the last component is used as the suggested name.
+        assert_eq!(
+            sanitize_save_file_name(r"..\..\evil.md", "download"),
+            "evil.md"
+        );
+        assert_eq!(
+            sanitize_save_file_name("../../evil.md", "download"),
+            "evil.md"
+        );
+        assert_eq!(
+            sanitize_save_file_name(r"C:\Temp\someone\report.json", "download"),
+            "report.json"
+        );
+        assert_eq!(
+            sanitize_save_file_name(r"C:report.json", "download"),
+            "report.json"
+        );
+        assert_eq!(
+            sanitize_save_file_name("report.md:stream", "download"),
+            "report.md"
+        );
+        // Characters Windows refuses are dropped; trailing dots/spaces are trimmed.
+        assert_eq!(
+            sanitize_save_file_name("bad<>|?*\"name.md", "download"),
+            "badname.md"
+        );
+        assert_eq!(
+            sanitize_save_file_name("report.md. . ", "download"),
+            "report.md"
+        );
+        // Reserved device names keep their extension but get a safe stem.
+        assert_eq!(sanitize_save_file_name("CON.md", "download"), "_CON.md");
+        assert_eq!(sanitize_save_file_name("nul", "download"), "_nul");
+        // Nothing usable left: the fallback is used instead of an empty file name.
+        assert_eq!(sanitize_save_file_name("", "download"), "download");
+        assert_eq!(sanitize_save_file_name("   ", "download"), "download");
+        assert_eq!(sanitize_save_file_name("..", "download"), "download");
+        assert_eq!(sanitize_save_file_name(r"..\..\", "download"), "download");
+        let long = format!("{}.md", "a".repeat(400));
+        assert_eq!(
+            sanitize_save_file_name(&long, "download").chars().count(),
+            180
+        );
+    }
+
+    #[test]
+    fn base64_decoder_handles_padding_and_rejects_invalid_input() {
+        assert_eq!(decode_base64("").unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_base64("SGVsbG8gd29ybGQ=").unwrap(), b"Hello world");
+        assert_eq!(decode_base64("AAECAw==").unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(decode_base64("/w==").unwrap(), vec![255]);
+        assert_eq!(decode_base64("AP8=").unwrap(), vec![0, 255]);
+        assert_eq!(decode_base64("SGVs\nbG8=").unwrap(), b"Hello");
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("!!!!").is_err());
+        assert!(decode_base64("====").is_err());
+        assert!(decode_base64("SGVsbG8=SGVsbG8=").is_err());
+    }
+
+    #[test]
+    fn write_saved_bytes_writes_overwrites_and_reports_failures() {
+        let dir = TestDir::new("save-file");
+        let target = dir.path().join("out.md");
+        write_saved_bytes(&target, "第一版".as_bytes()).expect("write");
+        assert_eq!(std::fs::read(&target).expect("read"), "第一版".as_bytes());
+        // The dialog already asked about overwriting; the write itself must replace.
+        write_saved_bytes(&target, b"second").expect("overwrite");
+        assert_eq!(std::fs::read(&target).expect("read"), b"second");
+
+        // A directory is not a save destination.
+        let error = write_saved_bytes(dir.path(), b"x").expect_err("directory must be refused");
+        assert!(error.contains("is a directory"), "{error}");
+        // A missing parent surfaces the OS reason, not a silent success.
+        let missing = dir.path().join("missing").join("x.md");
+        let error = write_saved_bytes(&missing, b"x").expect_err("missing parent must fail");
+        assert!(error.contains("could not save to"), "{error}");
+        assert!(error.contains("x.md"), "{error}");
+        // Relative and empty paths are not dialog results.
+        assert!(write_saved_bytes(Path::new("relative.md"), b"x").is_err());
+        assert!(write_saved_bytes(Path::new(""), b"x").is_err());
+    }
+
+    #[test]
+    fn write_user_file_writes_into_the_chosen_existing_folder() {
+        let dir = TestDir::new("write-user-direct");
+        let chosen = dir.path().join("chosen");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let data = dir.path().join("data");
+
+        let outcome = write_user_file_bytes(
+            &chosen.to_string_lossy(),
+            "report.md",
+            "第一版".as_bytes(),
+            &[data.clone()],
+        )
+        .expect("write");
+
+        let target = chosen.join("report.md");
+        assert_eq!(outcome.path, target.to_string_lossy());
+        assert_eq!(outcome.folder, chosen.to_string_lossy());
+        assert!(!outcome.fallback);
+        assert!(outcome.original_error.is_none());
+        assert_eq!(std::fs::read(&target).unwrap(), "第一版".as_bytes());
+        // A direct save must not touch the export folder: fallback is an
+        // exception path, not an every-save side effect.
+        assert!(!data.join("exports").exists());
+    }
+
+    #[test]
+    fn write_user_file_sanitizes_the_file_name_and_refuses_empty_names() {
+        let dir = TestDir::new("write-user-name");
+        let chosen = dir.path().join("chosen");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let data = dir.path().join("data");
+        let candidates = [data];
+
+        let outcome = write_user_file_bytes(
+            &chosen.to_string_lossy(),
+            r"..\..\evil.md",
+            b"x",
+            &candidates,
+        )
+        .expect("traversal name is reduced to its last component");
+        assert_eq!(PathBuf::from(&outcome.path), chosen.join("evil.md"));
+        assert!(!dir.path().join("evil.md").exists());
+
+        let outcome = write_user_file_bytes(&chosen.to_string_lossy(), "CON.md", b"x", &candidates)
+            .expect("reserved device name is prefixed");
+        assert_eq!(PathBuf::from(&outcome.path), chosen.join("_CON.md"));
+
+        for bad in ["", "   ", "..", r"..\..\"] {
+            let error = write_user_file_bytes(&chosen.to_string_lossy(), bad, b"x", &candidates)
+                .expect_err("nothing usable must be refused, not replaced with a fallback name");
+            assert!(error.contains("file name is required"), "{bad:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn write_user_file_refuses_relative_unc_and_missing_folders() {
+        let dir = TestDir::new("write-user-folder");
+        let data = dir.path().join("data");
+        let candidates = [data.clone()];
+        let file = dir.path().join("a-file.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        let cases: [(String, &str); 5] = [
+            (r"relative\folder".into(), "absolute"),
+            ("C:relative".into(), "absolute"),
+            (r"\\server\share\dir".into(), "network"),
+            (
+                dir.path().join("missing").to_string_lossy().into_owned(),
+                "does not exist",
+            ),
+            (file.to_string_lossy().into_owned(), "does not exist"),
+        ];
+        for (folder, needle) in cases {
+            let error = write_user_file_bytes(&folder, "x.md", b"x", &candidates)
+                .expect_err("invalid folder must be refused");
+            assert!(error.contains(needle), "{folder}: {error}");
+        }
+        // Invalid input is a mistake to correct, not a reason to silently save
+        // somewhere else: no fallback folder may have been created.
+        assert!(
+            !data.join("exports").exists(),
+            "validation errors must not trigger the fallback"
+        );
+    }
+
+    #[test]
+    fn write_user_file_falls_back_to_the_export_folder_when_the_write_fails() {
+        let dir = TestDir::new("write-user-fallback");
+        let chosen = dir.path().join("chosen");
+        // A directory occupying the target name is a genuine write failure
+        // ("is a directory") with no ACL/permission setup required in a test.
+        std::fs::create_dir_all(chosen.join("report.md")).unwrap();
+        let data = dir.path().join("data");
+
+        let outcome = write_user_file_bytes(
+            &chosen.to_string_lossy(),
+            "report.md",
+            b"payload",
+            &[data.clone()],
+        )
+        .expect("fallback save");
+
+        let export = data.join("exports");
+        assert_eq!(PathBuf::from(&outcome.path), export.join("report.md"));
+        assert_eq!(PathBuf::from(&outcome.folder), export);
+        assert!(outcome.fallback);
+        let original = outcome.original_error.expect("original error is reported");
+        assert!(original.contains("is a directory"), "{original}");
+        assert!(original.contains("report.md"), "{original}");
+        assert_eq!(std::fs::read(export.join("report.md")).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn write_user_file_uses_the_export_folder_when_no_folder_was_chosen() {
+        let dir = TestDir::new("write-user-default");
+        let data = dir.path().join("data");
+
+        let outcome = write_user_file_bytes("", "notes.txt", b"hello", &[data.clone()])
+            .expect("default save");
+        let export = data.join("exports");
+        assert_eq!(PathBuf::from(&outcome.path), export.join("notes.txt"));
+        assert_eq!(PathBuf::from(&outcome.folder), export);
+        assert!(!outcome.fallback);
+        assert!(outcome.original_error.is_none());
+        assert_eq!(std::fs::read(export.join("notes.txt")).unwrap(), b"hello");
+
+        // A second save to the same name overwrites, like a confirmed dialog.
+        let outcome = write_user_file_bytes("", "notes.txt", b"second", &[data]).unwrap();
+        assert!(!outcome.fallback);
+        assert_eq!(std::fs::read(export.join("notes.txt")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn write_user_file_reports_both_failures_when_the_export_folder_also_fails() {
+        let dir = TestDir::new("write-user-both-fail");
+        let chosen = dir.path().join("chosen");
+        std::fs::create_dir_all(chosen.join("report.md")).unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("exports").join("report.md")).unwrap();
+
+        let error = write_user_file_bytes(&chosen.to_string_lossy(), "report.md", b"x", &[data])
+            .expect_err("both destinations fail");
+        assert!(error.contains("is a directory"), "{error}");
+        assert!(error.contains("export folder"), "{error}");
+
+        // With no writable data candidate the fallback is unavailable; that is
+        // still a readable error, not a panic and not a silent success.
+        let blocked = dir.path().join("data-is-a-file");
+        std::fs::write(&blocked, b"x").unwrap();
+        let error = write_user_file_bytes(&chosen.to_string_lossy(), "report.md", b"x", &[blocked])
+            .expect_err("no data directory");
+        assert!(error.contains("export folder"), "{error}");
+    }
+
+    #[test]
+    fn export_directory_skips_unwritable_candidates_and_is_created_on_demand() {
+        let dir = TestDir::new("export-dir");
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let data = dir.path().join("data");
+
+        let resolved = resolve_export_directory(&[blocked, data.clone()]).expect("export dir");
+        assert_eq!(resolved, data.join("exports"));
+        assert!(resolved.is_dir());
+        assert_eq!(resolve_writable_data_dir(&[]), None);
+        assert!(resolve_export_directory(&[]).is_err());
+    }
+
+    #[test]
+    fn write_payload_accepts_text_or_base64_exclusively() {
+        assert_eq!(
+            write_payload(Some("第一版".into()), None).unwrap(),
+            "第一版".as_bytes()
+        );
+        assert_eq!(
+            write_payload(None, Some("AAEC/w==".into())).unwrap(),
+            vec![0, 1, 2, 255]
+        );
+        assert!(write_payload(None, None).is_err());
+        assert!(write_payload(Some("x".into()), Some("eA==".into())).is_err());
+        assert!(write_payload(None, Some("!!!!".into())).is_err());
+    }
+
+    #[test]
+    fn write_user_file_requires_overwrite_confirmation_for_existing_targets() {
+        let dir = TestDir::new("write-user-overwrite");
+        let chosen = dir.path().join("chosen");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let data = dir.path().join("data");
+        let target = chosen.join("report.md");
+        std::fs::write(&target, b"first").unwrap();
+
+        let outcome = write_user_file_bytes_with_mode(
+            &chosen.to_string_lossy(),
+            "report.md",
+            b"second",
+            &[data.clone()],
+            false,
+        )
+        .unwrap();
+        assert!(outcome.exists, "existing target must be reported");
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        assert!(!data.join("exports").exists());
+
+        let outcome = write_user_file_bytes_with_mode(
+            &chosen.to_string_lossy(),
+            "report.md",
+            b"second",
+            &[data],
+            true,
+        )
+        .unwrap();
+        assert!(!outcome.exists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+
+        // The app export folder is also protected when no folder was chosen.
+        let export_data = dir.path().join("data-export");
+        let first = write_user_file_bytes_with_mode(
+            "",
+            "notes.txt",
+            b"first",
+            &[export_data.clone()],
+            false,
+        )
+        .unwrap();
+        assert!(!first.exists);
+        let second = write_user_file_bytes_with_mode(
+            "",
+            "notes.txt",
+            b"second",
+            &[export_data.clone()],
+            false,
+        )
+        .unwrap();
+        assert!(second.exists);
+        assert_eq!(std::fs::read(&second.path).unwrap(), b"first");
+        let third =
+            write_user_file_bytes_with_mode("", "notes.txt", b"second", &[export_data], true)
+                .unwrap();
+        assert!(!third.exists);
+        assert_eq!(std::fs::read(&third.path).unwrap(), b"second");
+    }
+
+    #[test]
+    fn write_user_file_fallback_also_asks_before_overwriting_export_target() {
+        let dir = TestDir::new("write-user-overwrite-fallback");
+        let chosen = dir.path().join("chosen");
+        std::fs::create_dir_all(chosen.join("report.md")).unwrap();
+        let data = dir.path().join("data");
+        let export_file = data.join("exports").join("report.md");
+        std::fs::create_dir_all(export_file.parent().unwrap()).unwrap();
+        std::fs::write(&export_file, b"old").unwrap();
+
+        let outcome = write_user_file_bytes_with_mode(
+            &chosen.to_string_lossy(),
+            "report.md",
+            b"new",
+            &[data.clone()],
+            false,
+        )
+        .unwrap();
+        assert!(outcome.fallback);
+        assert!(outcome.exists);
+        assert_eq!(std::fs::read(&export_file).unwrap(), b"old");
+
+        let outcome = write_user_file_bytes_with_mode(
+            &chosen.to_string_lossy(),
+            "report.md",
+            b"new",
+            &[data],
+            true,
+        )
+        .unwrap();
+        assert!(outcome.fallback);
+        assert!(!outcome.exists);
+        assert_eq!(std::fs::read(&export_file).unwrap(), b"new");
+    }
+
+    #[test]
+    fn sanitize_save_file_name_budgets_utf16_units_not_code_points() {
+        let raw = format!("{}.md", "😀".repeat(130));
+        let cleaned = sanitize_save_file_name(&raw, "fallback.md");
+        let units = cleaned.encode_utf16().count();
+        assert!(!cleaned.is_empty());
+        assert!(units <= 180, "name uses {units} UTF-16 units");
+        assert!(cleaned.chars().all(|c| c == '😀'));
+    }
+
+    #[test]
+    fn data_location_pointer_is_read_from_both_launcher_and_backend_locations() {
+        let dir = TestDir::new("data-pointer");
+        let target = dir.path().join("moved-data");
+        let backend_dir = dir.path().join("backend");
+        std::fs::create_dir_all(&backend_dir).unwrap();
+
+        // Current frozen layout: <install>/backend/data-location.txt.
+        std::fs::write(
+            backend_dir.join("data-location.txt"),
+            target.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(read_data_location_pointer(dir.path()), Some(target.clone()));
+
+        // Legacy root pointer is still accepted when the backend one is absent.
+        std::fs::remove_file(backend_dir.join("data-location.txt")).unwrap();
+        std::fs::write(
+            dir.path().join("data-location.txt"),
+            format!("\u{feff}{}\r\n", target.display()),
+        )
+        .unwrap();
+        assert_eq!(read_data_location_pointer(dir.path()), Some(target));
+
+        // A relative or blank pointer is ignored, not resolved against the CWD.
+        std::fs::write(dir.path().join("data-location.txt"), "relative\\data").unwrap();
+        assert_eq!(read_data_location_pointer(dir.path()), None);
+        std::fs::write(dir.path().join("data-location.txt"), "  \n").unwrap();
+        assert_eq!(read_data_location_pointer(dir.path()), None);
+    }
+
+    #[test]
+    fn open_path_refuses_additional_executable_package_suffixes() {
+        let dir = TestDir::new("open-path-suffixes");
+        for extension in ["pif", "application", "appref-ms"] {
+            let file = dir.path().join(format!("payload.{extension}"));
+            std::fs::write(&file, b"x").unwrap();
+            assert!(
+                open_path_verdict(&file.to_string_lossy()).is_err(),
+                ".{extension} must not be opened as a document"
+            );
+        }
     }
 }

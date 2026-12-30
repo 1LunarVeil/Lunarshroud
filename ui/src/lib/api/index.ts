@@ -30,16 +30,20 @@ import type {
   AppConfig,
   SystemConfigResponse,
   BackupEntry,
+  BackupsResponse,
   BuildCommandResult,
   CacheClearResult,
   ChatAttachment,
   ChatExportBundle,
   ChatImportAllResult,
   ChatMessage,
+  ChatPresetState,
   ChatSearchHit,
   ChatToolCall,
   Conversation,
   ConversationDetail,
+  Preset,
+  PresetParams,
   DiagnoseResult,
   DiagnosisReport,
   FitPreview,
@@ -253,8 +257,12 @@ export const modelsApi = {
     ),
   defaults: (modelPath: string) =>
     apiGet<ModelDefaults>(`/api/models/defaults${qs({ model: modelPath })}`),
-  saveDefaults: (modelPath: string, params: Record<string, unknown>) =>
-    apiPut<ModelDefaults>('/api/models/defaults', { model: modelPath, params }),
+  saveDefaults: (modelPath: string, params: Record<string, unknown>, runtimeId?: string) =>
+    apiPut<ModelDefaults>('/api/models/defaults', {
+      model: modelPath,
+      params,
+      ...(runtimeId !== undefined ? { runtime_id: runtimeId } : {}),
+    }),
   clearDefaults: (modelPath: string) =>
     apiDelete<ModelDefaults>(`/api/models/defaults${qs({ model: modelPath })}`),
   vramEstimate: (query: {    model?: string;
@@ -264,6 +272,10 @@ export const modelsApi = {
     cache_type_v?: string;
     parallel?: number | string;
     mmproj?: string;
+    mmproj_offload?: boolean;
+    kv_offload?: boolean;
+    cpu_moe?: boolean;
+    n_cpu_moe?: number | string;
   }) =>
     apiGet<VramEstimate>(
       `/api/models/vram-estimate${qs({
@@ -274,6 +286,10 @@ export const modelsApi = {
         cache_type_v: query.cache_type_v,
         parallel: query.parallel,
         mmproj: query.mmproj,
+        mmproj_offload: query.mmproj_offload,
+        kv_offload: query.kv_offload,
+        cpu_moe: query.cpu_moe,
+        n_cpu_moe: query.n_cpu_moe,
       })}`,
     ),
   /**
@@ -622,6 +638,55 @@ export const chatsApi = {
 };
 
 // ---------------------------------------------------------------------------
+// Chat presets
+// ---------------------------------------------------------------------------
+
+/** Body accepted by `PUT /api/chat-presets/{id}`: every field is optional. */
+export interface ChatPresetUpdateBody {
+  name?: string;
+  description?: string;
+  system?: string;
+  /**
+   * Complete replacement, not a partial merge: omitted keys fall back to the
+   * factory defaults and omitting `seed` removes it. `null` is a no-op the route
+   * accepts; callers should simply omit the field when they mean "unchanged".
+   */
+  params?: PresetParams;
+}
+
+/**
+ * Named system prompt + generation parameter sets (the LM Studio-style preset
+ * manager), plus the global defaults new conversations inherit.
+ *
+ * `list` is the state envelope itself (not `{presets: [...]}` alone) so every
+ * caller — inspector, sidebar, manager — sees the same default id and defaults.
+ * Mutations return `{preset, state}` or `state`; the manager writes that state
+ * straight into the query cache and invalidates `['chat', 'presets']`.
+ */
+export const chatPresetsApi = {
+  list: () => apiGet<ChatPresetState>('/api/chat-presets'),
+  create: (body: {
+    name: string;
+    description?: string;
+    system?: string;
+    params?: Partial<PresetParams>;
+    set_default?: boolean;
+  }) => apiPost<{ preset: Preset; state: ChatPresetState }>('/api/chat-presets', body),
+  update: (id: string, body: ChatPresetUpdateBody) =>
+    apiPut<{ preset: Preset; state: ChatPresetState }>(
+      `/api/chat-presets/${enc(id)}`,
+      body,
+    ),
+  remove: (id: string) => apiDelete<ChatPresetState>(`/api/chat-presets/${enc(id)}`),
+  /** Replace the global defaults (also clears `default_preset_id` server-side). */
+  saveDefaults: (body: { system?: string; params?: Partial<PresetParams> }) =>
+    apiPut<ChatPresetState>('/api/chat-presets/defaults', body),
+  /** Mark a preset as the default for new conversations, or clear it with null. */
+  setDefault: (presetId: string | null) =>
+    apiPut<ChatPresetState>('/api/chat-presets/default', { preset_id: presetId }),
+};
+
+// ---------------------------------------------------------------------------
 // Persistent memory
 // ---------------------------------------------------------------------------
 
@@ -745,6 +810,10 @@ export interface ScheduledTask {
   /** Epoch **milliseconds**, like `next_run_at` — not seconds. */
   anchored_at: number | null;
   instance_id: string | null;
+  /** Frozen model target resolved when the task was created (null for old rows). */
+  model: string | null;
+  /** Model key paired with `model`, frozen at creation. */
+  model_key: string | null;
   enabled: boolean;
   next_run_at: number | null;
   created_at: number;
@@ -925,7 +994,7 @@ export const historyApi = {
 };
 
 export const backupsApi = {
-  list: () => apiGet<{ backups: BackupEntry[]; pending?: string | null }>('/api/backups'),
+  list: () => apiGet<BackupsResponse>('/api/backups'),
   create: (includeLogs = false) =>
     apiPost<BackupEntry>('/api/backups', { include_logs: includeLogs }, {
       timeoutMs: INDEX_TIMEOUT_MS,
@@ -1147,6 +1216,7 @@ export const api = {
   instances: instancesApi,
   developer: developerApi,
   chats: chatsApi,
+  chatPresets: chatPresetsApi,
   chat: chatApi,
   knowledge: knowledgeApi,
   history: historyApi,
@@ -1165,12 +1235,15 @@ export type { RequestOptions, SocketWatcher, SocketHandlers };
 export type {
   ChatAttachment,
   ChatMessage,
+  ChatPresetState,
   ChatToolCall,
   Conversation,
   ConversationDetail,
   Instance,
   ModelEntry,
   ParamSchema,
+  Preset,
+  PresetParams,
   RuntimePreferences,
   RuntimeProfile,
 };

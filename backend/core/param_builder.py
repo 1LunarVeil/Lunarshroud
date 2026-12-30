@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from core.capabilities import compare_param_default
@@ -115,6 +116,181 @@ def find_forbidden_extra_args(tokens: list[str]) -> list[str]:
     return [t for t in tokens if t.partition("=")[0] in controlled]
 
 
+_API_KEY_FILE_MAX_BYTES = 64 * 1024
+
+
+def read_api_key_file(path: str) -> str:
+    """Read the API key from ``--api-key-file`` the way llama-server does.
+
+    The first line is the key (leading/trailing whitespace trimmed). Errors are
+    actionable and never include the file's contents.
+    """
+    text = str(path or "").strip()
+    if not text:
+        raise ValueError("--api-key-file requires a path")
+    try:
+        with open(text, "r", encoding="utf-8-sig", errors="strict") as handle:
+            raw = handle.readline(_API_KEY_FILE_MAX_BYTES + 1)
+    except FileNotFoundError as exc:
+        raise ValueError(f"--api-key-file was not found: {text}") from exc
+    except OSError as exc:
+        reason = getattr(exc, "strerror", None) or str(exc)
+        raise ValueError(f"--api-key-file could not be read: {text} ({reason})") from exc
+    except UnicodeError as exc:
+        raise ValueError(f"--api-key-file is not valid UTF-8 text: {text}") from exc
+    if len(raw) > _API_KEY_FILE_MAX_BYTES:
+        raise ValueError(f"--api-key-file is too large: {text}")
+    key = raw.strip()
+    if not key:
+        raise ValueError(f"--api-key-file is empty: {text}")
+    return key
+
+
+def validate_api_key_files(tokens: list[str]) -> None:
+    """Every ``--api-key-file`` in extra_args must be readable before launch."""
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not isinstance(token, str):
+            index += 1
+            continue
+        head, sep, tail = token.partition("=")
+        if head != "--api-key-file":
+            index += 1
+            continue
+        if sep:
+            path = tail
+            index += 1
+        elif index + 1 < len(tokens):
+            path = str(tokens[index + 1])
+            index += 2
+        else:
+            raise ValueError("--api-key-file requires a path")
+        read_api_key_file(path)
+
+
+def validate_extra_managed_values(
+    tokens: list[str],
+    *,
+    ctx_flags: tuple[str, ...] = ("-c", "--ctx-size"),
+    ngl_flags: tuple[str, ...] = ("-ngl", "--gpu-layers"),
+    fit_flags: tuple[str, ...] = ("--fit",),
+) -> None:
+    """Validate last-wins values extra_args is allowed to override.
+
+    ``extra_args`` is free text appended after the panel's managed flags. The
+    launcher has to parse the effective values anyway for warnings/ctx, so an
+    impossible value (``-c -5``, ``-ngl banana``, ``--fit maybe``) is rejected
+    with a readable error before spawning instead of surfacing as a cryptic
+    llama-server argument error.
+    """
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not isinstance(token, str):
+            index += 1
+            continue
+        head, sep, tail = token.partition("=")
+        if head in ctx_flags:
+            if sep:
+                raw, index = tail, index + 1
+            elif index + 1 < len(tokens):
+                raw, index = str(tokens[index + 1]), index + 2
+            else:
+                raise ValueError("extra_args sets an invalid context size: missing value")
+            try:
+                value = int(str(raw).strip())
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"extra_args sets an invalid context size: {raw!r}"
+                ) from exc
+            if value < 0 or value > 1048576:
+                raise ValueError(f"extra_args sets an invalid context size: {raw!r}")
+            continue
+        if head in ngl_flags:
+            if sep:
+                raw, index = tail, index + 1
+            elif index + 1 < len(tokens):
+                raw, index = str(tokens[index + 1]), index + 2
+            else:
+                raise ValueError("extra_args sets an invalid GPU layer count: missing value")
+            text = str(raw).strip().lower()
+            if text in ("auto", "all"):
+                continue
+            try:
+                layers = int(text)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"extra_args sets an invalid GPU layer count: {raw!r}"
+                ) from exc
+            if layers < -1:
+                raise ValueError(f"extra_args sets an invalid GPU layer count: {raw!r}")
+            continue
+        if head in fit_flags:
+            if sep:
+                raw, index = tail, index + 1
+            elif index + 1 < len(tokens):
+                raw, index = str(tokens[index + 1]), index + 2
+            else:
+                raise ValueError("extra_args sets an invalid --fit value: missing value")
+            if str(raw).strip().lower() not in ("on", "off", "auto"):
+                raise ValueError(f"extra_args sets an invalid --fit value: {raw!r}")
+            continue
+        index += 1
+
+
+def _read_key_file_for_effective(path: str) -> str:
+    """Best-effort key file read for diagnostics (never raises)."""
+    try:
+        return read_api_key_file(path)
+    except ValueError:
+        # Non-empty sentinel so a non-loopback check does not report the
+        # misleading "api_key is required" when a key file was configured;
+        # `_validate_start` separately raises the precise unreadable-file error.
+        return f"__unreadable_api_key_file__:{path}"
+
+
+def effective_api_key(params: Mapping[str, Any], tokens: list[str]) -> str:
+    """Effective bearer key from params + the final argv/token order (last wins).
+
+    Handles both ``--api-key`` spellings and ``--api-key-file`` (reading the key
+    the same way llama-server does). Used by ProcessManager to populate the
+    in-memory ``Instance.effective_api_key`` the chat proxy authenticates with.
+    """
+    key = str(((params or {}).get("api_key") if isinstance(params, Mapping) else "") or "").strip()
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not isinstance(token, str):
+            index += 1
+            continue
+        head, sep, tail = token.partition("=")
+        if head == "--api-key":
+            if sep:
+                key = tail.strip()
+                index += 1
+            elif index + 1 < len(tokens):
+                key = str(tokens[index + 1]).strip()
+                index += 2
+            else:
+                key = ""
+                index += 1
+            continue
+        if head == "--api-key-file":
+            if sep:
+                path = tail
+                index += 1
+            elif index + 1 < len(tokens):
+                path = str(tokens[index + 1])
+                index += 2
+            else:
+                raise ValueError("--api-key-file requires a path")
+            key = read_api_key_file(path)
+            continue
+        index += 1
+    return key
+
+
 def effective_host_and_key(params: dict[str, Any], extra_tokens: list[str]) -> tuple[str, str]:
     """按**命令行实际顺序**求出最终生效的 host 与 api_key。
 
@@ -124,18 +300,49 @@ def effective_host_and_key(params: dict[str, Any], extra_tokens: list[str]) -> t
     """
     host = str(params.get("host", "") or "").strip()
     key = str(params.get("api_key", "") or "")
-    for token in extra_tokens:
+    index = 0
+    while index < len(extra_tokens):
+        token = extra_tokens[index]
+        if not isinstance(token, str):
+            index += 1
+            continue
         head, sep, tail = token.partition("=")
         if head == "--host":
-            host = tail if sep else ""
-        elif head == "--api-key":
-            key = tail if sep else ""
-    # `--host <value>` 的两段写法
-    for index, token in enumerate(extra_tokens[:-1]):
-        if token == "--host":
-            host = extra_tokens[index + 1]
-        elif token == "--api-key":
-            key = extra_tokens[index + 1]
+            if sep:
+                host = tail
+                index += 1
+            elif index + 1 < len(extra_tokens):
+                host = str(extra_tokens[index + 1])
+                index += 2
+            else:
+                host = ""
+                index += 1
+            continue
+        if head == "--api-key":
+            if sep:
+                key = tail
+                index += 1
+            elif index + 1 < len(extra_tokens):
+                key = str(extra_tokens[index + 1])
+                index += 2
+            else:
+                key = ""
+                index += 1
+            continue
+        if head == "--api-key-file":
+            if sep:
+                path = tail
+                index += 1
+            elif index + 1 < len(extra_tokens):
+                path = str(extra_tokens[index + 1])
+                index += 2
+            else:
+                key = ""
+                index += 1
+                continue
+            key = _read_key_file_for_effective(path)
+            continue
+        index += 1
     return host, key
 
 
@@ -632,6 +839,32 @@ def _pin_context_without_fit(
     rewritten = dict(params)
     rewritten["ctx_size"] = _META_BY_KEY["ctx_size"].default
     return rewritten
+
+
+_FIT_ON_VALUES = frozenset({"on", "true", "1"})
+#: Only these values mean "the engine chooses the GPU layer count". ``99``,
+#: ``all`` and ``auto`` are **explicit user requests** and must be written as
+#: ``-ngl`` (llama.cpp treats any explicit ``-ngl`` as overriding ``--fit``'s
+#: layer fitting; the launcher's own VRAM-aware ctx fit is what keeps an
+#: explicit all-layers request safe). Swallowing ``99`` here is what made
+#: llama.cpp fall back to its auto fitter and silently offload only 21 of 33
+#: MiMo layers while the UI still said 99.
+_AUTO_LAYER_VALUES = frozenset({"", "-1", "auto"})
+
+
+def fit_is_on(params: dict[str, Any]) -> bool:
+    """Whether the user asked llama.cpp's ``--fit`` to stay enabled."""
+    fit = str(params.get("fit", _DEFAULT_BY_KEY.get("fit", "on")) or "").strip().lower()
+    return fit in _FIT_ON_VALUES
+
+
+def fit_auto_layers(params: dict[str, Any]) -> bool:
+    """Whether ``fit=on`` will let llama.cpp choose the GPU layer count."""
+    if not fit_is_on(params):
+        return False
+    raw = params.get("n_gpu_layers", _DEFAULT_BY_KEY.get("n_gpu_layers", "-1"))
+    value = str(raw if raw is not None else "").strip().lower()
+    return value in _AUTO_LAYER_VALUES
 
 
 def build_argv(

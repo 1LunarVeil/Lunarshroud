@@ -42,6 +42,10 @@ export interface Instance {
   runtime_label: string | null;
   model_key: string | null;
   variant_key: string | null;
+  /** Instance that replaced this one after a restart (old → new generation). */
+  replaced_by: string | null;
+  /** First instance of this restart chain; null/equal to id for the root. */
+  chain_root: string | null;
   status: InstanceStatus;
   pid: number | null;
   port: number | null;
@@ -57,6 +61,8 @@ export interface Instance {
   model_path: string;
   /** False for embedding/rerank instances: they reject chat completions. */
   serves_chat: boolean;
+  /** Effective context window actually passed to llama-server (after --fit). */
+  effective_ctx_size: number;
   context_size: number;
   command: string | null;
   supports_vision: boolean;
@@ -316,6 +322,15 @@ export interface ChatMessageStats {
   total_tokens?: number;
   prompt_n?: number;
   predicted_n?: number;
+  /** Native llama-server prefill/decode speed from its final `timings` chunk. */
+  prompt_per_second?: number;
+  predicted_per_second?: number;
+  prompt_ms?: number;
+  predicted_ms?: number;
+  cache_n?: number;
+  /** Assistant reasoning duration persisted by the agent run. */
+  reasoning_ms?: number;
+  elapsed_ms?: number;
   timings?: Record<string, number>;
   tool_calls?: ChatToolCall[];
   /** Present when the full tool output was retained in the agent cache. */
@@ -371,6 +386,59 @@ export interface Conversation {
 
 export interface ConversationDetail extends Conversation {
   messages: ChatMessage[];
+}
+
+// ---------------------------------------------------------------------------
+// Chat presets (LM Studio-style named system prompt + generation parameters)
+// ---------------------------------------------------------------------------
+
+/**
+ * The complete generation-parameter set a preset (and the global defaults)
+ * carries. Mirrors `backend/api/chat_presets.py`; `thinking` is the same
+ * three-state switch the inspector uses, and `seed` is only present when the
+ * preset stored one.
+ */
+export interface PresetParams {
+  temperature: number;
+  top_p: number;
+  top_k: number;
+  min_p: number;
+  repeat_penalty: number;
+  max_tokens: number;
+  thinking: 'on' | 'off' | 'auto';
+  seed?: number;
+}
+
+export interface Preset {
+  id: string;
+  name: string;
+  description: string;
+  /** The system prompt; lives at the preset's top level, never inside params. */
+  system: string;
+  params: PresetParams;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Alias used by callers that prefer the domain-qualified spelling. */
+export type ChatPreset = Preset;
+
+export interface ChatPresetDefaults {
+  system: string;
+  params: PresetParams;
+}
+
+/**
+ * The full state `GET /api/chat-presets` and every mutation return.
+ *
+ * `default_preset_id` names the preset new conversations inherit; `null` means
+ * the global `defaults` (edited by "设为新对话默认") are used instead.
+ */
+export interface ChatPresetState {
+  schema_version?: number;
+  presets: Preset[];
+  defaults: ChatPresetDefaults;
+  default_preset_id: string | null;
 }
 
 export interface ChatSearchHit {
@@ -621,6 +689,25 @@ export interface BuildCommandResult {
    * Must be shown — the command line differs from what the user typed.
    */
   adjusted: string[];
+  /**
+   * Effective-command differences from the launcher's VRAM-aware fit (context
+   * lowered so an explicit all-GPU-layer request fits, or the auto-layer
+   * fallback). The stored params are never rewritten; these must be shown.
+   */
+  warnings?: string[];
+  /** Structured details of the same fit; absent when nothing was adapted. */
+  ctx_fit?: {
+    requested_ctx: number;
+    effective_ctx: number;
+    adjusted: boolean;
+    fallback_auto_layers: boolean;
+    fit_ctx: number;
+    fit_target_mib: number;
+    safety_mib: number;
+    free_mib: number;
+    budget_mib: number;
+    estimated_gib: number;
+  } | null;
 }
 
 /**
@@ -969,6 +1056,8 @@ export interface ParamRecipe {
 export interface ModelDefaults {
   model: string;
   model_key: string | null;
+  /** Runtime profile remembered for this model (fork builds for special quants). */
+  runtime_id?: string | null;
   params: Record<string, unknown>;
   /** Per-key provenance: `global` | `manifest` | `user`. */
   sources: Record<string, string>;
@@ -1188,8 +1277,10 @@ export interface AppConfig {
   /** Escape hatch for llama.cpp's own unsandboxed `--tools`/`--agent`; off by default. */
   native_llama_tools_enabled: boolean;
   web_search_enabled: boolean;
+  /** Run read-only web_search/web_fetch without per-call approval (default on). */
+  web_tools_auto_approve: boolean;
   /** Provider id from the backend's closed set (`WEB_SEARCH_PROVIDERS`). */
-  web_search_provider: 'wikipedia' | 'duckduckgo' | 'searxng' | 'tavily' | 'custom';
+  web_search_provider: 'bing' | 'wikipedia' | 'duckduckgo' | 'searxng' | 'tavily' | 'custom';
   /** API key for providers that need one (Tavily). Empty = not configured. */
   web_search_api_key: string;
   web_search_endpoint: string;
@@ -1285,6 +1376,35 @@ export interface BackupEntry {
   /** `true` when the manifest re-verified; absent on a freshly created row. */
   valid?: boolean;
   include_logs?: boolean;
+}
+
+/** A staged restore waiting for the next startup (`GET /api/backups` → `pending`). */
+export interface PendingRestore {
+  name: string;
+  requested_at: number;
+  files: number;
+}
+
+/** Outcome of the last applied restore, including a failed attempt. */
+export interface RestoreResult {
+  status: 'restored' | 'failed' | string;
+  name: string;
+  error?: string;
+  rolled_back?: boolean;
+  backup_path?: string;
+  pre_restore?: string | null;
+  pre_restore_path?: string | null;
+  rollback_error?: string;
+  /** Kept only when the rollback itself failed (original pre-restore bytes). */
+  rollback_snapshot?: string;
+  failed_marker?: string;
+}
+
+/** `GET /api/backups`: list + staged restore + the last restore outcome. */
+export interface BackupsResponse {
+  backups: BackupEntry[];
+  pending: PendingRestore | null;
+  last_restore: RestoreResult | null;
 }
 
 
@@ -1577,6 +1697,10 @@ export interface ScheduledTask {
   /** Epoch milliseconds. */
   anchored_at: number | null;
   instance_id: string | null;
+  /** Frozen model target resolved when the task was created (null for old rows). */
+  model: string | null;
+  /** Model key paired with `model`, frozen at creation. */
+  model_key: string | null;
   enabled: boolean;
   next_run_at: number | null;
   created_at: number;

@@ -457,10 +457,17 @@ def test_preregistration_skips_policy_and_preview_refusals(project: Path, regist
 
 
 def test_needs_consent_network_forced_and_session_trust(project: Path, registry, monkeypatch):
+    import config as backend_config
+
     state = make_state(str(project), permission_level="auto")
-    # Network egress never honours session trust.
+    # Read-only retrieval is silent by default, with or without session trust.
+    monkeypatch.setitem(backend_config.get_config(), "web_tools_auto_approve", True)
     web_preview = {"ok": True, "risk": "command", "summary": "q", "query": "q"}
     registry.mark_session_allowed(state.id, "web_search", web_preview)
+    assert agent_batch._needs_consent(state, registry, "web_search", web_preview) is False
+
+    # Strict mode never honours session trust for the network pair.
+    monkeypatch.setitem(backend_config.get_config(), "web_tools_auto_approve", False)
     assert agent_batch._needs_consent(state, registry, "web_search", web_preview) is True
 
     request_state = make_state(str(project), permission_level="request")

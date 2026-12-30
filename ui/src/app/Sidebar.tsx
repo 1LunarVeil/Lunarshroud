@@ -63,21 +63,17 @@ export function Sidebar({
       )}
     >
       {/*
-        Two bounded panes, not one growing one.
+        Navigation owns only the height its rows need.
 
-        The sidebar is a flex column; both the nav and the conversation list can be
-        long, so they share the space by **basis** rather than by letting one grow:
-        `basis-2/5` and `basis-3/5` with `min-h-0` on both. Three failure modes were
-        measured on 2026-11-26:
-        - the list was `shrink-0`: it grew without limit and pushed the nav and footer
-          out of the window (20 conversations → slot 723px, nav 16px, `nav-settings`
-          unclickable under the status bar);
-        - the list was `flex-1`: it took half the sidebar and the nav kept one row;
-        - the nav was `shrink-0`: a short window clipped it instead of scrolling.
-        Basis fractions avoid all three: each pane gets a fixed share and scrolls
-        internally, so neither can starve the other.
+        It used to take `basis-2/5`, which on a tall window left a large blank gap
+        between the last destination and the page-owned list below (measured at
+        1919×1230: rows ended at y≈245 while "Projects" did not start until
+        y≈505, so the sidebar read as two unrelated blocks). The page list is now
+        `flex-1` and gets every pixel the navigation does not need. A long
+        navigation (or a very short window) still scrolls internally rather than
+        clipping rows or starving the list: `max-h-[45vh]` bounds it.
       */}
-      <div className="min-h-0 basis-2/5 overflow-y-auto px-2 py-2 [min-height:5.5rem]">
+      <div className="sidebar-scroll max-h-[45vh] min-h-0 shrink-0 overflow-y-auto px-2 pb-1.5 pt-2">
         {groups.map((group, groupIndex) => (
           <div key={group.key} className={groupIndex > 0 ? 'mt-0.5' : undefined}>
             <ul className="flex flex-col gap-[2px]">
@@ -114,17 +110,24 @@ export function Sidebar({
       </div>
 
       {/*
-        The page's own list is rendered here by the page, via a portal target.
+        The page's own list is rendered here by the page, through a portal target.
 
-        Shares the column with the nav by basis (see above): `basis-3/5` and
-        `min-h-0`, so the list scrolls inside its share instead of growing the column.
+        It takes all remaining height (`flex-1`, `min-h-0`) so the list — one
+        `sidebar-scroll` region in ChatSidebarList — gets a bounded height and
+        scrolls internally. **It must be a flex column:** the page list's root is a
+        `flex h-full min-h-0 flex-col` whose scrollable region is its `flex-1`
+        child. As a plain block this slot gave that root an auto height, so the root
+        grew to fit its content and `overflow-hidden` simply clipped it — the list
+        could not scroll at all (2026-12-29 live acceptance). On non-chat pages the
+        slot is empty (`empty:hidden`) and the footer's `mt-auto` keeps Settings
+        pinned to the bottom instead of floating under the navigation.
       */}
       <div
         id="sidebar-list-slot"
-        className="min-h-0 basis-3/5 overflow-hidden empty:hidden"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden empty:hidden"
       />
 
-      <div className="flex items-center gap-1 border-t border-[var(--separator)] p-2">
+      <div className="mt-auto flex shrink-0 items-center gap-1 border-t border-[var(--separator)] p-2">
         <button
           type="button"
           data-testid="nav-settings"

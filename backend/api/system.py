@@ -40,7 +40,7 @@ router = APIRouter()
 # 它们不是配置项：不写入 `config.json`，也不在 `DEFAULT_CONFIG` 里。
 # `web_search_available` / `web_search_unavailable_reason` 由后端现场调用
 # `core.web_fetch.gate_reason()` 计算；前端据此决定聊天框联网搜索图标的可用性，
-# 不再用「端点是否非空」自行推断（默认服务商 wikipedia 免端点）。
+# 不再用「端点是否非空」自行推断（默认服务商 bing 免端点）。
 # `web_search_key_configured` 是密钥脱敏后的替身：GET/PUT 都不回传
 # `web_search_api_key` 本身（AGENTS §2.40），页面只能知道"是否已配置"。
 # `shortcuts` 是快捷键目录（动作、配置键、默认值与当前值）：设置页与窗口级
@@ -114,7 +114,7 @@ async def api_get_config():
     #
     # 前端曾用「`web_search_endpoint` 非空」判断图标能否点击；而后端门禁只在
     # 服务商 `needs_endpoint`（searxng/custom）或 `needs_key`（tavily）时才要求
-    # 对应项，默认的 `wikipedia` 免端点免密钥 —— 于是搜索完全可用、图标却永久
+# 对应项，默认的 `bing` 免端点免密钥 —— 于是搜索完全可用、图标却永久
     # 禁用。这里把 `gate_reason()` 的判定与可读原因直接下发：判定只有一份，
     # 前端不再复制。
     #
