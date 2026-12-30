@@ -11,6 +11,7 @@ import hmac
 import logging
 import os
 import sqlite3
+import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,29 @@ from fastapi.responses import JSONResponse
 
 SESSION_ID = os.environ.get("LUNARSHROUD_SESSION_ID", "")
 SESSION_TOKEN = os.environ.get("LUNARSHROUD_SESSION_TOKEN", "")
+
+
+def _force_utf8_stdio() -> None:
+    """Keep startup output independent of the Windows ANSI code page.
+
+    The launcher redirects the backend's stdout/stderr. On an English-locale
+    Windows that means cp1252, and the Chinese startup line in
+    ``api/lifecycle.py`` raised UnicodeEncodeError inside lifespan — backend
+    exit code 3, so the packaged app could not start at all. Reconfiguring
+    streaming stdio to UTF-8 fixes it for every print/log destination; capture
+    objects that do not support reconfigure are left untouched.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+_force_utf8_stdio()
 
 
 def _source_run_version() -> str:

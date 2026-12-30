@@ -63,12 +63,18 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
   skips only when `RUNNER_ENVIRONMENT=github-hosted`; local and self-hosted
   builds still fail closed. Non-ASCII failure text no longer crashes a cp1252
   console while reporting a hit.
-* **Slow cold starts no longer break the portable smoke.** The launcher now
-  waits 90s (was 30s) for a fresh backend to become ready, and writes startup
-  failures/timeouts to `launcher.log` before showing the error dialog.
-  `verify_portable_smoke.py` waits up to 120s and includes the launcher and
-  backend logs in its failure summary (and reports a launcher startup error as
-  soon as it appears). The rebuilt portable zip passes the smoke test locally.
+* **The packaged backend starts on non-UTF-8 Windows locales.** The Chinese
+  startup print in `api/lifecycle.py` wrote to a redirected cp1252 stdout on an
+  English-locale Windows; lifespan raised UnicodeEncodeError and `backend.exe`
+  exited with code 3 before readiness. `backend/main.py` now reconfigures
+  stdout/stderr to UTF-8 at import, and the launcher passes `PYTHONUTF8=1` /
+  `PYTHONIOENCODING=utf-8` to both backend spawn paths.
+* **Portable smoke failures now explain themselves.** The launcher's backend
+  readiness window is 90s (was 30s), startup failures/timeouts are written to
+  `launcher.log` before the error dialog, and `verify_portable_smoke.py` waits
+  up to 120s, reports a launcher startup error as soon as it appears, and
+  includes all four launcher/backend logs in its failure summary. The rebuilt
+  portable zip passes the smoke test locally.
 
 ### Documentation
 

@@ -1530,6 +1530,12 @@ fn start_backend(
             // 版本号的单一来源是 tauri.conf.json（编译期由 CARGO_PKG_VERSION
             // 带进来）。后端不自己猜版本，只转发给设置页的「开发者」分类。
             .env("LUNARSHROUD_APP_VERSION", env!("CARGO_PKG_VERSION"))
+            // Python reads the ANSI code page for redirected stdout on English
+            // Windows (cp1252); Chinese startup output then raised
+            // UnicodeEncodeError and the backend exited before becoming ready.
+            // Force UTF-8 for every backend child, packaged or source-mode.
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             // 子进程的 TMP/TEMP 固定到可写目录（PyInstaller onefile 时代用于
             // 解压；onedir 不再需要，但第三方探测/临时文件仍可能使用）。
             .env("TMP", &runtime_temp)
@@ -1585,6 +1591,8 @@ fn start_backend(
             .env("LUNARSHROUD_SESSION_ID", session_id)
             .env("LUNARSHROUD_SESSION_TOKEN", session_token)
             .env("LUNARSHROUD_APP_VERSION", env!("CARGO_PKG_VERSION"))
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
