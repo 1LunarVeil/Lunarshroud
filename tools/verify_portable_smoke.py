@@ -26,6 +26,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -395,6 +396,11 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> int:
+    # The summary includes Chinese backend log lines. On an English-locale
+    # Windows console (cp1252) printing it raised UnicodeEncodeError *after*
+    # the smoke had already run; escape unencodable characters instead.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zip", required=True, help="portable zip to verify")
     parser.add_argument(

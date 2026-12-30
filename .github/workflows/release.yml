@@ -171,6 +171,9 @@ jobs:
           $zips = @(Get-ChildItem release -File -Filter '*-portable-x64.zip')
           if ($zips.Count -ne 1) { throw "Expected exactly one portable zip, found $($zips.Count)." }
           $outDir = Join-Path $env:RUNNER_TEMP 'portable-smoke'
+          # The summary includes Chinese backend log lines. Without UTF-8 mode
+          # Python prints it via the cp1252 console encoding and crashes.
+          $env:PYTHONUTF8 = '1'
           python tools/verify_portable_smoke.py --zip $zips[0].FullName --output $outDir
           if ($LASTEXITCODE -ne 0) { throw 'portable smoke test failed' }
       - name: Create checksums

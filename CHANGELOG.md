@@ -73,8 +73,9 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
   readiness window is 90s (was 30s), startup failures/timeouts are written to
   `launcher.log` before the error dialog, and `verify_portable_smoke.py` waits
   up to 120s, reports a launcher startup error as soon as it appears, and
-  includes all four launcher/backend logs in its failure summary. The rebuilt
-  portable zip passes the smoke test locally.
+  includes all four launcher/backend logs in its failure summary. Its JSON
+  output no longer crashes a cp1252 console, and the release smoke step sets
+  `PYTHONUTF8=1`. The rebuilt portable zip passes the smoke test locally.
 
 ### Documentation
 
