@@ -265,7 +265,7 @@ async function attachScreenshot(
 /** Open the parameter editor through the real command palette, like a user would. */
 async function openParamsFor(page: Page, model: string, runtimeId: string) {
   await page.keyboard.press('Control+k');
-  await page.getByRole('combobox').fill('Load model');
+  await page.locator('input[aria-controls="command-list"]').fill('Load model');
   await page.keyboard.press('Enter');
   const dialog = page.getByTestId('params-dialog');
   await expect(dialog).toBeVisible({ timeout: 20_000 });

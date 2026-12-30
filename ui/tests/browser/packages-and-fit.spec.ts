@@ -133,7 +133,7 @@ test('the fit preview asks the engine and writes the answer into the form', asyn
     expect((probed.body as { status?: string }).status).toBe('ok');
 
     await page.keyboard.press('Control+k');
-    await page.getByRole('combobox').fill('Load model');
+  await page.locator('input[aria-controls="command-list"]').fill('Load model');
     await page.keyboard.press('Enter');
     await expect(page.getByTestId('params-dialog')).toBeVisible({ timeout: 20_000 });
 

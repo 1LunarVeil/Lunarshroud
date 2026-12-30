@@ -45,6 +45,12 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
   pypdf 6.21.4, which the knowledge base uses to parse user-supplied PDFs;
   7.2.0 is the lowest fixed release. Both hash locks carry the 7.2.0 wheel
   digest, and the PDF extraction tests pass on it.
+* **Browser acceptance gate is green again.** The settings/params browser spec
+  (and the two environment-gated specs sharing the same command-palette helper)
+  now target the command-palette input through its existing
+  `aria-controls="command-list"` attribute instead of the generic `combobox`
+  role, which also matches the chat-preset `<select>` in the sidebar. The full
+  browser suite passes locally against an isolated real backend.
 
 ### Fixed — third-party audit round: context fit, gateway tools, defaults, lifecycle, backup and gates
 

@@ -202,7 +202,7 @@ test('the parameter editor hides everything but the two launch-critical controls
   await boot(page, evidence);
 
   await page.keyboard.press('Control+k');
-  await page.getByRole('combobox').fill('Load model');
+  await page.locator('input[aria-controls="command-list"]').fill('Load model');
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-testid="params-dialog"]', { timeout: 20_000 });
 
@@ -386,7 +386,7 @@ test('remembered settings come back, and a launch lands in the conversation', as
 
   // The documented way in: Ctrl+K, filter to the loader, Enter.
   await page.keyboard.press('Control+k');
-  await page.getByRole('combobox').fill('Load model');
+  await page.locator('input[aria-controls="command-list"]').fill('Load model');
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-testid="params-dialog"]', { timeout: 20_000 });
 
@@ -438,7 +438,7 @@ test('the parameter editor is a centred modal over the page, closed with Escape'
   await boot(page, evidence);
 
   await page.keyboard.press('Control+k');
-  await page.getByRole('combobox').fill('Load model');
+  await page.locator('input[aria-controls="command-list"]').fill('Load model');
   await page.keyboard.press('Enter');
 
   const dialog = page.getByRole('dialog');
@@ -498,7 +498,7 @@ test('the parameter editor is a centred modal over the page, closed with Escape'
 /** Open the parameter editor the documented way (Ctrl+K → Load model → Enter). */
 async function openParams(page: import('@playwright/test').Page) {
   await page.keyboard.press('Control+k');
-  await page.getByRole('combobox').fill('Load model');
+  await page.locator('input[aria-controls="command-list"]').fill('Load model');
   await page.keyboard.press('Enter');
   await expect(page.getByTestId('params-dialog')).toBeVisible({ timeout: 20_000 });
 }
