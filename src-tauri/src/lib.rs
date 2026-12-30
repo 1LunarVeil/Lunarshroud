@@ -410,7 +410,7 @@ fn navigation_is_internal(url: &tauri::Url) -> bool {
             }
             #[cfg(debug_assertions)]
             {
-                return port == 5173;
+                port == 5173
             }
             #[cfg(not(debug_assertions))]
             {
@@ -2197,10 +2197,7 @@ fn sanitize_save_file_name(raw: &str, fallback: &str) -> String {
         cleaned.push(c);
         units += width;
     }
-    cleaned = cleaned
-        .trim()
-        .trim_end_matches(|c| c == '.' || c == ' ')
-        .to_string();
+    cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         return fallback.to_string();
     }
@@ -2254,7 +2251,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         .bytes()
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err("contentsBase64 is not valid base64 (length must be a multiple of 4)".into());
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
@@ -2324,6 +2321,7 @@ struct SaveOutcome {
 /// Mirrors the backend's "writable before use" rule (§2.16) and the candidate
 /// order in `data_dir_candidates`. Kept injectable so tests exercise the
 /// selection without touching the real user profile.
+#[cfg(test)]
 fn resolve_writable_data_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|dir| dir_is_writable(dir)).cloned()
 }
@@ -2387,6 +2385,7 @@ fn validate_save_folder(folder: &str) -> Result<PathBuf, String> {
 ///   input must not be hidden by silently using another folder.
 /// - `folder` valid but the write fails → retry in the export folder and report
 ///   `fallback: true` plus the original failure.
+#[cfg(test)]
 fn write_user_file_bytes(
     folder: &str,
     filename: &str,
@@ -3136,7 +3135,7 @@ mod tests {
             &chosen.to_string_lossy(),
             "report.md",
             "第一版".as_bytes(),
-            &[data.clone()],
+            std::slice::from_ref(&data),
         )
         .expect("write");
 
@@ -3224,7 +3223,7 @@ mod tests {
             &chosen.to_string_lossy(),
             "report.md",
             b"payload",
-            &[data.clone()],
+            std::slice::from_ref(&data),
         )
         .expect("fallback save");
 
@@ -3243,7 +3242,7 @@ mod tests {
         let dir = TestDir::new("write-user-default");
         let data = dir.path().join("data");
 
-        let outcome = write_user_file_bytes("", "notes.txt", b"hello", &[data.clone()])
+        let outcome = write_user_file_bytes("", "notes.txt", b"hello", std::slice::from_ref(&data))
             .expect("default save");
         let export = data.join("exports");
         assert_eq!(PathBuf::from(&outcome.path), export.join("notes.txt"));
@@ -3322,7 +3321,7 @@ mod tests {
             &chosen.to_string_lossy(),
             "report.md",
             b"second",
-            &[data.clone()],
+            std::slice::from_ref(&data),
             false,
         )
         .unwrap();
@@ -3347,7 +3346,7 @@ mod tests {
             "",
             "notes.txt",
             b"first",
-            &[export_data.clone()],
+            std::slice::from_ref(&export_data),
             false,
         )
         .unwrap();
@@ -3356,7 +3355,7 @@ mod tests {
             "",
             "notes.txt",
             b"second",
-            &[export_data.clone()],
+            std::slice::from_ref(&export_data),
             false,
         )
         .unwrap();
@@ -3383,7 +3382,7 @@ mod tests {
             &chosen.to_string_lossy(),
             "report.md",
             b"new",
-            &[data.clone()],
+            std::slice::from_ref(&data),
             false,
         )
         .unwrap();

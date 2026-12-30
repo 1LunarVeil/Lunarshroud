@@ -51,6 +51,11 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
   `aria-controls="command-list"` attribute instead of the generic `combobox`
   role, which also matches the chat-preset `<select>` in the sidebar. The full
   browser suite passes locally against an isolated real backend.
+* **Rust lint gate is green again.** Clippy 1.97 flagged single-element slice
+  clones in the save-dialog tests and five lints in the Rust library (two
+  test-only helpers now `#[cfg(test)]`, an unneeded return, a manual char
+  comparison and `%` → `is_multiple_of`). Behaviour is unchanged;
+  `cargo clippy --all-targets -- -D warnings` and `cargo test --lib` pass.
 
 ### Fixed — third-party audit round: context fit, gateway tools, defaults, lifecycle, backup and gates
 
