@@ -715,6 +715,10 @@ def test_agents_md_names_only_paths_that_exist():
     上下文，所以路径按仓库根解析。
     """
     root = Path(__file__).resolve().parents[2]
+    # AGENTS.md is internal and absent from the public mirror; skip only in
+    # that public shape (no AGENTS.md and no internal github/ mirror checkout).
+    if not (root / "AGENTS.md").is_file() and not (root / "github").is_dir():
+        pytest.skip("public checkout: AGENTS.md is internal and not published")
     text = (root / "AGENTS.md").read_text(encoding="utf-8")
 
     # Backticked tokens that look like repo-relative file paths.

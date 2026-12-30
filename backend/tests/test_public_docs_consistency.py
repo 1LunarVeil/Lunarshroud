@@ -198,6 +198,10 @@ def test_the_two_operational_guides_exist_and_are_referenced_by_agents():
     **AGENTS.md 里确实引用了两份手册**（AGENTS.md 是开局必读的规约文件）。
     """
     root = Path(__file__).resolve().parents[2]
+    # The internal tree ships these guides next to AGENTS.md (and the github/
+    # mirror checkout); the public mirror publishes neither by design.
+    if not (root / "AGENTS.md").is_file() and not (root / "github").is_dir():
+        pytest.skip("public checkout: the operational guides are internal and not published")
     for name in ("GIT_PUSH_GUIDE.md", "RELEASE_GUIDE.md"):
         assert (root / name).is_file(), f"缺少操作手册 {name}"
 
@@ -219,6 +223,8 @@ def test_operational_guides_never_hardcode_a_local_absolute_path():
     "工作树待发布文件含本机痕迹"）。
     """
     root = Path(__file__).resolve().parents[2]
+    if not (root / "AGENTS.md").is_file() and not (root / "github").is_dir():
+        pytest.skip("public checkout: the operational guides are internal and not published")
     markers = (
         "D:" + chr(92),          # 盘符 + 反斜杠
         "/d/" + "agent_tr" + "y",  # 本机工作区路径片段

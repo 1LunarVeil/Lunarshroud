@@ -32,6 +32,20 @@ Notable changes follow the [Keep a Changelog](https://keepachangelog.com/) struc
   and its docstring are gone. The browser `data-location` picker and the packaged
   native dialog are unchanged.
 
+### Fixed — release blockers: public-checkout test guards and pypdf advisory
+
+* **Public CI is green again.** Eight contract tests read internal-only
+  collaboration documents that the public mirror deliberately excludes. The
+  two that also guard code (pi removal, tool counts) now run their
+  code/public-document checks in both trees; the six that only describe the
+  internal documents skip when the checkout has neither the top-level agent
+  contract nor the internal mirror directory. The private tree still fails on
+  a missing or mismatched document instead of skipping.
+* **pypdf 7.2.0 (from 6.21.4).** `pip-audit` reported CVE-2026-150312 in
+  pypdf 6.21.4, which the knowledge base uses to parse user-supplied PDFs;
+  7.2.0 is the lowest fixed release. Both hash locks carry the 7.2.0 wheel
+  digest, and the PDF extraction tests pass on it.
+
 ### Fixed — third-party audit round: context fit, gateway tools, defaults, lifecycle, backup and gates
 
 * **Over-window prompts are cut safely.** The fitter now protects the newest user

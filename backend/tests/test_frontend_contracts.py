@@ -15,8 +15,21 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UI_SRC = REPO_ROOT / "ui" / "src"
+
+
+def _skip_without_private_docs() -> None:
+    """Public mirrors omit AGENTS.md / docs/INVARIANTS.md by design.
+
+    The internal tree has AGENTS.md (and the github/ mirror checkout); a public
+    checkout has neither. Skip only in that public shape so deleting the docs
+    from the internal tree still fails instead of silently skipping.
+    """
+    if not (REPO_ROOT / "AGENTS.md").is_file() and not (REPO_ROOT / "github").is_dir():
+        pytest.skip("public checkout: AGENTS.md and docs/INVARIANTS.md are not published")
 
 
 def _ui_sources() -> list[Path]:
@@ -2786,15 +2799,19 @@ def test_the_pi_integration_is_gone_from_every_layer():
     #
     # So: assert the rule (one runtime per pane) and assert that AGENTS points a
     # reader at the capability comparison, which is where the real detail lives.
-    agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    assert "同一窗格只能有一个 Agent 运行时" in agents, (
-        "AGENTS.md no longer states the one-runtime-per-pane rule; the next agent "
-        "will read a removed integration as a removed capability and rebuild it"
-    )
-    assert "CHANGELOG.md" in agents, (
-        "AGENTS.md stopped pointing at the changelog entry that carries the "
-        "nine-capability comparison; without it the deletion has no rationale"
-    )
+    # AGENTS.md is internal and absent from the public mirror; the code
+    # assertions before and after this block still run there.
+    agents_path = REPO_ROOT / "AGENTS.md"
+    if agents_path.is_file():
+        agents = agents_path.read_text(encoding="utf-8")
+        assert "同一窗格只能有一个 Agent 运行时" in agents, (
+            "AGENTS.md no longer states the one-runtime-per-pane rule; the next agent "
+            "will read a removed integration as a removed capability and rebuild it"
+        )
+        assert "CHANGELOG.md" in agents, (
+            "AGENTS.md stopped pointing at the changelog entry that carries the "
+            "nine-capability comparison; without it the deletion has no rationale"
+        )
 
     # **The client surface too.** The first version of this test checked
     # ChatPage/SettingsSheet and the backend but not `lib/agent/client.ts`, where
@@ -3373,13 +3390,18 @@ def test_the_documented_tool_count_matches_the_code():
     )
     checked: list[str] = []
     mismatches: list[str] = []
-    for path in (
-        REPO_ROOT / "AGENTS.md",
+    docs = [
         REPO_ROOT / "README.md",
         REPO_ROOT / "README.en.md",
         REPO_ROOT / "docs" / "ARCHITECTURE.md",
         REPO_ROOT / "docs" / "AGENT_WORKBENCH.md",
-    ):
+    ]
+    # AGENTS.md is internal and absent from the public mirror; the four public
+    # documents stay mandatory in both trees.
+    agents = REPO_ROOT / "AGENTS.md"
+    if agents.is_file():
+        docs.insert(0, agents)
+    for path in docs:
         text = path.read_text(encoding="utf-8")
         for pattern in claim_patterns:
             for number in pattern.findall(text):
@@ -3392,7 +3414,7 @@ def test_the_documented_tool_count_matches_the_code():
     )
     assert not mismatches, (
         f"the static catalogue has {static} tools but: {sorted(set(mismatches))}. "
-        "Every count in these five documents must agree — a reader who sees two "
+        "Every count in these documents must agree — a reader who sees two "
         "different numbers cannot tell which is current."
     )
 
@@ -3454,6 +3476,7 @@ def test_the_agents_md_section_numbers_are_frozen_and_resolvable():
     section: those are ordinals inside a numbered list, so they have no heading
     of their own.
     """
+    _skip_without_private_docs()
     root = Path(__file__).resolve().parents[2]
     body_path = root / "docs" / "INVARIANTS.md"
     assert body_path.is_file(), (
@@ -3523,6 +3546,7 @@ def test_agents_md_index_matches_the_invariant_body():
 
     Bidirectional by construction: both sets are compared, and both counts.
     """
+    _skip_without_private_docs()
     root = Path(__file__).resolve().parents[2]
     index_text = (root / "AGENTS.md").read_text(encoding="utf-8")
     body_text = (root / "docs" / "INVARIANTS.md").read_text(encoding="utf-8")
@@ -3592,6 +3616,7 @@ def test_agents_md_stays_within_its_size_budget():
     looser budget: it is the long-form reference and is expected to grow by one
     entry per rule, not to be skimmed in one sitting.
     """
+    _skip_without_private_docs()
     root = Path(__file__).resolve().parents[2]
     text = (root / "AGENTS.md").read_text(encoding="utf-8")
     lines = text.count("\n") + (0 if text.endswith("\n") else 1)
